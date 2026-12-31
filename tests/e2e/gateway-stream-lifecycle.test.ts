@@ -20958,6 +20958,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.stderr).toContain("GPT sent a broken tool call · asking again");
       expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
       expect(result.stderr).not.toContain("model call");
+      expect(result.stderr).not.toContain("Connection interrupted");
       expect(json.notices?.some((n) => n.text === "MALFORMED_FUNCTION_CALL")).toBe(true);
       expect(toolResultOutput(gateway.requests[2]!.body, "read_resent")).toContain(
         "malformed call fixture",
@@ -21046,15 +21047,54 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requests[2]!.body).toContain("could not be read again");
       expect(gateway.requests[2]!.body).toContain("make smaller calls");
       expect(result.stderr).toContain(
-        "GPT sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.",
+        "GPT sent a broken tool call 3 times in a row. Send a message to try again.",
       );
       expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
       expect(json.error).toBe("MALFORMED_FUNCTION_CALL");
       expect(json.notices?.filter((n) => n.text === "MALFORMED_FUNCTION_CALL")).toHaveLength(3);
       expect(result.stderr).not.toMatch(/· in \d+/);
+      expect(result.stderr).not.toContain("Connection interrupted");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a broken tool call with a streamed start omits Connection interrupted in fx ask plain and --stream-events", async () => {
+    for (const mode of ["plain", "stream"] as const) {
+      const root = createFixtureRoot(`broken-tool-call-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const responses = [
+        fakeGatewaySse([
+          { type: "tool-input-start", id: "read_malformed", toolName: "read_file" },
+          { type: "tool-input-delta", id: "read_malformed", delta: '{"path":"notes.txt"}' },
+          { type: "tool-call", toolCallId: "read_malformed", toolName: "read_file", input: { path: "notes.txt" } },
+          { type: "finish", finishReason: { unified: "error", raw: "MALFORMED_FUNCTION_CALL" } },
+        ]),
+        fakeGatewayFinalText("RECOVERED_ASK_OK"),
+      ];
+      const gateway = startGateway(() =>
+        responses.shift() ?? new Response("unexpected request", { status: 500 })
+      );
+      try {
+        const args = mode === "stream"
+          ? ["ask", "--stream-events", "--no-save", "--auto", "Read notes.txt."]
+          : ["ask", "--no-save", "--auto", "Read notes.txt."];
+        const result = await runFx(args, { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 });
+        expect(result.code).toBe(0);
+        expect(result.stderr).toContain("sent a broken tool call · asking again");
+        expect(result.stderr).not.toContain("Connection interrupted");
+        expect(result.stdout).not.toContain("Connection interrupted");
+        if (mode === "stream") {
+          const events = result.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const malformedEnd = events.find((e) => e.type === "tool_end" && e.call_id === "read_malformed");
+          expect(malformedEnd?.status).toBe("failed");
+          expect(malformedEnd?.error).toBeUndefined();
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     }
   });
 

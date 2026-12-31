@@ -12142,7 +12142,7 @@ test "processQueuedPrompt starts the notice of an unreadable tool call on a line
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
         .{ .name = "the notice that asks again", .notice = "Claude sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
-        .{ .name = "the notice that ends the turn", .notice = "Claude sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.", .replies = &.{ malformed, malformed, malformed } },
+        .{ .name = "the notice that ends the turn", .notice = "Claude sent a broken tool call 3 times in a row. Send a message to try again.", .replies = &.{ malformed, malformed, malformed } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -12435,9 +12435,42 @@ test "processQueuedPrompt asks for smaller calls after a second malformed tool c
     try expectBodyContains(&gateway, 2, "could not be read again");
     try expectBodyContains(&gateway, 2, "make smaller calls");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "Claude sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.");
+    try expectShownText(&hooks, "Claude sent a broken tool call 3 times in a row. Send a message to try again.");
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt discards malformed streamed starts while keeping a prior cut start" {
+    const alloc = std.testing.allocator;
+    const cut = [_]ToolCall{toolCall("cut_1", "read_file", "{\"path\":\"cut.txt\"}")};
+    const mal = [_]ToolCall{toolCall("mal_2", "read_file", "{\"path\":\"mal.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .streamed_tool_starts = &cut, .stream_error_after_tool_starts = error.ReadFailed },
+        .{ .streamed_tool_starts = &mal, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.gateway_retry_count = 3;
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    var saw_cut = false;
+    var saw_mal = false;
+    for (hooks.lifecycle_events.items) |event| {
+        if (event != .terminal) continue;
+        if (std.mem.eql(u8, event.terminal.id.call_id, "cut_1")) {
+            try std.testing.expect(std.mem.find(u8, event.terminal.outcome.summary, "Connection interrupted") != null);
+            saw_cut = true;
+        } else if (std.mem.eql(u8, event.terminal.id.call_id, "mal_2")) {
+            try std.testing.expectEqualStrings("", event.terminal.outcome.summary);
+            saw_mal = true;
+        }
+    }
+    try std.testing.expect(saw_cut and saw_mal);
 }
 
 test "processQueuedPrompt gives the malformed tool call of each step its own first feedback" {

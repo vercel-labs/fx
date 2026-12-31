@@ -3486,7 +3486,7 @@ pub fn isMalformedToolCallFinish(
 
 /// Whether a saved or live model call record represents a handled malformed tool
 /// call whose notice was already emitted separately.
-pub fn isMalformedToolCallRecord(record: ModelCallRecord) bool {
+pub noinline fn isMalformedToolCallRecord(record: ModelCallRecord) bool {
     return record.outcome == .failed and std.mem.eql(u8, record.failure orelse "", malformed_function_call_reason);
 }
 

@@ -215,7 +215,7 @@ noinline fn malformedToolCallNotice(arena: Allocator, model: []const u8, retries
     const family = for ([_][2][]const u8{ .{ "gemini", "Gemini" }, .{ "claude", "Claude" }, .{ "gpt", "GPT" }, .{ "grok", "Grok" } }) |f| {
         if (std.ascii.startsWithIgnoreCase(bare, f[0]) and (bare.len == f[0].len or bare[f[0].len] == '-' or bare[f[0].len] == '_')) break f[1];
     } else "The model";
-    return std.mem.concat(arena, u8, &.{ family, if (retries) " sent a broken tool call · asking again" else std.fmt.comptimePrint(" sent a broken tool call {d} times in a row. {s}", .{ malformed_tool_call_max_feedbacks + 1, empty_reply_follow_up }) });
+    return std.mem.concat(arena, u8, &.{ family, if (retries) " sent a broken tool call · asking again" else std.fmt.comptimePrint(" sent a broken tool call {d} times in a row. Send a message to try again.", .{malformed_tool_call_max_feedbacks + 1}) });
 }
 
 /// What fx shows once in a chat for a model that takes no tools, with the model id.
@@ -262,7 +262,7 @@ test "malformed tool call feedback names the tool, then asks for smaller calls" 
     };
     for (cases) |c| {
         const expected_retry = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call · asking again" });
-        const expected_fail = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed." });
+        const expected_fail = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call 3 times in a row. Send a message to try again." });
         try std.testing.expectEqualStrings(expected_retry, try malformedToolCallNotice(arena, c[0], true));
         try std.testing.expectEqualStrings(expected_fail, try malformedToolCallNotice(arena, c[0], false));
     }
@@ -18272,7 +18272,7 @@ fn processQueuedPromptLoop(
                 };
                 stream_result_set = true;
                 settled_record = settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start);
-                if (stream_result == .failed) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery));
+                if (stream_result == .failed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
@@ -18345,8 +18345,8 @@ fn processQueuedPromptLoop(
                 .failed => {},
             }
             // Classify and record completed calls after keepOwnReply (which may clear tool_calls) and before persistRecoveryCheckpoint.
-            if (stream_result == .completed and settled_record.outcome == .failed and !config.cancel_flag.load(.seq_cst) and recovery_strategy != .reconcile_tool and types.isMalformedToolCallFinish(streamCompletion(stream_result).finish_reason, streamCompletion(stream_result).finish_reason_raw) and settledAttemptToolEvidence(deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx) != .uncertain) settled_record.failure = types.malformed_function_call_reason;
-            if (stream_result == .completed) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery));
+            if (stream_result == .completed and settled_record.outcome == .failed and !config.cancel_flag.load(.seq_cst) and recovery_strategy != .reconcile_tool and types.isMalformedToolCallFinish(streamCompletion(stream_result).finish_reason, streamCompletion(stream_result).finish_reason_raw) and @call(.never_inline, settledAttemptToolEvidence, .{ deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx }) != .uncertain) settled_record.failure = types.malformed_function_call_reason;
+            if (stream_result == .completed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
             if (streamCompletionPtr(&stream_result)) |completion| {
                 if (job.agent_settings.ultrafast_mode) {
@@ -19193,8 +19193,8 @@ fn processQueuedPromptLoop(
                             tool_name orelse "",
                             attempt_completion.tool_calls.len,
                         });
-                        // The streamed rows settle as calls that never ran.
-                        if (stream_ctx.saw_tool_start) recovery_has_unexecuted_tool_start = true;
+                        // Drop this attempt's streamed rows instead of settling them as interrupted.
+                        if (stream_ctx.saw_tool_start) try stream_ctx.provisional_statuses.finishUnmatchedStarts(deps, stream_ctx.alloc, arena, turn_id, &.{}, "");
                         try breakOpenStreamLine(deps, &stream_ctx);
                         const notice = try malformedToolCallNotice(arena, attempt_completion.routed_model orelse attempt_completion.served_model orelse gateway_model, feedback);
                         if (!feedback) {

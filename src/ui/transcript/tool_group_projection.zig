@@ -266,7 +266,7 @@ noinline fn detailForEntry(
 
 fn toolStatusEntryId(entry: TranscriptEntry) ?u32 {
     return switch (entry) {
-        .raw_bytes => |raw| if (raw.class == .tool_status) raw.id else null,
+        .raw_bytes => |raw| if (raw.class == .tool_status and raw.bytes.len > 0) raw.id else null,
         else => null,
     };
 }
