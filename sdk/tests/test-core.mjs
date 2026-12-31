@@ -39,9 +39,10 @@ const mockFetch = async (url, init) => {
   }), { status: 200, headers: { "content-type": "text/event-stream" } });
 };
 
+const wasmBytes = await readFile(wasmPath);
 const agent = await createFxEngine({
   backend: "wasm",
-  wasm: await readFile(wasmPath),
+  wasm: wasmBytes,
   fetch: mockFetch,
   apiKey: "sdk-test-key",
   model: "sdk/core-model",
@@ -67,4 +68,83 @@ assert.equal(requestedAuthorization, "Bearer sdk-test-key");
 assert.equal(requestedModel, "sdk/core-model");
 assert.ok((await agent.checkpoint()).length > 48);
 assert.equal(await agent.close(), undefined);
+
+const savedGlobalFetch = globalThis.fetch;
+globalThis.fetch = async (input) => {
+  throw new Error(`unexpected global fetch: ${String(input)}`);
+};
+try {
+  const coreCatalog = {
+    object: "list",
+    data: [{ id: "sdk/core-model", type: "language", owned_by: "sdk" }],
+  };
+  const okSse = encoded.encode(
+    'data: {"type":"text-delta","delta":"ok"}\n\n' +
+    'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\n' +
+    "data: [DONE]\n\n",
+  );
+  for (const gatewayChatUrl of [
+    "http://127.0.0.1:9999/chat#",
+    "http://127.0.0.1:9999/chat?#",
+    "https://ai-gateway.vercel.sh/v3/ai/language-model",
+  ]) {
+    await assert.rejects(
+      createFxEngine({ backend: "wasm", wasm: wasmBytes, apiKey: "sdk-test-key", gatewayChatUrl }),
+      TypeError,
+    );
+  }
+  for (const [options, field] of [
+    [{ apiKey: "sdk\0key" }, "apiKey"],
+    [{ apiKey: "sdk-test-key", model: "sdk/\0model" }, "model"],
+    [{ apiKey: "sdk-test-key", model: { id: "sdk/\0model" } }, "model.id"],
+    [{ apiKey: "sdk-test-key", gatewayChatUrl: "http://127.0.0.1:9999/chat\0x" }, "gatewayChatUrl"],
+  ]) {
+    await assert.rejects(
+      createFxEngine({ backend: "wasm", wasm: wasmBytes, ...options }),
+      (error) => error instanceof TypeError && error.message.includes(field) && error.message.includes("NUL"),
+      `expected NUL rejection for ${field} on wasm`,
+    );
+  }
+  await assert.rejects(
+    createFxEngine({
+      backend: "wasm",
+      wasm: wasmBytes,
+      apiKey: "sdk-test-key",
+      gatewayChatUrl: `http://127.0.0.1:9999/${" ".repeat(6000)}x`,
+    }),
+    RangeError,
+  );
+  for (const [inputUrl, expectedUrl] of [
+    ["http://127.1:9999/chat", "http://127.0.0.1:9999/chat"],
+    [" http://127.0.0.1:9999/chat ", "http://127.0.0.1:9999/chat"],
+    ["http://[0:0:0:0:0:0:0:1]:9999/chat", "http://[::1]:9999/chat"],
+    ["http://LOCALHOST:9999/chat", "http://localhost:9999/chat"],
+    ["http://127.0.0.1:09999/chat", "http://127.0.0.1:9999/chat"],
+  ]) {
+    const seenUrls = [];
+    const loopbackAgent = await createFxEngine({
+      backend: "wasm",
+      wasm: wasmBytes,
+      apiKey: "sdk-test-key",
+      model: "sdk/core-model",
+      modelCatalog: coreCatalog,
+      gatewayChatUrl: inputUrl,
+      fetch: async (input, init = {}) => {
+        const url = String(input);
+        seenUrls.push(url);
+        assert.ok(!url.startsWith("https://ai-gateway.vercel.sh"), `loopback URL ${JSON.stringify(inputUrl)} routed to ${url}`);
+        if (String(init.method ?? "GET").toUpperCase() === "GET") return Response.json(coreCatalog);
+        return new Response(okSse.slice(), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      for await (const _event of loopbackAgent.prompt("hi")) {}
+    } finally {
+      await loopbackAgent.close();
+    }
+    assert.ok(seenUrls.includes(expectedUrl), `wasm expected ${expectedUrl}, got ${JSON.stringify(seenUrls)}`);
+  }
+} finally {
+  globalThis.fetch = savedGlobalFetch;
+}
 console.log("core SDK passed: minimal prompt, stream, usage, checkpoint, and close");

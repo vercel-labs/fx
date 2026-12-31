@@ -1902,9 +1902,9 @@ test "Google Gemini's refusal detail keeps no start of a key fx does not hold th
 test "a Gemini API key refusal masks a JSON-escaped key with an edge space before it trims the message" {
     const alloc = std.testing.allocator;
     const Case = struct { key: []const u8, body: []const u8, detail: []const u8 };
-    const stars: [34]u8 = @splat('*');
-    // The escape hides each key from the mask of the raw body, and its parse
-    // decodes it whole, edge space and all.
+    const stars: [39]u8 = @splat('*');
+    // `maskedForCut` masks each `\u0041`-escaped key (39 raw bytes, edge space
+    // included) before JSON parsing trims the message.
     const cases = [_]Case{
         // The trailing space ends the message.
         .{

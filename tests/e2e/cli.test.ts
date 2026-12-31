@@ -6394,6 +6394,321 @@ describe("cli: status", () => {
     }
   }, TIMEOUT);
 
+  test("FX_HOME rejects root, home, ancestors, and symlinks to them without changing permissions", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-guard-")));
+    const modeOf = (p: string) => lstatSync(p).mode & 0o777;
+    try {
+      chmodSync(root, 0o755);
+      const home = join(root, "home");
+      const sub = join(home, "sub");
+      const workspace = join(root, "workspace");
+      const traceLog = join(workspace, "trace.log");
+      const linkToHome = join(root, "link-to-home");
+      const linkToRoot = join(root, "link-to-root");
+      const linkToRootFs = join(root, "link-to-root-fs");
+      const realOther = join(root, "real-other");
+      const linkToOther = join(root, "link-to-other");
+      mkdirSync(sub, { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      mkdirSync(realOther, { mode: 0o755 });
+      chmodSync(home, 0o755);
+      chmodSync(sub, 0o755);
+      chmodSync(realOther, 0o755);
+      symlinkSync(home, linkToHome);
+      symlinkSync(root, linkToRoot);
+      symlinkSync("/", linkToRootFs);
+      symlinkSync(realOther, linkToOther);
+
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        HOME: home,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+      };
+      const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+      const rootErr = "fx: FX_HOME can't be the root folder\n";
+      const unresolvableErr = "fx: can't find the folder in FX_HOME; check the path\n";
+      const homeEntriesBefore = readdirSync(home).sort();
+
+      const loopLink = join(root, "loop");
+      symlinkSync("loop", loopLink);
+
+      const rejected: Array<[string, string]> = [
+        [`${home}/.`, homeErr],
+        [`${home}/sub/..`, homeErr],
+        [`${home}/missing/..`, homeErr],
+        [`${home}/..`, homeErr],
+        [root, homeErr],
+        ["/.", rootErr],
+        [linkToHome, homeErr],
+        [`${linkToHome}/.`, homeErr],
+        [`${linkToHome}/missing/..`, homeErr],
+        [`${linkToRoot}/home`, homeErr],
+        [linkToRoot, homeErr],
+        [linkToRootFs, rootErr],
+        [loopLink, unresolvableErr],
+      ];
+
+      for (const [fxHome, expectedErr] of rejected) {
+        for (const args of [
+          ["status"],
+          ["mcp", "add", "probe", "--", "/bin/echo", "hi"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+          expect({ fxHome, args, code: res.code, stderr: res.stderr }).toEqual({
+            fxHome,
+            args,
+            code: 1,
+            stderr: expectedErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+          expect(readdirSync(home).sort()).toEqual(homeEntriesBefore);
+          expect(existsSync(join(root, "mcp.json"))).toBe(false);
+          expect(existsSync(join(root, "settings.json"))).toBe(false);
+          expect(existsSync(traceLog)).toBe(false);
+        }
+      }
+
+      // Symlinked HOME matches real home and its ancestors too.
+      const viaLinkedHome = await runFx(["status"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: linkToHome, FX_HOME: home },
+      });
+      expect(viaLinkedHome.code).toBe(1);
+      expect(viaLinkedHome.stderr).toBe(homeErr);
+
+      // Trailing "/." on a symlinked custom profile normalizes to the symlink, so it is refused.
+      const linkedLeaf = await runFx(["config", "set", "theme", "light"], {
+        cwd: workspace,
+        env: { ...baseEnv, FX_HOME: `${linkToOther}/.` },
+      });
+      expect(linkedLeaf.code).toBe(1);
+      expect(modeOf(realOther)).toBe(0o755);
+
+      // Allowed: sibling prefix, child under symlinked parent, and normalized child with "/.".
+      const sibling = join(root, "home-other");
+      const viaLink = join(linkToRoot, "home-fx");
+      const withDotBase = join(home, "my-fx");
+      for (const [fxHome, expectedDisplay] of [
+        [sibling, sibling],
+        [viaLink, viaLink],
+        [`${withDotBase}/.`, withDotBase],
+      ] as const) {
+        const st = await runFx(["status", "--json"], { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(expectedDisplay);
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: fxHome },
+        });
+        expect(add.code).toBe(0);
+      }
+
+      // Unset HOME with a valid FX_HOME remains allowed.
+      const noHomeFx = join(root, "no-home-fx");
+      const noHomeSt = await runFx(["status", "--json"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: undefined, FX_HOME: noHomeFx },
+      });
+      expect(noHomeSt.code).toBe(0);
+      expect(JSON.parse(noHomeSt.stdout).fx_home).toBe(noHomeFx);
+
+      if (platform() === "darwin") {
+        const dataHome = `/System/Volumes/Data${home}`;
+        const dataRoot = `/System/Volumes/Data${root}`;
+        const dataLink = join(root, "fl");
+        symlinkSync(dataRoot, dataLink);
+        for (const [envHome, fxHome] of [
+          [home, dataHome],
+          [home, `${dataHome}/.`],
+          [home, `${dataHome}/missing/..`],
+          [home, dataRoot],
+          [dataHome, home],
+          [home, join(dataLink, "home")],
+        ] as const) {
+          const res = await runFx(["config", "set", "theme", "light"], {
+            cwd: workspace,
+            env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+          });
+          expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+            envHome,
+            fxHome,
+            code: 1,
+            stderr: homeErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+        }
+
+        const dataOk = `/System/Volumes/Data${join(root, "data-ok")}`;
+        const dataOkSt = await runFx(["status", "--json"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: dataOk },
+        });
+        expect(dataOkSt.code).toBe(0);
+
+        // Exact PATH_MAX (1024 B) path fails closed both directly and through a short symlink.
+        let cur = root;
+        const targetCurLen = 1022;
+        while (cur.length < targetCurLen) {
+          const rem = targetCurLen - cur.length;
+          const segLen = rem <= 65 ? rem - 1 : rem === 66 ? 63 : 64;
+          cur = join(cur, "d".repeat(segLen));
+        }
+        mkdirSync(cur, { recursive: true, mode: 0o755 });
+        const shortDeep = join(root, "s");
+        symlinkSync(cur, shortDeep);
+        const mk = spawnSync("/bin/mkdir", ["-m", "755", "h"], { cwd: cur, encoding: "utf8" });
+        expect(mk.status).toBe(0);
+        const deepHomeViaLink = join(shortDeep, "h");
+        const deepMode = () => spawnSync("/usr/bin/stat", ["-f", "%Lp", "h"], { cwd: cur, encoding: "utf8" }).stdout.trim();
+        try {
+          for (const [envHome, fxHome] of [
+            [`${cur}/h`, `${cur}/H`],
+            [deepHomeViaLink, join(shortDeep, "H")],
+          ] as const) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: workspace,
+              env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+            });
+            expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+              envHome,
+              fxHome,
+              code: 1,
+              stderr: unresolvableErr,
+            });
+            expect(deepMode()).toBe("755");
+          }
+        } finally {
+          spawnSync("/bin/rm", ["-rf", "h"], { cwd: cur });
+        }
+      }
+
+      expect(modeOf(home)).toBe(0o755);
+      expect(modeOf(root)).toBe(0o755);
+    } finally {
+      chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME and ~/.fx preserve 0.0.21 saved profiles with 0755 folder mode", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-compat-")));
+    try {
+      for (const kind of ["default", "custom"] as const) {
+        const caseRoot = join(root, kind);
+        const home = join(caseRoot, "home");
+        const workspace = join(caseRoot, "workspace");
+        const profileDir = kind === "default" ? join(home, ".fx") : join(caseRoot, "custom-021");
+        mkdirSync(home, { recursive: true, mode: 0o755 });
+        mkdirSync(workspace, { recursive: true, mode: 0o755 });
+        mkdirSync(profileDir, { recursive: true, mode: 0o755 });
+        chmodSync(profileDir, 0o755);
+
+        const authBytes =
+          JSON.stringify({
+            version: 1,
+            issuer: "https://vercel.com",
+            client_id: "test-client",
+            access_token: SEEDED_GATEWAY_TOKEN,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: Date.now() + 60 * 60 * 1000,
+            scope: "openid",
+            token_type: "Bearer",
+          }) + "\n";
+        const apiKeyBytes = "fx-compat-api-key\n";
+        const geminiKeyBytes = "fx-compat-gemini-key\n";
+        const settingsBytes = JSON.stringify({ theme: "dark" }) + "\n";
+        writeFileSync(join(profileDir, "auth.json"), authBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "api-key"), apiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "gemini-api-key"), geminiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "settings.json"), settingsBytes, { mode: 0o600 });
+        for (const name of ["auth.json", "api-key", "gemini-api-key", "settings.json"]) {
+          chmodSync(join(profileDir, name), 0o600);
+        }
+
+        const env = {
+          ...NO_GATEWAY_AUTH,
+          ...NO_SETTING_ENV,
+          HOME: home,
+          FX_HOME: kind === "custom" ? profileDir : undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+        };
+        const st = await runFx(["status", "--json"], { cwd: workspace, env });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(profileDir);
+
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], { cwd: workspace, env });
+        expect(add.code).toBe(0);
+        expect(lstatSync(profileDir).mode & 0o777).toBe(0o700);
+        expect(readFileSync(join(profileDir, "auth.json"), "utf8")).toBe(authBytes);
+        expect(readFileSync(join(profileDir, "api-key"), "utf8")).toBe(apiKeyBytes);
+        expect(readFileSync(join(profileDir, "gemini-api-key"), "utf8")).toBe(geminiKeyBytes);
+        expect(readFileSync(join(profileDir, "settings.json"), "utf8")).toBe(settingsBytes);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME fixed-seed fuzz never changes home or ancestor permissions", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-fuzz-")));
+    const root = join(outer, "a", "b", "r");
+    const seed = 0x2026_1230;
+    let state = seed >>> 0;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const steps: string[] = [];
+    try {
+      const home = join(root, "home");
+      const workspace = join(outer, "workspace");
+      mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      chmodSync(outer, 0o755);
+      chmodSync(root, 0o755);
+      chmodSync(home, 0o755);
+      symlinkSync(home, join(root, "lh"));
+      symlinkSync(root, join(root, "lr"));
+
+      const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
+      const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      for (let i = 0; i < 24; i++) {
+        let candidate = bases[next() % bases.length];
+        const depth = next() % 3;
+        for (let d = 0; d < depth; d++) {
+          const sepStr = next() % 3 === 0 ? "//" : "/";
+          candidate += sepStr + parts[next() % parts.length];
+        }
+        steps.push(candidate);
+        await runFx(["config", "set", "theme", "light"], {
+          cwd: workspace,
+          env: {
+            ...NO_GATEWAY_AUTH,
+            ...NO_SETTING_ENV,
+            HOME: home,
+            FX_HOME: candidate,
+            FX_DISABLE_KEYCHAIN: "1",
+          },
+        });
+        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+    } catch (err) {
+      throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
+    } finally {
+      chmodSync(outer, 0o755);
+      if (existsSync(root)) chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fresh and resumed asks retain an unavailable exact login with an environment key", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-ask-exact-source-"));
     const gateway = startFakeGateway([
@@ -9388,6 +9703,296 @@ describe("cli: logout", () => {
       }
       expect(non200TwoXx).toBeGreaterThan(0);
       expect(nonTwoXx).toBeGreaterThan(0);
+    },
+    60_000,
+  );
+
+  test(
+    "pending revocation retries 500 then 200, unblocks future-pinned lease, and keeps 0.0.21 files",
+    async () => {
+      // 1. 500 then 200 retry preserves 0.0.21 api-key and settings.json.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const tracePath = join(realHome, "pending-retry.log");
+        const apiKeyValue = "vck_saved_0021_key";
+        const settingsValue = JSON.stringify({ provider: "gateway" }) + "\n";
+        const server = startRevokeServer(
+          (attempt) => ({ status: attempt < 2 ? 500 : 200 }),
+          join(fxDir, "auth.json"),
+        );
+        try {
+          writeSeededFxAuth(realHome, undefined, server.issuerUrl);
+          writeFileSync(apiKeyPath, apiKeyValue, { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, settingsValue, { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+
+          const r1 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx1 = `r1 trace=${tracePath} stderr=${JSON.stringify(r1.stderr)}`;
+          expect(r1.code, ctx1).toBe(0);
+          expect(anyFxLoginStored(realHome), ctx1).toBe(false);
+          expect(existsSync(keptPath), ctx1).toBe(true);
+          expect(lstatSync(keptPath).mode & 0o777, ctx1).toBe(0o600);
+          expect(readFileSync(keptPath, "utf8"), ctx1).toContain("seeded-refresh-token");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx1).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx1).toBe(settingsValue);
+
+          const r2 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx2 = `r2 trace=${tracePath} stderr=${JSON.stringify(r2.stderr)}`;
+          expect(r2.code, ctx2).toBe(0);
+          expect(existsSync(keptPath), ctx2).toBe(false);
+          expect(server.posts.length, ctx2).toBe(4);
+          expect(readFileSync(apiKeyPath, "utf8"), ctx2).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx2).toBe(settingsValue);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Unrelated pending revocation leaves a 0.0.21 saved login untouched.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const authKeptPath = join(fxDir, "auth-revocations.json");
+        const googleKeptPath = join(fxDir, "google-revocations.json");
+        const tracePath = join(realHome, "pending-unrelated.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "google-auth.json"));
+        try {
+          writeSeededFxAuth(realHome, "team_saved_0021", server.issuerUrl);
+          writeFileSync(apiKeyPath, "vck_unrelated_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+          writeFileSync(
+            authKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{
+                saved_at_ms: Date.now() - 60_000,
+                refresh_token: "other-account-refresh",
+                access_token: "other-account-access",
+                issuer: server.issuerUrl,
+                client_id: "test-client",
+              }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(authKeptPath, 0o600);
+          writeFileSync(
+            googleKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{ saved_at_ms: Date.now() - 60_000, refresh_token: "1//other-google-refresh" }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(googleKeptPath, 0o600);
+
+          const status = await runFx(["status", "--json"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          expect(status.code, `status trace=${tracePath}`).toBe(0);
+          expect(anyFxLoginStored(realHome)).toBe(true);
+
+          const gLogout = await runFx(["logout", "google"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, { FX_TEST_GOOGLE_REVOKE_URL: server.revokeUrl }),
+            timeoutMs: TIMEOUT,
+          });
+          const gCtx = `google-logout trace=${tracePath} stderr=${JSON.stringify(gLogout.stderr)}`;
+          expect(gLogout.code, gCtx).toBe(0);
+          expect(existsSync(googleKeptPath), gCtx).toBe(false);
+          expect(server.posts.map((p) => p.token), gCtx).toEqual(["1//other-google-refresh"]);
+          expect(anyFxLoginStored(realHome), gCtx).toBe(true);
+          expect(readFileSync(apiKeyPath, "utf8"), gCtx).toBe("vck_unrelated_key");
+          expect(readFileSync(settingsPath, "utf8"), gCtx).toBe("{}\n");
+          expect(existsSync(authKeptPath), gCtx).toBe(true);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 3. Future-pinned lease is retried immediately while an in-cap lease is respected.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, "pending-lease-cap.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          writeFileSync(apiKeyPath, "vck_lease_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(
+            keptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [
+                {
+                  saved_at_ms: now - 10_000,
+                  refresh_token: "pinned-refresh",
+                  access_token: "pinned-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 3_600_000,
+                },
+                {
+                  saved_at_ms: now - 5_000,
+                  refresh_token: "active-refresh",
+                  access_token: "active-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 60_000,
+                },
+              ],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(keptPath, 0o600);
+
+          const res = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx = `lease-cap trace=${tracePath} posts=${JSON.stringify(server.posts)} stderr=${JSON.stringify(res.stderr)}`;
+          expect(res.code, ctx).toBe(0);
+          expect(server.posts.map((p) => p.token), ctx).toEqual(["pinned-refresh", "pinned-access"]);
+          expect(existsSync(keptPath), ctx).toBe(true);
+          expect(readFileSync(keptPath, "utf8"), ctx).toContain("active-refresh");
+          expect(readFileSync(keptPath, "utf8"), ctx).not.toContain("pinned-refresh");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe("vck_lease_key");
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "pending revocation fuzz retry and lease cap across 20 trials",
+    async () => {
+      const seed = 0x4b45_5054;
+      const rng = new SeededRng(seed);
+      const leaseKinds = ["none", "expired", "within_cap", "future_pinned", "huge"] as const;
+      for (let trial = 0; trial < 20; trial += 1) {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const markerPath = join(fxDir, "auth-revocations.keychain");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, `pending-fuzz-${trial}.log`);
+        const leaseKind = leaseKinds[trial < leaseKinds.length ? trial : rng.int(0, leaseKinds.length - 1)]!;
+        const failFirst = rng.chance(0.5);
+        const writeStaleMarker = rng.chance(0.5);
+        const writeApiKey = rng.chance(0.5);
+        const steps = [
+          `trial=${trial}`,
+          `lease=${leaseKind}`,
+          `failFirst=${failFirst}`,
+          `marker=${writeStaleMarker}`,
+          `apiKey=${writeApiKey}`,
+        ];
+        let failOnce = failFirst;
+        const server = startRevokeServer(() => {
+          if (failOnce) {
+            failOnce = false;
+            return { status: 500 };
+          }
+          return { status: 200 };
+        }, join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          const entry: Record<string, unknown> = {
+            saved_at_ms: now - 10_000,
+            refresh_token: `fuzz-refresh-${trial}`,
+            access_token: `fuzz-access-${trial}`,
+            issuer: server.issuerUrl,
+            client_id: "test-client",
+          };
+          if (leaseKind === "expired") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now - 5_000;
+          } else if (leaseKind === "within_cap") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 60_000;
+          } else if (leaseKind === "future_pinned") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 3_600_000;
+          } else if (leaseKind === "huge") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = Number.MAX_SAFE_INTEGER;
+          }
+          writeFileSync(keptPath, JSON.stringify({ version: 1, entries: [entry] }) + "\n", { mode: 0o600 });
+          chmodSync(keptPath, 0o600);
+          if (writeStaleMarker) {
+            writeFileSync(markerPath, "1\n", { mode: 0o600 });
+            chmodSync(markerPath, 0o600);
+          }
+          const keyVal = `vck_fuzz_key_${trial}`;
+          if (writeApiKey) {
+            writeFileSync(apiKeyPath, keyVal, { mode: 0o600 });
+            chmodSync(apiKeyPath, 0o600);
+          }
+
+          const env = logoutEnv(realHome, tracePath, {});
+          const r1 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+          steps.push(`r1.code=${r1.code}`, `posts1=${server.posts.length}`);
+          const ctx = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+          expect(r1.code, ctx).toBe(0);
+          if (leaseKind === "within_cap") {
+            expect(server.posts.length, ctx).toBe(0);
+            expect(existsSync(keptPath), ctx).toBe(true);
+          } else if (failFirst) {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(true);
+            const r2 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+            steps.push(`r2.code=${r2.code}`, `posts2=${server.posts.length}`);
+            const ctx2 = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+            expect(r2.code, ctx2).toBe(0);
+            expect(server.posts.length, ctx2).toBe(4);
+            expect(existsSync(keptPath), ctx2).toBe(false);
+          } else {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(false);
+          }
+          if (writeApiKey) expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe(keyVal);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
     },
     60_000,
   );

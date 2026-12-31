@@ -586,6 +586,9 @@ const Folded = struct {
     /// Steers the open turn accepted and has not placed or withdrawn, in the
     /// order they arrived.
     pending_inputs: []PendingInput = &.{},
+    /// Every input id still tracked for the open turn (pending, placed, or
+    /// withdrawn), matching `inputs` at the end of `foldFrom`.
+    open_input_ids: [][]u8 = &.{},
     /// Follow-ups no turn has run yet, in the order they arrived.
     pending_follow_ups: []PendingInput = &.{},
     /// The host's id for the open turn, when it gave one.
@@ -610,6 +613,7 @@ const Folded = struct {
         types.freeToolCallSlice(alloc, self.running_calls);
         freeFinished(alloc, self.finished);
         freePendingInputs(alloc, self.pending_inputs);
+        types.freeRuntimeContext(alloc, self.open_input_ids);
         freePendingInputs(alloc, self.pending_follow_ups);
         if (self.open_turn_id) |id| alloc.free(id);
         if (self.last_turn_id) |id| alloc.free(id);
@@ -799,8 +803,12 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     }
     for (parsed.array.items) |value| {
         const event = try envelope(value, cursor);
-        // A yield stands only until the turn does anything more.
-        if (event.kind != .turn_yielded) yielded = false;
+        // A yield stands until the open turn advances, ends, or is cancelled;
+        // queued input and history compaction do not move it.
+        switch (event.kind) {
+            .turn_yielded, .input_accepted, .input_withdrawn, .history_replaced => {},
+            .turn_committed, .turn_progress, .tool_intent, .turn_progress_cleared, .tool_result, .turn_resumed, .turn_cancelling => yielded = false,
+        }
         switch (event.kind) {
             .turn_committed => {
                 const turn = try parseTurn(alloc, event.data orelse return error.InvalidJournal, base.images);
@@ -842,6 +850,10 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     open = data;
                 }
                 open_seq = seq;
+                // Every progress records a step boundary after prior tool
+                // batches settled, including when compaction drops their steps.
+                running.clearRetainingCapacity();
+                results.clearRetainingCapacity();
                 // Each placed input was accepted in this turn and is placed once.
                 if (event.inputs) |placed| {
                     if (placed != .array) return error.InvalidJournal;
@@ -971,6 +983,10 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     errdefer freeFinished(alloc, finished);
     const pending = try pendingInputsOf(alloc, if (open_turn != null) inputs.items else &.{}, .steer);
     errdefer freePendingInputs(alloc, pending);
+    const open_ids = try arena_state.allocator().alloc([]const u8, if (open_turn != null) inputs.items.len else 0);
+    for (inputs.items[0..open_ids.len], open_ids) |input, *id| id.* = input.id;
+    const open_input_ids = try types.dupeRuntimeContext(alloc, open_ids);
+    errdefer types.freeRuntimeContext(alloc, open_input_ids);
     const follow_ups = try pendingInputsOf(alloc, inputs.items, .follow_up);
     errdefer freePendingInputs(alloc, follow_ups);
     const open_turn_id = if (open_id) |id| try alloc.dupe(u8, id) else null;
@@ -984,6 +1000,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .running_calls = unanswered,
         .finished = finished,
         .pending_inputs = pending,
+        .open_input_ids = open_input_ids,
         .pending_follow_ups = follow_ups,
         .open_turn_id = open_turn_id,
         .last_turn_id = last_turn_id,
@@ -1090,7 +1107,8 @@ fn envelope(value: std.json.Value, cursor: Cursor) LoadError!Envelope {
 
 /// `delta`'s fields over `base`'s, a progress's state that `delta` extends:
 /// `base`'s user turn, and each execution list as `base`'s items then
-/// `delta`'s. Allocates in `arena` and borrows from both.
+/// `delta`'s. Allocates in `arena`, borrows from `delta`, and consumes `base`'s
+/// execution arrays in place; both must have been allocated in `arena`.
 fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) LoadError!std.json.Value {
     if (base != .object or delta != .object) return error.InvalidJournal;
     if (delta.object.get("user") != null) return error.InvalidJournal;
@@ -1103,9 +1121,8 @@ fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) Loa
         const earlier = base_execution.object.get(name) orelse return error.InvalidJournal;
         const later = delta_execution.object.get(name) orelse return error.InvalidJournal;
         if (earlier != .array or later != .array) return error.InvalidJournal;
-        var items = try std.json.Array.initCapacity(arena, earlier.array.items.len + later.array.items.len);
-        items.appendSliceAssumeCapacity(earlier.array.items);
-        items.appendSliceAssumeCapacity(later.array.items);
+        var items = earlier.array;
+        if (later.array.items.len > 0) try items.appendSlice(later.array.items);
         try execution.put(arena, name, .{ .array = items });
     }
     var merged = try delta.object.clone(arena);
@@ -1490,6 +1507,243 @@ test "a progress that carries only what is new folds into the same turn as one t
     });
     defer alloc.free(base_left_out);
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, base_left_out, .{}));
+}
+
+fn testDeltaStep(alloc: Allocator, index: usize) !types.ToolExecutionStep {
+    return .{ .assistant = try alloc.print("s{d}", .{index}) };
+}
+
+fn testDeltaFile(alloc: Allocator, index: usize) !types.FileEvidence {
+    return .{
+        .path = try alloc.print("f{d}.txt", .{index}),
+        .tool_call_id = try alloc.print("c{d}", .{index}),
+        .tool_name = try alloc.dupe(u8, "read_file"),
+        .action = .read,
+    };
+}
+
+fn testDeltaSteering(alloc: Allocator, index: usize, after_steps: usize) !types.PersistedSteering {
+    return .{
+        .text = try alloc.print("g{d}", .{index}),
+        .after_tool_step_count = after_steps,
+    };
+}
+
+test "chained journal progress deltas preserve order and bound allocations" {
+    const gpa = std.testing.allocator;
+    var build_arena = std.heap.ArenaAllocator.init(gpa);
+    defer build_arena.deinit();
+    const arena = build_arena.allocator();
+
+    const base_steps: usize = 2000;
+    const base_files: usize = 20;
+    const base_steering: usize = 20;
+    const deltas: usize = 500;
+    const extra_every: usize = 50;
+    const total_steps = base_steps + deltas / extra_every;
+    const total_files = base_files + deltas / extra_every;
+    const total_steering = base_steering + deltas / extra_every;
+
+    const all_steps = try arena.alloc(types.ToolExecutionStep, total_steps);
+    for (all_steps, 0..) |*step, i| step.* = try testDeltaStep(arena, i);
+    const all_files = try arena.alloc(types.FileEvidence, total_files);
+    for (all_files, 0..) |*file, i| file.* = try testDeltaFile(arena, i);
+    const all_steering = try arena.alloc(types.PersistedSteering, total_steering);
+    for (all_steering, 0..) |*item, i| item.* = try testDeltaSteering(arena, i, @min(i, base_steps));
+
+    var progress = try testProgress(arena, "chained deltas");
+    var counts: session_codec.ExecutionCounts = .{
+        .tool_steps = base_steps,
+        .files = base_files,
+        .steering = base_steering,
+    };
+    progress.execution.tool_steps = all_steps[0..counts.tool_steps];
+    progress.execution.files = all_files[0..counts.files];
+    progress.execution.steering = all_steering[0..counts.steering];
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var cursor: Cursor = .{};
+    try out.writer.writeByte('[');
+    cursor = try cursor.write(&out.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+    for (0..deltas) |i| {
+        const from = counts;
+        if ((i + 1) % extra_every == 0) {
+            counts.tool_steps += 1;
+            counts.files += 1;
+            counts.steering += 1;
+            progress.execution.tool_steps = all_steps[0..counts.tool_steps];
+            progress.execution.files = all_files[0..counts.files];
+            progress.execution.steering = all_steering[0..counts.steering];
+        }
+        try out.writer.writeByte(',');
+        cursor = try cursor.write(&out.writer, .{
+            .turn_progress = .{
+                .checkpoint = progress,
+                .delta = .{ .base_seq = cursor.next_seq - 1, .from = from },
+            },
+        });
+    }
+    try out.writer.writeByte(']');
+
+    var base_only_out: std.Io.Writer.Allocating = .init(gpa);
+    defer base_only_out.deinit();
+    try base_only_out.writer.writeByte('[');
+    progress.execution.tool_steps = all_steps[0..base_steps];
+    progress.execution.files = all_files[0..base_files];
+    progress.execution.steering = all_steering[0..base_steering];
+    _ = try (Cursor{}).write(&base_only_out.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+    try base_only_out.writer.writeByte(']');
+
+    var base_counted: testing_allocator.LiveBytes = .{ .child = gpa };
+    {
+        var base_folded = try foldFrom(base_counted.allocator(), base_only_out.written(), .{});
+        base_folded.deinit(base_counted.allocator());
+    }
+
+    var counted: testing_allocator.LiveBytes = .{ .child = gpa };
+    var folded = try foldFrom(counted.allocator(), out.written(), .{});
+    defer folded.deinit(counted.allocator());
+
+    const exec = folded.open_turn.?.execution;
+    try std.testing.expectEqual(total_steps, exec.tool_steps.len);
+    for (exec.tool_steps, 0..) |step, i| {
+        try std.testing.expectEqualStrings(all_steps[i].assistant.?, step.assistant.?);
+    }
+    try std.testing.expectEqual(total_files, exec.files.len);
+    for (exec.files, 0..) |file, i| {
+        try std.testing.expectEqualStrings(all_files[i].path, file.path);
+    }
+    try std.testing.expectEqual(total_steering, exec.steering.len);
+    for (exec.steering, 0..) |item, i| {
+        try std.testing.expectEqualStrings(all_steering[i].text, item.text);
+    }
+
+    // Reusing base's execution arrays keeps folding peak memory close to the
+    // parsed input size instead of scaling with steps * deltas.
+    const extra_peak = counted.peak -| base_counted.peak;
+    try std.testing.expect(extra_peak < 8 * 1024 * 1024);
+}
+
+test "random journal progress delta chains fold like one full progress" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed_de17_a123_4567);
+    const random = prng.random();
+
+    for (0..32) |trial| {
+        var build_arena = std.heap.ArenaAllocator.init(gpa);
+        defer build_arena.deinit();
+        const arena = build_arena.allocator();
+
+        const chain_len = 1 + random.uintLessThan(usize, 24);
+        var steps: std.ArrayList(types.ToolExecutionStep) = .empty;
+        var files: std.ArrayList(types.FileEvidence) = .empty;
+        var steering: std.ArrayList(types.PersistedSteering) = .empty;
+
+        var progress = try testProgress(arena, try arena.print("trial-{d}", .{trial}));
+        var chained_out: std.Io.Writer.Allocating = .init(gpa);
+        defer chained_out.deinit();
+        try chained_out.writer.writeByte('[');
+        var cursor: Cursor = .{};
+        var prev_counts: session_codec.ExecutionCounts = .{};
+        var has_base = false;
+
+        for (0..chain_len) |idx| {
+            const add_steps = if (random.boolean()) random.uintLessThan(usize, 7) else 0;
+            const add_files = if (random.boolean()) random.uintLessThan(usize, 4) else 0;
+            const add_steering = if (random.boolean()) random.uintLessThan(usize, 4) else 0;
+            for (0..add_steps) |_| try steps.append(arena, try testDeltaStep(arena, steps.items.len));
+            for (0..add_files) |_| try files.append(arena, try testDeltaFile(arena, files.items.len));
+            for (0..add_steering) |_| try steering.append(arena, try testDeltaSteering(arena, steering.items.len, steps.items.len));
+
+            progress.execution.tool_steps = steps.items;
+            progress.execution.files = files.items;
+            progress.execution.steering = steering.items;
+            progress.assistant_source = try arena.print("draft-{d}-{d}", .{ trial, idx });
+            progress.consumed_provider_attempts = @intCast(idx % 4);
+
+            if (idx > 0) try chained_out.writer.writeByte(',');
+            const use_delta = has_base and random.uintLessThan(u8, 6) != 0;
+            if (use_delta) {
+                cursor = try cursor.write(&chained_out.writer, .{
+                    .turn_progress = .{
+                        .checkpoint = progress,
+                        .delta = .{ .base_seq = cursor.next_seq - 1, .from = prev_counts },
+                    },
+                });
+            } else {
+                cursor = try cursor.write(&chained_out.writer, .{
+                    .turn_progress = .{ .checkpoint = progress },
+                });
+            }
+            prev_counts = .{
+                .tool_steps = steps.items.len,
+                .files = files.items.len,
+                .steering = steering.items.len,
+            };
+            has_base = true;
+        }
+        try chained_out.writer.writeByte(']');
+
+        var flat_out: std.Io.Writer.Allocating = .init(gpa);
+        defer flat_out.deinit();
+        try flat_out.writer.writeByte('[');
+        _ = try (Cursor{}).write(&flat_out.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+        try flat_out.writer.writeByte(']');
+
+        const expected = try foldedOpenTurn(gpa, flat_out.written());
+        defer gpa.free(expected);
+        const actual = try foldedOpenTurn(gpa, chained_out.written());
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "journal progress deltas reject invalid base and delta fields" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        // Delta carrying a user turn.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}}]
+        ,
+        // Base missing user.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"execution":{"tool_steps":[],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"execution":{"tool_steps":[],"files":[],"steering":[]}}}]
+        ,
+        // Delta execution not an object.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"execution":[]}}]
+        ,
+        // Base missing files.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"execution":{"tool_steps":[],"files":[],"steering":[]}}}]
+        ,
+        // Delta steering not an array.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"execution":{"tool_steps":[],"files":[],"steering":{}}}}]
+        ,
+        // Delta missing tool_steps after valid base items.
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[1,2],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":{"execution":{"files":[],"steering":[]}}}]
+        ,
+    };
+    for (cases) |bytes| try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, bytes, .{}));
+
+    // A superseded delta whose data is null is accepted when replaced later,
+    // and rejected as the base of a following delta.
+    var final_progress = try testProgress(alloc, "after null delta");
+    defer final_progress.deinit(alloc);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll(
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}},
+        \\{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":null},
+    );
+    var cursor: Cursor = .{ .next_seq = 3, .turn = 1 };
+    _ = try cursor.write(&out.writer, .{ .turn_progress = .{ .checkpoint = final_progress } });
+    try out.writer.writeByte(']');
+    var folded = try foldFrom(alloc, out.written(), .{});
+    defer folded.deinit(alloc);
+    try std.testing.expectEqualStrings("after null delta", folded.open_turn.?.user.text);
+
+    const chained_after_null =
+        \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress","data":{"user":{},"execution":{"tool_steps":[],"files":[],"steering":[]}}},{"v":2,"seq":2,"turn":1,"type":"turn_progress","base":1,"data":null},{"v":2,"seq":3,"turn":1,"type":"turn_progress","base":2,"data":{"execution":{"tool_steps":[],"files":[],"steering":[]}}}]
+    ;
+    try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, chained_after_null, .{}));
 }
 
 test "a call whose result was recorded as it finished is answered by it" {
@@ -1907,6 +2161,10 @@ test "an accepted steer stays pending until a progress places it" {
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), after.pending_inputs.len);
     try std.testing.expectEqualStrings("in_3", after.pending_inputs[0].id);
+    try std.testing.expectEqual(@as(usize, 3), after.open_input_ids.len);
+    try std.testing.expectEqualStrings("in_1", after.open_input_ids[0]);
+    try std.testing.expectEqualStrings("in_2", after.open_input_ids[1]);
+    try std.testing.expectEqualStrings("in_3", after.open_input_ids[2]);
 }
 
 test "a turn that ends drops the inputs it never placed" {
@@ -1923,6 +2181,20 @@ test "a turn that ends drops the inputs it never placed" {
         defer folded.deinit(alloc);
         try std.testing.expect(folded.open_turn == null);
         try std.testing.expectEqual(@as(usize, 0), folded.pending_inputs.len);
+        try std.testing.expectEqual(@as(usize, 0), folded.open_input_ids.len);
+
+        const next_bytes = try testJournal(alloc, &.{
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .{ .input_accepted = steer },
+            end,
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .{ .input_accepted = .{ .id = "in_2", .text = "be brief" } },
+        });
+        defer alloc.free(next_bytes);
+        var next_folded = try foldFrom(alloc, next_bytes, .{});
+        defer next_folded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), next_folded.open_input_ids.len);
+        try std.testing.expectEqualStrings("in_2", next_folded.open_input_ids[0]);
     }
 }
 
@@ -2668,4 +2940,284 @@ test "a yielded snapshot names its open turn's stored images" {
     defer folded.deinit(alloc);
     try std.testing.expectEqualStrings(png, folded.open_turn.?.user.images[0].inline_data.?);
     try std.testing.expect(folded.yielded);
+}
+
+test "queued input and history compaction keep a yielded turn yielded" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+    const kept = try testTurn(alloc, "earlier", "ok");
+    defer types.freeHistoryTurn(alloc, kept);
+    const steer: Input = .{ .id = "in-1", .text = "note", .kind = .steer };
+    const follow_up: Input = .{ .id = "in-2", .text = "next", .kind = .follow_up };
+    const calls = [_]types.ToolCall{.{ .id = "call-1", .name = "lookup", .arguments_json = "{}" }};
+
+    const stays_yielded = [_][]const Event{
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = steer } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = follow_up } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .input_accepted = steer }, .{ .input_withdrawn = "in-1" } },
+        &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .turn_yielded, .{ .history_replaced = &.{kept} } },
+    };
+    for (stays_yielded) |events| {
+        const bytes = try testJournal(alloc, events);
+        defer alloc.free(bytes);
+        var folded = try foldFrom(alloc, bytes, .{});
+        defer folded.deinit(alloc);
+        try std.testing.expect(folded.yielded);
+    }
+
+    // A yielded snapshot stays yielded across the same non-advancing events.
+    var open_out: std.Io.Writer.Allocating = .init(alloc);
+    defer open_out.deinit();
+    try writeOpenTurn(&open_out.writer, "turn-y", progress, 0);
+    const base: Base = .{ .cursor = .{ .next_seq = 4, .turn = 2 }, .open_turn = open_out.written() };
+    var tail: std.Io.Writer.Allocating = .init(alloc);
+    defer tail.deinit();
+    var cursor = base.cursor;
+    try tail.writer.writeByte('[');
+    cursor = try cursor.write(&tail.writer, .{ .input_accepted = steer });
+    try tail.writer.writeByte(',');
+    cursor = try cursor.write(&tail.writer, .{ .input_withdrawn = "in-1" });
+    try tail.writer.writeByte(',');
+    _ = try cursor.write(&tail.writer, .{ .history_replaced = &.{kept} });
+    try tail.writer.writeByte(']');
+    var from_snap = try foldFrom(alloc, tail.written(), base);
+    defer from_snap.deinit(alloc);
+    try std.testing.expect(from_snap.yielded);
+
+    const clears_yielded = [_]Event{
+        .{ .turn_resumed = 0 },
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_committed = turn },
+        .turn_progress_cleared,
+        .{ .tool_intent = &calls },
+        .turn_cancelling,
+    };
+    for (clears_yielded) |after| {
+        const bytes = try testJournal(alloc, &.{
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .turn_yielded,
+            after,
+        });
+        defer alloc.free(bytes);
+        var folded = try foldFrom(alloc, bytes, .{});
+        defer folded.deinit(alloc);
+        try std.testing.expect(!folded.yielded);
+    }
+}
+
+test "a later progress clears earlier tool intents even after compaction" {
+    const alloc = std.testing.allocator;
+    var empty = try testProgress(alloc, "compact me");
+    defer empty.deinit(alloc);
+    var with_step = try testProgress(alloc, "compact me");
+    defer with_step.deinit(alloc);
+    const calls = [_]types.ToolCall{.{ .id = "call-1", .name = "lookup", .arguments_json = "{}" }};
+    const next_calls = [_]types.ToolCall{.{ .id = "call-2", .name = "lookup", .arguments_json = "{}" }};
+    const step_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("lookup"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+    }};
+    const steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = try types.dupeToolCallSlice(alloc, &calls),
+        .tool_results = try types.dupePersistedToolResults(alloc, &step_results),
+    }};
+    with_step.execution.tool_steps = try alloc.dupe(types.ToolExecutionStep, &steps);
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("sum"),
+        .removed_turn_count = 0,
+        .compaction_count = 1,
+    } };
+    const recorded: ToolResult = .{ .id = "call-1", .name = "lookup", .failed = false, .output = "ok" };
+
+    // Full compaction path: prior progress had the step, history_replaced and
+    // a full turn_progress with empty tool_steps follow.
+    const compacted = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = with_step, .delta = .{ .base_seq = 1, .from = .{} } } },
+        .{ .history_replaced = &.{summary} },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+    });
+    defer alloc.free(compacted);
+    var folded = try foldFrom(alloc, compacted, .{});
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), folded.finished.len);
+
+    // Same sequence after superseded progress and tool_result payloads are nulled.
+    const null_result = try std.mem.replaceOwned(u8, alloc, compacted, "\"data\":{\"id\":\"call-1\",\"name\":\"lookup\",\"status\":\"success\",\"output\":\"ok\"}", "\"data\":null");
+    defer alloc.free(null_result);
+    var stripped = try foldFrom(alloc, null_result, .{});
+    defer stripped.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), stripped.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), stripped.finished.len);
+
+    // Direct full progress and delta progress with empty tool_steps behave identically.
+    const direct_full = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+    });
+    defer alloc.free(direct_full);
+    var folded_full = try foldFrom(alloc, direct_full, .{});
+    defer folded_full.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded_full.running_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), folded_full.finished.len);
+
+    const direct_delta = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .turn_progress = .{ .checkpoint = empty, .delta = .{ .base_seq = 1, .from = .{} } } },
+    });
+    defer alloc.free(direct_delta);
+    var folded_delta = try foldFrom(alloc, direct_delta, .{});
+    defer folded_delta.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), folded_delta.running_calls.len);
+
+    // A reused call id announced after compaction does not inherit the stale result.
+    const reused = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .tool_result = recorded },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+    });
+    defer alloc.free(reused);
+    var folded_reused = try foldFrom(alloc, reused, .{});
+    defer folded_reused.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_reused.running_calls.len);
+    try std.testing.expectEqualStrings("call-1", folded_reused.running_calls[0].id);
+    try std.testing.expectEqual(@as(usize, 0), folded_reused.finished.len);
+
+    // An in-flight tool_intent with no later progress (including after input or resume) stays running.
+    const in_flight = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .input_accepted = .{ .id = "s1", .text = "wait" } },
+        .{ .turn_resumed = 1 },
+    });
+    defer alloc.free(in_flight);
+    var folded_running = try foldFrom(alloc, in_flight, .{});
+    defer folded_running.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_running.running_calls.len);
+    try std.testing.expectEqualStrings("call-1", folded_running.running_calls[0].id);
+    try std.testing.expectEqual(@as(usize, 0), folded_running.finished.len);
+
+    // A new intent after compaction is kept without resurrecting the compacted one.
+    const after_compact = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &calls },
+        .{ .turn_progress = .{ .checkpoint = empty } },
+        .{ .tool_intent = &next_calls },
+    });
+    defer alloc.free(after_compact);
+    var folded_next = try foldFrom(alloc, after_compact, .{});
+    defer folded_next.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), folded_next.running_calls.len);
+    try std.testing.expectEqualStrings("call-2", folded_next.running_calls[0].id);
+}
+
+test "random event sequences preserve yielded across non-advancing events" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+    const kept = try testTurn(alloc, "old", "ok");
+    defer types.freeHistoryTurn(alloc, kept);
+    var prng = std.Random.DefaultPrng.init(0x5eed_1234);
+    const rng = prng.random();
+    var id_buf: [32][16]u8 = undefined;
+
+    for (0..200) |_| {
+        const len = rng.intRangeAtMost(usize, 1, 32);
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var cursor: Cursor = .{};
+        try out.writer.writeByte('[');
+        var open = false;
+        var expected_yielded = false;
+        var next_input: usize = 0;
+        var active_inputs: [32][]const u8 = undefined;
+        var active_len: usize = 0;
+        for (0..len) |step| {
+            if (step > 0) try out.writer.writeByte(',');
+            const choice = rng.uintLessThan(u8, 8);
+            const event: Event = switch (choice) {
+                0 => blk: {
+                    open = true;
+                    expected_yielded = false;
+                    break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                },
+                1 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = true;
+                    break :blk .turn_yielded;
+                },
+                2 => blk: {
+                    const id = std.mem.print(&id_buf[next_input], "in-{d}", .{next_input}) catch unreachable;
+                    next_input += 1;
+                    active_inputs[active_len] = id;
+                    active_len += 1;
+                    break :blk .{ .input_accepted = .{ .id = id, .text = "msg", .kind = if (rng.boolean()) .steer else .follow_up } };
+                },
+                3 => blk: {
+                    if (active_len == 0) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    const pick = rng.uintLessThan(usize, active_len);
+                    const id = active_inputs[pick];
+                    active_inputs[pick] = active_inputs[active_len - 1];
+                    active_len -= 1;
+                    break :blk .{ .input_withdrawn = id };
+                },
+                4 => .{ .history_replaced = &.{kept} },
+                5 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = false;
+                    break :blk .{ .turn_resumed = rng.intRangeAtMost(u8, 0, 2) };
+                },
+                6 => blk: {
+                    if (!open) {
+                        open = true;
+                        expected_yielded = false;
+                        break :blk .{ .turn_progress = .{ .checkpoint = progress } };
+                    }
+                    expected_yielded = false;
+                    break :blk .turn_cancelling;
+                },
+                else => blk: {
+                    open = false;
+                    expected_yielded = false;
+                    // Ending a turn drops pending steers, so stop withdrawing prior ids.
+                    active_len = 0;
+                    break :blk if (rng.boolean()) .{ .turn_committed = turn } else .turn_progress_cleared;
+                },
+            };
+            cursor = try cursor.write(&out.writer, event);
+        }
+        try out.writer.writeByte(']');
+        var folded = try foldFrom(alloc, out.written(), .{});
+        defer folded.deinit(alloc);
+        try std.testing.expectEqual(expected_yielded, folded.yielded);
+    }
 }

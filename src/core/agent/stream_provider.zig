@@ -775,6 +775,7 @@ pub const ModelRequest = struct {
     /// title, or a review.
     starts_user_turn: bool = false,
     credential: types.CredentialLease,
+    prior_api_key: ?[]const u8 = null,
     session_id: ?[]const u8 = null,
     /// Null when the sending agent is unknown.
     agent_trace: ?AgentTrace = null,

@@ -8,11 +8,13 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
+pub const max_tools: usize = 1024;
 pub const max_name_bytes: usize = 64;
 pub const max_description_bytes: usize = 64 * 1024;
 pub const max_schema_bytes: usize = 64 * 1024;
 
 pub const ParseError = Allocator.Error || error{
+    TooManyHostTools,
     InvalidHostTool,
     InvalidHostToolName,
     DuplicateHostToolName,
@@ -40,6 +42,7 @@ pub const Runtime = struct {
         const tools_value = value orelse return .{};
         if (tools_value != .array) return error.InvalidHostTool;
         if (tools_value.array.items.len == 0) return .{};
+        if (tools_value.array.items.len > max_tools) return error.TooManyHostTools;
 
         var dynamic_count: usize = 0;
         for (tools_value.array.items) |entry| {
@@ -446,4 +449,89 @@ test "a host tool's schema parse returns OutOfMemory at every allocation" {
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, initRuntimeFromTools, .{parsed.value});
+}
+
+fn testBuildToolCatalog(alloc: Allocator, count: usize, duplicate_at: ?usize, provider_at: ?usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('[');
+    for (0..count) |i| {
+        if (i > 0) try out.writer.writeByte(',');
+        if (provider_at != null and provider_at.? == i) {
+            try out.writer.writeAll("{\"name\":\"web_search\",\"providerExecuted\":true}");
+        } else {
+            const name_index = if (duplicate_at != null and duplicate_at.? == i) @as(usize, 0) else i;
+            try out.writer.print("{{\"name\":\"t_{d}\",\"description\":\"d\",\"inputSchema\":{{}}}}", .{name_index});
+        }
+    }
+    try out.writer.writeByte(']');
+    return out.toOwnedSlice();
+}
+
+test "host tool runtime bounds tool count at max_tools and catches duplicates" {
+    const alloc = std.testing.allocator;
+    const provider_registry: tool_dispatch.Registry = .{ .tools = &.{test_provider_tool} };
+
+    const exact_json = try testBuildToolCatalog(alloc, max_tools, null, null);
+    defer alloc.free(exact_json);
+    const exact_parsed = try std.json.parseFromSlice(std.json.Value, alloc, exact_json, .{});
+    defer exact_parsed.deinit();
+    var runtime = try Runtime.init(alloc, exact_parsed.value);
+    defer runtime.deinit();
+    try std.testing.expectEqual(max_tools, runtime.tools.len);
+    try std.testing.expectEqual(max_tools, runtime.dynamic_tools.len);
+    try std.testing.expect(runtime.toolSet().registry.lookup("t_0") != null);
+    try std.testing.expect(runtime.toolSet().registry.lookup("t_1023") != null);
+
+    const over_json = try testBuildToolCatalog(alloc, max_tools + 1, null, max_tools);
+    defer alloc.free(over_json);
+    const over_parsed = try std.json.parseFromSlice(std.json.Value, alloc, over_json, .{});
+    defer over_parsed.deinit();
+    try std.testing.expectError(
+        error.TooManyHostTools,
+        Runtime.initWithProviderRegistry(alloc, over_parsed.value, provider_registry),
+    );
+
+    const dup_json = try testBuildToolCatalog(alloc, max_tools, max_tools - 1, null);
+    defer alloc.free(dup_json);
+    const dup_parsed = try std.json.parseFromSlice(std.json.Value, alloc, dup_json, .{});
+    defer dup_parsed.deinit();
+    try std.testing.expectError(error.DuplicateHostToolName, Runtime.init(alloc, dup_parsed.value));
+}
+
+test "host tool runtime fuzzes tool counts and duplicate names" {
+    const alloc = std.testing.allocator;
+    const provider_registry: tool_dispatch.Registry = .{ .tools = &.{test_provider_tool} };
+    var prng: std.Random.DefaultPrng = .init(0x1024_cafe);
+    const rng = prng.random();
+
+    for (0..64) |trial| {
+        const count: usize = switch (trial % 6) {
+            0 => max_tools,
+            1 => max_tools + 1,
+            2 => max_tools + rng.intRangeAtMost(usize, 2, 16),
+            3 => 0,
+            else => rng.intRangeAtMost(usize, 1, max_tools),
+        };
+        const dup_at: ?usize = if (count >= 2 and rng.boolean()) rng.intRangeAtMost(usize, 1, count - 1) else null;
+        const prov_at: ?usize = if (count >= 1 and rng.boolean()) blk: {
+            const pick = rng.intRangeAtMost(usize, 0, count - 1);
+            break :blk if (pick == 0 or dup_at == pick) null else pick;
+        } else null;
+        const json = try testBuildToolCatalog(alloc, count, dup_at, prov_at);
+        defer alloc.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+
+        const result = Runtime.initWithProviderRegistry(alloc, parsed.value, provider_registry);
+        if (count > max_tools) {
+            try std.testing.expectError(error.TooManyHostTools, result);
+        } else if (dup_at != null) {
+            try std.testing.expectError(error.DuplicateHostToolName, result);
+        } else {
+            var runtime = try result;
+            defer runtime.deinit();
+            try std.testing.expectEqual(count, runtime.tools.len);
+        }
+    }
 }
