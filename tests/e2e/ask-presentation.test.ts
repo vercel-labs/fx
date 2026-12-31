@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -39,6 +40,7 @@ import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails
 import { PtySession } from "./pty-session";
 import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse, providerKeyTooLargeResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
+import { contentText, parseToolResultJson } from "./tool-result-json";
 
 const TIMEOUT = 30_000;
 const MARKDOWN =
@@ -7257,3 +7259,462 @@ test("jwt_mask: outside seeded fuzz masks random bare and cut-short JWTs", async
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
   expect(trace, `trace: ${tracePath}`).toContain("kind=jwt");
 }, TIMEOUT * 3);
+
+type CleanShellResult = {
+  state: string;
+  exit_code?: number;
+  signal?: string;
+  output_delta: string;
+};
+
+type CleanFuzzKind =
+  | "quotes"
+  | "backslashes"
+  | "whitespace"
+  | "newlines"
+  | "heredoc_no_nl"
+  | "crlf"
+  | "multiline_cat"
+  | "read_eof"
+  | "empty_path"
+  | "leading_dash"
+  | "large_inline_plus"
+  | "large_multi_chunk";
+
+type CleanFuzzCase = {
+  id: string;
+  kind: CleanFuzzKind;
+  nonce: string;
+  command: string;
+  expectedExitCode: number;
+  expectedSentinel: string;
+};
+
+const CLEAN_FUZZ_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+const CLEAN_FUZZ_SEED = 0x13572468;
+const CLEAN_PKILL_FLAG = process.platform === "darwin" ? "-af" : "-f";
+
+function cleanShellMulberry32(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function cleanShellRandInt(rng: () => number, maxExclusive: number): number {
+  return Math.floor(rng() * maxExclusive);
+}
+
+function cleanShellToken(rng: () => number, length: number): string {
+  let out = "";
+  for (let i = 0; i < length; i += 1) {
+    out += CLEAN_FUZZ_ALPHABET[cleanShellRandInt(rng, CLEAN_FUZZ_ALPHABET.length)];
+  }
+  return out;
+}
+
+function cleanShellGuardNonce(label: string | number): string {
+  return `fx_clean_argv_guard_${process.pid}_${label}_${randomBytes(6).toString("hex")}`;
+}
+
+function cleanShellEnv(
+  root: { root: string; home: string },
+  gateway: ReturnType<typeof startFakeGateway>,
+  tracePath: string,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
+  const fxHome = join(root.root, "fx-home");
+  mkdirSync(fxHome, { recursive: true });
+  return {
+    ...gatewayEnv(root.home, gateway),
+    FX_HOME: fxHome,
+    FX_SOUND: "0",
+    FX_E2E_BUILD_CHANNEL: "dev",
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "core",
+    ...extra,
+  };
+}
+
+function readCleanShellResult(body: string, callId: string): CleanShellResult {
+  const request = JSON.parse(body) as { prompt: Array<{ content: unknown }> };
+  const parts = request.prompt.flatMap((message) =>
+    Array.isArray(message.content) ? message.content : []
+  ) as Array<Record<string, unknown>>;
+  const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === callId);
+  if (!result) throw new Error(`Missing tool result for ${callId}`);
+  try {
+    return parseToolResultJson<CleanShellResult>(result.output);
+  } catch (err) {
+    throw new Error(`Non-JSON tool result for ${callId}: ${contentText(result.output)}`, { cause: err });
+  }
+}
+
+function expectCleanExplicitTrace(tracePath: string, expectedCount: number): number[] {
+  const trace = readFileSync(tracePath, "utf8");
+  const lines = trace.split("\n").filter((line) => line.includes("command runner explicit environment=clean"));
+  const scriptBytes: number[] = [];
+  for (const line of lines) {
+    const match = /\bscript_bytes=(\d+)\b/.exec(line);
+    if (match) scriptBytes.push(Number(match[1]));
+  }
+  expect(lines, `trace: ${tracePath}`).toHaveLength(expectedCount);
+  expect(scriptBytes, `trace: ${tracePath}`).toHaveLength(expectedCount);
+  for (const bytes of scriptBytes) {
+    expect(bytes, `trace: ${tracePath}`).toBeGreaterThan(0);
+  }
+  expect(trace, `trace: ${tracePath}`).not.toContain("command runner snapshot");
+  return scriptBytes;
+}
+
+function cleanShellArgvGuard(nonce: string, psBin = "ps", pkBin = "pkill"): string {
+  return [
+    `__fx_g_self=$(${psBin} -ww -o args= -p $$)`,
+    `__fx_g_parent=$(${psBin} -ww -o args= -p $PPID)`,
+    `test -n "$__fx_g_self" && test -n "$__fx_g_parent" && printf 'PS_NONEMPTY\\n' || printf 'PS_EMPTY\\n'`,
+    `${pkBin} ${CLEAN_PKILL_FLAG} ${nonce}`,
+    `__fx_g_rc=$?`,
+    `case "$__fx_g_self $__fx_g_parent" in *${nonce}*) printf 'ARGV_LEAK\\n';; *) printf 'ARGV_OK\\n';; esac`,
+    `printf 'PKILL_RC=%s\\n' "$__fx_g_rc"`,
+  ].join("\n");
+}
+
+function buildCleanFuzzCase(rng: () => number, index: number, kind: CleanFuzzKind): CleanFuzzCase {
+  const id = `clean-fuzz-${index}-${kind}`;
+  const nonce = cleanShellGuardNonce(index);
+  const guard = cleanShellArgvGuard(nonce);
+  switch (kind) {
+    case "quotes": {
+      const qSingle = cleanShellToken(rng, 8);
+      const qDouble = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `Q=[${qSingle}${qDouble}_lit|in"${qDouble}"out|it's]\n`,
+        command: `qv='${qDouble}'\nprintf 'Q=[%s|%s|%s]\\n' '${qSingle}'"$qv"'_lit' "in\\"$qv\\"out" 'it'\\''s'\n${guard}`,
+      };
+    }
+    case "backslashes": {
+      const tok = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `BS=[a\\b\\\\c\\n\\t\\$${tok}|d\\e"${tok}]\n`,
+        command: `printf 'BS=[%s|%s]\\n' 'a\\b\\\\c\\n\\t\\$${tok}' "d\\\\e\\"${tok}"\n${guard}`,
+      };
+    }
+    case "whitespace": {
+      const wsChars = [" ", "\t", "\n"];
+      const tok = cleanShellToken(rng, 10);
+      let lead = " \t\n";
+      let trail = "\n\t ";
+      for (let i = 0; i < 1 + cleanShellRandInt(rng, 4); i += 1) {
+        lead += wsChars[cleanShellRandInt(rng, wsChars.length)];
+      }
+      for (let i = 0; i < 1 + cleanShellRandInt(rng, 4); i += 1) {
+        trail += wsChars[cleanShellRandInt(rng, wsChars.length)];
+      }
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `WS=[${tok}]\n`,
+        command: `${lead}printf 'WS=[%s]\\n' '${tok}'\n${guard}${trail}`,
+      };
+    }
+    case "newlines": {
+      const a = cleanShellToken(rng, 6);
+      const b = cleanShellToken(rng, 6);
+      const c = cleanShellToken(rng, 6);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `NL=[${a}:${b}:${c}]\n`,
+        command: `n_a='${a}'\nn_b='${b}'\nn_c='${c}'\nprintf 'NL=[%s:%s:%s]\\n' "$n_a" "$n_b" "$n_c"\n${guard}`,
+      };
+    }
+    case "heredoc_no_nl": {
+      const tag = `EOF_${cleanShellToken(rng, 6).toUpperCase()}`;
+      const l1 = cleanShellToken(rng, 8);
+      const l2 = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `HD=[${l1}]\nHD2=[${l2}]\n`,
+        command: `${guard}\ncat <<'${tag}'\nHD=[${l1}]\nHD2=[${l2}]\n${tag}`,
+      };
+    }
+    case "crlf": {
+      const a = cleanShellToken(rng, 6);
+      const b = cleanShellToken(rng, 6);
+      const raw = `${a}\r\n${b}`;
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `CRLF=[YES:${raw.length}]\n`,
+        command:
+          `cr_v='${raw}'\n` +
+          `case "$cr_v" in *$'\\r'*) cr_seen=YES;; *) cr_seen=NO;; esac\n` +
+          `printf 'CRLF=[%s:%s]\\n' "$cr_seen" "\${#cr_v}"\n` +
+          guard,
+      };
+    }
+    case "multiline_cat": {
+      const tok = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `MCAT=[:${tok}]\n`,
+        command: `mc=$(cat)\nprintf 'MCAT=[%s:%s]\\n' "$mc" '${tok}'\n${guard}`,
+      };
+    }
+    case "read_eof": {
+      const tok = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `READ=EOF:${tok}\n`,
+        command: `if read -r rl; then printf 'READ=[%s]\\n' "$rl"; else printf 'READ=EOF:%s\\n' '${tok}'; fi\n${guard}`,
+      };
+    }
+    case "empty_path": {
+      const tok = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `EP=[0:${tok}]\n`,
+        command:
+          `ps_bin=$(command -v ps)\n` +
+          `pk_bin=$(command -v pkill)\n` +
+          `PATH=""\n` +
+          `printf 'EP=[%s:%s]\\n' "\${#PATH}" '${tok}'\n` +
+          cleanShellArgvGuard(nonce, '"$ps_bin"', '"$pk_bin"'),
+      };
+    }
+    case "leading_dash": {
+      const tok = cleanShellToken(rng, 8);
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 127,
+        expectedSentinel: `DASH=[127:${tok}]\n`,
+        command:
+          `-not-a-cmd-${tok}\n` +
+          `dash_rc=$?\n` +
+          `${guard}\n` +
+          `printf 'DASH=[%s:%s]\\n' "$dash_rc" '${tok}'\n` +
+          `exit "$dash_rc"`,
+      };
+    }
+    case "large_inline_plus":
+    case "large_multi_chunk": {
+      const head = cleanShellToken(rng, 12);
+      const tail = cleanShellToken(rng, 12);
+      const multiline = kind === "large_multi_chunk";
+      const bodyLen = multiline ? 9200 + cleanShellRandInt(rng, 1800) : 4600 + cleanShellRandInt(rng, 1200);
+      let body = "";
+      for (let i = 0; i < bodyLen; i += 1) {
+        if (multiline && i > 0 && i % 80 === 0) {
+          body += "\n";
+        } else if (multiline && i % 97 === 0) {
+          body += "\\";
+        } else {
+          body += CLEAN_FUZZ_ALPHABET[cleanShellRandInt(rng, CLEAN_FUZZ_ALPHABET.length)];
+        }
+      }
+      const pad = `${head}${body}${tail}`;
+      return {
+        id,
+        kind,
+        nonce,
+        expectedExitCode: 0,
+        expectedSentinel: `LARGE=[${pad.length}:OK]\n`,
+        command:
+          `pad='${pad}'\n` +
+          `case "$pad" in '${head}'*'${tail}') ends=OK;; *) ends=BAD;; esac\n` +
+          `printf 'LARGE=[%s:%s]\\n' "\${#pad}" "$ends"\n` +
+          guard,
+      };
+    }
+  }
+}
+
+test.skipIf(process.platform === "win32")(
+  "profile=clean runs shell command from stdin without exposing it to pkill -f or ps",
+  async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "clean-stdin-trace.log");
+    const pkillNonce = cleanShellGuardNonce("pkill");
+    const envNonce = cleanShellGuardNonce("env");
+
+    const pkillCommand = [
+      "SELF=$(ps -ww -o args= -p $$)",
+      "PARENT=$(ps -ww -o args= -p $PPID)",
+      `pkill ${CLEAN_PKILL_FLAG} ${pkillNonce}`,
+      "rc=$?",
+      `printf 'SELF=%s\\nPARENT=%s\\nSURVIVED rc=%s\\n' "$SELF" "$PARENT" "$rc"`,
+    ].join("\n");
+    const catCommand = `x=$(cat)\nprintf 'CAT=[%s]\\nAFTER\\n' "$x"`;
+    const envCommand = [
+      `# ${envNonce}`,
+      `/bin/sh -c 'printf "CHILD_VAL=[%s]\\n" "\${__fx_cmd-UNSET}"'`,
+      `if env | grep -q '^__fx_cmd='; then printf 'ENV_LEAKED\\n'; else printf 'ENV_CLEAN\\n'; fi`,
+      `if env | grep -q ${envNonce}; then printf 'MARKER_LEAKED\\n'; else printf 'MARKER_CLEAN\\n'; fi`,
+    ].join("\n");
+    const heredocCommand = "cat <<'EOF'\nHEREDOC_ALPHA\nHEREDOC_BETA\nEOF";
+
+    const gateway = startFakeGateway(
+      [
+        fakeShellRun("clean-pkill", pkillCommand, { profile: "clean" }),
+        fakeShellRun("clean-stdin-cat", catCommand, { profile: "clean" }),
+        fakeShellRun("clean-env-leak", envCommand, { profile: "clean" }),
+        fakeShellRun("clean-heredoc-no-nl", heredocCommand, { profile: "clean" }),
+        fakeGatewayFinalText("CLEAN_SHELL_STDIN_DONE\n"),
+      ],
+      { classifierDecision: "clear" },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--permission-mode", "auto", "--json", "--no-save", "Run clean shell stdin checks."],
+      {
+        cwd: root.workspace,
+        env: cleanShellEnv(root, gateway, tracePath, { __fx_cmd: "LEAKED" }),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code, `stderr: ${result.stderr}\ntrace: ${tracePath}`).toBe(0);
+    expect(JSON.parse(result.stdout).output, `trace: ${tracePath}`).toBe("CLEAN_SHELL_STDIN_DONE\n");
+    expect(gateway.requests, `trace: ${tracePath}`).toHaveLength(5);
+
+    const pkillRes = readCleanShellResult(gateway.requests[1]!.body, "clean-pkill");
+    const pkillDiag = `res=${JSON.stringify(pkillRes)} trace=${tracePath}`;
+    expect(pkillRes.state, pkillDiag).toBe("completed");
+    expect(pkillRes.signal, pkillDiag).toBeUndefined();
+    expect(pkillRes.exit_code, pkillDiag).toBe(0);
+    expect(pkillRes.output_delta, pkillDiag).toContain("SURVIVED rc=1\n");
+    const selfLine = pkillRes.output_delta.split("\n").find((line) => line.startsWith("SELF="));
+    const parentLine = pkillRes.output_delta.split("\n").find((line) => line.startsWith("PARENT="));
+    expect(selfLine, pkillDiag).toBeDefined();
+    expect(parentLine, pkillDiag).toBeDefined();
+    expect(selfLine!.slice("SELF=".length).trim().length, pkillDiag).toBeGreaterThan(0);
+    expect(parentLine!.slice("PARENT=".length).trim().length, pkillDiag).toBeGreaterThan(0);
+    expect(selfLine, pkillDiag).not.toContain(pkillNonce);
+    expect(parentLine, pkillDiag).not.toContain(pkillNonce);
+    expect(pkillRes.output_delta, pkillDiag).not.toContain(pkillNonce);
+
+    const catRes = readCleanShellResult(gateway.requests[2]!.body, "clean-stdin-cat");
+    expect(catRes.state, `trace: ${tracePath}`).toBe("completed");
+    expect(catRes.exit_code, `trace: ${tracePath}`).toBe(0);
+    expect(catRes.output_delta, `trace: ${tracePath}`).toBe("CAT=[]\nAFTER\n");
+
+    const envRes = readCleanShellResult(gateway.requests[3]!.body, "clean-env-leak");
+    expect(envRes.state, `trace: ${tracePath}`).toBe("completed");
+    expect(envRes.exit_code, `trace: ${tracePath}`).toBe(0);
+    expect(envRes.output_delta, `trace: ${tracePath}`).toBe("CHILD_VAL=[UNSET]\nENV_CLEAN\nMARKER_CLEAN\n");
+
+    const heredocRes = readCleanShellResult(gateway.requests[4]!.body, "clean-heredoc-no-nl");
+    expect(heredocRes.state, `trace: ${tracePath}`).toBe("completed");
+    expect(heredocRes.exit_code, `trace: ${tracePath}`).toBe(0);
+    expect(heredocRes.output_delta, `trace: ${tracePath}`).toContain("HEREDOC_ALPHA\nHEREDOC_BETA\n");
+
+    expectCleanExplicitTrace(tracePath, 4);
+  },
+  TIMEOUT,
+);
+
+test.skipIf(process.platform === "win32")(
+  "profile=clean stdin command transport preserves output and hides marker across fuzzed commands",
+  async () => {
+    const iterations = 20;
+    const rng = cleanShellMulberry32(CLEAN_FUZZ_SEED);
+    const requiredKinds: CleanFuzzKind[] = [
+      "quotes",
+      "backslashes",
+      "whitespace",
+      "newlines",
+      "heredoc_no_nl",
+      "crlf",
+      "multiline_cat",
+      "read_eof",
+      "empty_path",
+      "leading_dash",
+      "large_inline_plus",
+      "large_multi_chunk",
+    ];
+    const cases: CleanFuzzCase[] = [];
+    for (let i = 0; i < iterations; i += 1) {
+      const kind = i < requiredKinds.length
+        ? requiredKinds[i]!
+        : requiredKinds[cleanShellRandInt(rng, requiredKinds.length)]!;
+      cases.push(buildCleanFuzzCase(rng, i, kind));
+    }
+    expect(cases.filter((item) => Buffer.byteLength(item.command, "utf8") > 4096).length).toBeGreaterThanOrEqual(2);
+
+    const root = createRoot();
+    const tracePath = join(root.root, "clean-stdin-fuzz-trace.log");
+    const gateway = startFakeGateway(
+      [
+        ...cases.map((item) => fakeShellRun(item.id, item.command, { profile: "clean" })),
+        fakeGatewayFinalText("CLEAN_SHELL_FUZZ_DONE\n"),
+      ],
+      { classifierDecision: "clear" },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--permission-mode", "auto", "--json", "--no-save", "Run fuzzed clean shell stdin checks."],
+      {
+        cwd: root.workspace,
+        env: cleanShellEnv(root, gateway, tracePath),
+        timeoutMs: TIMEOUT * 2,
+      },
+    );
+
+    expect(result.code, `stderr: ${result.stderr}\ntrace: ${tracePath}`).toBe(0);
+    expect(JSON.parse(result.stdout).output, `trace: ${tracePath}`).toBe("CLEAN_SHELL_FUZZ_DONE\n");
+    expect(gateway.requests, `trace: ${tracePath}`).toHaveLength(iterations + 1);
+
+    for (let i = 0; i < cases.length; i += 1) {
+      const item = cases[i]!;
+      const res = readCleanShellResult(gateway.requests[i + 1]!.body, item.id);
+      const diag = `case=${item.id} res=${JSON.stringify(res)} trace=${tracePath}`;
+      expect(res.state, diag).toBe("completed");
+      expect(res.signal, diag).toBeUndefined();
+      expect(res.exit_code, diag).toBe(item.expectedExitCode);
+      expect(res.output_delta, diag).toContain("PS_NONEMPTY\n");
+      expect(res.output_delta, diag).toContain("ARGV_OK\n");
+      expect(res.output_delta, diag).toContain("PKILL_RC=1\n");
+      expect(res.output_delta, diag).toContain(item.expectedSentinel);
+      expect(res.output_delta, diag).not.toContain("ARGV_LEAK");
+      expect(res.output_delta, diag).not.toContain("PS_EMPTY");
+      expect(res.output_delta, diag).not.toContain(item.nonce);
+    }
+
+    const scriptBytes = expectCleanExplicitTrace(tracePath, iterations);
+    expect(scriptBytes.filter((bytes) => bytes > 4096).length, `trace: ${tracePath}`).toBeGreaterThanOrEqual(2);
+  },
+  TIMEOUT * 2,
+);

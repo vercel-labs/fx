@@ -309,6 +309,13 @@ const bash_unshadow_builtin = "\\unset -f builtin; ";
 /// replay have run.
 const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals nomatch; ";
 
+const clean_stdin_body =
+    "\\builtin unset -v __fx_cmd || \\builtin exit 1; " ++
+    "IFS= \\builtin read -r -d '' __fx_cmd || \\builtin :; " ++
+    "\\builtin eval -- \"$__fx_cmd\" </dev/null";
+const clean_bash_launcher = bash_unshadow_builtin ++ clean_stdin_body;
+const clean_zsh_launcher = zsh_command_prelude ++ clean_stdin_body;
+
 const runner_launch_shell = "/bin/sh";
 
 /// The runner launch kind (spec L3): `/bin/sh -c` without `-l`. A non-interactive
@@ -321,6 +328,9 @@ pub fn runnerLaunch(command: []const u8) Invocation {
     return invocation;
 }
 
+/// Builds the non-PTY invocation for a captured command. For `.clean`, `command`
+/// is ignored so it never appears in argv; callers must pass `cleanScript(command)`
+/// on stdin.
 pub fn capturedInvocation(
     alloc: Allocator,
     environment_value: Environment,
@@ -334,10 +344,7 @@ pub fn capturedInvocation(
                 .clean_start = true,
             } });
             removeInteractiveFlag(&invocation);
-            invocation.setCommand(if (shellKind(path) == .zsh)
-                try std.mem.concat(alloc, u8, &.{ zsh_command_prelude, command })
-            else
-                command);
+            invocation.setCommand(if (shellKind(path) == .zsh) clean_zsh_launcher else clean_bash_launcher);
             return invocation;
         },
         .user => |path| {
@@ -355,6 +362,13 @@ pub fn capturedInvocation(
             return invocation;
         },
     }
+}
+
+/// Returns `command` unchanged for stdin delivery, or `error.BadPathName` if it contains NUL.
+/// Borrows `command`; the caller does not free the returned slice.
+pub fn cleanScript(command: []const u8) error{BadPathName}![]const u8 {
+    if (std.mem.findScalar(u8, command, 0) != null) return error.BadPathName;
+    return command;
 }
 
 /// Stderr marker, followed by a nonce, that a snapshot bootstrap writes with
@@ -1107,11 +1121,18 @@ test "captured profiles use exact non-PTY argv" {
     const arena = arena_state.allocator();
 
     const bash_clean = try capturedInvocation(arena, .{ .clean = "/bin/bash" }, "printf clean");
-    try std.testing.expectEqualSlices(
-        []const u8,
-        &.{ "/bin/bash", "--noprofile", "--norc", "-c", "printf clean" },
-        bash_clean.argv(),
-    );
+    const expected_bash_clean = [_][]const u8{
+        "/bin/bash",
+        "--noprofile",
+        "--norc",
+        "-c",
+        clean_bash_launcher,
+    };
+    try std.testing.expectEqual(expected_bash_clean.len, bash_clean.argv().len);
+    for (&expected_bash_clean, bash_clean.argv()) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expect(std.mem.find(u8, actual, "printf clean") == null);
+    }
     const bash_user = try capturedInvocation(arena, .{ .user = "/bin/bash" }, "printf user");
     try std.testing.expectEqualSlices(
         []const u8,
@@ -1123,11 +1144,12 @@ test "captured profiles use exact non-PTY argv" {
         "/bin/zsh",
         "-f",
         "-c",
-        "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; printf clean",
+        clean_zsh_launcher,
     };
     try std.testing.expectEqual(expected_zsh_clean.len, zsh_clean.argv().len);
     for (&expected_zsh_clean, zsh_clean.argv()) |expected, actual| {
         try std.testing.expectEqualStrings(expected, actual);
+        try std.testing.expect(std.mem.find(u8, actual, "printf clean") == null);
     }
     const zsh_user = try capturedInvocation(arena, .{ .user = "/bin/zsh" }, "printf user");
     const expected_zsh_user = [_][]const u8{
@@ -1732,4 +1754,82 @@ test "shells_file_contains: shellsFileContains parses fuzzed entries safely" {
 
 test "shells_file_contains: every saved input starts with its length" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").shells_file_contains, shells_file_contains_fuzz_buffer_bytes);
+}
+
+test "cleanScript returns borrowed bytes unchanged and rejects NUL" {
+    const empty = "";
+    const empty_out = try cleanScript(empty);
+    try std.testing.expectEqualStrings(empty, empty_out);
+    try std.testing.expectEqual(empty.ptr, empty_out.ptr);
+
+    const normal = "pkill -f example-worker\nprintf 'ok'";
+    const normal_out = try cleanScript(normal);
+    try std.testing.expectEqualStrings(normal, normal_out);
+    try std.testing.expectEqual(normal.ptr, normal_out.ptr);
+
+    try std.testing.expectError(error.BadPathName, cleanScript("\x00echo"));
+    try std.testing.expectError(error.BadPathName, cleanScript("echo\x00ok"));
+    try std.testing.expectError(error.BadPathName, cleanScript("echo\x00"));
+    try std.testing.expectError(error.BadPathName, cleanScript("\x00"));
+
+    const bash_a = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/bash" }, "pkill -f alpha");
+    const bash_b = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/bash" }, "pkill -f beta");
+    try std.testing.expectEqualStrings(clean_bash_launcher, bash_a.argv()[4]);
+    try std.testing.expectEqualStrings(clean_bash_launcher, bash_b.argv()[4]);
+    try std.testing.expect(std.mem.find(u8, bash_a.argv()[4], "alpha") == null);
+
+    const zsh_a = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/zsh" }, "pkill -f alpha");
+    const zsh_b = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/zsh" }, "pkill -f beta");
+    try std.testing.expectEqualStrings(clean_zsh_launcher, zsh_a.argv()[3]);
+    try std.testing.expectEqualStrings(clean_zsh_launcher, zsh_b.argv()[3]);
+    try std.testing.expect(std.mem.find(u8, zsh_a.argv()[3], "alpha") == null);
+}
+
+const clean_shell_invocation_fuzz_buffer_bytes: usize = 1024;
+
+fn driveCleanShellInvocationFuzz(input: []const u8) !void {
+    if (std.mem.findScalar(u8, input, 0) != null) {
+        try std.testing.expectError(error.BadPathName, cleanScript(input));
+    } else {
+        const script = try cleanScript(input);
+        try std.testing.expectEqualStrings(input, script);
+        try std.testing.expectEqual(input.ptr, script.ptr);
+    }
+    const bash_clean = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/bash" }, input);
+    try std.testing.expectEqual(@as(usize, 5), bash_clean.argv().len);
+    try std.testing.expectEqualStrings(clean_bash_launcher, bash_clean.argv()[4]);
+    const zsh_clean = try capturedInvocation(std.testing.failing_allocator, .{ .clean = "/bin/zsh" }, input);
+    try std.testing.expectEqual(@as(usize, 4), zsh_clean.argv().len);
+    try std.testing.expectEqualStrings(clean_zsh_launcher, zsh_clean.argv()[3]);
+}
+
+fn fuzzCleanShellInvocation(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [clean_shell_invocation_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    try driveCleanShellInvocationFuzz(buffer[0..len]);
+}
+
+test "clean_shell_invocation keeps command out of argv and rejects NUL on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzCleanShellInvocation, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00",
+            "\x00echo",
+            "a\x00b",
+            "abc\x00",
+            "pkill -f some-worker-process",
+            "echo 'a\\nb'\r\n",
+            "\xff\xfe",
+            "-not-a-cmd",
+            "echo " ++
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++
+                "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        }) ++ @import("fuzz_corpus").clean_shell_invocation.*),
+    });
+}
+
+test "clean_shell_invocation: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").clean_shell_invocation, clean_shell_invocation_fuzz_buffer_bytes);
 }

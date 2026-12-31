@@ -1,4 +1,5 @@
 [
+  "ask-presentation.test.ts",
   "cli.test.ts",
   "cloud-files.test.ts",
   "file-tool-permissions.test.ts",
