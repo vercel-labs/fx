@@ -3565,27 +3565,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               let freshState = null;
               let resolvedSession = null;
               let openedLog = null;
-              const sessionLog = async () => {
-                resolvedSession ??= await resolved();
-                openedLog ??= await resolvedSession.created.session(resolvedSession.id);
-                return { ...resolvedSession, log: openedLog };
-              };
-              const claimFresh = async () => {
-                if (freshState !== null) return freshState;
-                const { id: sessionId, log } = await sessionLog();
-                freshState = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
+              const read = input === undefined || ready === null || aborted() ? input : await ready(async () => {
+                if (freshState === null) {
+                  resolvedSession ??= await resolved();
+                  openedLog ??= await resolvedSession.created.session(resolvedSession.id);
+                  freshState = type === "prompt" && !aborted() && minted.delete(resolvedSession.id) && typeof openedLog.fresh === "function" && await openedLog.fresh();
+                }
                 return freshState;
-              };
-              const read = input === undefined || ready === null || aborted() ? input : await ready(claimFresh);
+              });
               const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
-              const { created, id: sessionId, log } = await sessionLog();
-              // The first prompt to a session id this process minted creates
-              // its run before anything reads it. When that write made the
-              // run, the log held no entry and the stream no line: what this
-              // turn would read is known, retried or not, as reads just before
-              // the write would have returned it. Reusing `claimFresh` ensures
-              // `ready()`'s image uploads do not void the fresh fast path.
-              const fresh = await claimFresh();
+              const { created, id: sessionId } = resolvedSession ?? await resolved();
+              const log = openedLog ?? await created.session(sessionId);
+              const fresh = freshState !== null ? freshState : type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
                 if (progress) {
                   progress.watch?.(created, sessionId);

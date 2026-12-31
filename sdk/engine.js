@@ -1702,46 +1702,31 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // result reaches the core, as a prompt's do, so the session's records name
   // them. The tool has already run, so an image the store refuses is not
   // lost: it stays in the result, and the records hold it inline.
+  const putImageOnce = (seen, name, bytes) => {
+    let p = seen.get(name);
+    if (!p) seen.set(name, p = Promise.resolve().then(() => imageStorage.put(name, bytes)));
+    return p;
+  };
   const storedToolContent = async (value, stopped) => {
     if (stopped()) return null;
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
-    const uniqueData = [];
-    const seenData = new Set();
-    for (const image of normalized.images) {
-      if (image.data !== undefined && !seenData.has(image.data)) {
-        seenData.add(image.data);
-        uniqueData.push(image.data);
-      }
-    }
     const stored = new Map();
-    const inFlight = new Map();
-    await Promise.allSettled(uniqueData.map(async (data) => {
-      if (stopped()) return;
+    const seen = new Map();
+    await Promise.allSettled([...new Set(normalized.images.map((image) => image.data).filter((data) => data !== undefined))].map(async (data) => {
       let bytes;
-      // Data that is not base64 is the core's to refuse.
       try { bytes = base64ToBytes(data); } catch { return; }
       const name = await imageName(bytes);
       if (stopped()) return;
       try {
-        let pending = inFlight.get(name);
-        if (!pending) {
-          pending = Promise.resolve().then(() => imageStorage.put(name, bytes));
-          inFlight.set(name, pending);
-        }
-        await pending;
+        await putImageOnce(seen, name, bytes);
         stored.set(data, name);
-      } catch {
-        // Not stored: the result keeps the image, and the records hold it
-        // inline.
-      }
+      } catch { /* keep inline */ }
     }));
     if (stopped()) return null;
     if (!stored.size) return normalized;
-    // Stored images carry their names, so the core names them too.
     const { typed } = normalized;
-    const images = typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image));
-    return typedToolContent({ ...typed, images });
+    return typedToolContent({ ...typed, images: typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image)) });
   };
   const executeHostTool = async (name, input, requestedSessionId, toolCallId) => {
     const execute = hostTools.executors.get(name);
@@ -1882,21 +1867,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // name an image the store does not hold. Returns the blocks with their
   // names, or null when the prompt stopped meanwhile.
   async function storePromptImages(blocks, stopped) {
-    const inFlight = new Map();
+    const seen = new Map();
     const named = await Promise.all(blocks.map(async (block) => {
       if (block.type !== "image" || block.bytes === undefined) return block;
       const name = await imageName(block.bytes);
       if (stopped()) return null;
-      let pending = inFlight.get(name);
-      if (!pending) {
-        pending = Promise.resolve().then(() => imageStorage.put(name, block.bytes));
-        inFlight.set(name, pending);
-      }
-      await pending;
-      if (stopped()) return null;
-      return { ...block, stored: name };
+      await putImageOnce(seen, name, block.bytes);
+      return stopped() ? null : { ...block, stored: name };
     }));
-    return stopped() || named.some((block) => block === null) ? null : named;
+    return stopped() || named.includes(null) ? null : named;
   }
   const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false, cancelledResume = false) => {
     // A journaled turn given a time to stop at yields before its first model
@@ -2059,7 +2038,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // the attachment table holds. A store that lacks one fails the open:
       // the history without it is not the one saved.
       const stageImages = async (names) => {
-        const unique = [...new Set(names.map(String))];
+        names = [...new Set(names.map(String))];
         let batch = [];
         let batchBytes = 0;
         const flush = async () => {
@@ -2070,19 +2049,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           batchBytes = 0;
           await request("libfx/journal_images", { sessionId, images }).catch(openFailed);
         };
-        // Fetch unique images concurrently in bounded waves of
-        // maxPendingAttachments, then attach and flush in deterministic order.
-        for (let offset = 0; offset < unique.length; offset += maxPendingAttachments) {
-          const wave = unique.slice(offset, offset + maxPendingAttachments);
-          const loaded = await Promise.all(wave.map(async (name) => {
+        for (let i = 0; i < names.length; i += maxPendingAttachments) {
+          for (const { name, bytes } of await Promise.all(names.slice(i, i + maxPendingAttachments).map(async (name) => {
             const stored = imageStore ? await imageStorage.get(name) : undefined;
             if (stored === undefined || stored === null) throw imageMissingError(name);
             return { name, bytes: persistenceBytes(stored, "an image the image store returns") };
-          }));
-          for (const item of loaded) {
-            if (batch.length === maxPendingAttachments || batchBytes + item.bytes.byteLength > maxPendingAttachmentBytes) await flush();
-            batch.push(item);
-            batchBytes += item.bytes.byteLength;
+          }))) {
+            if (batch.length === maxPendingAttachments || batchBytes + bytes.byteLength > maxPendingAttachmentBytes) await flush();
+            batch.push({ name, bytes });
+            batchBytes += bytes.byteLength;
           }
         }
         await flush();
