@@ -1961,6 +1961,7 @@ fn runAutomaticReviewWithAuthRefresh(
     );
     var retry_classifier = input.auto_classifier;
     retry_classifier.provider_input.credential = refreshed.token;
+    retry_classifier.provider_input.prior_credential = rejected_copy;
     retry_classifier.provider_input.account_id = account_id_copy;
     retry_classifier.provider_input.tenant = refreshed.tenant orelse tenant_copy;
     return retry_classifier.review(arena, request);
@@ -3372,7 +3373,7 @@ pub fn revalidateLiveActionPermissionOutcome(
         outcome.human_approval.kind == .none and
         outcome.decision != .permission_required)
     {
-        const still_noop = try fileMutationStillNoop(arena, call, &outcome);
+        const still_noop = try fileMutationStillNoop(arena, input.workspace_root, call, &outcome);
 
         if (!still_noop) {
             // A "Reveal once" disclosure grant covers only the unchanged no-op
@@ -3431,6 +3432,7 @@ pub fn revalidateLiveActionPermissionOutcome(
 // whether it is still a no-op.
 fn fileMutationStillNoop(
     arena: Allocator,
+    workspace_root: []const u8,
     call: ToolCall,
     outcome: *command_admission.PermissionOutcome,
 ) !bool {
@@ -3442,6 +3444,7 @@ fn fileMutationStillNoop(
             if (new_auth.prepared == null) {
                 switch (try file_mutation.prepare(
                     arena,
+                    workspace_root,
                     call,
                     new_auth.input,
                     new_auth.policy_targets,
@@ -3456,6 +3459,60 @@ fn fileMutationStillNoop(
         },
         else => return false,
     }
+}
+
+test "fileMutationStillNoop resolves nested relative external path against workspace root" {
+    if (!builtin_tools_built) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external/nested/dir");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "external/nested/dir/same.txt",
+        .data = "same\n",
+    });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const nested = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/nested/dir");
+    defer alloc.free(nested);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: ToolCall = .{
+        .id = "noop-nested-rel",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"../external/nested/dir/same.txt\",\"content\":\"same\\n\"}",
+    };
+    const input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = try arena.dupe(u8, "../external/nested/dir/same.txt"),
+        .content = try arena.dupe(u8, "same\n"),
+    } };
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        arena,
+        workspace,
+        input,
+        .ask,
+        .{},
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+
+    var wrong_outcome: command_admission.PermissionOutcome = .{
+        .execution_authority = .{ .file_mutation = .{ .input = input, .policy_targets = policy_targets } },
+    };
+    try std.testing.expect(!try fileMutationStillNoop(arena, nested, call, &wrong_outcome));
+    try std.testing.expect(wrong_outcome.execution_authority.?.file_mutation.prepared == null);
+
+    var outcome: command_admission.PermissionOutcome = .{
+        .execution_authority = .{ .file_mutation = .{ .input = input, .policy_targets = policy_targets } },
+    };
+    try std.testing.expect(try fileMutationStillNoop(arena, workspace, call, &outcome));
+    try std.testing.expect(outcome.execution_authority.?.file_mutation.prepared != null);
 }
 
 fn carryApprovedAuthority(
@@ -18468,6 +18525,8 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         mode: enum { unauth_then_clear, unauth_twice, forbidden, host_managed },
         sends: usize = 0,
         last_token: []const u8 = "",
+        first_prior: ?[]const u8 = null,
+        last_prior: ?[]const u8 = null,
         last_tenant: ?[]const u8 = null,
 
         fn review(
@@ -18479,6 +18538,9 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.sends += 1;
             self.last_token = try alloc.dupe(u8, provider_input.credential);
+            const prior = if (provider_input.prior_credential) |value| try alloc.dupe(u8, value) else null;
+            if (self.sends == 1) self.first_prior = prior;
+            self.last_prior = prior;
             self.last_tenant = provider_input.tenant;
             const log = request.attempt_log.?;
             switch (self.mode) {
@@ -18547,6 +18609,9 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         try std.testing.expectEqual(@as(usize, 2), provider.sends);
         try std.testing.expectEqual(@as(usize, 0), prompter.calls);
         try std.testing.expectEqualStrings("fresh-token", provider.last_token);
+        try std.testing.expect(provider.first_prior == null);
+        try std.testing.expectEqualStrings("stale-token", provider.last_prior.?);
+        try std.testing.expect(input.auto_classifier.provider_input.prior_credential == null);
         try std.testing.expectEqualStrings("team-new", provider.last_tenant.?);
     }
 
@@ -18611,6 +18676,7 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
         try std.testing.expectEqual(@as(usize, 0), refresher.calls);
         try std.testing.expectEqual(@as(usize, 1), provider.sends);
+        try std.testing.expect(provider.last_prior == null);
     }
 
     // 6. cancel_flag set during refresh -> returns error.Cancelled without replaying or prompting.
@@ -18657,6 +18723,7 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         };
         const AccountCheckProvider = struct {
             sends: usize = 0,
+            replay_prior: []const u8 = "",
             replay_account: []const u8 = "",
             replay_tenant: []const u8 = "",
 
@@ -18674,6 +18741,7 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
                     log.len += 1;
                     return .{ .invalid = .transport_permanent };
                 }
+                self.replay_prior = try alloc.dupe(u8, provider_input.prior_credential.?);
                 self.replay_account = try alloc.dupe(u8, provider_input.account_id.?);
                 self.replay_tenant = try alloc.dupe(u8, provider_input.tenant.?);
                 return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "ok" } };
@@ -18697,6 +18765,7 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
         try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
         try std.testing.expect(refresher.freed);
+        try std.testing.expectEqualStrings("old-heap-token", provider.replay_prior);
         try std.testing.expectEqualStrings("old-heap-account", provider.replay_account);
         try std.testing.expectEqualStrings("old-heap-tenant", provider.replay_tenant);
     }

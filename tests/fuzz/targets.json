@@ -133,6 +133,12 @@
       "iterations": 60000
     },
     {
+      "name": "error_text_light_redaction",
+      "module": "fx",
+      "test": "error text light redaction never panics, leaks, or leaves canary secrets on fuzzed bodies",
+      "iterations": 60000
+    },
+    {
       "name": "vision_json",
       "module": "fx",
       "test": "Vision JSON parsers tolerate arbitrary bounded bytes",
@@ -1207,6 +1213,12 @@
       "iterations": 400000
     },
     {
+      "name": "oauth_terminal_error_classification",
+      "module": "fx",
+      "test": "oauth_terminal_error_classification: OAuth error codes parse strictly or return null on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
       "name": "old_login_swap_digest",
       "module": "fx",
       "test": "old_login_swap_digest: unlearned legacy auth.json digest and raw team checks reject swaps on fuzzed bytes",
@@ -1996,6 +2008,12 @@
       "name": "step_wait_budget",
       "module": "fx",
       "test": "step_wait_budget preserves monotonicity, rollback safety, overflow safety, and yield clamping",
+      "iterations": 200000
+    },
+    {
+      "name": "stale_read_stamp",
+      "module": "fx",
+      "test": "stale_read_stamp preserves equality and priority invariants on fuzzed bytes",
       "iterations": 200000
     },
     {

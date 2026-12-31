@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import math
 import os
 import pathlib
 import re
@@ -202,21 +201,6 @@ def diff_symbol_sizes(
     }
 
 
-def _pgso_line(total_delta_bytes: int, pgso_ratio: float | None, pgso_nightly_sha: str | None) -> str:
-    if type(pgso_ratio) not in (int, float) or not math.isfinite(pgso_ratio) or pgso_ratio <= 0:
-        return "- Estimated PGSO delta: unavailable (no recent nightly ratio)"
-    est_pgso = round(total_delta_bytes * pgso_ratio)
-    nightly_note = (
-        f" (nightly `{display(pgso_nightly_sha[:10])}`, ratio {pgso_ratio:.4f})"
-        if pgso_nightly_sha
-        else f" (ratio {pgso_ratio:.4f})"
-    )
-    return (
-        f"- Estimated PGSO delta: **{est_pgso:+,} bytes** "
-        f"({format_kib(est_pgso, signed=True)}, {format_mib(est_pgso, signed=True)}){nightly_note}"
-    )
-
-
 def _top_tables(diff: Mapping[str, object]) -> list[str]:
     top_ns = diff["top_namespaces"]
     top_fn = diff["top_functions"]
@@ -249,8 +233,6 @@ def format_attribution_markdown(
     target: str,
     total_delta_bytes: int,
     diff: Mapping[str, object],
-    pgso_ratio: float | None = None,
-    pgso_nightly_sha: str | None = None,
 ) -> str:
     code_delta = int(diff["total_code_delta_bytes"])
     lines: list[str] = [
@@ -262,7 +244,6 @@ def format_attribution_markdown(
             f"({format_kib(total_delta_bytes, signed=True)}, "
             f"{format_mib(total_delta_bytes, signed=True)})"
         ),
-        _pgso_line(total_delta_bytes, pgso_ratio, pgso_nightly_sha),
         f"- Unstripped `.symtab` function delta: {code_delta:+,} bytes ({format_kib(code_delta, signed=True)})",
         *_top_tables(diff),
     ]
@@ -403,24 +384,6 @@ def _symbols_from_builds(args: argparse.Namespace, work: pathlib.Path) -> tuple[
     return read_elf64_function_symbols(base_elf), read_elf64_function_symbols(head_elf)
 
 
-def _read_pgso_ratio(path: pathlib.Path | None, target: str) -> tuple[float | None, str | None]:
-    if path is None or not path.is_file():
-        return None, None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None, None
-    targets = payload.get("targets") if isinstance(payload, dict) else None
-    entry = targets.get(target) if isinstance(targets, dict) else None
-    if not isinstance(entry, dict):
-        return None, None
-    ratio = entry.get("ratio")
-    sha = payload.get("nightly_sha")
-    if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio <= 0:
-        return None, None
-    return float(ratio), sha if isinstance(sha, str) else None
-
-
 def _write_outputs(args: argparse.Namespace, markdown: str, payload: Mapping[str, object]) -> None:
     args.output_json.parent.mkdir(parents=True, exist_ok=True)
     args.output_markdown.parent.mkdir(parents=True, exist_ok=True)
@@ -450,7 +413,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--head-cache-dir", type=pathlib.Path, default=None)
     parser.add_argument("--base-cache-dir", type=pathlib.Path, default=None)
     parser.add_argument("--global-cache-dir", type=pathlib.Path, default=None)
-    parser.add_argument("--pgso-estimate-json", type=pathlib.Path, default=None)
     parser.add_argument("--output-json", type=pathlib.Path, required=True)
     parser.add_argument("--output-markdown", type=pathlib.Path, required=True)
     parser.add_argument("--step-summary", type=pathlib.Path, default=None)
@@ -464,20 +426,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             symbols = _symbols_from_files(args)
             base_syms, head_syms = symbols if symbols is not None else _symbols_from_builds(args, pathlib.Path(tmp))
             diff = diff_symbol_sizes(base_syms, head_syms)
-            pgso_ratio, pgso_sha = _read_pgso_ratio(args.pgso_estimate_json, args.target)
             markdown = format_attribution_markdown(
                 target=args.target,
                 total_delta_bytes=args.total_delta_bytes,
                 diff=diff,
-                pgso_ratio=pgso_ratio,
-                pgso_nightly_sha=pgso_sha,
             )
             payload = {
                 "schema_version": 1,
                 "target": args.target,
                 "total_delta_bytes": args.total_delta_bytes,
-                "pgso_ratio": pgso_ratio,
-                "pgso_nightly_sha": pgso_sha,
                 **diff,
             }
             _write_outputs(args, markdown, payload)

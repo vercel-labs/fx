@@ -1611,6 +1611,7 @@ const ImageFile = struct {
 };
 
 fn imageFile(attachment: types.ImageAttachment) ?ImageFile {
+    if (comptime build_options.libfx_kernel) return null;
     if (attachment.blob_path) |path| return .{ .path = path, .blob = true };
     if (attachment.snapshot_path) |path| return .{ .path = path, .blob = false };
     return null;

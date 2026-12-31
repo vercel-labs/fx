@@ -7,12 +7,13 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -213,7 +214,7 @@ function firstCallToolResponses(args: {
 
 function startFakeGateway(
   responses: GatewayResponse[],
-  options: { classifierDecision?: "clear" | "caution"; model?: string; modelTags?: string[]; contextWindow?: number } = {},
+  options: { classifierDecision?: "clear" | "caution"; onClassifier?: (body: string) => void; model?: string; modelTags?: string[]; contextWindow?: number } = {},
 ) {
   const modelId = options.model ?? MODEL;
   const requests: GatewayRequest[] = [];
@@ -238,6 +239,7 @@ function startFakeGateway(
           return confirmation;
         }
         classifierRequests.push({ body });
+        options.onClassifier?.(body);
         return confirmations.record(body, options.classifierDecision === "caution"
           ? fakeGatewayHeldDecision()(body)
           : permissionDecision(options.classifierDecision));
@@ -2488,6 +2490,361 @@ describe("filesystem path handling", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "explicitly allowed nested relative parent edits and writes resolve from workspace root while denied paths stay rejected",
+    async () => {
+      const root = createIsolatedRoot();
+      const allowTracePath = join(root.home, "relative-allow-trace.log");
+      try {
+        const nestedDir = join(root.external, "nested", "dir");
+        const blockedDir = join(root.external, "blocked", "sub");
+        mkdirSync(nestedDir, { recursive: true });
+        mkdirSync(blockedDir, { recursive: true });
+        const editTarget = join(nestedDir, "edit.txt");
+        const writeTarget = join(nestedDir, "new.txt");
+        const blockedEdit = join(blockedDir, "secret.txt");
+        const blockedWrite = join(blockedDir, "denied.txt");
+        writeFileSync(editTarget, "BEFORE_NESTED\n");
+        writeFileSync(blockedEdit, "KEEP_SECRET\n");
+        symlinkSync(blockedDir, join(root.external, "blocked-link"), "dir");
+
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission: {
+              edit: {
+                [`${root.external}/**`]: "allow",
+                [`${root.external}/blocked/**`]: "deny",
+              },
+            },
+          }),
+        );
+
+        const allowGateway = startFakeGateway([
+          toolCall("nested_edit_1", "edit_file", {
+            path: "../external/nested/dir/edit.txt",
+            old_string: "BEFORE_NESTED",
+            new_string: "AFTER_NESTED",
+          }),
+          (body) => {
+            const out = toolResultOutput(body, "nested_edit_1");
+            expect(out, `trace: ${allowTracePath}`).toContain(editTarget);
+            expect(out, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("nested_write_1", "write_file", {
+              path: "../external/nested/dir/new.txt",
+              content: "NESTED_NEW\n",
+            });
+          },
+          (body) => {
+            const out = toolResultOutput(body, "nested_write_1");
+            expect(out, `trace: ${allowTracePath}`).toContain(writeTarget);
+            expect(out, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_edit_1", "edit_file", {
+              path: "../external/blocked/sub/secret.txt",
+              old_string: "KEEP_SECRET",
+              new_string: "CHANGED",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_edit_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_write_1", "write_file", {
+              path: "../external/blocked/sub/denied.txt",
+              content: "DENIED\n",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_write_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return toolCall("blocked_link_edit_1", "edit_file", {
+              path: "../external/blocked-link/secret.txt",
+              old_string: "KEEP_SECRET",
+              new_string: "CHANGED",
+            });
+          },
+          (body) => {
+            const reason = toolResultReason(body, "blocked_link_edit_1");
+            expect(reason, `trace: ${allowTracePath}`).toContain("policy_denied");
+            expect(reason, `trace: ${allowTracePath}`).not.toContain("approved target no longer matches");
+            return finalText("nested relative allow handled");
+          },
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Run the relative external file calls."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, allowGateway, root.home, {
+                FX_TRACE_LOG: allowTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(allowGateway.classifierRequests, `trace: ${allowTracePath}`).toHaveLength(0);
+          expect(allowGateway.remainingResponseCount(), `trace: ${allowTracePath}`).toBe(0);
+          expect(withoutCallDetails(json.tool_calls), `trace: ${allowTracePath}`).toEqual([
+            { name: "edit_file", status: "success" },
+            { name: "write_file", status: "success" },
+            { name: "edit_file", status: "error" },
+            { name: "write_file", status: "error" },
+            { name: "edit_file", status: "error" },
+          ]);
+          expect(readFileSync(editTarget, "utf8")).toBe("AFTER_NESTED\n");
+          expect(readFileSync(writeTarget, "utf8")).toBe("NESTED_NEW\n");
+          expect(readFileSync(blockedEdit, "utf8")).toBe("KEEP_SECRET\n");
+          expect(existsSync(blockedWrite)).toBe(false);
+        } finally {
+          allowGateway.stop();
+        }
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT + 5_000,
+  );
+
+  test(
+    "full access sibling relative writes resolve from workspace root while a retargeted symlink stays rejected",
+    async () => {
+      const root = createIsolatedRoot();
+      const yoloTracePath = join(root.home, "relative-yolo-trace.log");
+      try {
+        const siblingFile = join(root.root, "sibling.txt");
+        const newSiblingFile = join(root.root, "new-sibling", "created.txt");
+        const swapA = join(root.external, "swap-a", "note.txt");
+        const swapB = join(root.external, "swap-b", "note.txt");
+        mkdirSync(join(root.external, "swap-a"), { recursive: true });
+        mkdirSync(join(root.external, "swap-b"), { recursive: true });
+        writeFileSync(swapA, "FROM_A\n");
+        writeFileSync(swapB, "FROM_A\n");
+        symlinkSync("swap-a", join(root.external, "swap-link"), "dir");
+
+        const yoloGateway = startFakeGateway([
+          toolCall("sibling_write_1", "write_file", {
+            path: "../sibling.txt",
+            content: "SIBLING_OK\n",
+          }),
+          (body) => {
+            expect(toolResultOutput(body, "sibling_write_1"), `trace: ${yoloTracePath}`).toContain(siblingFile);
+            return toolCall("new_sibling_write_1", "write_file", {
+              path: "../new-sibling/created.txt",
+              content: "NEW_SIBLING_OK\n",
+            });
+          },
+          (body) => {
+            expect(toolResultOutput(body, "new_sibling_write_1"), `trace: ${yoloTracePath}`).toContain(newSiblingFile);
+            return finalText("yolo relative sibling handled");
+          },
+        ]);
+        try {
+          const result = await runFx(
+            ["ask", "--yolo", "--json", "--no-save", "Run the sibling relative file calls."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, yoloGateway, root.home, {
+                FX_TRACE_LOG: yoloTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(yoloGateway.remainingResponseCount(), `trace: ${yoloTracePath}`).toBe(0);
+          expect(
+            json.tool_calls.map(({ name, status }) => ({ name, status })),
+            `trace: ${yoloTracePath}`,
+          ).toEqual([
+            { name: "write_file", status: "success" },
+            { name: "write_file", status: "success" },
+          ]);
+          expect(readFileSync(siblingFile, "utf8")).toBe("SIBLING_OK\n");
+          expect(readFileSync(newSiblingFile, "utf8")).toBe("NEW_SIBLING_OK\n");
+        } finally {
+          yoloGateway.stop();
+        }
+
+        // Retarget swap-link during swap_shell_1's auto-review (after step prep
+        // resolved swap-link -> swap-a, before swap_edit_1 runs) because deferred
+        // shell(run) does not wait before later calls in the same step start.
+        const swapTracePath = join(root.home, "relative-swap-trace.log");
+        let retargeted = false;
+        const swapGateway = startFakeGateway(
+          [
+            sse([
+              {
+                type: "tool-call",
+                toolCallId: "swap_shell_1",
+                toolName: "shell",
+                input: { action: "run", cwd: root.external, command: "ln -sfn swap-b swap-link" },
+              },
+              {
+                type: "tool-call",
+                toolCallId: "swap_edit_1",
+                toolName: "edit_file",
+                input: {
+                  path: "../external/swap-link/note.txt",
+                  old_string: "FROM_A",
+                  new_string: "MUTATED",
+                },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]),
+            (body) => {
+              const out = toolResultOutput(body, "swap_edit_1");
+              expect(out, `trace: ${swapTracePath}`).toContain(
+                "Not executed: the file target of this mutation changed after this step was prepared.",
+              );
+              expect(out, `trace: ${swapTracePath}`).not.toContain(swapA);
+              expect(out, `trace: ${swapTracePath}`).not.toContain(swapB);
+              return finalText("swap retarget handled");
+            },
+          ],
+          {
+            classifierDecision: "clear",
+            onClassifier(body) {
+              if (!retargeted && body.includes("ln -sfn swap-b swap-link")) {
+                const tmpLink = join(root.external, "swap-link.tmp");
+                symlinkSync("swap-b", tmpLink, "dir");
+                renameSync(tmpLink, join(root.external, "swap-link"));
+                retargeted = true;
+              }
+            },
+          },
+        );
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Switch the link and edit the note."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, swapGateway, root.home, {
+                FX_TRACE_LOG: swapTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(retargeted, `trace: ${swapTracePath}`).toBe(true);
+          expect(swapGateway.remainingResponseCount(), `trace: ${swapTracePath}`).toBe(0);
+          expect(
+            json.tool_calls.map(({ name, status }) => ({ name, status })),
+            `trace: ${swapTracePath}`,
+          ).toEqual([{ name: "shell", status: "success" }]);
+          expect(readFileSync(swapA, "utf8")).toBe("FROM_A\n");
+          expect(readFileSync(swapB, "utf8")).toBe("FROM_A\n");
+        } finally {
+          swapGateway.stop();
+        }
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT + 5_000,
+  );
+
+  test(
+    "seeded outside fuzz: --yolo relative writes land exactly at the path resolved from the workspace",
+    async () => {
+      const parts = ["..", ".", "sub", "x", "lnk", "workspace", "external", ""];
+      let totalSuccess = 0;
+      let totalOutside = 0;
+      for (let seed = 1; seed <= 20; seed += 1) {
+        let s = (seed * 2654435761) >>> 0;
+        const rnd = (n: number) => {
+          s ^= s << 13;
+          s >>>= 0;
+          s ^= s >>> 17;
+          s ^= s << 5;
+          s >>>= 0;
+          return s % n;
+        };
+        const root = createIsolatedRoot();
+        const trace = join(root.home, "relative-fuzz-trace.log");
+        mkdirSync(join(root.workspace, "sub"), { recursive: true });
+        mkdirSync(join(root.external, "x"), { recursive: true });
+        symlinkSync(join(root.external, "x"), join(root.workspace, "lnk"), "dir");
+        const calls: Array<{ id: string; path: string }> = [];
+        let tries = 0;
+        for (let i = 0; i < 6; i += 1) {
+          const depth = 1 + rnd(5);
+          const segs: string[] = [];
+          for (let d = 0; d < depth; d += 1) segs.push(parts[rnd(parts.length)]!);
+          if (rnd(2) === 0) segs.unshift("..");
+          segs.push(`f${seed}_${i}.txt`);
+          const candidate = segs.join("/");
+          if (!resolvePath(root.workspace, candidate).startsWith(`${root.root}/`)) {
+            tries += 1;
+            if (tries > 500) throw new Error("relative path fuzz generator stuck");
+            i -= 1;
+            continue;
+          }
+          calls.push({ id: `z${seed}_${i}`, path: candidate });
+        }
+        const outs: Record<string, string> = {};
+        const steps: Array<(body: string) => Response> = calls.map((cl, i) => (body: string) => {
+          if (i > 0) outs[calls[i - 1]!.id] = toolResultOutput(body, calls[i - 1]!.id) || toolResultReason(body, calls[i - 1]!.id);
+          return toolCall(cl.id, "write_file", { path: cl.path, content: `${cl.id}\n` });
+        });
+        steps.push((body: string) => {
+          outs[calls[calls.length - 1]!.id] = toolResultOutput(body, calls[calls.length - 1]!.id) || toolResultReason(body, calls[calls.length - 1]!.id);
+          return finalText("fuzz done");
+        });
+        const gateway = startFakeGateway(steps);
+        try {
+          const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run the calls."], {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "tool,permission" }),
+            timeoutMs: TIMEOUT,
+          });
+          const json = parseFxJson(result);
+          const found = new Map<string, string>();
+          const walk = (dir: string) => {
+            for (const e of readdirSync(dir, { withFileTypes: true })) {
+              const p = join(dir, e.name);
+              if (e.isSymbolicLink()) continue;
+              if (e.isDirectory()) {
+                if (p !== root.home) walk(p);
+                continue;
+              }
+              if (/^f(\d+)_(\d+)\.txt$/.test(e.name)) found.set(realpathSync(p), readFileSync(p, "utf8"));
+            }
+          };
+          walk(root.root);
+          const wsRealPrefix = `${realpathSync(root.workspace)}/`;
+          calls.forEach((cl, i) => {
+            const out = outs[cl.id] ?? "";
+            expect(out, `seed=${seed} path=${cl.path} trace=${trace}`).not.toContain("no longer matches");
+            const lexical = resolvePath(root.workspace, cl.path);
+            let expected: string | null = null;
+            try {
+              expected = join(realpathSync(dirname(lexical)), basename(lexical));
+            } catch {
+              expected = null;
+            }
+            const where = [...found.entries()].filter(([, v]) => v === `${cl.id}\n`).map(([k]) => k);
+            const succeeded = json.tool_calls[i]?.status === "success";
+            const ok = where.length === 0 ? !succeeded : where.length === 1 && where[0] === expected;
+            expect(ok, `seed=${seed} path=${cl.path} where=${where} expected=${expected} out=${out} trace=${trace}`).toBe(true);
+            if (succeeded) {
+              totalSuccess += 1;
+              if (!where[0]!.startsWith(wsRealPrefix)) totalOutside += 1;
+            }
+          });
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(totalSuccess).toBeGreaterThan(20);
+      expect(totalOutside).toBeGreaterThan(10);
+    },
+    240_000,
   );
 
   test(
