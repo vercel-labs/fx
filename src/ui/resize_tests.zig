@@ -22016,6 +22016,99 @@ test "job-control suspend and resume during a pending tool call keeps committed 
     try std.testing.expectEqual(@as(usize, 1), ran_count);
 }
 
+test "empty-view stable anchor skips reflow cursor estimate and narrowing scroll rows" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var probe = try PhysicalHistoryProbe.init(h.vt.cols, h.vt.rows);
+    defer probe.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval: approval_prompt.ApprovalPrompt = .{};
+    defer approval.deinit(alloc);
+
+    const renderFrame = struct {
+        fn call(
+            harness: *Harness,
+            p: *PhysicalHistoryProbe,
+            inp: *const InputRuntime,
+            app: *const approval_prompt.ApprovalPrompt,
+            generating: bool,
+        ) !void {
+            var ctx = defaultFooterContext(inp);
+            ctx.transcript_depth = harness.shell.transcriptPresentationDepth();
+            ctx.stream.active = generating;
+            if (generating) ctx.activity = .{ .turn_thinking = .{ .label = "Generating" } };
+            harness.frame_redraw = true;
+            try renderTestFooterWithContext(harness, app, &harness.frame_redraw, ctx);
+            try capturePhysicalFrame(harness, p);
+        }
+    }.call;
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "banner\n\n", .unknown_raw);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "go\n\n", .unknown_raw);
+    try renderFrame(&h, &probe, &input, &approval, true);
+
+    var stream = DocumentStream{ .h = &h };
+    defer stream.deinit();
+    var table_cb = assistant_presentation.TableCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverTable };
+    var code_cb = assistant_presentation.CodeBlockCompletion{ .ctx = &stream, .deliver = DocumentStream.deliverCode };
+    const completions = assistant_presentation.MarkdownCompletions{ .table = &table_cb, .code = &code_cb };
+
+    // Push a long open paragraph (no trailing newline) as provisional tail so
+    // it fills the 80x24 pane and scrolls the intro rows into scrollback, then
+    // clear the tail so the stable anchor has zero visible rows on screen.
+    var open_para: std.ArrayList(u8) = .empty;
+    defer open_para.deinit(alloc);
+    for (0..260) |i| {
+        var buf: [24]u8 = undefined;
+        try open_para.appendSlice(alloc, try std.mem.print(&buf, "EV{d:0>3}-word ", .{i}));
+    }
+    try stream.processor.pushWithCompletions(alloc, "Intro prose.\n\n", &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try stream.processor.pushWithCompletions(alloc, open_para.items, &stream.formatted, completions);
+    try stream.commitText(&stream.formatted);
+    try applyProvisionalTail(&h, &stream.processor);
+    try renderFrame(&h, &probe, &input, &approval, true);
+    h.shell.clearAssistantTail(alloc);
+    try renderFrame(&h, &probe, &input, &approval, true);
+    if (h.shell.transcript_commit_state != .stable) return error.TestExpectedStableAnchor;
+    if (try gridHasText(&h, "EV000")) return error.TestExpectedClearedPreview;
+
+    // Confirm the committed stable anchor actually sits at an empty view before
+    // checking both same-width and narrowing cursor estimates.
+    const anchor = h.shell.transcript_commit_state.stable;
+    try std.testing.expect(anchor.flow.len > 0);
+    try std.testing.expectEqual(anchor.visual_offset, anchor.total_visual_rows);
+    try std.testing.expectEqual(@as(?u32, null), h.shell.estimatedReflowedCursorRow(80));
+    try std.testing.expectEqual(@as(?u32, null), h.shell.estimatedReflowedCursorRow(60));
+
+    // Narrowing with no measured row delta must also skip the empty-view
+    // anchor reflow fallback so blank rows are not counted as scroll rows.
+    h.shell.viewport_clear_pending = true;
+    h.shell.resize_history_row_delta = null;
+    h.shell.layout = .{
+        .rows = 14,
+        .cols = 60,
+        .content_bottom = 6,
+        .divider_top_row = 7,
+        .input_row = 8,
+    };
+    var source = try source_preparation.prepareTranscriptSource(&h.shell, alloc, null);
+    defer source.deinit(alloc);
+    var prepared = try h.shell.prepareTranscriptSurfacePaintFromSourceForArea(
+        alloc,
+        &h.metrics,
+        &source,
+        .{ .top = 1, .bottom = 6 },
+    );
+    defer prepared.deinit(alloc);
+    const facts = h.shell.planTranscriptScrollForFrame(&prepared, false, false);
+    try std.testing.expectEqual(@as(u16, 0), facts.resize_reflow_rows);
+}
+
 fn buildFullTranscriptProjectionForTest(
     shell: *transcript_runtime.TranscriptRuntime,
     alloc: std.mem.Allocator,

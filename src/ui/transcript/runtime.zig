@@ -13812,7 +13812,8 @@ pub const TranscriptRuntime = struct {
             self.layout.rows == 0 or
             committed.terminal_cols == 0 or
             committed.terminal_rows == 0 or
-            self.layout.cols >= committed.terminal_cols)
+            self.layout.cols >= committed.terminal_cols or
+            self.anchorHasEmptyView(anchor))
         {
             return 0;
         }
@@ -16642,6 +16643,9 @@ pub const TranscriptRuntime = struct {
         } else {
             const recovery = resolveTranscriptRecoveryCommit(self, transition, result, commit);
             var previous_state = self.transcript_commit_state;
+            if (self.terminal_reset_pending and previous_state == .invalid) {
+                self.resize_history_row_delta = null;
+            }
             // Rows the previous receipt owed that this frame neither accepted nor
             // still owes were dropped; the next receipt keeps count of them. The
             // count is in rows at the receipt's width. A frame at another width,
@@ -16763,6 +16767,10 @@ pub const TranscriptRuntime = struct {
     pub fn estimatedReflowedCursorRow(self: *const TranscriptRuntime, target_cols: u16) ?u32 {
         const shadow = self.shadow_vt orelse return null;
         if (target_cols == 0 or shadow.cursor_row == 0) return null;
+        switch (self.transcript_commit_state) {
+            .stable => |anchor| if (self.anchorHasEmptyView(anchor)) return null,
+            .invalid, .recovering => {},
+        }
         return reflowedRows(shadow, 1, shadow.cursor_row, target_cols, true);
     }
 

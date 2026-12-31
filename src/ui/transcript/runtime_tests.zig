@@ -17424,3 +17424,495 @@ test "pending card geometry rebase fuzz preserves live tail and scrollback" {
         }
     }
 }
+
+fn buildNumberedLinesFlowForTest(alloc: Allocator, count: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    for (0..count) |index| {
+        try out.writer.print("row {d:0>3}\n", .{index});
+    }
+    return out.toOwnedSlice();
+}
+
+test "shrink overshoot after finished turn restores full pane on reset and keeps last row on light resize" {
+    const alloc = std.testing.allocator;
+    const flow = try buildNumberedLinesFlowForTest(alloc, 37);
+    defer alloc.free(flow);
+
+    // Settled reset (terminal_reset_pending = true) from a .stable anchor
+    // returns the full natural 8-row pane (start_line 29, 0 unused rows)
+    // instead of 37/37 blank.
+    {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 40, 36),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(
+            &runtime,
+            alloc,
+            flow,
+            testSelectionInArea(0, 1, 36),
+            0,
+            36,
+            1,
+            900,
+        );
+        runtime.layout = transcriptTestLayout(24, 12, 8);
+        runtime.terminal_reset_pending = true;
+        runtime.resize_history_row_delta = 80;
+        var source = try testSource(alloc, flow, 24);
+        defer source.deinit(alloc);
+        source.tail_kind = .turn_summary;
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 29), prepared.selection.start_line);
+        try std.testing.expectEqual(@as(u16, 8), prepared.selection.last_visible_row);
+    }
+
+    // Light resize (terminal_reset_pending = false) clamps overshoot to 36
+    // so the final visual row stays visible without duplicating scrollback.
+    {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(24, 12, 8),
+            .owned_top_row = 1,
+            .terminal_reset_pending = false,
+            .resize_history_row_delta = 80,
+        };
+        defer runtime.deinit(alloc);
+        var source = try testSource(alloc, flow, 24);
+        defer source.deinit(alloc);
+        source.tail_kind = .turn_summary;
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 36), prepared.selection.start_line);
+        try std.testing.expectEqual(@as(u16, 1), prepared.selection.last_visible_row);
+    }
+
+    // Zero-delta restore whose stored origin sits at total_visual_rows rebases
+    // to the full natural pane instead of landing on 37/37 blank.
+    {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(40, 12, 8),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try installStableAnchorWithOriginForTest(
+            &runtime,
+            alloc,
+            flow,
+            testSelectionInArea(0, 1, 8),
+            0,
+            8,
+            1,
+            901,
+            .{ .source_cols = 80, .source_visual_offset = 37 },
+        );
+        runtime.layout = transcriptTestLayout(80, 12, 8);
+        runtime.resize_history_row_delta = 0;
+        var source = try testSource(alloc, flow, 80);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 29), prepared.selection.start_line);
+        try std.testing.expectEqual(@as(u16, 8), prepared.selection.last_visible_row);
+        try std.testing.expect(prepared.measured_history_origin_consumed);
+    }
+
+    // Pinned welcome split stays intact when a pending reset overshoots
+    // because returning null bypasses applyResizeHistoryOffset.
+    {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 40, 36),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(
+            &runtime,
+            alloc,
+            flow,
+            testSelectionInArea(0, 1, 36),
+            0,
+            36,
+            1,
+            906,
+        );
+        runtime.layout = transcriptTestLayout(24, 12, 8);
+        runtime.terminal_reset_pending = true;
+        runtime.resize_history_row_delta = 80;
+        var source = try testSource(alloc, flow, 24);
+        defer source.deinit(alloc);
+        source.welcome_cut_line = 2;
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        try std.testing.expect(prepared.selection.split_active);
+        try std.testing.expectEqual(@as(usize, 2), prepared.selection.split_prefix_lines);
+        try std.testing.expectEqual(@as(usize, 31), prepared.selection.split_suffix_start_line);
+    }
+}
+
+test "pending reset from invalid state ignores history delta" {
+    const alloc = std.testing.allocator;
+    const flow = try buildNumberedLinesFlowForTest(alloc, 30);
+    defer alloc.free(flow);
+
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(40, 24, 20),
+        .owned_top_row = 1,
+        .terminal_reset_pending = true,
+        .resize_history_row_delta = 20,
+    };
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.transcript_commit_state == .invalid);
+
+    var source = try testSource(alloc, flow, 40);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 10), prepared.selection.start_line);
+}
+
+test "zero-byte recovery retry from invalid pending reset clears history delta" {
+    const alloc = std.testing.allocator;
+    const flow = try buildNumberedLinesFlowForTest(alloc, 30);
+    defer alloc.free(flow);
+
+    // Use delta = 5 (natural offset 10 + 5 = 15 < 30) so neither Frame 1's
+    // max(current, target) nor the upper clamp masks the stale delta on Frame 2.
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(40, 24, 20),
+        .owned_top_row = 1,
+        .terminal_reset_pending = true,
+        .resize_history_row_delta = 5,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+    try std.testing.expect(runtime.transcript_commit_state == .invalid);
+
+    var source1 = try testSource(alloc, flow, 40);
+    defer source1.deinit(alloc);
+    var prepared1 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source1);
+    defer prepared1.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 10), prepared1.selection.start_line);
+
+    const facts1 = runtime.planTranscriptScrollForFrame(&prepared1, false, false);
+    const scroll_plan1 = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts1.planned_rows,
+    );
+    var plan1 = testPaintPlan(&runtime, prepared1.selection);
+    var transition1 = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source1,
+        &prepared1,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan1),
+        &plan1,
+        scroll_plan1,
+    );
+    defer transition1.deinit(alloc);
+
+    const partial_result: render_engine.terminal_diff.FrameCommitResult = .{
+        .bytes_written = 0,
+        .changed_cells = 0,
+        .full_repaint = true,
+        .terminal_scroll_rows_committed = 0,
+        .document_append_committed = false,
+        .committed_cursor_row = transition1.cursor_row,
+        .committed_cursor_col = transition1.cursor_col,
+        .shadow_state = .terminal_partial_write,
+        .cut = .before_document_append,
+        .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+    };
+    runtime.consumeTranscriptTransitionWithCommit(
+        alloc,
+        &transition1,
+        partial_result,
+        partial_result.scrollCommit(transition1.scroll_plan),
+    );
+    try std.testing.expect(runtime.transcript_commit_state == .recovering);
+
+    // Retry frame while still pending reset and now in .recovering must not
+    // advance from 10 to 15 using the stale pre-reset delta.
+    runtime.terminal_reset_pending = true;
+    var source2 = try testSource(alloc, flow, 40);
+    defer source2.deinit(alloc);
+    var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+    defer prepared2.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 10), prepared2.selection.start_line);
+    try std.testing.expectEqual(@as(?i32, null), runtime.resize_history_row_delta);
+    try std.testing.expectEqual(
+        @as(?i32, null),
+        runtime.transcript_commit_state.recovering.attempt_resize_history_row_delta,
+    );
+}
+
+test "welcome replay bump clears start flow offset and resume bytes" {
+    const alloc = std.testing.allocator;
+    // Omit trailing newline (matching an open streaming tail) so
+    // advanceMeasuredHistoryEndpoint covers the full transcript span.
+    const flow =
+        "\x1b[1mfx\x1b[0m\x1b[38;5;245m v0.0.21 · Run /help for commands\x1b[0m\n\nplain reply";
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(24, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var wide_source = try testSource(alloc, flow, 24);
+    defer wide_source.deinit(alloc);
+    var wide_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &wide_source);
+    defer wide_prepared.deinit(alloc);
+    try installStableAnchorForTest(
+        &runtime,
+        alloc,
+        flow,
+        wide_prepared.selection,
+        0,
+        wide_prepared.cursor.cursor_row,
+        wide_prepared.cursor.cursor_col,
+        902,
+    );
+
+    runtime.layout = transcriptTestLayout(16, 10, 6);
+    runtime.resize_history_row_delta = 2;
+    var narrow_source = try testSource(alloc, flow, 16);
+    defer narrow_source.deinit(alloc);
+    narrow_source.welcome_boundary = .{ .full_cut_line = 2, .tail_replay_line = 1 };
+    var narrow_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &narrow_source);
+    defer narrow_prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), narrow_prepared.selection.start_line);
+    try std.testing.expectEqual(@as(?usize, null), narrow_prepared.projection_start_flow_offset);
+    try std.testing.expectEqual(@as(usize, 0), narrow_prepared.projection_resume_bytes.len);
+    try std.testing.expect(narrow_prepared.measured_history_origin.?.endpoint == null);
+}
+
+test "clamped assistant tail clears start flow offset and avoids stale widen rewind" {
+    const alloc = std.testing.allocator;
+
+    // Long unwrapped line clamped by assistant_tail_start at byte 0.
+    {
+        const flow = text_utils.repeat("a", 249);
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(120, 10, 6),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        var wide_source = try testSource(alloc, flow, 120);
+        defer wide_source.deinit(alloc);
+        var wide_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &wide_source);
+        defer wide_prepared.deinit(alloc);
+        try installStableAnchorForTest(
+            &runtime,
+            alloc,
+            flow,
+            wide_prepared.selection,
+            0,
+            wide_prepared.cursor.cursor_row,
+            wide_prepared.cursor.cursor_col,
+            903,
+        );
+
+        runtime.layout = transcriptTestLayout(70, 10, 6);
+        runtime.resize_history_row_delta = 2;
+        var narrow_source = try testSource(alloc, flow, 70);
+        defer narrow_source.deinit(alloc);
+        narrow_source.finality.assistant_tail_start = 0;
+        var narrow_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &narrow_source);
+        defer narrow_prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), narrow_prepared.selection.start_line);
+        try std.testing.expectEqual(@as(u16, 0), narrow_prepared.selection.partial_skip_rows);
+        try std.testing.expectEqual(@as(?usize, null), narrow_prepared.projection_start_flow_offset);
+        try std.testing.expect(narrow_prepared.measured_history_origin.?.endpoint == null);
+    }
+}
+
+test "clamped assistant tail clears measured endpoint before widen rewind" {
+    const alloc = std.testing.allocator;
+    // Exact-match short lines clamped by assistant_tail_start at line 5 must
+    // clear measured_history_origin.endpoint so a later widen rewinds to 3, not 8.
+    {
+        const full_flow = try buildNumberedLinesFlowForTest(alloc, 20);
+        defer alloc.free(full_flow);
+        const flow = full_flow[0 .. full_flow.len - 1];
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 24, 20),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        var wide_source = try testSource(alloc, flow, 80);
+        defer wide_source.deinit(alloc);
+        var wide_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &wide_source);
+        defer wide_prepared.deinit(alloc);
+        try installStableAnchorForTest(
+            &runtime,
+            alloc,
+            flow,
+            wide_prepared.selection,
+            0,
+            wide_prepared.cursor.cursor_row,
+            wide_prepared.cursor.cursor_col,
+            904,
+        );
+
+        runtime.layout = transcriptTestLayout(60, 22, 18);
+        runtime.resize_history_row_delta = 10;
+        var narrow_source = try testSource(alloc, flow, 60);
+        defer narrow_source.deinit(alloc);
+        narrow_source.finality.assistant_tail_start = 5 * "row 000\n".len;
+        var narrow_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &narrow_source);
+        defer narrow_prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 5), narrow_prepared.selection.start_line);
+        const narrow_endpoint_is_null = narrow_prepared.measured_history_origin.?.endpoint == null;
+        try commitPreparedForTest(&runtime, alloc, &narrow_source, &narrow_prepared);
+
+        runtime.layout = transcriptTestLayout(70, 22, 18);
+        runtime.resize_history_row_delta = -2;
+        var widen_source = try testSource(alloc, flow, 70);
+        defer widen_source.deinit(alloc);
+        var widen_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &widen_source);
+        defer widen_prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 3), widen_prepared.selection.start_line);
+        try std.testing.expect(narrow_endpoint_is_null);
+    }
+}
+
+test "unapplied resize history offset does not install measured start flow offset" {
+    const alloc = std.testing.allocator;
+    // 35-col styled welcome line (2 rows at 24 cols, 3 rows at 16 cols) plus
+    // 6 plain lines => 9 total visual rows at 16 cols. With row_delta = 2 and
+    // no welcome boundary, measured_target = 1 (inexact col 24).
+    const flow =
+        "\x1b[1mfx\x1b[0m\x1b[38;5;245m v0.0.21 · Run /help for commands\x1b[0m\n" ++
+        "plain 0\nplain 1\nplain 2\nplain 3\nplain 4\nplain 5";
+
+    // visible_rows = 4 => current_offset = 5 > 1 (target < current).
+    // visible_rows = 8 => current_offset = 1 == 1 (target == current).
+    for ([_]u16{ 4, 8 }) |visible_rows| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(24, 14, 10),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        var wide_source = try testSource(alloc, flow, 24);
+        defer wide_source.deinit(alloc);
+        var wide_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &wide_source);
+        defer wide_prepared.deinit(alloc);
+        try installStableAnchorForTest(
+            &runtime,
+            alloc,
+            flow,
+            wide_prepared.selection,
+            0,
+            wide_prepared.cursor.cursor_row,
+            wide_prepared.cursor.cursor_col,
+            905,
+        );
+
+        runtime.layout = transcriptTestLayout(16, visible_rows + 4, visible_rows);
+        runtime.resize_history_row_delta = 2;
+        var narrow_source = try testSource(alloc, flow, 16);
+        defer narrow_source.deinit(alloc);
+        var narrow_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &narrow_source);
+        defer narrow_prepared.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, null), narrow_prepared.projection_start_flow_offset);
+        try std.testing.expectEqual(@as(usize, 0), narrow_prepared.projection_resume_bytes.len);
+    }
+}
+
+test "empty-view narrowing anchor reflow returns zero scroll rows" {
+    const alloc = std.testing.allocator;
+    const flow = "stable\nbase\n";
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+    try installStableAnchorForTest(
+        &runtime,
+        alloc,
+        flow,
+        testSelectionInArea(2, 1, 4),
+        2,
+        4,
+        1,
+        949,
+    );
+    runtime.transcript_commit_state.stable.total_visual_rows = 2;
+    const shadow = runtime.shadow_vt.?;
+    shadow.cells[19].codepoint = 'x';
+    shadow.cursor_row = 8;
+    shadow.cursor_col = 1;
+
+    runtime.viewport_clear_pending = true;
+    runtime.layout = transcriptTestLayout(10, 8, 2);
+    runtime.resize_history_row_delta = null;
+    var source = try testSource(alloc, flow, 10);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScrollForFrame(&prepared, false, false);
+    try std.testing.expectEqual(@as(u16, 0), facts.resize_reflow_rows);
+}
+
+test "empty-view anchor reflow estimate and narrowing scroll rows stay clear across fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    const flow = "stable\nbase\n";
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+
+    for (0..128) |iteration| {
+        const empty_view = if (iteration < 2) iteration == 0 else rng.boolean();
+        const old_cols: u16 = if (iteration < 2) 20 else rng.intRangeAtMost(u16, 16, 80);
+        const old_rows: u16 = if (iteration < 2) 8 else rng.intRangeAtMost(u16, 8, 40);
+        const content_bottom: u16 = old_rows - 4;
+        const new_cols: u16 = if (iteration < 2) 10 else rng.intRangeAtMost(u16, 8, old_cols);
+        const new_rows: u16 = if (iteration < 2) 8 else rng.intRangeAtMost(u16, 6, old_rows);
+        const new_bottom: u16 = if (iteration < 2) 2 else @min(new_rows - 4, rng.intRangeAtMost(u16, 1, new_rows - 4));
+        const anchor_kind: u8 = if (iteration < 2) 1 else rng.intRangeAtMost(u8, 0, 2);
+
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(old_cols, old_rows, content_bottom),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try runtime.enableShadowVt(alloc);
+
+        if (anchor_kind == 1) {
+            try installStableAnchorForTest(
+                &runtime,
+                alloc,
+                flow,
+                testSelectionInArea(if (empty_view) 2 else 0, 1, content_bottom),
+                if (empty_view) 2 else 0,
+                content_bottom,
+                1,
+                950,
+            );
+            runtime.transcript_commit_state.stable.total_visual_rows = 2;
+        }
+        const shadow = runtime.shadow_vt.?;
+        if (old_cols > 1) shadow.cells[old_cols - 1].codepoint = 'x';
+        shadow.cursor_row = old_rows;
+        shadow.cursor_col = 1;
+
+        const estimate = runtime.estimatedReflowedCursorRow(new_cols);
+        if (anchor_kind == 1 and empty_view) {
+            try std.testing.expectEqual(@as(?u32, null), estimate);
+        }
+
+        if (anchor_kind == 1 and empty_view and new_cols < old_cols) {
+            runtime.viewport_clear_pending = true;
+            runtime.layout = transcriptTestLayout(new_cols, new_rows, new_bottom);
+            runtime.resize_history_row_delta = null;
+            var source = try testSource(alloc, flow, new_cols);
+            defer source.deinit(alloc);
+            var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+            defer prepared.deinit(alloc);
+            const facts = runtime.planTranscriptScrollForFrame(&prepared, false, false);
+            try std.testing.expectEqual(@as(u16, 0), facts.resize_reflow_rows);
+        }
+    }
+}

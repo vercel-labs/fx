@@ -8074,3 +8074,462 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
     TIMEOUT * 4,
   );
 });
+
+describe.skipIf(SKIP)("tui: resize history target bounds and welcome boundary styling", () => {
+  const RESIZE_TRACE_SCOPES = "resize,render,paint,scroll,frame_commit,transcript";
+
+  function paneTtyPath(active: TmuxSession): string {
+    return active.run(
+      ["display-message", "-p", "-t", active.name, "#{pane_tty}"],
+      { encoding: "utf8", stdio: "pipe" },
+    ).trim();
+  }
+
+  function findLastLineMatching(
+    lines: string[],
+    minIndex: number,
+    predicate: (line: string) => boolean,
+  ): string | null {
+    for (let i = lines.length - 1; i >= minIndex; i--) {
+      const line = lines[i];
+      if (line !== undefined && predicate(line)) return line;
+    }
+    return null;
+  }
+
+  function createMulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function nextInt(rng: () => number, min: number, max: number): number {
+    return min + Math.floor(rng() * (max - min + 1));
+  }
+
+  function makeEnv(home: string, gateway: { baseUrl: string; chatUrl: string }, tracePath: string): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "test-resize-bounds-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "ask",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: RESIZE_TRACE_SCOPES,
+    };
+  }
+
+  function setupResizeSandbox(label: string): {
+    home: string;
+    workspace: string;
+    tracePath: string;
+    stderrPath: string;
+    rawPath: string;
+  } {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-resize-bounds-${label}-`)));
+    tempDirs.push(root);
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const stderrPath = join(root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    return {
+      home,
+      workspace,
+      tracePath: join(root, "trace.log"),
+      stderrPath,
+      rawPath: join(root, "pane-raw.log"),
+    };
+  }
+
+  test(
+    "shrink-resize overshoot after finished turn restores full natural pane instead of blanking",
+    async () => {
+      const replyLines = Array.from(
+        { length: 30 },
+        (_, i) => `ITEM_${String(i + 1).padStart(2, "0")}`,
+      );
+      const reply = `${replyLines.join("\n")}\nEND_MARK`;
+
+      for (const injectDrift of [true, false]) {
+        const box = setupResizeSandbox(injectDrift ? "overshoot-drift" : "overshoot-natural");
+        const gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Title");
+          return fakeGatewayFinalText(reply);
+        });
+        gateways.push(gateway);
+
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          cwd: box.workspace,
+          width: 100,
+          height: 46,
+          stderrPath: box.stderrPath,
+          env: makeEnv(box.home, gateway, box.tracePath),
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        await active.sendText("list items");
+        await active.waitForReplyAndTurnEnd("END_MARK", TIMEOUT);
+        await active.waitForStableComposer(10_000);
+
+        const beforeLines = readTraceLines(box.tracePath).length;
+        const settledBefore = countOccurrences(
+          existsSync(box.tracePath) ? readFileSync(box.tracePath, "utf8") : "",
+          "settled_reset_committed",
+        );
+
+        if (injectDrift) {
+          // Move tmux's cursor to row 1 without updating fx's shadow grid so
+          // the resize cursor probe reports history_row_delta >= total_lines.
+          writeFileSync(paneTtyPath(active), "\x1b[1;1H");
+        }
+        await active.resizeWindow(36, 12, 0);
+        await waitForTraceCount(box.tracePath, "settled_reset_committed", settledBefore + 1, TIMEOUT);
+
+        const traceLines = readTraceLines(box.tracePath);
+        const measureLine = findLastLineMatching(traceLines, beforeLines, (line) =>
+          line.includes("[resize] cursor_measure ") && line.includes("valid=true"),
+        );
+        expect(measureLine, `missing cursor_measure in ${box.tracePath}`).not.toBeNull();
+
+        const settledIndex = (() => {
+          for (let i = traceLines.length - 1; i >= beforeLines; i--) {
+            if (traceLines[i]?.includes("settled_reset_committed")) return i;
+          }
+          return -1;
+        })();
+        expect(settledIndex).toBeGreaterThanOrEqual(beforeLines);
+        const selectLine = findLastLineMatching(
+          traceLines.slice(0, settledIndex + 1),
+          beforeLines,
+          (line) => line.includes("[render] viewport_select "),
+        );
+        expect(selectLine, `missing viewport_select in ${box.tracePath}`).not.toBeNull();
+
+        const startLine = signedTraceField(selectLine!, "start_line");
+        const totalLines = signedTraceField(selectLine!, "total_lines");
+        const visibleRows = signedTraceField(selectLine!, "visible_rows");
+        const rowsUnused = signedTraceField(selectLine!, "rows_budget_unused");
+        const delta = signedTraceField(measureLine!, "history_row_delta");
+
+        if (injectDrift) {
+          expect(delta).toBeGreaterThanOrEqual(totalLines);
+        }
+        expect(totalLines).toBeGreaterThanOrEqual(35);
+        expect(visibleRows).toBeGreaterThanOrEqual(6);
+        expect(startLine).toBeLessThan(totalLines);
+        expect(rowsUnused).toBe(0);
+        if (injectDrift) {
+          expect(startLine).toBe(totalLines - visibleRows);
+        }
+
+        const grid = await active.capturePaneGrid();
+        const footer = findFooter(grid);
+        expect(footer, `missing footer; pane:\n${grid.join("\n")}`).not.toBeNull();
+        const aboveComposer = grid.slice(0, footer!.input);
+        const nonBlankAbove = aboveComposer.filter((row) => row.trim().length > 0);
+        expect(
+          nonBlankAbove.length,
+          `pane blank above composer (trace ${box.tracePath}):\n${grid.join("\n")}`,
+        ).toBeGreaterThanOrEqual(Math.min(6, visibleRows));
+        expect(aboveComposer.join("\n")).toContain("END_MARK");
+        expectEmptyStderr(box.stderrPath);
+
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "narrowing across welcome line with row_delta 2 does not leak dim style past welcome boundary",
+    async () => {
+      const box = setupResizeSandbox("welcome-dim-leak");
+      const gateway = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Title");
+        return fakeGatewayFinalText("LINE_ONE\nLINE_TWO\nLINE_THREE\nPLAINMARK");
+      });
+      gateways.push(gateway);
+
+      // Omit NO_COLOR so the welcome banner's dim style is active. Use height 26
+      // so both stable (2-row) and dev (3-row) welcome banners stay fully on
+      // screen after opening the slash completion menu below the composer.
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: box.workspace,
+        width: 24,
+        height: 26,
+        stderrPath: box.stderrPath,
+        env: makeEnv(box.home, gateway, box.tracePath),
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("hi");
+      await active.waitForReplyAndTurnEnd("PLAINMARK", TIMEOUT);
+      await active.waitForStableComposer(10_000);
+      const idleFooter = findFooter(await active.capturePaneGrid());
+      expect(idleFooter).not.toBeNull();
+      const composerRow = idleFooter!.input;
+
+      // Open the slash completion menu below the cursor so narrowing to 16x15
+      // puts the unstyled reply line LINE_TWO at row 1 while expected_reflow_row
+      // stays at the composer row above the menu.
+      active.run(["send-keys", "-t", active.name, "-l", "/he"], { stdio: "pipe" });
+      await active.waitForText("Commands", TIMEOUT);
+      await active.waitForText("/theme", TIMEOUT);
+
+      const beforeGrid = await active.capturePaneGrid();
+      expect(beforeGrid[0], `welcome banner scrolled off top:\n${beforeGrid.join("\n")}`).toContain("𝒇x");
+      expect(beforeGrid[composerRow], `composer shifted from row ${composerRow}:\n${beforeGrid.join("\n")}`).toContain("/he");
+
+      const promptRow = beforeGrid.findIndex((row) => row.includes("┃ hi"));
+      expect(promptRow).toBeGreaterThanOrEqual(2);
+      const welcomeRows = promptRow - 1;
+      let extraWrapRows = 0;
+      for (let i = 0; i < welcomeRows; i++) {
+        if (Array.from(beforeGrid[i]!.trimEnd()).length > 16) extraWrapRows += 1;
+      }
+
+      active.startPaneOutputCapture(box.rawPath);
+      const beforeLines = readTraceLines(box.tracePath).length;
+      const settledBefore = countOccurrences(
+        existsSync(box.tracePath) ? readFileSync(box.tracePath, "utf8") : "",
+        "settled_reset_committed",
+      );
+
+      // expected_reflow_row = (composerRow + 1) + extraWrapRows, and tmux
+      // shifts the cursor up by 1 row on 24x26->16x15, so placing the cursor at
+      // composerRow + extraWrapRows yields history_row_delta = 2 on both stable
+      // (35-col, +1 wrap) and dev (49-col, +2 wraps) welcome banners.
+      const driftRow = composerRow + extraWrapRows;
+      writeFileSync(paneTtyPath(active), `\x1b[${driftRow};1H`);
+      await active.resizeWindow(16, 15, 0);
+
+      const lightReady = await waitForCondition(() => {
+        const lines = readTraceLines(box.tracePath).slice(beforeLines);
+        let originIdx = -1;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i]?.includes("[resize] viewport_history_origin ")) {
+            originIdx = i;
+            break;
+          }
+        }
+        if (originIdx < 0) return false;
+        for (let i = originIdx + 1; i < lines.length; i++) {
+          if (lines[i]?.includes("[frame_commit] wire_frame ")) return true;
+        }
+        return false;
+      }, TIMEOUT);
+      expect(lightReady, `light frame wire_frame missing in ${box.tracePath}`).toBe(true);
+
+      const settledBeforeCapture = countOccurrences(
+        readFileSync(box.tracePath, "utf8"),
+        "settled_reset_committed",
+      );
+      const lightEsc = await active.capturePaneEscapes();
+
+      await waitForTraceCount(box.tracePath, "settled_reset_committed", settledBefore + 1, TIMEOUT);
+
+      const traceLines = readTraceLines(box.tracePath);
+      const measureLine = findLastLineMatching(traceLines, beforeLines, (line) =>
+        line.includes("[resize] cursor_measure ") && line.includes("valid=true"),
+      );
+      expect(measureLine, `missing cursor_measure in ${box.tracePath}`).not.toBeNull();
+      expect(signedTraceField(measureLine!, "history_row_delta")).toBe(2);
+
+      const originLine = traceLines.slice(beforeLines).find((line) =>
+        line.includes("[resize] viewport_history_origin ") && line.includes("row_delta=2"),
+      );
+      expect(originLine, `missing viewport_history_origin in ${box.tracePath}`).toBeDefined();
+      expect(originLine!).toContain("endpoint=containing_row");
+
+      const prefixOmitted = traceLines.slice(beforeLines).some((line) =>
+        line.includes("[resize] viewport_history_prefix_omitted "),
+      );
+      expect(prefixOmitted).toBe(false);
+
+      if (settledBeforeCapture === settledBefore) {
+        const lineTwoStyle = styleOfWord(lightEsc, "LINE_TWO");
+        const lineThreeStyle = styleOfWord(lightEsc, "LINE_THREE");
+        expect(lineTwoStyle, `LINE_TWO missing in light pane:\n${lightEsc}`).not.toBeNull();
+        expect(lineThreeStyle, `LINE_THREE missing in light pane:\n${lightEsc}`).not.toBeNull();
+        expect(lineTwoStyle!.fg).toBe("");
+        expect(lineTwoStyle!.fg).toBe(lineThreeStyle!.fg);
+      }
+
+      await waitForCondition(
+        () => existsSync(box.rawPath) && readFileSync(box.rawPath, "utf8").includes("\x1b[2J"),
+        2_000,
+      );
+      const raw = existsSync(box.rawPath) ? readFileSync(box.rawPath, "utf8") : "";
+      const clearIdx = raw.indexOf("\x1b[2J");
+      const lightRaw = clearIdx >= 0 ? raw.slice(0, clearIdx) : raw;
+      expect(lightRaw).toContain("LINE_TWO");
+      expect(lightRaw).not.toMatch(/38;5;24[57]m[^\x1b]*LINE_TWO/);
+      expectEmptyStderr(box.stderrPath);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (20 fixed seeds): shrink-resize never blanks or mis-offsets transcript",
+    async () => {
+      const box = setupResizeSandbox("fuzz-20");
+      let turnIndex = 0;
+      const gateway = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Title");
+        turnIndex += 1;
+        if (turnIndex === 1) {
+          const rows = Array.from({ length: 32 }, (_, i) => `FZ_${String(i + 1).padStart(2, "0")}`);
+          return fakeGatewayFinalText(`${rows.join("\n")}\nFZ_END_1`);
+        }
+        return fakeGatewayFinalText(`FOLLOW_${turnIndex}_A\nFOLLOW_${turnIndex}_B\nFZ_END_${turnIndex}`);
+      });
+      gateways.push(gateway);
+
+      let curCols = 100;
+      let curRows = 42;
+      session = await createResizeSession({
+        cmd: shellQuote(FX_BIN),
+        cwd: box.workspace,
+        width: curCols,
+        height: curRows,
+        stderrPath: box.stderrPath,
+        env: makeEnv(box.home, gateway, box.tracePath),
+      });
+      const active = session;
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("seed transcript");
+      await active.waitForReplyAndTurnEnd("FZ_END_1", TIMEOUT);
+      await active.waitForStableComposer(10_000);
+
+      const tty = paneTtyPath(active);
+      let seedsCompleted = 0;
+      const failures: string[] = [];
+
+      for (let seed = 20261600; seed <= 20261619; seed++) {
+        const rng = createMulberry32(seed);
+        if (seed === 20261610) {
+          await active.sendText("second turn");
+          await active.waitForReplyAndTurnEnd("FZ_END_2", TIMEOUT);
+          await active.waitForStableComposer(10_000);
+        }
+
+        // Two resize transitions per seed (40 total), alternating between wide
+        // / tall anchors and narrowed / shrunk viewports so probe drift is tested
+        // across many shrink, grow, and narrow orderings.
+        for (let step = 0; step < 2; step++) {
+          let nextCols = curCols;
+          let nextRows = curRows;
+          if (step === 0 && (seed - 20261600) % 2 === 0) {
+            nextCols = nextInt(rng, 24, 52);
+            nextRows = nextInt(rng, 10, 16);
+          } else if (step === 1 && (seed - 20261600) % 2 === 0) {
+            nextCols = nextInt(rng, 68, 104);
+            nextRows = nextInt(rng, 30, 44);
+          } else {
+            nextCols = nextInt(rng, 24, 104);
+            nextRows = nextInt(rng, 10, 44);
+          }
+          if (nextCols === curCols && nextRows === curRows) {
+            nextCols = curCols > 24 ? curCols - 2 : curCols + 2;
+          }
+
+          const isShrink = nextRows < curRows || nextCols < curCols;
+          const injectDrift = isShrink && rng() < 0.45;
+          const beforeLines = readTraceLines(box.tracePath).length;
+          const settledBefore = countOccurrences(
+            existsSync(box.tracePath) ? readFileSync(box.tracePath, "utf8") : "",
+            "settled_reset_committed",
+          );
+
+          if (injectDrift) {
+            const seq = rng() < 0.5 ? "\x1b[1;1H" : "\x1b[99A";
+            writeFileSync(tty, seq);
+          }
+          await active.resizeWindow(nextCols, nextRows, 0);
+          await waitForTraceCount(
+            box.tracePath,
+            "settled_reset_committed",
+            settledBefore + 1,
+            TIMEOUT,
+          );
+          curCols = nextCols;
+          curRows = nextRows;
+
+          if (active.paneStatus().dead) {
+            failures.push(`seed=${seed} step=${step} pane exited unexpectedly`);
+            break;
+          }
+          const stderrText = readFileSync(box.stderrPath, "utf8");
+          if (stderrText.length > 0) {
+            failures.push(`seed=${seed} step=${step} stderr=${stderrText}`);
+            break;
+          }
+
+          const traceLines = readTraceLines(box.tracePath);
+          let settledIndex = -1;
+          for (let i = traceLines.length - 1; i >= beforeLines; i--) {
+            if (traceLines[i]?.includes("settled_reset_committed")) {
+              settledIndex = i;
+              break;
+            }
+          }
+          const selectLine = settledIndex >= beforeLines
+            ? findLastLineMatching(
+              traceLines.slice(0, settledIndex + 1),
+              beforeLines,
+              (line) => line.includes("[render] viewport_select "),
+            )
+            : null;
+          if (selectLine !== null) {
+            const startLine = signedTraceField(selectLine, "start_line");
+            const totalLines = signedTraceField(selectLine, "total_lines");
+            const visibleRows = signedTraceField(selectLine, "visible_rows");
+            if (totalLines > 0 && visibleRows >= 1) {
+              if (startLine >= totalLines) {
+                failures.push(
+                  `seed=${seed} step=${step} size=${curCols}x${curRows} drift=${injectDrift} start_line=${startLine} total_lines=${totalLines} visible_rows=${visibleRows}`,
+                );
+                break;
+              }
+              const grid = await active.capturePaneGrid();
+              const footer = findFooter(grid);
+              if (footer !== null) {
+                const nonBlank = grid.slice(0, footer.input).filter((row) => row.trim().length > 0).length;
+                if (nonBlank === 0) {
+                  failures.push(
+                    `seed=${seed} step=${step} size=${curCols}x${curRows} drift=${injectDrift} blank pane above composer`,
+                  );
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (failures.length > 0) break;
+        seedsCompleted += 1;
+      }
+
+      expect(failures, `trace=${box.tracePath}`).toEqual([]);
+      expect(seedsCompleted).toBe(20);
+      expectEmptyStderr(box.stderrPath);
+    },
+    TIMEOUT * 4,
+  );
+});
