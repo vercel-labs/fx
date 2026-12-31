@@ -133,6 +133,9 @@ pub const HostResolver = struct {
     /// It wins over the child's profile and the work's mode, as main's
     /// choice wins over its launch profile.
     child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
+    /// Saved-session permission state on a child's own screen, if any.
+    /// Only `.deny` rules are merged; read errors fail closed.
+    child_permission_state_fn: ?*const fn (?*anyopaque, Allocator, []const u8) HostResolveError!session_permission_state.State = null,
     /// The permission mode agent `parent_id` works in now: an instance's
     /// own, or a subagent's as the host that started it resolves it. A
     /// child with no mode of its own follows it on each tool call, or its
@@ -622,16 +625,18 @@ pub const Resolver = struct {
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
-        const permission_state = session_permission_state.dupe(
+        var permission_state = session_permission_state.dupe(
             alloc,
             host.permission_state,
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidControlRecord,
         };
-        errdefer {
-            var value = permission_state;
-            value.deinit(alloc);
+        errdefer permission_state.deinit(alloc);
+        if (self.host.child_permission_state_fn) |state_fn| {
+            var child_rules = try state_fn(self.host.context, alloc, child_id);
+            defer child_rules.deinit(alloc);
+            session_permission_state.mergeDenied(alloc, &permission_state, child_rules) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
         }
         var mcp_view = if (view_source) |view| try view.clone(alloc) else null;
         errdefer if (mcp_view) |*view| view.deinit(alloc);
@@ -649,6 +654,7 @@ pub const Resolver = struct {
                 current.decision.mode,
                 tools,
                 integrations,
+                permission_state,
                 mcp_view,
             ),
             .tools = tools,
@@ -784,6 +790,19 @@ fn hashMcpView(hash: *std.crypto.hash.sha2.Sha256, mcp_view: ?*const mcp_access.
     }
 }
 
+fn hashPermissionState(hash: *std.crypto.hash.sha2.Sha256, permission_state: session_permission_state.State) void {
+    hashU64(hash, permission_state.version);
+    hashU64(hash, permission_state.next_generation);
+    hashU64(hash, permission_state.rules.items.len);
+    for (permission_state.rules.items) |rule| {
+        hashU64(hash, rule.id.value);
+        hashU64(hash, rule.generation);
+        hashString(hash, @tagName(rule.key.kind));
+        hashString(hash, rule.key.canonical);
+        hashString(hash, @tagName(rule.decision));
+    }
+}
+
 fn hostGeneration(
     tools: []const []const u8,
     integrations: []const []const u8,
@@ -811,16 +830,7 @@ fn hostGeneration(
         hashString(&hash, grant.target_path);
         hashU64(&hash, grant.shell_epoch);
     }
-    hashU64(&hash, permission_state.version);
-    hashU64(&hash, permission_state.next_generation);
-    hashU64(&hash, permission_state.rules.items.len);
-    for (permission_state.rules.items) |rule| {
-        hashU64(&hash, rule.id.value);
-        hashU64(&hash, rule.generation);
-        hashString(&hash, @tagName(rule.key.kind));
-        hashString(&hash, rule.key.canonical);
-        hashString(&hash, @tagName(rule.decision));
-    }
+    hashPermissionState(&hash, permission_state);
     hashMcpView(&hash, mcp_view);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -834,10 +844,11 @@ fn authorityGeneration(
     permission_mode: types.PermissionMode,
     tools: []const []const u8,
     integrations: []const []const u8,
+    permission_state: session_permission_state.State,
     mcp_view: ?mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.live-authority.v4\x00");
+    hash.update("fx.subagent.live-authority.v5\x00");
     hashString(&hash, child_id);
     hashString(&hash, root_id);
     hashU64(&hash, host_generation);
@@ -846,6 +857,7 @@ fn authorityGeneration(
     for (tools) |tool| hashString(&hash, tool);
     hashU64(&hash, integrations.len);
     for (integrations) |integration| hashString(&hash, integration);
+    hashPermissionState(&hash, permission_state);
     hashMcpView(&hash, if (mcp_view) |*view| view else null);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -1416,7 +1428,7 @@ test "authority capture permits registry access and rejects changed work" {
                 var host = try HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{});
                 defer host.deinit(alloc);
                 try std.testing.expectEqual(
-                    authorityGeneration("authority-child", parent.parent.id(), host.generation, snapshot.permission_mode, snapshot.tools, snapshot.integrations, snapshot.mcp_view),
+                    authorityGeneration("authority-child", parent.parent.id(), host.generation, snapshot.permission_mode, snapshot.tools, snapshot.integrations, snapshot.permission_state, snapshot.mcp_view),
                     snapshot.generation,
                 );
             },
@@ -2725,16 +2737,29 @@ test "authorityGeneration hashes every effective child authority field and track
         .tools = &base_mcp_tools,
     };
 
-    const base_gen = authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, base_view);
+    const empty_perms: session_permission_state.State = .{};
+    const base_gen = authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, base_view);
 
     // Every single input to authorityGeneration must independently change the digest.
-    try std.testing.expect(base_gen != authorityGeneration("child-b", "root-a", 42, .auto, &base_tools, &base_integrations, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-b", 42, .auto, &base_tools, &base_integrations, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 43, .auto, &base_tools, &base_integrations, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .ask, &base_tools, &base_integrations, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &.{"shell"}, &base_integrations, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &.{"other"}, base_view));
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null));
+    try std.testing.expect(base_gen != authorityGeneration("child-b", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-b", 42, .auto, &base_tools, &base_integrations, empty_perms, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 43, .auto, &base_tools, &base_integrations, empty_perms, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .ask, &base_tools, &base_integrations, empty_perms, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &.{"shell"}, &base_integrations, empty_perms, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &.{"other"}, empty_perms, base_view));
+    var with_deny: session_permission_state.State = .{};
+    defer with_deny.deinit(alloc);
+    {
+        var applied = try session_permission_state.apply(alloc, with_deny, .{ .set = .{
+            .key = try session_permission_state.RuleKey.init(.command, "cmd-x"),
+            .display_identity = "cmd-x",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        with_deny = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    }
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, with_deny, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, null));
 
     const empty_view = mcp_access.View{
         .runtime_generation = 0,
@@ -2744,42 +2769,42 @@ test "authorityGeneration hashes every effective child authority field and track
         .tools = &.{},
     };
     try std.testing.expect(
-        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null) !=
-            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_view),
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, null) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, empty_view),
     );
 
     var diff_view = base_view;
     diff_view.runtime_generation = 8;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
     diff_view = base_view;
     diff_view.owner_id = @constCast("child-b");
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
     diff_view = base_view;
     diff_view.parent_id = @constCast("root-b");
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     var diff_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv-b") }};
     diff_view = base_view;
     diff_view.servers = &diff_servers;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     var diff_tool = base_mcp_tools;
     diff_tool[0].server_name = @constCast("srv-b");
     diff_view = base_view;
     diff_view.tools = &diff_tool;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     diff_tool = base_mcp_tools;
     diff_tool[0].name = @constCast("mcp_srv_other");
     diff_view = base_view;
     diff_view.tools = &diff_tool;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     diff_tool = base_mcp_tools;
     diff_tool[0].permission_name = @constCast("mcp__srv__danger");
     diff_view = base_view;
     diff_view.tools = &diff_tool;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     diff_tool = base_mcp_tools;
     diff_tool[0].permission_name = null;
@@ -2790,15 +2815,15 @@ test "authorityGeneration hashes every effective child authority field and track
     var empty_perm_view = base_view;
     empty_perm_view.tools = &empty_perm;
     try std.testing.expect(
-        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_perm_view) !=
-            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perm_view),
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, null_perm_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, empty_perm_view),
     );
 
     diff_tool = base_mcp_tools;
     diff_tool[0].identity = @constCast("3:srvdanger");
     diff_view = base_view;
     diff_view.tools = &diff_tool;
-    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, diff_view));
 
     diff_tool = base_mcp_tools;
     diff_tool[0].identity = null;
@@ -2809,8 +2834,8 @@ test "authorityGeneration hashes every effective child authority field and track
     var empty_id_view = base_view;
     empty_id_view.tools = &empty_id;
     try std.testing.expect(
-        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_id_view) !=
-            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_id_view),
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, null_id_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, empty_id_view),
     );
 
     // Optional field presence tags prevent cross-field collisions between
@@ -2832,8 +2857,8 @@ test "authorityGeneration hashes every effective child authority field and track
     var id_only_view = base_view;
     id_only_view.tools = &id_only_tool;
     try std.testing.expect(
-        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, perm_only_view) !=
-            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, id_only_view),
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, perm_only_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perms, id_only_view),
     );
 
     // End-to-end decision flip: changing tool.permission_name or tool.identity
@@ -2976,8 +3001,8 @@ test "authorityGeneration hashes every effective child authority field and track
         }, "/workspace", "mcp_srv_act", "", .none),
     );
     try std.testing.expect(
-        authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_safe_view) !=
-            authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_danger_view),
+        authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, .{}, direct_safe_view) !=
+            authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, .{}, direct_danger_view),
     );
 
     // Flipping `identity` with a grant-only setup flips allow -> ask AND changes generation.
@@ -3162,4 +3187,276 @@ test "liveMode and resolveWith read child screen mode before parent and skip par
     try std.testing.expectEqual(types.PermissionMode.yolo, try resolver_yolo.liveMode(alloc, "worker-child", null));
     try std.testing.expectEqual(@as(usize, 1), host_yolo.child_calls);
     try std.testing.expectEqual(@as(usize, 0), host_yolo.parent_calls);
+}
+
+test "resolve merges child saved denies, ignores child allows, isolates siblings, fails closed, and bumps generation" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn setRule(a: Allocator, state: *session_permission_state.State, canon: []const u8, decision: session_permission_state.Decision) !session_permission_state.RuleKey {
+            const key = try session_permission_state.RuleKey.init(.command, canon);
+            const expected_gen = if (session_permission_state.ruleForKey(state.*, key)) |r| r.generation else null;
+            var res = try session_permission_state.apply(a, state.*, .{ .set = .{
+                .key = key,
+                .display_identity = canon,
+                .decision = decision,
+                .expected_generation = expected_gen,
+            } });
+            const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+            state.deinit(a);
+            state.* = next;
+            return key;
+        }
+        fn revokeRule(a: Allocator, state: *session_permission_state.State, key: session_permission_state.RuleKey) !void {
+            const existing = session_permission_state.ruleForKey(state.*, key) orelse return error.TestExpectedEqual;
+            var res = try session_permission_state.apply(a, state.*, .{ .revoke = .{
+                .id = existing.id,
+                .expected_generation = existing.generation,
+            } });
+            const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+            state.deinit(a);
+            state.* = next;
+        }
+    };
+    const Host = struct {
+        parent_state: session_permission_state.State = .{},
+        alpha_state: session_permission_state.State = .{},
+        beta_state: session_permission_state.State = .{},
+        fail_err: ?HostResolveError = null,
+
+        fn resolve(raw: ?*anyopaque, a: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return HostAuthority.captureWithPermissionStateAndMcpView(a, &.{"shell"}, &.{}, .{}, &.{}, self.parent_state, null) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+        }
+        fn childState(raw: ?*anyopaque, a: Allocator, child_id: []const u8) HostResolveError!session_permission_state.State {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.fail_err) |err| return err;
+            const src = if (std.mem.eql(u8, child_id, "alpha")) self.alpha_state else if (std.mem.eql(u8, child_id, "beta")) self.beta_state else return .{};
+            return session_permission_state.dupe(a, src) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+        }
+    };
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var w1 = child_state.ActiveWork{ .id = try alloc.dupe(u8, "w-alpha"), .message = try alloc.dupe(u8, "go"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer w1.deinit(alloc);
+    var w2 = child_state.ActiveWork{ .id = try alloc.dupe(u8, "w-beta"), .message = try alloc.dupe(u8, "go"), .permission_mode = .auto, .created_at_ms = 2 };
+    defer w2.deinit(alloc);
+    try registry.appendPersistent(alloc, "alpha", "alpha", "", w1);
+    try registry.appendPersistent(alloc, "beta", "beta", "", w2);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    defer host.parent_state.deinit(alloc);
+    defer host.alpha_state.deinit(alloc);
+    defer host.beta_state.deinit(alloc);
+
+    const k_parent = try Helper.setRule(alloc, &host.parent_state, "cmd-parent", .deny);
+    const k_alpha_allow = try Helper.setRule(alloc, &host.alpha_state, "cmd-alpha-allow", .allow);
+    _ = try Helper.setRule(alloc, &host.alpha_state, "cmd-parent", .allow);
+
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &host, .resolve_fn = Host.resolve, .child_permission_state_fn = Host.childState },
+    };
+
+    var alpha_before = try resolver.resolve(alloc, "alpha");
+    defer alpha_before.deinit(alloc);
+    var beta_before = try resolver.resolve(alloc, "beta");
+    defer beta_before.deinit(alloc);
+    try session_permission_state.validate(alpha_before.permission_state);
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(alpha_before.permission_state, k_parent));
+    try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(alpha_before.permission_state, k_alpha_allow));
+
+    // Adding a saved deny on alpha updates alpha's work and user snapshots and generation, not beta's.
+    const k_alpha_deny = try Helper.setRule(alloc, &host.alpha_state, "cmd-alpha-deny", .deny);
+    var alpha_work = try resolver.resolve(alloc, "alpha");
+    defer alpha_work.deinit(alloc);
+    var alpha_user = try resolver.resolveForUser(alloc, "alpha", .auto);
+    defer alpha_user.deinit(alloc);
+    var beta_after = try resolver.resolve(alloc, "beta");
+    defer beta_after.deinit(alloc);
+
+    try session_permission_state.validate(alpha_work.permission_state);
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(alpha_work.permission_state, k_alpha_deny));
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(alpha_user.permission_state, k_alpha_deny));
+    try std.testing.expectEqual(session_permission_state.StateDecision.deny, session_permission_state.decide(alpha_work.permission_state, k_parent));
+    try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(alpha_work.permission_state, k_alpha_allow));
+    try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(beta_after.permission_state, k_alpha_deny));
+    try std.testing.expect(alpha_before.generation != alpha_work.generation);
+    try std.testing.expectEqual(beta_before.generation, beta_after.generation);
+
+    // Revoking alpha's deny changes alpha's generation back to a distinct effective state.
+    try Helper.revokeRule(alloc, &host.alpha_state, k_alpha_deny);
+    var alpha_revoked = try resolver.resolve(alloc, "alpha");
+    defer alpha_revoked.deinit(alloc);
+    try std.testing.expectEqual(session_permission_state.StateDecision.unresolved, session_permission_state.decide(alpha_revoked.permission_state, k_alpha_deny));
+    try std.testing.expect(alpha_work.generation != alpha_revoked.generation);
+
+    // Snapshot read errors fail closed.
+    host.fail_err = error.HostAuthorityUnavailable;
+    try std.testing.expectError(error.HostAuthorityUnavailable, resolver.resolve(alloc, "alpha"));
+    try std.testing.expectError(error.HostAuthorityUnavailable, resolver.resolveForUser(alloc, "alpha", .auto));
+    host.fail_err = error.OutOfMemory;
+    try std.testing.expectError(error.OutOfMemory, resolver.resolve(alloc, "alpha"));
+    host.fail_err = null;
+
+    // Exceeding max_rules fails closed with HostAuthorityUnavailable; duplicates still succeed.
+    host.parent_state.deinit(alloc);
+    host.parent_state = .{ .next_generation = session_permission_state.max_rules + 1 };
+    try host.parent_state.rules.ensureTotalCapacity(alloc, session_permission_state.max_rules);
+    for (0..session_permission_state.max_rules) |i| {
+        const canon = try alloc.print("p-rule-{d}", .{i});
+        errdefer alloc.free(canon);
+        host.parent_state.rules.appendAssumeCapacity(.{
+            .id = .{ .value = @intCast(i + 1) },
+            .key = try session_permission_state.RuleKey.init(.command, canon),
+            .display_identity = try alloc.print("p {d}", .{i}),
+            .decision = .deny,
+            .generation = @intCast(i + 1),
+        });
+    }
+    _ = try Helper.setRule(alloc, &host.alpha_state, "p-rule-0", .deny);
+    var dup_ok = try resolver.resolve(alloc, "alpha");
+    dup_ok.deinit(alloc);
+    _ = try Helper.setRule(alloc, &host.alpha_state, "p-rule-overflow", .deny);
+    try std.testing.expectError(error.HostAuthorityUnavailable, resolver.resolve(alloc, "alpha"));
+
+    // Leaving child_permission_state_fn null skips child merge and keeps existing callers working.
+    resolver.host.child_permission_state_fn = null;
+    var null_hook = try resolver.resolve(alloc, "alpha");
+    null_hook.deinit(alloc);
+}
+
+test "resolve fuzz enforces strictest saved deny across 1 to 3 level trees for four fixed seeds" {
+    const alloc = std.testing.allocator;
+    const kinds = [_]session_permission_state.RuleKey.Kind{ .command, .file_mutation, .structured_tool };
+    const seeds = [_]u64{ 0x2468ace0, 0x13579bdf, 0x7f3a9c15, 0xc0ffee42 };
+    const node_ids = [_][]const u8{ "root", "lvl1", "lvl2", "lvl3" };
+
+    const Tree = struct {
+        states: [4]session_permission_state.State = .{ .{}, .{}, .{}, .{} },
+        resolvers: [3]Resolver = undefined,
+
+        fn childState(raw: ?*anyopaque, a: Allocator, child_id: []const u8) HostResolveError!session_permission_state.State {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            for (node_ids[1..], 1..) |id, idx| {
+                if (std.mem.eql(u8, id, child_id)) {
+                    return session_permission_state.dupe(a, self.states[idx]) catch |err|
+                        return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+                }
+            }
+            return .{};
+        }
+        fn resolveRoot(raw: ?*anyopaque, a: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return HostAuthority.captureWithPermissionStateAndMcpView(a, &.{"shell"}, &.{}, .{}, &.{}, self.states[0], null) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+        }
+        fn resolveFromParent(parent_resolver: *Resolver, a: Allocator, id: []const u8) HostResolveError!HostAuthority {
+            var snap = parent_resolver.resolveForUser(a, id, .ask) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+            defer snap.deinit(a);
+            return HostAuthority.captureWithPermissionStateAndMcpView(a, snap.tools, snap.integrations, snap.rules, snap.grants, snap.permission_state, null) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.HostAuthorityUnavailable;
+        }
+        fn resolveLvl1(raw: ?*anyopaque, a: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return resolveFromParent(&self.resolvers[0], a, "lvl1");
+        }
+        fn resolveLvl2(raw: ?*anyopaque, a: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return resolveFromParent(&self.resolvers[1], a, "lvl2");
+        }
+    };
+
+    const Helper = struct {
+        fn build(a: Allocator, rng: std.Random, ks: []const session_permission_state.RuleKey.Kind) !session_permission_state.State {
+            var state: session_permission_state.State = .{};
+            errdefer state.deinit(a);
+            const steps = rng.intRangeAtMost(usize, 0, 8);
+            var buf: [24]u8 = undefined;
+            for (0..steps) |_| {
+                const kind = ks[rng.intRangeLessThan(usize, 0, ks.len)];
+                const slot = rng.intRangeLessThan(usize, 0, 6);
+                const canon = try std.mem.print(&buf, "tk-{d}", .{slot});
+                const key = try session_permission_state.RuleKey.init(kind, canon);
+                const expected_gen = if (session_permission_state.ruleForKey(state, key)) |r| r.generation else null;
+                const decision: session_permission_state.Decision = if (rng.boolean()) .deny else .allow;
+                var res = try session_permission_state.apply(a, state, .{ .set = .{
+                    .key = key,
+                    .display_identity = canon,
+                    .decision = decision,
+                    .expected_generation = expected_gen,
+                } });
+                const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+                state.deinit(a);
+                state = next;
+            }
+            return state;
+        }
+    };
+
+    var parents: [3]child_state.TestParent = undefined;
+    var inited: usize = 0;
+    defer for (0..inited) |i| parents[i].deinit();
+    for (0..3) |i| {
+        try parents[i].init(alloc);
+        inited += 1;
+        const store = parents[i].stateStore();
+        var reg = try child_state.Registry.init(alloc, parents[i].parent.id());
+        defer reg.deinit(alloc);
+        var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "w"), .message = try alloc.dupe(u8, "m"), .permission_mode = .auto, .created_at_ms = 1 };
+        defer work.deinit(alloc);
+        try reg.appendPersistent(alloc, node_ids[i + 1], node_ids[i + 1], "", work);
+        try store.save(alloc, reg);
+    }
+
+    var tree: Tree = .{};
+    defer for (&tree.states) |*s| s.deinit(alloc);
+    tree.resolvers[0] = .{ .children = &parents[0].children, .root_id = parents[0].parent.id(), .host = .{ .context = &tree, .resolve_fn = Tree.resolveRoot, .child_permission_state_fn = Tree.childState } };
+    tree.resolvers[1] = .{ .children = &parents[1].children, .root_id = parents[1].parent.id(), .host = .{ .context = &tree, .resolve_fn = Tree.resolveLvl1, .child_permission_state_fn = Tree.childState } };
+    tree.resolvers[2] = .{ .children = &parents[2].children, .root_id = parents[2].parent.id(), .host = .{ .context = &tree, .resolve_fn = Tree.resolveLvl2, .child_permission_state_fn = Tree.childState } };
+
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..25) |_| {
+            for (&tree.states) |*s| {
+                s.deinit(alloc);
+                s.* = try Helper.build(alloc, rng, &kinds);
+            }
+            const depth = rng.intRangeAtMost(usize, 1, 3);
+            for (1..depth + 1) |level| {
+                var snap = if (rng.boolean())
+                    try tree.resolvers[level - 1].resolve(alloc, node_ids[level])
+                else
+                    try tree.resolvers[level - 1].resolveForUser(alloc, node_ids[level], .auto);
+                defer snap.deinit(alloc);
+                try session_permission_state.validate(snap.permission_state);
+                var buf: [24]u8 = undefined;
+                for (kinds) |kind| {
+                    for (0..6) |slot| {
+                        const canon = try std.mem.print(&buf, "tk-{d}", .{slot});
+                        const key = try session_permission_state.RuleKey.init(kind, canon);
+                        var any_deny = false;
+                        for (0..level + 1) |anc| {
+                            if (session_permission_state.decide(tree.states[anc], key) == .deny) {
+                                any_deny = true;
+                                break;
+                            }
+                        }
+                        const expected: session_permission_state.StateDecision = if (any_deny) .deny else .unresolved;
+                        try std.testing.expectEqual(expected, session_permission_state.decide(snap.permission_state, key));
+                    }
+                }
+            }
+        }
+    }
 }

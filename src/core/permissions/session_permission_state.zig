@@ -550,6 +550,30 @@ pub fn projectForChild(
     return projected;
 }
 
+/// Copies every `.deny` rule from `extra` into `dst`, keeping `dst` intact on
+/// error. `.allow` rules are skipped, matching keys in `dst` become `.deny`,
+/// and appended rules receive fresh nonzero ids and generations. Caller owns `dst`.
+pub fn mergeDenied(alloc: Allocator, dst: *State, extra: State) error{ OutOfMemory, TooManyRules }!void {
+    for (extra.rules.items) |rule| {
+        if (rule.decision == .deny) break;
+    } else return;
+    var next = try cloneState(alloc, dst.*);
+    errdefer next.deinit(alloc);
+    for (extra.rules.items) |rule| {
+        if (rule.decision != .deny) continue;
+        if (keyIndex(next, rule.key)) |index| {
+            next.rules.items[index].decision = .deny;
+            continue;
+        }
+        if (next.rules.items.len >= max_rules) return error.TooManyRules;
+        const next_gen = std.math.add(u64, next.next_generation, 1) catch return error.TooManyRules;
+        try appendRuleCopy(alloc, &next, .{ .id = .{ .value = next.next_generation }, .key = rule.key, .display_identity = rule.display_identity, .decision = .deny, .generation = next.next_generation });
+        next.next_generation = next_gen;
+    }
+    dst.deinit(alloc);
+    dst.* = next;
+}
+
 fn containsKey(keys: []const RuleKey, candidate: RuleKey) bool {
     for (keys) |key| {
         if (RuleKey.eql(key, candidate)) return true;
@@ -986,5 +1010,209 @@ test "v1 command migration is deny dominant stable and idempotent" {
         try std.testing.expectEqual(expected.decision, actual.decision);
         try std.testing.expect(RuleKey.eql(expected.key, actual.key));
         try std.testing.expectEqualStrings(expected.display_identity, actual.display_identity);
+    }
+}
+
+test "mergeDenied merges denies, skips allows, tightens matching keys, and stays valid" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn setRule(a: Allocator, state: *State, kind: RuleKey.Kind, canon: []const u8, decision: Decision) !RuleKey {
+            const key = try RuleKey.init(kind, canon);
+            const expected_gen = if (ruleForKey(state.*, key)) |r| r.generation else null;
+            var res = try apply(a, state.*, .{ .set = .{
+                .key = key,
+                .display_identity = canon,
+                .decision = decision,
+                .expected_generation = expected_gen,
+            } });
+            const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+            state.deinit(a);
+            state.* = next;
+            return key;
+        }
+    };
+
+    var dst: State = .{};
+    defer dst.deinit(alloc);
+    const parent_deny = try Helper.setRule(alloc, &dst, .command, "cmd-parent-deny", .deny);
+    const parent_allow = try Helper.setRule(alloc, &dst, .command, "cmd-parent-allow", .allow);
+
+    // Allow-only extra does nothing and performs zero allocations.
+    var allow_only: State = .{};
+    defer allow_only.deinit(alloc);
+    const child_allow = try Helper.setRule(alloc, &allow_only, .command, "cmd-child-allow", .allow);
+    _ = try Helper.setRule(alloc, &allow_only, .command, "cmd-parent-deny", .allow);
+    var zero_alloc = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try mergeDenied(zero_alloc.allocator(), &dst, allow_only);
+    try std.testing.expect(!zero_alloc.has_induced_failure);
+    try std.testing.expectEqual(StateDecision.deny, decide(dst, parent_deny));
+    try std.testing.expectEqual(StateDecision.allow, decide(dst, parent_allow));
+    try std.testing.expectEqual(StateDecision.unresolved, decide(dst, child_allow));
+
+    // Denies tighten matching allow, deduplicate existing deny, and assign fresh ids.
+    var extra: State = .{};
+    defer extra.deinit(alloc);
+    _ = try Helper.setRule(alloc, &extra, .command, "cmd-parent-deny", .deny);
+    _ = try Helper.setRule(alloc, &extra, .command, "cmd-parent-allow", .deny);
+    const child_deny = try Helper.setRule(alloc, &extra, .file_mutation, "file-child-deny", .deny);
+    _ = try Helper.setRule(alloc, &extra, .structured_tool, "tool-child-allow", .allow);
+    try mergeDenied(alloc, &dst, extra);
+    try validate(dst);
+    try std.testing.expectEqual(@as(usize, 3), dst.rules.items.len);
+    try std.testing.expectEqual(StateDecision.deny, decide(dst, parent_deny));
+    try std.testing.expectEqual(StateDecision.deny, decide(dst, parent_allow));
+    try std.testing.expectEqual(StateDecision.deny, decide(dst, child_deny));
+    const ignored_tool = try RuleKey.init(.structured_tool, "tool-child-allow");
+    try std.testing.expectEqual(StateDecision.unresolved, decide(dst, ignored_tool));
+
+    // At max_rules, duplicate deny and allow-to-deny succeed; overflow fails and leaves dst intact.
+    var full: State = .{ .next_generation = max_rules + 1 };
+    defer full.deinit(alloc);
+    try full.rules.ensureTotalCapacity(alloc, max_rules);
+    for (0..max_rules) |i| {
+        const canon = try alloc.print("full-cmd-{d}", .{i});
+        errdefer alloc.free(canon);
+        full.rules.appendAssumeCapacity(.{
+            .id = .{ .value = @intCast(i + 1) },
+            .key = try RuleKey.init(.command, canon),
+            .display_identity = try alloc.print("full {d}", .{i}),
+            .decision = if (i == 0) .allow else .deny,
+            .generation = @intCast(i + 1),
+        });
+    }
+    try validate(full);
+
+    var overflow: State = .{};
+    defer overflow.deinit(alloc);
+    _ = try Helper.setRule(alloc, &overflow, .command, "full-cmd-0", .deny);
+    _ = try Helper.setRule(alloc, &overflow, .command, "full-cmd-extra", .deny);
+    try std.testing.expectError(error.TooManyRules, mergeDenied(alloc, &full, overflow));
+    try std.testing.expectEqual(@as(usize, max_rules), full.rules.items.len);
+    try std.testing.expectEqual(Decision.allow, full.rules.items[0].decision);
+
+    var dup_and_tighten: State = .{};
+    defer dup_and_tighten.deinit(alloc);
+    _ = try Helper.setRule(alloc, &dup_and_tighten, .command, "full-cmd-0", .deny);
+    _ = try Helper.setRule(alloc, &dup_and_tighten, .command, "full-cmd-1", .deny);
+    try mergeDenied(alloc, &full, dup_and_tighten);
+    try validate(full);
+    try std.testing.expectEqual(@as(usize, max_rules), full.rules.items.len);
+    try std.testing.expectEqual(Decision.deny, full.rules.items[0].decision);
+
+    // Exhausted next_generation fails closed without mutating dst.
+    var exhausted: State = .{ .next_generation = std.math.maxInt(u64) };
+    defer exhausted.deinit(alloc);
+    try std.testing.expectError(error.TooManyRules, mergeDenied(alloc, &exhausted, extra));
+    try std.testing.expectEqual(@as(usize, 0), exhausted.rules.items.len);
+}
+
+test "mergeDenied leaves destination intact and leaks nothing on every allocation failure" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn setRule(a: Allocator, state: *State, canon: []const u8, decision: Decision) !void {
+            const key = try RuleKey.init(.command, canon);
+            var res = try apply(a, state.*, .{ .set = .{
+                .key = key,
+                .display_identity = canon,
+                .decision = decision,
+                .expected_generation = null,
+            } });
+            const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+            state.deinit(a);
+            state.* = next;
+        }
+    };
+    var extra: State = .{};
+    defer extra.deinit(alloc);
+    try Helper.setRule(alloc, &extra, "shared-allow", .deny);
+    try Helper.setRule(alloc, &extra, "new-deny-1", .deny);
+    try Helper.setRule(alloc, &extra, "new-deny-2", .deny);
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var dst: State = .{};
+        defer dst.deinit(alloc);
+        try Helper.setRule(alloc, &dst, "shared-allow", .allow);
+        try Helper.setRule(alloc, &dst, "existing-deny", .deny);
+        const orig_gen = dst.next_generation;
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = mergeDenied(failing.allocator(), &dst, extra);
+        if (failing.has_induced_failure) {
+            try std.testing.expectError(error.OutOfMemory, result);
+            try std.testing.expectEqual(@as(usize, 2), dst.rules.items.len);
+            try std.testing.expectEqual(orig_gen, dst.next_generation);
+            try std.testing.expectEqual(Decision.allow, dst.rules.items[0].decision);
+            try std.testing.expectEqual(Decision.deny, dst.rules.items[1].decision);
+        } else {
+            try result;
+            try validate(dst);
+            try std.testing.expectEqual(@as(usize, 4), dst.rules.items.len);
+            try std.testing.expectEqual(Decision.deny, dst.rules.items[0].decision);
+            break;
+        }
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "mergeDenied fuzz keeps deny dominance and validity across four fixed seeds" {
+    const alloc = std.testing.allocator;
+    const kinds = [_]RuleKey.Kind{ .command, .file_mutation, .structured_tool };
+    const seeds = [_]u64{ 0x11a2b3c4, 0x55d6e7f8, 0x99123456, 0xdeadbeef };
+    const Helper = struct {
+        fn build(a: Allocator, rng: std.Random, ks: []const RuleKey.Kind) !State {
+            var state: State = .{};
+            errdefer state.deinit(a);
+            const steps = rng.intRangeAtMost(usize, 0, 12);
+            var buf: [32]u8 = undefined;
+            for (0..steps) |_| {
+                const kind = ks[rng.intRangeLessThan(usize, 0, ks.len)];
+                const slot = rng.intRangeLessThan(usize, 0, 8);
+                const canon = try std.mem.print(&buf, "k-{d}", .{slot});
+                const key = try RuleKey.init(kind, canon);
+                const expected_gen = if (ruleForKey(state, key)) |r| r.generation else null;
+                const decision: Decision = if (rng.boolean()) .deny else .allow;
+                var res = try apply(a, state, .{ .set = .{
+                    .key = key,
+                    .display_identity = canon,
+                    .decision = decision,
+                    .expected_generation = expected_gen,
+                } });
+                const next = res.takeApplied() orelse return error.TestExpectedAppliedState;
+                state.deinit(a);
+                state = next;
+            }
+            return state;
+        }
+    };
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..50) |_| {
+            var orig = try Helper.build(alloc, rng, &kinds);
+            defer orig.deinit(alloc);
+            var extra = try Helper.build(alloc, rng, &kinds);
+            defer extra.deinit(alloc);
+            var merged = try dupe(alloc, orig);
+            defer merged.deinit(alloc);
+            try mergeDenied(alloc, &merged, extra);
+            try validate(merged);
+            var buf: [32]u8 = undefined;
+            for (kinds) |kind| {
+                for (0..8) |slot| {
+                    const canon = try std.mem.print(&buf, "k-{d}", .{slot});
+                    const key = try RuleKey.init(kind, canon);
+                    const d_orig = decide(orig, key);
+                    const d_extra = decide(extra, key);
+                    const expected: StateDecision = if (d_orig == .deny or d_extra == .deny)
+                        .deny
+                    else if (d_orig == .allow)
+                        .allow
+                    else
+                        .unresolved;
+                    try std.testing.expectEqual(expected, decide(merged, key));
+                }
+            }
+        }
     }
 }
