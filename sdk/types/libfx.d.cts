@@ -294,7 +294,10 @@ export interface FxCheckpointMeta {
 }
 
 /** A runtime diagnostic an engine passes to `onEvent`, separate from model output. */
-export type FxEngineEvent = FxEventBase & (
+export type FxEngineEvent = FxEventBase & {
+  /** The session's id, or `null` before the core assigns one when `sessionId` was omitted. */
+  sessionId: string | null;
+} & (
   | { type: "runtime.start" }
   | { type: "runtime.ready" }
   | { type: "runtime.exit"; code: number }

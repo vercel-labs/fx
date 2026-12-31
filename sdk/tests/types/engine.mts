@@ -261,6 +261,8 @@ export async function events(): Promise<void> {
     apiKey,
     onEvent(event) {
       seen.push(event);
+      assertType<Equal<typeof event.sessionId, string | null>>();
+      if (event.type === "checkpoint.mismatch") assertType<Equal<typeof event.sessionId, string>>();
       if (event.type === "transport.retry") console.log(event.nextAttempt);
       if (event.type === "checkpoint.save") console.log(event.through, event.bytes);
       if (event.type === "journal.error") console.log(event.error);
