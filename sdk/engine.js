@@ -1455,14 +1455,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // turn for another agent, so this one stores nothing more.
   let handedOff = false;
   const handedOffError = () => new Error("this agent handed its session off; open it again to continue");
-  // Input events (`accepted:<id>`, `withdrawn:<id>`) once stored, as null, or
-  // as the error of one a handoff dropped; steers the core took (`taken:<id>`);
-  // and the calls waiting for them (`tests/tla/durable/Inbox.tla`).
-  const durableInputs = new Map();
+  // Stored input events and taken steers, scoped by turn sequence (0 for
+  // follow-ups), plus waiters (`tests/tla/durable/Inbox.tla`).
+  let turnSeq = 0;
+  const durableInputs = new Map([[0, new Map()]]);
   const inputWaiters = new Map();
-  const waitForInput = (key) => {
-    const error = durableInputs.get(key);
-    if (durableInputs.delete(key)) return error ? Promise.reject(error) : Promise.resolve();
+  const waitForInput = (key, seq = 0) => {
+    key = `${seq}:${key}`;
+    const error = durableInputs.get(seq)?.get(key);
+    if (durableInputs.get(seq)?.delete(key)) return error ? Promise.reject(error) : Promise.resolve();
     if (journalFailure) return Promise.reject(journalFailure);
     return new Promise((resolve, reject) => {
       const waiters = inputWaiters.get(key) ?? [];
@@ -1470,18 +1471,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       inputWaiters.set(key, waiters);
     });
   };
-  const settleInput = (key, error = null) => {
-    durableInputs.set(key, error);
-    for (const waiter of inputWaiters.get(key) ?? []) {
-      if (error) waiter.reject(error);
-      else waiter.resolve();
-    }
+  const settleInput = (key, error = null, seq) => {
+    key = `${seq}:${key}`;
+    const waiters = inputWaiters.get(key);
+    if (!waiters) return durableInputs.get(seq)?.set(key, error);
+    for (const waiter of waiters) error ? waiter.reject(error) : waiter.resolve();
     inputWaiters.delete(key);
   };
-  const settleInputs = (batch, error) => {
+  const settleInputs = (batch, error, seq = activeTurn?.seq) => {
     for (const event of batch) {
       if (event?.type !== "input_accepted" && event?.type !== "input_withdrawn") continue;
-      settleInput(`${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`, error);
+      settleInput(`${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`, error, event.type === "input_accepted" && event.data?.kind === "follow_up" ? 0 : seq);
     }
   };
   const rejectInputWaiters = (keys, error) => {
@@ -1508,7 +1508,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (activeTurn && events.some((event) => event?.type === "turn_committed" || event?.type === "turn_progress_cleared")) {
       activeTurnJournalEnded = true;
     }
-    journalQueue.push(...events);
+    journalQueue.push({ events, seq: activeTurn?.seq });
     // A caller waits for its steer or withdrawal to be stored, and a turn's
     // result for the turn's end or yield.
     if (barrier || events.some((event) => waitedForEvents.has(event?.type))) journalBarrier = true;
@@ -1529,15 +1529,16 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     journalQueue = [];
     const barrier = journalBarrier;
     journalBarrier = false;
-    emit("journal.append", { events: batch.length, barrier });
+    const events = batch.flatMap((entry) => entry.events);
+    emit("journal.append", { events: events.length, barrier });
     let appended;
     try {
-      appended = Promise.resolve(journal.append(batch, barrier));
+      appended = Promise.resolve(journal.append(events, barrier));
     } catch (error) {
       appended = Promise.reject(error);
     }
     const settled = appended.then(() => {
-      settleInputs(batch);
+      for (const entry of batch) settleInputs(entry.events, null, entry.seq);
     }, (error) => {
       // Later events would leave a gap after the failed batch.
       journalQueue = [];
@@ -2420,6 +2421,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let pendingSteeringCount = 0;
     let pendingSteeringBytes = 0;
     // This turn's steers: whether each reached the core, or was withdrawn first.
+    const seq = ++turnSeq;
+    let calls = 0;
     const steers = new Map();
     const withdrawnSteer = (id) => Object.assign(new Error("steer was withdrawn"), { code: "FX_STEER_WITHDRAWN", id });
     // A steer settles once the core takes it, and with a journal once that is
@@ -2430,18 +2433,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       local.withdrawn ? Promise.reject(withdrawnSteer(id))
         : local.taken ? Promise.resolve()
           : finished ? Promise.reject(handedBackSteer())
-            : waitForInput(`taken:${id}`)
-    ).then(() => journal && waitForInput(`accepted:${id}`));
-    const forgetSteer = (id) => {
-      for (const kind of ["taken", "accepted", "withdrawn"]) durableInputs.delete(`${kind}:${id}`);
+            : waitForInput(`taken:${id}`, seq)
+    ).then(() => journal && waitForInput(`accepted:${id}`, seq));
+    const forgetSteer = () => {
+      if (finished && calls === 0) durableInputs.delete(seq);
     };
-    // A native core answers `libfx/steer` and `libfx/withdraw` after their
-    // journal events, maybe after the turn ended: what the journal stored for
-    // a steer stays until each call has read it.
-    const readsInputs = (id, local, call) => {
-      local.calls++;
+    // Keep this turn's stored inputs until the turn and its steer/withdraw
+    // calls finish.
+    const readsInputs = (call) => {
+      calls++;
       return call.finally(() => {
-        if (--local.calls === 0 && finished) forgetSteer(id);
+        if (--calls === 0) forgetSteer();
       });
     };
     const startSteer = (id, text) => {
@@ -2457,7 +2459,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (resolvePromptStart && (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes)) {
         return Promise.reject(new Error("steering queue is full"));
       }
-      const local = { sent: false, withdrawn: false, taken: false, calls: 0 };
+      const local = { sent: false, withdrawn: false, taken: false };
       steers.set(id, local);
       // A steer refused before the core accepted it holds no id in the turn.
       const refused = (error) => {
@@ -2478,7 +2480,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         } catch (error) {
           sent = Promise.reject(error);
         }
-        return readsInputs(id, local, sent.then(() => takenSteer(id, local), refused).then(
+        return readsInputs(sent.then(() => takenSteer(id, local), refused).then(
           () => ({ id }),
           (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
         ));
@@ -2516,6 +2518,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         : Promise.resolve().then(send);
     };
     const turn = {
+      seq,
       // The host's id: the one it gave, or for a resumed turn, the one the
       // turn started with.
       id: resuming ? openTurnId : promptOptions.turnId ?? null,
@@ -2525,7 +2528,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         const taken = steers.get(takenId);
         if (taken) {
           taken.taken = true;
-          settleInput(`taken:${takenId}`);
+          settleInput(`taken:${takenId}`, null, seq);
         }
         if (cancelled || finished) { discardedBytes += size; return; }
         if (size > maxCoreMessageBytes) throw new RangeError("core output message exceeds 64 MiB");
@@ -2566,22 +2569,22 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // 'withdrawn' when the model never saw the steer, else 'already_placed'.
       withdraw(id) {
         const local = steers.get(id);
-        if (!local) return Promise.resolve("already_placed");
+        if (!local || finished) return Promise.resolve("already_placed");
         if (!local.sent) {
           local.withdrawn = true;
           return Promise.resolve("withdrawn");
         }
         const withdrawn = () => {
           local.withdrawn = true;
-          rejectInputWaiters([`taken:${id}`], withdrawnSteer(id));
+          rejectInputWaiters([`${seq}:taken:${id}`], withdrawnSteer(id));
           return "withdrawn";
         };
         if (typeof runtime.withdrawSteering === "function") {
           return Promise.resolve(runtime.withdrawSteering(id) ? withdrawn() : "already_placed");
         }
-        return readsInputs(id, local, request("libfx/withdraw", { sessionId, id }).then(async (response) => {
+        return readsInputs(request("libfx/withdraw", { sessionId, id }).then(async (response) => {
           if (response?.result !== "withdrawn") return "already_placed";
-          if (journal) await waitForInput(`withdrawn:${id}`);
+          if (journal) await waitForInput(`withdrawn:${id}`, seq);
           return withdrawn();
         }));
       },
@@ -2662,6 +2665,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       turn.result = Promise.resolve({ stopReason: "cancelled" });
       return turn;
     }
+    durableInputs.set(seq, new Map());
     activeTurn = turn;
     activeTurnJournalEnded = false;
     runtime.openSteering?.(resuming);
@@ -2780,11 +2784,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         }
         if (activeTurn === turn) activeTurn = null;
         // A steer the turn never took never reached the model: it goes back.
-        for (const [id, local] of steers) {
+        for (const [id] of steers) {
           runtime.withdrawSteering?.(id);
-          rejectInputWaiters([`taken:${id}`], handedBackSteer());
-          if (local.calls === 0) forgetSteer(id);
+          rejectInputWaiters([`${seq}:taken:${id}`], handedBackSteer());
         }
+        forgetSteer();
         queueMicrotask(runNextFollowUp);
         queueMicrotask(() => { void maybeCheckpoint(); });
         runtime.closeSteering?.();
