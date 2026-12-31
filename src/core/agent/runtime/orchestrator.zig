@@ -7488,7 +7488,7 @@ fn persistTurnSoFar(
     current_turn_messages: []const ChatMessage,
 ) !void {
     if (deps.append_turn_piece == null) return;
-    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
     defer mem_utils.deinit_arena_ref(&scratch);
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
@@ -7550,7 +7550,7 @@ fn saveRunningCalls(
     calls: []const types.ToolCall,
     assistant: ?[]const u8,
 ) !void {
-    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
     defer mem_utils.deinit_arena_ref(&scratch);
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
@@ -7575,7 +7575,7 @@ noinline fn discardRunningCalls(
     current_turn_messages: []const ChatMessage,
 ) !void {
     if (deps.append_turn_piece == null or !deps.session_log_turns) return;
-    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
     defer mem_utils.deinit_arena_ref(&scratch);
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(arena, current_turn_messages);
@@ -7747,7 +7747,7 @@ fn persistRecoveryCheckpointWithAction(
     if (deps.recovery_checkpoint == null and deps.append_turn_piece == null) return;
     // Every sink copies or serializes the borrowed checkpoint synchronously.
     // Retaining these full-history reconstructions in the turn arena is quadratic.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
     defer mem_utils.deinit_arena_ref(&scratch);
     const arena = scratch.allocator();
     const execution = try runtime_execution_memory.buildExecutionMemory(
@@ -13535,7 +13535,7 @@ fn processQueuedPromptInner(
     agent: *runtime_agent.Agent,
 ) !void {
     var config = config_in;
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var arena_state = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
     var inner_scope: PromptInnerExitScope = .{
         .deps = deps,
         .cancel_flag = config.cancel_flag,
@@ -22258,7 +22258,7 @@ fn processQueuedPromptLoop(
             }
 
             if (is_file_mutation) {
-                tool_scope.file_call_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                tool_scope.file_call_arena = std.heap.ArenaAllocator.init(overlayBackingAllocator(builtin.target.os.tag));
             }
             const call_allocator = if (tool_scope.file_call_arena) |*a|
                 a.allocator()
@@ -24303,6 +24303,133 @@ test "overlayBackingAllocator uses page_allocator on macOS and Linux" {
     _ = arena_state.reset(.retain_capacity);
     const second = try arena_state.allocator().alloc(u8, 128 * 1024);
     @memset(second, 0xa5);
+}
+
+test "overlayBackingAllocator arena fuzz handles mixed sizes, resets, and deinit" {
+    const Live = struct { slice: []u8, tag: u8 };
+    const boundaries = [_]usize{ 4095, 4096, 16383, 16384, 16385 };
+    const backing = overlayBackingAllocator(builtin.target.os.tag);
+    var prng = std.Random.DefaultPrng.init(0x20266288);
+    const rand = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(backing);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+
+    var live: [8]Live = undefined;
+    var live_len: usize = 0;
+
+    for (0..500) |_| {
+        const len: usize = switch (rand.uintLessThan(u8, 3)) {
+            0 => rand.intRangeAtMost(usize, 1, 4096),
+            1 => boundaries[rand.uintLessThan(usize, boundaries.len)],
+            else => rand.intRangeAtMost(usize, 64 * 1024, 512 * 1024),
+        };
+        const arena = arena_state.allocator();
+        const alloc_res: struct { slice: []u8, align_bytes: usize } = switch (rand.int(u2)) {
+            0 => .{ .slice = try arena.alignedAlloc(u8, .@"1", len), .align_bytes = 1 },
+            1 => .{ .slice = try arena.alignedAlloc(u8, .@"8", len), .align_bytes = 8 },
+            2 => .{ .slice = try arena.alignedAlloc(u8, .@"16", len), .align_bytes = 16 },
+            3 => .{ .slice = try arena.alignedAlloc(u8, .@"64", len), .align_bytes = 64 },
+        };
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(alloc_res.slice.ptr) % alloc_res.align_bytes);
+        const tag = rand.int(u8);
+        @memset(alloc_res.slice, tag);
+        live[live_len] = .{ .slice = alloc_res.slice, .tag = tag };
+        live_len += 1;
+
+        if (live_len == live.len or rand.uintLessThan(u8, 4) == 0) {
+            for (live[0..live_len]) |entry| {
+                try std.testing.expect(std.mem.allEqual(u8, entry.slice, entry.tag));
+            }
+            live_len = 0;
+            switch (rand.uintLessThan(u8, 3)) {
+                0 => _ = arena_state.reset(.retain_capacity),
+                1 => {
+                    try std.testing.expect(arena_state.reset(.free_all));
+                    try std.testing.expectEqual(@as(usize, 0), arena_state.queryCapacity());
+                },
+                else => {
+                    mem_utils.deinit_arena_ref(&arena_state);
+                    arena_state = std.heap.ArenaAllocator.init(backing);
+                },
+            }
+        }
+    }
+    for (live[0..live_len]) |entry| {
+        try std.testing.expect(std.mem.allEqual(u8, entry.slice, entry.tag));
+    }
+}
+
+test "turn and checkpoint arenas back on overlayBackingAllocator" {
+    const support = @import("tests/support.zig");
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.macos).vtable);
+    try std.testing.expectEqual(std.heap.page_allocator.vtable, overlayBackingAllocator(.linux).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.freebsd).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.wasi).vtable);
+    try std.testing.expectEqual(std.heap.c_allocator.vtable, overlayBackingAllocator(.windows).vtable);
+
+    var multi = std.heap.ArenaAllocator.init(overlayBackingAllocator(.linux));
+    for (0..3) |idx| {
+        @memset(try multi.allocator().alloc(u8, 128 * 1024), @truncate(idx + 1));
+    }
+    try std.testing.expect(multi.queryCapacity() >= 384 * 1024);
+    try std.testing.expect(multi.reset(.free_all));
+    try std.testing.expectEqual(std.heap.ArenaAllocator.State.init, multi.state);
+    try std.testing.expectEqual(@as(usize, 0), multi.queryCapacity());
+    mem_utils.deinit_arena_ref(&multi);
+
+    var checked = std.heap.ArenaAllocator.init(std.testing.allocator);
+    _ = try checked.allocator().alloc(u8, 8 * 1024);
+    mem_utils.deinit_arena_ref(&checked);
+
+    const Sink = struct {
+        pieces: usize = 0,
+        checkpoints: usize = 0,
+        running_calls: usize = 0,
+        discard_seen: bool = false,
+        fn appendPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.pieces += 1;
+            self.running_calls += progress.running_calls.len;
+            if (progress.discard_running) self.discard_seen = true;
+        }
+        fn setCheckpoint(raw: *anyopaque, _: session_codec.RecoveryCheckpoint) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.checkpoints += 1;
+        }
+        fn clearCheckpoint(_: *anyopaque) !void {}
+    };
+    var sink: Sink = .{};
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.ctx = &sink;
+    deps.session_log_turns = true;
+    deps.append_turn_piece = Sink.appendPiece;
+    deps.recovery_checkpoint = .{ .set = Sink.setCheckpoint, .clear = Sink.clearCheckpoint };
+    var fixture: support.PromptFixture = .{};
+    const job = fixture.job();
+    var guard = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+    defer guard.deinit();
+
+    const call = types.ToolCall{ .id = "c1", .name = "read_file", .arguments_json = "{}" };
+    try persistTurnSoFar(&deps, &guard, &job, &.{});
+    try saveRunningCalls(&deps, &guard, &job, &.{.{ .role = .assistant, .tool_calls = &.{call} }}, &.{call}, "checking");
+    try discardRunningCalls(&deps, &guard, &job, &.{});
+    try persistRecoveryCheckpointWithAction(&deps, &guard, &job, &.{}, "", "model", false, false, 0, false, .network_interrupted, .retrying_request, .none, .{}, .keep);
+    try std.testing.expectEqual(@as(usize, 4), sink.pieces);
+    try std.testing.expectEqual(@as(usize, 1), sink.checkpoints);
+    try std.testing.expectEqual(@as(usize, 1), sink.running_calls);
+    try std.testing.expect(sink.discard_seen);
+
+    const backing = overlayBackingAllocator(builtin.target.os.tag);
+    var turn_arena = std.heap.ArenaAllocator.init(backing);
+    _ = try turn_arena.allocator().alloc(u8, 64 * 1024);
+    var cancel = std.atomic.Value(bool).init(false);
+    var inner_scope: PromptInnerExitScope = .{ .deps = &deps, .cancel_flag = &cancel, .arena_state = &turn_arena };
+    inner_scope.release();
+    var tool_scope: ToolCallScope = .{ .arena = std.testing.allocator, .file_call_arena = std.heap.ArenaAllocator.init(backing) };
+    _ = try tool_scope.file_call_arena.?.allocator().alloc(u8, 64 * 1024);
+    tool_scope.release();
 }
 
 test "ParallelBatchScope and ToolCallScope release resources in reverse order and survive OOM sweeps" {
