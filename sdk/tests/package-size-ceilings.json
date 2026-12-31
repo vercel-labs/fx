@@ -10,7 +10,7 @@
     "bytes": 5584000
   },
   "engine.js": {
-    "gzip": 35300
+    "gzip": 36450
   },
   "wasm-runtime.js": {
     "gzip": 12000

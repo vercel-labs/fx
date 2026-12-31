@@ -133,6 +133,9 @@ pub const AccessMetadata = struct {
     source: ?credentials.Source,
     public_only_reason: ?credentials.CatalogPublicOnlyReason,
     private_models_may_be_hidden: bool,
+    /// Length-framed SHA-256 of the authenticated source, account, team, and
+    /// credential (when static or accountless); zero for public/host-managed.
+    scope_digest: [32]u8 = @splat(0),
 
     pub fn init(access: credentials.CatalogAccess) AccessMetadata {
         const public_only_reason = access.publicOnlyReason();
@@ -141,9 +144,27 @@ pub const AccessMetadata = struct {
             .source = access.credentialSource(),
             .public_only_reason = public_only_reason,
             .private_models_may_be_hidden = public_only_reason != null,
+            .scope_digest = scopeDigest(access),
         };
     }
 };
+
+fn scopeDigest(access: credentials.CatalogAccess) [32]u8 {
+    if (access != .authenticated) return @splat(0);
+    const a = access.authenticated;
+    const token: ?[]const u8 = switch (a.source) {
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => if (access.accountId() == null) a.credential else null,
+        .vercel_oidc_token => null,
+        .ai_gateway_api_key, .stored_key, .gemini_api_key => a.credential,
+    };
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]?[]const u8{ @tagName(a.source), a.account_id, a.team_context, token }) |field| if (field) |bytes| {
+        hash.update(&.{1});
+        hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, bytes.len)));
+        hash.update(bytes);
+    } else hash.update(&.{0});
+    return hash.finalResult();
+}
 
 pub const Provenance = struct {
     access: AccessMetadata,
@@ -1441,5 +1462,124 @@ test "picker keeps its highlights first and every Token Pass mark" {
             if (std.mem.eql(u8, entry.id, candidate.id)) break entry;
         } else return error.TestExpectedModel;
         try std.testing.expectEqual(candidate.token_pass, kept.token_pass);
+    }
+}
+
+test "AccessMetadata scope_digest isolates source, account, team, framing, and accountless tokens" {
+    const zero: [32]u8 = @splat(0);
+    const AuthSource = @FieldType(@FieldType(credentials.CatalogAccess, "authenticated"), "source");
+    const H = struct {
+        fn auth(source: AuthSource, cred: []const u8, team: ?[]const u8, account: ?[]const u8) credentials.CatalogAccess {
+            return .{ .authenticated = .{
+                .source = source,
+                .credential = cred,
+                .team_context = team,
+                .account_id = account,
+            } };
+        }
+
+        fn refDigest(fields: [4]?[]const u8) [32]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            for (fields) |field| {
+                if (field) |bytes| {
+                    hash.update(&.{1});
+                    var len_le: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &len_le, bytes.len, .little);
+                    hash.update(&len_le);
+                    hash.update(bytes);
+                } else {
+                    hash.update(&.{0});
+                }
+            }
+            return hash.finalResult();
+        }
+    };
+
+    // Public-only and host-managed leave scope_digest zero while remaining distinct via metadata fields.
+    const pub_none = AccessMetadata.init(.{ .public_only = .no_credential });
+    const pub_team = AccessMetadata.init(.{ .public_only = .fx_login_team_required });
+    const pub_refresh = AccessMetadata.init(.{ .public_only = .{ .credential_refresh_required = .fx_login } });
+    const host_only = AccessMetadata.init(.host_managed);
+    for ([_]AccessMetadata{ pub_none, pub_team, pub_refresh, host_only }) |meta| {
+        try std.testing.expectEqualSlices(u8, &zero, &meta.scope_digest);
+    }
+    try std.testing.expect(!std.meta.eql(pub_none, pub_team));
+    try std.testing.expect(!std.meta.eql(pub_team, pub_refresh));
+    try std.testing.expect(!std.meta.eql(pub_none, host_only));
+
+    // Exact framing check: 0x00 for null, 0x01 || u64_le(len) || bytes for present.
+    const acct_a = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_a");
+    const meta_a = AccessMetadata.init(acct_a);
+    try std.testing.expect(!std.mem.eql(u8, &zero, &meta_a.scope_digest));
+    const expected_a = H.refDigest(.{ "fx_login", "acct_a", "team_1", null });
+    try std.testing.expectEqualSlices(u8, &expected_a, &meta_a.scope_digest);
+
+    // Same account and team reuse the digest across token rotation and explicit authority.
+    const meta_a_renewed = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_2", "team_1", "acct_a"));
+    try std.testing.expect(std.meta.eql(meta_a, meta_a_renewed));
+    try std.testing.expect(std.meta.eql(meta_a, AccessMetadata.init(acct_a.withExplicitAuthority())));
+
+    // Different account or team separates AccessMetadata via std.meta.eql.
+    const meta_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_b"));
+    const meta_team_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_2", "acct_a"));
+    try std.testing.expect(!std.meta.eql(meta_a, meta_b));
+    try std.testing.expect(!std.meta.eql(meta_a, meta_team_b));
+
+    // Accountless (null or empty) mixes credential bytes and keeps null distinct from empty.
+    const null_t1 = AccessMetadata.init(H.auth(.fx_login, "tok_1", "team_1", null));
+    const null_t2 = AccessMetadata.init(H.auth(.fx_login, "tok_2", "team_1", null));
+    const empty_t1 = AccessMetadata.init(H.auth(.fx_login, "tok_1", "team_1", ""));
+    const empty_t2 = AccessMetadata.init(H.auth(.fx_login, "tok_2", "team_1", ""));
+    const expected_null = H.refDigest(.{ "fx_login", null, "team_1", "tok_1" });
+    const expected_empty = H.refDigest(.{ "fx_login", "", "team_1", "tok_1" });
+    try std.testing.expectEqualSlices(u8, &expected_null, &null_t1.scope_digest);
+    try std.testing.expectEqualSlices(u8, &expected_empty, &empty_t1.scope_digest);
+    try std.testing.expect(!std.meta.eql(null_t1, null_t2));
+    try std.testing.expect(!std.meta.eql(empty_t1, empty_t2));
+    try std.testing.expect(!std.meta.eql(null_t1, empty_t1));
+    try std.testing.expect(!std.meta.eql(null_t1, meta_a));
+    try std.testing.expect(!std.meta.eql(empty_t1, meta_a));
+
+    // Length framing prevents embedded NUL and cross-field split collisions.
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "c", "ab")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "bc", "a")),
+    ));
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "c", "a\x00b")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "b\x00c", "a")),
+    ));
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "b", "a\x00")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "\x00b", "a")),
+    ));
+
+    // Static keys separate by key and by source.
+    const api_1 = AccessMetadata.init(H.auth(.ai_gateway_api_key, "k1", "team_1", null));
+    const api_2 = AccessMetadata.init(H.auth(.ai_gateway_api_key, "k2", "team_1", null));
+    const stored_1 = AccessMetadata.init(H.auth(.stored_key, "k1", "team_1", null));
+    const gemini_1 = AccessMetadata.init(H.auth(.gemini_api_key, "k1", "team_1", null));
+    try std.testing.expect(!std.meta.eql(api_1, api_2));
+    try std.testing.expect(!std.meta.eql(api_1, stored_1));
+    try std.testing.expect(!std.meta.eql(api_1, gemini_1));
+
+    // OIDC omits rotating token bytes and separates by team.
+    const oidc_t1 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_1", "team_1", null));
+    const oidc_t2 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_2", "team_1", null));
+    const oidc_team_2 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_1", "team_2", null));
+    try std.testing.expect(std.meta.eql(oidc_t1, oidc_t2));
+    try std.testing.expect(!std.meta.eql(oidc_t1, oidc_team_2));
+
+    // Subscription sources reuse across token renewal when accounted and separate when unkeyed or distinct.
+    for ([_]AuthSource{ .grok_subscription, .google_subscription, .chatgpt_subscription }) |source| {
+        const s_a1 = AccessMetadata.init(H.auth(source, "t1", null, "acct_1"));
+        const s_a2 = AccessMetadata.init(H.auth(source, "t2", null, "acct_1"));
+        const s_b1 = AccessMetadata.init(H.auth(source, "t1", null, "acct_2"));
+        const s_n1 = AccessMetadata.init(H.auth(source, "t1", null, null));
+        const s_n2 = AccessMetadata.init(H.auth(source, "t2", null, null));
+        try std.testing.expect(std.meta.eql(s_a1, s_a2));
+        try std.testing.expect(!std.meta.eql(s_a1, s_b1));
+        try std.testing.expect(!std.meta.eql(s_n1, s_n2));
+        try std.testing.expect(!std.meta.eql(s_a1, s_n1));
     }
 }

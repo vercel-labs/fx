@@ -14,7 +14,7 @@ Report security vulnerabilities through the [contact page](https://fx.sh/contact
 
 You need:
 
-- [Zig 0.17.1](https://ziglang.org/download/), the version CI builds with. Check `zig version` before you build. Zig 0.17.0 still builds fx without a warning, but CI tests only 0.17.1, and the PGSO pipeline stops on any other version. A Zig older than 0.17 fails inside `build.zig` with errors such as `no field or member function named 'poisonCache'` that don't mention the version.
+- [Zig 0.17.1](https://ziglang.org/download/), the version CI builds with. Check `zig version` before you build. Zig 0.17.0 still builds fx without a warning, but CI tests only 0.17.1, and the release split-opt driver stops on any other version. A Zig older than 0.17 fails inside `build.zig` with errors such as `no field or member function named 'poisonCache'` that don't mention the version.
 - [Bun](https://bun.sh) and [tmux](https://github.com/tmux/tmux) for the end-to-end tests.
 - [hyperfine](https://github.com/sharkdp/hyperfine), if you want to run the startup benchmark locally.
 
@@ -43,7 +43,7 @@ Google AI Ultra plan sign-in needs the secret of fx's Google OAuth client, which
 
 Start each change from the latest `main`, and keep each pull request to one change. Put unrelated formatting, renames, and cleanup in their own pull requests, so each one can be reviewed and reverted on its own.
 
-Before you build a feature, read [RULES.md](RULES.md), [src/AGENTS.md](src/AGENTS.md), and the [Ownership map](docs/reference.md#ownership-map) to settle which module owns the behavior, what its typed contract is, whether it needs persistence or JSON output, which docs and tests land with it, and how its end-to-end tests are classified for PGSO. If you can't answer those questions yet, settle the design before you write code. Outside contributors can propose a design in an issue first.
+Before you build a feature, read [RULES.md](RULES.md), [src/AGENTS.md](src/AGENTS.md), and the [Ownership map](docs/reference.md#ownership-map) to settle which module owns the behavior, what its typed contract is, whether it needs persistence or JSON output, and which docs and tests land with it. If you can't answer those questions yet, settle the design before you write code. Outside contributors can propose a design in an issue first.
 
 These rules apply to every change:
 
@@ -82,24 +82,21 @@ bun install
 FX_E2E_BUILD_CHANNEL=dev bun test cli.test.ts
 ```
 
-`zig build` builds stable fx by default. Use `zig build -Dupdate-channel=dev` to test `experimental.*` settings. The channel you select in your profile affects upgrades only. When you add an experiment, guard its implementation and registration with `src/core/config/experiment_build.zig`'s `included` constant and add a check to `scripts/check_stable.py`. PGSO trains and verifies the stable build. In a mixed test file, prefix a dev-only test name with `[dev-experiment:<name>]` so PGSO excludes that test. The dev CI jobs run the whole file.
+`zig build` builds stable fx by default. Use `zig build -Dupdate-channel=dev` to test `experimental.*` settings. The channel you select in your profile affects upgrades only. When you add an experiment, guard its implementation and registration with `src/core/config/experiment_build.zig`'s `included` constant and add a check to `scripts/check_stable.py`.
 
 Zig unit tests sit in `test` blocks inside the source file they cover, and `zig build test` runs all of them. CI checks formatting with `zig fmt --check src/`. The end-to-end tests run the binary at `zig-out/bin/fx`, so build before you run them. Run only the end-to-end files that cover your change, because CI runs the whole suite on every push. The `tui-*` files drive fx inside tmux.
 
 ### Add an end-to-end test file
 
-Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, a PGSO weight when the corpus trains or verifies it, and an entry in the last two only when it branches on the platform. CI fails when a required entry is missing or stale:
+Every root `tests/e2e/*.test.ts` file needs a weight in `tests/e2e/ci-shard-weights.json` and `tests/e2e/macos-shard-weights.json`, and an entry in `tests/e2e/macos-platform-tests.json` only when it branches on the platform. CI fails when a required entry is missing or stale:
 
 | File | Entry |
 | --- | --- |
-| `scripts/pgso/corpus.json` | Exactly one classification: training, verification-only, or intentional exclusion |
-| `scripts/pgso/tests/test_corpus.py` | The same file in the matching training, verification, or exclusion list, in `corpus.json` order |
 | `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
-| `scripts/pgso/shard-weights.json` | Needed only for a training or verification scenario: its run time in a PGSO shard in seconds, under `scenarios`. Until a PGSO run measures it, use its weight in `ci-shard-weights.json` |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
 | `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the pull request macOS shards in `.github/workflows/pr.yml`, for the files in `macos-platform-tests.json`, and the scheduled full macOS shards in `.github/workflows/nightly.yml`, for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
-The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that requires a dev build, is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
+Removing a file means removing its entries.
 
 ### Reproduce a rendering bug
 
@@ -298,9 +295,8 @@ All groups run when the change touches `build.zig`, `build.zig.zon`, `.github/wo
 
 All pull request checks — including `examples`, `bench-shell-overhead`, and Linux `binary-size` — run inside `.github/workflows/pr.yml` behind the `CI` gate. Two areas need more explanation:
 
-- The `binary-size` job in `pr.yml` builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured in `.github/workflows/nightly.yml` (`binary-size-macos`). Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
-- The macOS arm64 PGSO workflow does not run on pull requests. The release dry run runs it every night on `main`, and stable releases always run it. A change to the PGSO pipeline runs it with the command in the table below. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
-- The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, runs in the same nightly release dry run. It qualifies a Linux candidate with the same sharded jobs as the macOS workflow. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
+- The `binary-size` job in `pr.yml` builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured in `.github/workflows/nightly.yml` (`binary-size-macos`). Growth of 16 KiB (16,384 bytes) or more warns, and growth of 32 KiB (32,768 bytes) or more fails (`scripts/binary_size.py`). Investigate growth you can't explain.
+- Stable CLI binaries for `aarch64-macos`, `aarch64-linux`, and `x86_64-linux` are built by `scripts/split_opt_build.py` (using shared LLVM passes in `scripts/split_opt/`) via `.github/workflows/_release-build.yml`, while `x86_64-macos` is cross-compiled as plain `ReleaseSafe`. The nightly release dry run (`.github/workflows/release-dry-run.yml`) runs this build every night on `main`, and changes to split-opt files run `split-opt-ir-tests` on pull requests.
 
 Other runs start only on request:
 
@@ -309,8 +305,7 @@ Other runs start only on request:
 | macOS checks on a PR | Add the `macos` or `ci:macos` label, then re-run `PR` (`gh run rerun <run-id>`) or close and reopen the PR |
 | Full macOS E2E | `gh workflow run nightly.yml --ref your-branch -f suite=macos-e2e` |
 | libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label and re-run `PR`, or run `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
-| PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
-| Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
+| Release dry run | `gh workflow run release-dry-run.yml --ref your-branch` |
 | Live ACP suite | `gh workflow run nightly.yml --ref your-branch -f suite=acp-live` |
 | Long-turn memory benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=long-turn-memory` |
 | Agent capacity benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity` |
@@ -367,7 +362,7 @@ Releases always build all four targets on GitHub-hosted runners.
 
 To rehearse without signing or publishing, use **Actions > Release dry run**. Both manual dispatches and the nightly run build all four targets on GitHub-hosted runners.
 
-To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
+To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the split-opt artifact checks and `release_guard`, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 
 Before you open a release pull request, run that validate-only release on current `main`, the code the release pull request will build on:
 
@@ -375,7 +370,7 @@ Before you open a release pull request, run that validate-only release on curren
 gh workflow run release.yml --ref main -f validate_only=true
 ```
 
-It takes about as long as a release build. A failure means a PGSO training, behavior, size, or performance gate failed on code that would ship. Fix what failed, run it again, and open the release pull request only after it passes.
+It takes about as long as a release build. A failure means a release build, artifact invariant, signing, smoke, or size baseline check failed on code that would ship. Fix what failed, run it again, and open the release pull request only after it passes.
 
 Every 30 minutes, the dev release workflow takes the newest commit on `main`, runs the build, the unit tests, the deterministic E2E shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and Browser jobs on it, and publishes binaries for that commit when they pass. It does not wait for the rest of CI, such as the durable-session model check and the TLA+ models. When those jobs fail on the newest commit, it publishes the newest commit on `main` whose full CI run on push passed instead, if that commit is newer than the dev build already published, and the run still fails. Run `fx upgrade --channel dev` to follow those builds, and `fx upgrade --channel stable` to go back to tagged releases.
 

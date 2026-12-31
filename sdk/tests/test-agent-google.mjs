@@ -857,4 +857,132 @@ for (const googlePlan of [false, true]) {
   }
 }
 
+const created = JSON.stringify({
+  event_type: "interaction.created",
+  interaction: { id: "int_1", status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" },
+});
+const decoded = (text) => text
+  .replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+  .replace(/\\+\//g, "/");
+async function assertMaskedStreamFailure({ label, googlePlan, body, credentials, needles }) {
+  const world = googleWorld({ endpoint: googlePlan ? planUrl : interactionsUrl, answer: () => body });
+  const durability = memory();
+  const events = [];
+  const streamed = [];
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability,
+    provider: "google",
+    ...(googlePlan ? { googlePlan } : {}),
+    model: "gemini-4-hydrogen",
+    fetch: world.fetch,
+    credentials,
+    onEvent: (event) => events.push(event),
+  });
+  let sessionId;
+  let turnResult;
+  try {
+    const turn = agent.session().prompt("say ok");
+    ({ sessionId } = await turn.accepted);
+    for await (const event of turn) streamed.push(event);
+    turnResult = await turn.result;
+  } finally {
+    await agent.close();
+  }
+  const tag = `${label} (${googlePlan ? "plan" : "key"})`;
+  assert.equal(turnResult.stopReason, "refused", `${tag} ends as refused`);
+  assert.equal(world.log.length, 1, `${tag} is not retried`);
+  const streamedText = JSON.stringify(streamed);
+  assert.equal(streamedText.includes("[redacted]"), true, `${tag} shows masked detail`);
+  const stored = await durability.create().session(sessionId);
+  const log = JSON.stringify(await stored.readSince(0), (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : value);
+  for (const [where, content] of [["stream", streamedText], ["events", JSON.stringify(events)], ["result", JSON.stringify(turnResult)], ["saved log", log]]) {
+    const plain = decoded(content);
+    for (const needle of needles) {
+      assert.equal(plain.includes(needle), false, `${tag} ${where} must not repeat ${needle.slice(0, 6)}`);
+    }
+  }
+}
+
+// 14. An HTTP 200 stream failure (error event or failed interaction) masks
+// JSON-escaped tokens and credential-named fields across the turn stream,
+// events, and saved log, on both API key and plan routes.
+{
+  const apiKey = "AIzaSyHostStreamFake0123456789abcdef";
+  const oauthToken = "ya29.a0HostStreamFakeToken0123456789abcdef";
+  const opaque = "opaque-stream-field-7Qm2";
+  for (const googlePlan of [false, true]) {
+    const payloads = [
+      [
+        "failed interaction",
+        sse(
+          ["interaction.created", created],
+          ["interaction.completed", `{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"failed","error":{"message":"bad \\u0041${apiKey.slice(1)} and \\u0079${oauthToken.slice(1)}"},"api_key":"${opaque}"}}`],
+        ),
+      ],
+      [
+        "raw error event",
+        sse(
+          ["interaction.created", created],
+          ["error", `{"event_type":"error","detail":"bad \\u0041${apiKey.slice(1)} and \\u0079${oauthToken.slice(1)}","api_key":"${opaque}"}`],
+        ),
+      ],
+    ];
+    for (const [label, body] of payloads) {
+      await assertMaskedStreamFailure({
+        label,
+        googlePlan,
+        body,
+        credentials: () => googlePlan ? { accessToken: oauthToken } : { apiKey },
+        needles: [apiKey, apiKey.slice(1), oauthToken, oauthToken.slice(1), opaque],
+      });
+    }
+  }
+}
+
+// 15. Seeded outside fuzzing: 24 randomized stream failure payloads with
+// JSON-escaped tokens, slash escapes, and credential-named fields stay masked
+// across the turn stream, events, result, and saved log.
+{
+  let seed = 0x20261230;
+  const next = (n) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return (seed >>> 16) % n;
+  };
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+  const prefixes = ["AIzaSy", "ya29.a0", "1//0g", "vck_"];
+  const fieldNames = ["api_key", "apiKey", "access_token", "refresh_token", "client_secret", "password"];
+  const kinds = ["error", "failed", "cancelled"];
+  const makeBody = (len) => "Az9" + Array.from({ length: len - 3 }, () => alphabet[next(alphabet.length)]).join("");
+  const escapeJson = (text, forceFirst) => [...text].map((ch, idx) => {
+    const hex = `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`;
+    if (ch === "/") return next(2) === 0 ? "\\/" : next(2) === 0 ? hex : ch;
+    return (forceFirst && idx === 0) || next(4) === 0 ? hex : ch;
+  }).join("");
+  for (let i = 0; i < 24; i++) {
+    const prefix = prefixes[next(prefixes.length)];
+    const tokenSuffix = makeBody(32 + next(12));
+    const token = prefix + tokenSuffix;
+    const opaque = `opq${makeBody(20)}`;
+    const field = fieldNames[next(fieldNames.length)];
+    const kind = kinds[next(kinds.length)];
+    const googlePlan = next(2) === 1;
+    const wireToken = escapeJson(token, next(2) === 1);
+    const wireField = escapeJson(field, next(2) === 1);
+    const wireOpaque = escapeJson(opaque, next(2) === 1);
+    const event = kind === "error"
+      ? ["error", `{"event_type":"error","detail":"bad ${wireToken}","${wireField}":"${wireOpaque}"}`]
+      : ["interaction.completed", `{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"${kind}","error":{"message":"bad ${wireToken}"},"${wireField}":"${wireOpaque}"}}`];
+    await assertMaskedStreamFailure({
+      label: `fuzz case ${i} (${kind})`,
+      googlePlan,
+      body: sse(["interaction.created", created], event),
+      credentials: () => (googlePlan
+        ? { accessToken: "ya29.a0Cred0000000000000000000000000000" }
+        : { apiKey: "AIzaSyCred00000000000000000000000000" }),
+      needles: [token, tokenSuffix, opaque],
+    });
+  }
+}
+
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Google agent passed`);
