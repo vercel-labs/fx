@@ -7014,6 +7014,40 @@ test("curl_mask: outside seeded fuzz masks random curl user flags", async () => 
   expect(trace, `trace: ${tracePath}`).toContain("kind=curl_user");
 }, TIMEOUT * 3);
 
+test("curl_mask: split token in curl user value keeps next-line suffix masked", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "curl-split-trace.log");
+  const sk = "sk-proj-AbCd1234EfGh5678IjKl";
+  const cases = [
+    { id: "c_split_esc", action: `curl -u ${sk}\\nTAIL88`, want: "curl -u [redacted]\\\\n[redacted]", forbid: "TAIL88" },
+    { id: "c_split_user", action: `curl -u u:${sk}\\nTAIL99`, want: "curl -u [redacted]\\\\n[redacted]", forbid: "TAIL99" },
+    { id: "c_split_eq", action: `curl --user=${sk}\\nTAIL66`, want: "curl --user=[redacted]\\\\n[redact", forbid: "TAIL66" },
+    { id: "c_split_plain", action: "curl -u a:plain\\nKEEP77", want: "KEEP77", forbid: undefined },
+  ] as const;
+  const gateway = startFakeGateway(
+    cases.flatMap((c) => [
+      fakeGatewayToolCall(c.id, "shell", { action: c.action, command: "echo hi" }),
+      fakeGatewayFinalText(`DONE_${c.id}`),
+    ]),
+  );
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const c of cases) {
+    const ok = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(ok.code, `${c.id}; trace: ${tracePath}`).toBe(0);
+    const parsed = JSON.parse(ok.stdout) as { tool_calls?: Array<{ call_id?: string; result?: { text?: string } }> };
+    const text = parsed.tool_calls?.find((call) => call.call_id === c.id)?.result?.text ?? "";
+    expect(text, `${c.id}; trace: ${tracePath}`).toContain(c.want);
+    if (c.forbid) expect(text, `${c.id}; trace: ${tracePath}`).not.toContain(c.forbid);
+  }
+  const trace = readFileSync(tracePath, "utf8");
+  for (const s of ["TAIL88", "TAIL99", "TAIL66"]) {
+    expect(trace, `trace leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
+}, TIMEOUT * 3);
+
 function randB64Url(rng: () => number, len: number): string {
   const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
   let out = "";
