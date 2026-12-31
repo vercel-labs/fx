@@ -1170,6 +1170,7 @@ pub fn Runtime(comptime App: type) type {
                     if (stops_turn) visible_stream.active = false;
                 }
             }
+            if (visible_stream.active and steering.pending_feedback.len > 0) visible_stream.phase = .working;
             if (!visible_stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 if (app.pacer.completedAssistantPresentationTokenProgress()) |progress| {
                     visible_stream.token_progress = progress;
@@ -6636,6 +6637,8 @@ const CoordinatorTestWorker = struct {
     cancel_requested: bool = false,
     cancel_continues_turn: bool = false,
     steering_messages: []const []const u8 = &.{},
+    pending_feedback: []const []const u8 = &.{},
+    waits_for_boundary: bool = false,
     compaction: @import("../output/compaction_activity.zig").State = .{},
 
     pub fn compactionActivitySnapshot(self: *const @This()) @import("../output/compaction_activity.zig").Snapshot {
@@ -6648,11 +6651,20 @@ const CoordinatorTestWorker = struct {
     ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
         var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
-        if (self.steering_messages.len == 0) return snapshot;
-        snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
-        for (snapshot.messages) |*message| message.* = &.{};
-        for (self.steering_messages, 0..) |message, index| {
-            snapshot.messages[index] = try alloc.dupe(u8, message);
+        snapshot.waits_for_boundary = self.waits_for_boundary;
+        if (self.steering_messages.len > 0) {
+            snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
+            for (snapshot.messages) |*message| message.* = &.{};
+            for (self.steering_messages, 0..) |message, index| {
+                snapshot.messages[index] = try alloc.dupe(u8, message);
+            }
+        }
+        if (self.pending_feedback.len > 0) {
+            snapshot.pending_feedback = try alloc.alloc([]u8, self.pending_feedback.len);
+            for (snapshot.pending_feedback) |*message| message.* = &.{};
+            for (self.pending_feedback, 0..) |message, index| {
+                snapshot.pending_feedback[index] = try alloc.dupe(u8, message);
+            }
         }
         return snapshot;
     }
@@ -11724,4 +11736,464 @@ test "renderFrameAttempt clears assistant_tail_writable when should_exit is set 
     app.shell.render_requests.request(.transcript);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
+}
+
+fn testSnapshotGridRows(alloc: std.mem.Allocator, grid: *vt_emulator.Grid) ![][]u8 {
+    var rows = try alloc.alloc([]u8, grid.rows);
+    for (rows) |*r| r.* = &.{};
+    errdefer {
+        for (rows) |r| if (r.len > 0) alloc.free(r);
+        alloc.free(rows);
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (0..grid.rows) |i| {
+        buf.clearRetainingCapacity();
+        try grid.rowTextTrimmed(@intCast(i + 1), &buf);
+        rows[i] = try alloc.dupe(u8, buf.items);
+    }
+    return rows;
+}
+
+fn testFreeGridRows(alloc: std.mem.Allocator, rows: [][]u8) void {
+    for (rows) |r| alloc.free(r);
+    alloc.free(rows);
+}
+
+fn expectSingleSyncFrame(bytes: []const u8) !void {
+    const sync_begin = "\x1b[?2026h";
+    const sync_end = "\x1b[?2026l";
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, sync_begin));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, sync_end));
+    try std.testing.expect(std.mem.find(u8, bytes, sync_begin).? < std.mem.find(u8, bytes, sync_end).?);
+}
+
+test "footerContext visible_stream.phase flips to working when active and pending_feedback present" {
+    const alloc = std.testing.allocator;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{},
+    });
+    defer app.deinit();
+    var upgrade_buf: [64]u8 = undefined;
+    var waiting_buf: [128]u8 = undefined;
+    var fb = [_][]u8{@constCast("steered")};
+
+    const Case = struct {
+        active: bool,
+        pacer_pending: bool,
+        has_feedback: bool,
+        cancel_stops: bool,
+        expected_active: bool,
+        expected: @TypeOf(app.main_agent.stream.phase),
+    };
+    for ([_]Case{
+        .{ .active = true, .pacer_pending = false, .has_feedback = true, .cancel_stops = false, .expected_active = true, .expected = .working },
+        .{ .active = true, .pacer_pending = true, .has_feedback = true, .cancel_stops = false, .expected_active = true, .expected = .working },
+        .{ .active = true, .pacer_pending = false, .has_feedback = false, .cancel_stops = false, .expected_active = true, .expected = .running },
+        .{ .active = false, .pacer_pending = false, .has_feedback = true, .cancel_stops = false, .expected_active = false, .expected = .running },
+        .{ .active = true, .pacer_pending = false, .has_feedback = true, .cancel_stops = true, .expected_active = false, .expected = .running },
+    }) |c| {
+        app.agent().stream.active = c.active;
+        app.agent().stream.phase = .running;
+        app.agent().worker.cancel_requested = c.cancel_stops;
+        app.pacer.pending = c.pacer_pending;
+        const steering = SteeringProjection{
+            .pending_feedback = if (c.has_feedback) &fb else &.{},
+        };
+        const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_buf, &waiting_buf, 0, &steering);
+        try std.testing.expectEqual(c.expected_active, ctx.stream.active);
+        try std.testing.expectEqual(c.expected, ctx.stream.phase);
+    }
+}
+
+test "pending steering card frame keeps tail row, blank gap, and working phase" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "pending-steering-card.log", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    const cols: u16 = 98;
+    const rows: u16 = 27;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .cols = cols, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    var physical = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+
+    // Seed enough transcript rows so the screen is full above the pending card.
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("prior context line\n", 18), .unknown_raw);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "ASSISTANT_INTRO_LINE_1\nASSISTANT_INTRO_LINE_2\n", .unknown_raw);
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const call_id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "sh-0" };
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = call_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\"}",
+        .step_order = .{ .step_id = 1, .ordinal = 0 },
+    } });
+
+    const steer_msg =
+        "STEER_LINE_01\nSTEER_LINE_02\nSTEER_LINE_03\nSTEER_LINE_04\n" ++
+        "STEER_LINE_05\nSTEER_LINE_06\nSTEER_LINE_07\nSTEER_LINE_08\n" ++
+        "STEER_LINE_09\nSTEER_LINE_10\nSTEER_LINE_11\nSTEER_LINE_12\n";
+    app.agent().stream.active = true;
+    app.agent().stream.phase = .running;
+    app.agent().worker.steering_messages = &.{steer_msg};
+    app.agent().worker.waits_for_boundary = true;
+
+    // Frame 1: Running row + ┋ queued banner.
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const f1_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(f1_bytes);
+    try feedRewritePublicationFrame(alloc, &physical, &history, f1_bytes);
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expect(try coordinatorGridContains(physical, "Running"));
+    try std.testing.expect(try coordinatorGridContains(physical, "┋"));
+
+    // Rewrite ● Running -> ● Still running, settle onto the anchor so source_compatible == true,
+    // and ensure normal_buffer_recovery_pending == true (as after command output consolidation).
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = call_id,
+        .outcome = .{ .kind = .completed, .summary = "Still running sleep 30" },
+        .result_memory = .{},
+    } });
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expect(try coordinatorGridContains(physical, "● Still running"));
+    try std.testing.expectEqual(
+        app.shell.transcript_commit_state.stable.visual_offset,
+        app.shell.transcript_commit_state.stable.history_visual_offset,
+    );
+    app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+    // Leave shadow_vt with stale `● Running` so `stableViewShown == false` is exercised on Frame 2.
+    const still_row = (try findGridRow(alloc, app.shell.shadow_vt.?, "● Still running")) orelse return error.TestUnexpectedResult;
+    var stale_seq_buf: [64]u8 = undefined;
+    const stale_seq = try std.mem.print(&stale_seq_buf, "\x1b[{d};1H● Running sleep 30\x1b[K", .{still_row});
+    try app.shell.shadow_vt.?.feed(stale_seq);
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "● Running sleep 30"));
+    const frame1_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame1_rows);
+
+    // Move message into undrained pending_feedback, leave stream.active=true, phase=.running.
+    app.agent().worker.steering_messages = &.{};
+    app.agent().worker.waits_for_boundary = false;
+    app.agent().worker.pending_feedback = &.{steer_msg};
+    app.agent().stream.active = true;
+    app.agent().stream.phase = .running;
+
+    // Frame 2: single complete synchronized frame.
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const f2_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(f2_bytes);
+    try expectSingleSyncFrame(f2_bytes);
+    try feedRewritePublicationFrame(alloc, &physical, &history, f2_bytes);
+    const frame2_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame2_rows);
+
+    const frame2_dump = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(frame2_dump);
+    errdefer std.debug.print("FRAME 2:\n{s}\n", .{frame2_dump});
+
+    try std.testing.expect(try coordinatorGridContains(physical, "● Still running"));
+    const card_row = (try findGridRow(alloc, &physical, "┃ STEER_LINE_01")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(card_row > 1);
+    var above_buf: std.ArrayList(u8) = .empty;
+    defer above_buf.deinit(alloc);
+    try physical.rowTextTrimmed(card_row - 1, &above_buf);
+    try std.testing.expectEqual(@as(usize, 0), above_buf.items.len);
+
+    // Live row must read Working (not Running).
+    var saw_working = false;
+    var saw_live_running = false;
+    for (frame2_rows) |r| {
+        if (std.mem.startsWith(u8, r, "• Working") or std.mem.startsWith(u8, r, "  Working")) saw_working = true;
+        if (std.mem.startsWith(u8, r, "• Running") or std.mem.startsWith(u8, r, "  Running")) saw_live_running = true;
+    }
+    try std.testing.expect(saw_working);
+    try std.testing.expect(!saw_live_running);
+
+    // Frame 3: drain/append user turn, clear pending_feedback, set phase=.working.
+    app.agent().worker.pending_feedback = &.{};
+    app.agent().stream.phase = .working;
+    const owned_msg = try alloc.dupe(u8, steer_msg);
+    defer alloc.free(owned_msg);
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = owned_msg }, true, &.{});
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const frame3_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame3_rows);
+    const frame3_dump = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(frame3_dump);
+    errdefer std.debug.print("FRAME 3:\n{s}\n", .{frame3_dump});
+
+    // No transcript row visible in both Frame 1 and Frame 3 disappeared in Frame 2.
+    for (frame1_rows) |r1| {
+        if (r1.len == 0 or std.mem.startsWith(u8, r1, "┋") or std.mem.startsWith(u8, r1, "• ") or std.mem.startsWith(u8, r1, "  ")) continue;
+        var in_f3 = false;
+        for (frame3_rows) |r3| {
+            if (std.mem.eql(u8, r1, r3)) {
+                in_f3 = true;
+                break;
+            }
+        }
+        if (!in_f3) continue;
+        var in_f2 = false;
+        for (frame2_rows) |r2| {
+            if (std.mem.eql(u8, r1, r2)) {
+                in_f2 = true;
+                break;
+            }
+        }
+        try std.testing.expect(in_f2);
+    }
+    // Frame 2 transcript matches Frame 3, and Frame 3 catches up history_visual_offset.
+    const f3_card = (try findGridRow(alloc, &physical, "┃ STEER_LINE_01")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(card_row, f3_card);
+    for (0..@min(frame2_rows.len, frame3_rows.len)) |idx| {
+        if (idx + 1 <= f3_card) {
+            try std.testing.expectEqualStrings(frame3_rows[idx], frame2_rows[idx]);
+        }
+    }
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expectEqual(
+        app.shell.transcript_commit_state.stable.visual_offset,
+        app.shell.transcript_commit_state.stable.history_visual_offset,
+    );
+    try std.testing.expect(!app.shell.transcript_commit_state.stable.history_catchup_pending);
+}
+
+test "pending card wire frame fuzz keeps blank separator across widths and flows" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5a17_b002);
+    const rng = prng.random();
+    const fixed_widths = [_]u16{ 27, 40, 98, 160 };
+    const FlowKind = enum { steer_feedback, permission_feedback, esc_cancel_queued, finished_tool_prompt };
+    const flows = [_]FlowKind{ .steer_feedback, .permission_feedback, .esc_cancel_queued, .finished_tool_prompt };
+
+    for (0..64) |trial| {
+        const cols: u16 = if (trial < fixed_widths.len) fixed_widths[trial] else rng.intRangeAtMost(u16, 27, 160);
+        const rows: u16 = rng.intRangeAtMost(u16, 16, 30);
+        const kind = flows[trial % flows.len];
+        const paste_lines = rng.intRangeAtMost(usize, 1, 10);
+        const trailing_nl = rng.boolean();
+        const prior_lines = rng.intRangeAtMost(usize, 2, 22);
+
+        var msg_buf: std.ArrayList(u8) = .empty;
+        defer msg_buf.deinit(alloc);
+        for (0..paste_lines) |i| {
+            var lb: [32]u8 = undefined;
+            try msg_buf.appendSlice(alloc, try std.mem.print(&lb, "FZ_MSG_{d:0>2}", .{i + 1}));
+            if (i + 1 < paste_lines or trailing_nl) try msg_buf.append(alloc, '\n');
+        }
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-fuzz.log", .{ .read = true, .truncate = true });
+        defer file.close(std.testing.io);
+
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{ .cols = cols, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2 },
+                .owned_top_row = 1,
+                .viewport_top_row = 1,
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        defer app.shell.disableShadowVt();
+
+        var physical = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        for (0..prior_lines) |i| {
+            var pb: [32]u8 = undefined;
+            _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&pb, "CTX_{d:0>2}\n", .{i}), .unknown_raw);
+        }
+        const lid = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "fz-sh" };
+        _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lid,
+            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .step_order = .{ .step_id = 1, .ordinal = 0 },
+        } });
+
+        app.agent().stream.active = true;
+        app.agent().stream.phase = .running;
+        if (kind == .steer_feedback) {
+            app.agent().worker.steering_messages = &.{msg_buf.items};
+            app.agent().worker.waits_for_boundary = true;
+        }
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const b0 = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(b0);
+        try feedRewritePublicationFrame(alloc, &physical, &history, b0);
+        for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+
+        switch (kind) {
+            .steer_feedback => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .completed, .summary = "Still running echo hi" },
+                    .result_memory = .{},
+                } });
+            },
+            .permission_feedback => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .failed, .summary = "Denied echo hi" },
+                    .result_memory = .{},
+                } });
+            },
+            .esc_cancel_queued => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled echo hi" },
+                    .result_memory = .{},
+                } });
+                _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "Cancelled by user\n", .unknown_raw);
+            },
+            .finished_tool_prompt => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .completed, .summary = "Ran echo hi" },
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+                } });
+            },
+        }
+        for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        if (app.shell.transcript_commit_state == .stable) {
+            app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending = rng.boolean() or trial < 16;
+        }
+        const before_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, before_rows);
+
+        app.agent().worker.steering_messages = &.{};
+        app.agent().worker.waits_for_boundary = false;
+        switch (kind) {
+            .steer_feedback, .permission_feedback => {
+                app.agent().worker.pending_feedback = &.{msg_buf.items};
+                app.agent().stream.active = true;
+                app.agent().stream.phase = .running;
+            },
+            .esc_cancel_queued => {
+                app.agent().worker.steering_messages = &.{msg_buf.items};
+                app.agent().stream.active = true;
+                app.agent().stream.phase = .thinking;
+            },
+            .finished_tool_prompt => {
+                app.agent().stream.active = false;
+                app.agent().submission.pending = .{ .draft = .{
+                    .turn_id = 2,
+                    .prompt = try alloc.dupe(u8, msg_buf.items),
+                    .images = &.{},
+                    .skill_display_spans = &.{},
+                } };
+            },
+        }
+
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const mid_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, mid_rows);
+        const mid_dump = try rewritePublicationText(alloc, &physical, "");
+        defer alloc.free(mid_dump);
+        errdefer std.debug.print("wire fuzz trial={d} kind={t} {d}x{d} lines={d}\nMID:\n{s}\n", .{ trial, kind, cols, rows, paste_lines, mid_dump });
+
+        const content_bottom = rows - 4;
+        const needed_card_rows = paste_lines + @intFromBool(trailing_nl);
+        const card_row_opt = try findGridRow(alloc, &physical, "┃ FZ_MSG_01");
+        if (needed_card_rows + 5 <= content_bottom) {
+            try std.testing.expect(card_row_opt != null);
+        }
+        if (card_row_opt) |card_row| {
+            // Only verify blank gap when transcript rows precede the card.
+            if (card_row > 1) {
+                var has_transcript_above = false;
+                for (0..card_row - 1) |ri| {
+                    if (mid_rows[ri].len > 0) {
+                        has_transcript_above = true;
+                        break;
+                    }
+                }
+                if (has_transcript_above) {
+                    try std.testing.expectEqual(@as(usize, 0), mid_rows[card_row - 2].len);
+                }
+            }
+        }
+        if (kind == .steer_feedback or kind == .permission_feedback) {
+            var saw_mid_working = false;
+            var saw_mid_running = false;
+            for (mid_rows) |rm| {
+                if (std.mem.startsWith(u8, rm, "• Working") or std.mem.startsWith(u8, rm, "  Working")) saw_mid_working = true;
+                if (std.mem.startsWith(u8, rm, "• Running") or std.mem.startsWith(u8, rm, "  Running")) saw_mid_running = true;
+            }
+            try std.testing.expect(saw_mid_working);
+            try std.testing.expect(!saw_mid_running);
+        }
+
+        // Adopt into canonical transcript.
+        app.agent().worker.pending_feedback = &.{};
+        app.agent().worker.steering_messages = &.{};
+        if (app.agent().submission.pending) |*p| p.phase = .adopted;
+        app.agent().stream.phase = .working;
+        const owned = try alloc.dupe(u8, msg_buf.items);
+        defer alloc.free(owned);
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = owned }, true, &.{});
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const after_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, after_rows);
+
+        for (before_rows) |rb| {
+            if (rb.len == 0 or std.mem.startsWith(u8, rb, "┋") or std.mem.startsWith(u8, rb, "• ") or std.mem.startsWith(u8, rb, "  ")) continue;
+            var in_after = false;
+            for (after_rows) |ra| {
+                if (std.mem.eql(u8, rb, ra)) {
+                    in_after = true;
+                    break;
+                }
+            }
+            if (!in_after) continue;
+            var in_mid = false;
+            for (mid_rows) |rm| {
+                if (std.mem.eql(u8, rb, rm)) {
+                    in_mid = true;
+                    break;
+                }
+            }
+            try std.testing.expect(in_mid);
+        }
+    }
 }

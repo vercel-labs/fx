@@ -13,6 +13,7 @@ pub const Proxy = struct {
     http: ?*std.http.Client.Proxy = null,
     https: ?*std.http.Client.Proxy = null,
     request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request = directRequest,
+    routes: ?*const fn (uri: std.Uri) bool = null,
 };
 
 /// What `Proxy.request` can fail with: std's errors, an unsendable header, and
