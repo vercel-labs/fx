@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const close_latch = @import("../../core/shared/close_latch.zig");
 const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
@@ -200,38 +201,25 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
         else
             std.http.ContentEncoding.identity;
 
-        if (content_encoding != .identity) {
-            if (response.status.class() != .success)
-                return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?);
-
-            const decoded_body = decodeContentEncoding(alloc, content_encoding, response.body, hop_options) catch |err| switch (err) {
+        const body = if (content_encoding != .identity)
+            decodeContentEncoding(alloc, content_encoding, response.body, hop_options) catch |err| switch (err) {
                 error.OutOfMemory, error.BodyTooLarge, error.Canceled, error.Timeout => return err,
                 else => return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?),
-            };
-            errdefer alloc.free(decoded_body);
-            const final_url = try alloc.dupe(u8, current.retrieval_url);
-            errdefer alloc.free(final_url);
-            const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            return .{ .success = .{
-                .final_url = final_url,
-                .status = response.status,
-                .body = decoded_body,
-                .content_type = content_type,
-            } };
-        }
+            }
+        else
+            try alloc.dupe(u8, response.body);
+        errdefer alloc.free(body);
 
         if (response.status.class() != .success) {
             return .{ .failure = .{
                 .kind = .non_success_status,
                 .status = response.status,
-                .body = try alloc.dupe(u8, response.body),
+                .body = body,
             } };
         }
 
         const final_url = try alloc.dupe(u8, current.retrieval_url);
         errdefer alloc.free(final_url);
-        const body = try alloc.dupe(u8, response.body);
-        errdefer alloc.free(body);
         const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
             .final_url = final_url,
@@ -3104,9 +3092,10 @@ const RawResponseConnector = struct {
     }
 };
 
-fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
+/// The caller frees the compressed test body with `alloc`.
+pub fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
     var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
-    defer output.deinit();
+    defer mem_utils.deinit_writer_allocating(&output);
     var scratch: [std.compress.flate.max_window_len]u8 = undefined;
     var compressor = try std.compress.flate.Compress.init(&output.writer, &scratch, container, .fastest);
     try compressor.writer.writeAll(plain);
@@ -3234,7 +3223,7 @@ test "web_fetch decoded body cap is inclusive" {
     }
 }
 
-test "web_fetch leaves redirects ahead of content encoding and rejects encoded error statuses" {
+test "web_fetch handles redirects before decoding and rejects malformed gzip error bodies" {
     const alloc = std.testing.allocator;
     var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
@@ -4987,4 +4976,74 @@ test "decodeContentEncoding and fetch propagate cancel and timeout instead of un
         .resolver = .{ .ctx = @ptrCast(&cancel_conn), .resolve = CancelOnGet.resolve },
         .connector = .{ .ctx = @ptrCast(&cancel_conn), .get = CancelOnGet.get },
     }));
+}
+
+test "web_fetch decodes valid gzip non-success 404 and 403 responses into non_success_status" {
+    const alloc = std.testing.allocator;
+    var target = try url_policy.normalize(alloc, "https://example.com/error");
+    defer target.deinit(alloc);
+
+    const cases = [_]struct { status: std.http.Status, plain: []const u8 }{
+        .{ .status = .not_found, .plain = "missing gzip error page" },
+        .{ .status = .forbidden, .plain = "forbidden gzip error page" },
+    };
+
+    for (cases) |case| {
+        const compressed = try compressFlateForTest(alloc, case.plain, .gzip);
+        defer alloc.free(compressed);
+
+        var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .responses = &.{.{
+            .status = case.status,
+            .body = compressed,
+            .content_encoding = "gzip",
+        }} };
+        defer connector.deinit(alloc);
+
+        var result = try fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        });
+        defer result.deinit(alloc);
+
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqual(.non_success_status, result.failure.kind);
+        try std.testing.expectEqual(@as(?std.http.Status, case.status), result.failure.status);
+        try std.testing.expectEqualStrings(case.plain, result.failure.body);
+    }
+}
+
+test "web_fetch enforces decoded cap when compressed non-success wire body fits under cap" {
+    const alloc = std.testing.allocator;
+    var target = try url_policy.normalize(alloc, "https://example.com/error-bounds");
+    defer target.deinit(alloc);
+
+    const cap: usize = 64;
+    const plain = try alloc.alloc(u8, 2048);
+    defer alloc.free(plain);
+    @memset(plain, 'a');
+    const compressed = try compressFlateForTest(alloc, plain, .gzip);
+    defer alloc.free(compressed);
+    try std.testing.expect(compressed.len <= cap);
+
+    var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+    defer resolver.deinit(alloc);
+    var connector = FakeConnector{ .responses = &.{.{
+        .status = .not_found,
+        .body = compressed,
+        .content_encoding = "gzip",
+    }} };
+    defer connector.deinit(alloc);
+
+    if (fetch(alloc, target, .{ .max_body_bytes = cap }, .{
+        .resolver = resolver.resolver(),
+        .connector = connector.connector(),
+    })) |unexpected| {
+        var owned = unexpected;
+        owned.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.BodyTooLarge, err);
+    }
 }

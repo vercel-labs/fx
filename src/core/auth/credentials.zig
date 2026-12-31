@@ -29,7 +29,7 @@ const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
 pub const Source = types.CredentialSource;
-pub const fxLoginSignedOutSinceVerified = session_presence.fxLoginSignedOutSinceVerified;
+pub const fxLoginRetiredByRefresh = session_presence.fxLoginRetiredByRefresh;
 
 pub const AuthMode = enum {
     local,
@@ -269,7 +269,8 @@ pub fn catalogAccessForCredentialAndAccount(
             else
                 team_context,
             .account_id = if (authenticated_source == .grok_subscription or
-                authenticated_source == .google_subscription) account_id else null,
+                authenticated_source == .google_subscription or
+                authenticated_source == .fx_login) account_id else null,
         },
     };
 }
@@ -1734,6 +1735,7 @@ fn refreshFxSessionSteps(
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={t}", .{err});
+        if (err == error.SessionChanged) return err;
         const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
         // The kept login holds the rotated token, so a later refresh can use it.
         if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
@@ -1769,11 +1771,8 @@ const IssuerProgress = struct {
 /// `login_plan.afterFailedRefresh`.
 fn fxRefreshFailure(err: anyerror) login_plan.RefreshFailure {
     return switch (err) {
-        error.InvalidGrant,
-        error.AccessDenied,
-        error.ExpiredToken,
-        error.InvalidClient,
-        => .issuer_refused,
+        // Only HTTP 400 with parsed top-level JSON error `invalid_grant` retires the login.
+        error.InvalidGrant => .issuer_refused,
         error.InvalidOAuthResponse => .malformed_reply,
         else => .temporary,
     };
@@ -1795,6 +1794,7 @@ fn settleFailedFxRefresh(
     switch (saved_login) {
         .clear => {
             try retire_fx_session(alloc, mutation, session);
+            session_presence.bumpAuthStamp(session.access_token);
             progress.login_deleted = true;
         },
         .keep => {},
@@ -2020,6 +2020,25 @@ test "selected fx login authorizes its team model catalog" {
     try std.testing.expect(access.authorizationCredential() != null);
     try std.testing.expectEqualStrings("login-token", access.authorizationCredential().?);
     try std.testing.expectEqualStrings("team_123", access.teamContext().?);
+    try std.testing.expect(access.accountId() == null);
+}
+
+test "fx login catalog access preserves non-empty account id" {
+    var login = Credential{
+        .token = try std.testing.allocator.dupe(u8, "login-token"),
+        .source = .fx_login,
+        .account_id = try std.testing.allocator.dupe(u8, "acct_1"),
+        .team_id = try std.testing.allocator.dupe(u8, "team_123"),
+    };
+    defer login.deinit(std.testing.allocator);
+
+    const from_cred = catalogAccessAt(login, 0);
+    try std.testing.expectEqualStrings("acct_1", from_cred.accountId().?);
+
+    const direct = catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", "acct_1");
+    try std.testing.expectEqualStrings("acct_1", direct.accountId().?);
+    try std.testing.expect(catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", null).accountId() == null);
+    try std.testing.expect(catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", "").accountId() == null);
 }
 
 test "fx login catalog access requires a fresh credential and selected team" {
@@ -3220,6 +3239,54 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
         try std.testing.expectEqualStrings(saved, kept);
         try expectIssuerFailure("step=token err=OAuthRequestFailed", "login_deleted=false");
     }
+}
+
+test "an fx login refresh keeps the saved login on non-terminal error statuses and bodies" {
+    const alloc = std.testing.allocator;
+    const Case = struct { status: u16, body: []const u8 };
+    const kept_cases = [_]Case{
+        .{ .status = 401, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 403, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 404, .body = "{\"error\":\"invalid_grant\"}" },
+        .{ .status = 400, .body = "<html>\"invalid_grant\"</html>" },
+        .{ .status = 400, .body = "not json" },
+        .{ .status = 400, .body = "{\"error\":{\"code\":\"invalid_grant\"}}" },
+        .{ .status = 400, .body = "{\"error_description\":\"invalid_grant\"}" },
+        .{ .status = 400, .body = "{\"error\":\"access_denied\"}" },
+    };
+    for (kept_cases) |case| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        const saved = try fixture.readSaved();
+        defer alloc.free(saved);
+        var refresh = FxLoginRefreshProbe{
+            .token_status = case.status,
+            .token_body = case.body,
+        };
+        try std.testing.expectError(
+            error.OAuthRequestFailed,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        const kept = try fixture.readSaved();
+        defer alloc.free(kept);
+        try std.testing.expectEqualStrings(saved, kept);
+    }
+
+    try std.testing.expectEqual(login_plan.RefreshFailure.issuer_refused, fxRefreshFailure(error.InvalidGrant));
+    for ([_]anyerror{ error.AccessDenied, error.ExpiredToken, error.InvalidClient }) |err| {
+        try std.testing.expectEqual(login_plan.RefreshFailure.temporary, fxRefreshFailure(err));
+    }
+
+    var fixture = try ExpiredFxLoginFixture.install(alloc);
+    defer fixture.deinit();
+    var revoked = FxLoginRefreshProbe{
+        .token_status = 400,
+        .token_body = "{\"error\":\"invalid_grant\",\"error_description\":\"token revoked\"}",
+    };
+    try std.testing.expectError(error.InvalidGrant, refreshFxLoginCredential(alloc, revoked.provider(), null));
+    var persisted = try oauth_session.load(alloc);
+    defer if (persisted) |*session| session.deinit(alloc);
+    try std.testing.expect(persisted == null);
 }
 
 test "an fx login refresh without a rotated refresh token keeps the saved login" {

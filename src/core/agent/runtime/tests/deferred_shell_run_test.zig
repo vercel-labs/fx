@@ -1874,6 +1874,167 @@ test "same-step stop conflict on already-finished buffered shell preserves its f
     try std.testing.expect(std.mem.find(u8, res[1].output, "command cancelled") == null);
 }
 
+test "concurrent deferred shell invalidates stale read_file and retires stamp before same-step edit" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    // Subcase A: in-place overwrite and atomic rename while read_file completes before shell.
+    for ([_]bool{ false, true }) |rename| {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        try writeTmpFile(h.tmp.?.dir, "target.txt", "OLD_CONTENT\n");
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        const ReleaseOnCall = struct {
+            g: *FifoGate,
+            target_id: []const u8,
+            fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, self.target_id)) self.g.release();
+            }
+        };
+        var ctx = ReleaseOnCall{ .g = &g0, .target_id = "read_1" };
+        h.cb_ctx = &ctx;
+        h.on_life = ReleaseOnCall.onLife;
+        const target = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "target.txt" });
+        const tmp_path = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "tmp.txt" });
+        const cmd = if (rename)
+            try h.arena().print("read _ < '{s}'; printf 'NEW_RENAME_LONGER\\n' > '{s}' && mv '{s}' '{s}'", .{ g0.path_z, tmp_path, tmp_path, target })
+        else
+            try h.arena().print("read _ < '{s}'; printf 'NEW_INPLACE_LONGER\\n' > '{s}'", .{ g0.path_z, target });
+        const calls = [_]ToolCall{
+            toolCall("shell_0", "shell", try shellRunArgs(h.arena(), cmd, h.ws, 5_000, 5_000)),
+            toolCall("read_1", "read_file", "{\"path\":\"target.txt\"}"),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, &gw);
+        defer alloc.free(trace);
+        const res = h.results();
+        try std.testing.expectEqual(@as(usize, 2), res.len);
+        try std.testing.expectEqual(types.PersistedToolStatus.failure, res[1].status);
+        try std.testing.expectEqualStrings(types.stale_concurrent_read_tool_result_output, res[1].output);
+        try std.testing.expect(h.obs.hasStatus(.tool_result, "read_1", "failure"));
+        try std.testing.expect(std.mem.find(u8, trace, "event=stale_concurrent_read") != null);
+        try std.testing.expect(std.mem.find(u8, trace, if (rename) "reason=identity" else "reason=size") != null);
+        try std.testing.expect(std.mem.find(u8, gw.request_bodies.items[1], types.stale_concurrent_read_tool_result_output) != null);
+        try std.testing.expect(std.mem.find(u8, gw.request_bodies.items[1], "OLD_CONTENT") == null);
+        const disk = try readTmpFile(alloc, h.tmp.?.dir, "target.txt");
+        defer alloc.free(disk);
+        try std.testing.expectEqualStrings(if (rename) "NEW_RENAME_LONGER\n" else "NEW_INPLACE_LONGER\n", disk);
+    }
+    // Subcase B: unrelated shell leaves read_file intact.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        try writeTmpFile(h.tmp.?.dir, "keep.txt", "KEEP_ME\n");
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        const Ctx = struct {
+            g: *FifoGate,
+            fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, "read_1")) self.g.release();
+            }
+        };
+        var ctx = Ctx{ .g = &g0 };
+        h.cb_ctx = &ctx;
+        h.on_life = Ctx.onLife;
+        const other = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "other.txt" });
+        const calls = [_]ToolCall{
+            toolCall("shell_0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf 'OTHER\\n' > '{s}'", .{ g0.path_z, other }), h.ws, 5_000, 5_000)),
+            toolCall("read_1", "read_file", "{\"path\":\"keep.txt\"}"),
+        };
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(types.PersistedToolStatus.success, h.results()[1].status);
+        try std.testing.expect(std.mem.find(u8, h.results()[1].output, "KEEP_ME") != null);
+        try std.testing.expect(h.obs.hasStatus(.tool_result, "read_1", "success"));
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace, "event=stale_concurrent_read"));
+    }
+    // Subcase C: same-step edit_file on the same path retires the stamp before committing.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        try writeTmpFile(h.tmp.?.dir, "a.txt", "BEFORE\n");
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        const Ctx = struct {
+            g: *FifoGate,
+            fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, "edit_2")) self.g.release();
+            }
+        };
+        var ctx = Ctx{ .g = &g0 };
+        h.cb_ctx = &ctx;
+        h.on_life = Ctx.onLife;
+        const calls = [_]ToolCall{
+            toolCall("shell_0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf OK", .{g0.path_z}), h.ws, 5_000, 5_000)),
+            toolCall("read_1", "read_file", "{\"path\":\"a.txt\"}"),
+            toolCall("edit_2", "edit_file", "{\"path\":\"a.txt\",\"old_string\":\"BEFORE\",\"new_string\":\"AFTER\"}"),
+        };
+        const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(types.PersistedToolStatus.success, h.results()[1].status);
+        try std.testing.expect(std.mem.find(u8, h.results()[1].output, "BEFORE") != null);
+        try std.testing.expectEqual(types.PersistedToolStatus.success, h.results()[2].status);
+        try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, trace, "event=stale_concurrent_read"));
+    }
+    // Subcase D: cancellation still checks stamps after joining the cancelled shell.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        try writeTmpFile(h.tmp.?.dir, "target.txt", "OLD_CONTENT\n");
+        var g0 = try FifoGate.create(alloc, h.ws, "g0");
+        defer g0.deinit(alloc);
+        var g1 = try FifoGate.create(alloc, h.ws, "g1");
+        defer g1.deinit(alloc);
+        const done = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "done" });
+        const target = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "target.txt" });
+        const Ctx = struct {
+            g0: *FifoGate,
+            done: []const u8,
+            cancel_flag: *std.atomic.Value(bool),
+            fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (req.await_call == null and std.mem.eql(u8, req.call.id, "shell_2")) {
+                    self.g0.release();
+                    if (!waitForFile(self.done, 2_000)) return error.TestUnexpectedResult;
+                    self.cancel_flag.store(true, .seq_cst);
+                }
+            }
+        };
+        var ctx = Ctx{ .g0 = &g0, .done = done, .cancel_flag = &h.fixture.cancel_flag };
+        h.cb_ctx = &ctx;
+        h.on_before = Ctx.before;
+        const cmd0 = try h.arena().print("read _ < '{s}'; printf 'NEW_CANCEL_LONGER\\n' > '{s}'; printf 1 > '{s}'; read _ < '{s}'", .{ g0.path_z, target, done, g1.path_z });
+        const calls = [_]ToolCall{
+            toolCall("shell_0", "shell", try shellRunArgs(h.arena(), cmd0, h.ws, 5_000, 5_000)),
+            toolCall("read_1", "read_file", "{\"path\":\"target.txt\"}"),
+            toolCall("shell_2", "shell", try shellRunArgs(h.arena(), "printf NEVER", h.ws, 5_000, 5_000)),
+        };
+        const trace = try h.run(&calls, .auto, "tool,managed-execution", null, null);
+        defer alloc.free(trace);
+        try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+        var saw_stale = false;
+        for (h.hooks.history_turns.items[0].interrupted.execution.tool_steps) |step| {
+            for (step.tool_results) |r| {
+                if (std.mem.eql(u8, r.tool_call_id, "read_1")) {
+                    try std.testing.expectEqual(types.PersistedToolStatus.failure, r.status);
+                    try std.testing.expectEqualStrings(types.stale_concurrent_read_tool_result_output, r.output);
+                    saw_stale = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_stale);
+        try std.testing.expect(std.mem.find(u8, trace, "event=stale_concurrent_read") != null);
+    }
+}
+
 test "remainingStepWaitMs handles rollback, saturation, and signed extremes" {
     const f = runtime_orchestrator.remainingStepWaitMs;
     const cap = tool_dispatch.max_wait_ceiling_ms;
