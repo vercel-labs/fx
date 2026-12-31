@@ -4148,10 +4148,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         };
     } else null;
     defer if (finished_steering) |finished| finished.deinit(active.alloc);
-    // A write error means the client transport is gone.
+    active.reapable.store(true, .seq_cst);
+    // The turn is already reapable; a write error means the client transport is gone.
     publishPromptOutcome(active, outcome) catch {};
     if (finished_steering) |finished| publishSteeringOutcomes(active, outcome, finished) catch {};
-    active.reapable.store(true, .seq_cst);
     catalog_update.wakeReader(active.state);
     prompt_test_controls.pauseAfterTerminalWrite();
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -10,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createFxEngine } from "../node.js";
 
 const backend = process.argv[2] ?? "native";
-assert.ok(backend === "native" || backend === "wasm", `unexpected backend: ${backend}`);
+assert.ok(backend === "native" || backend === "wasm" || backend === "native-b2b", `unexpected backend: ${backend}`);
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const nativeAddonPath = process.argv[3] ?? resolve(root, "zig-out/lib/libfx.node");
 const realAddon = backend === "native" ? createRequire(import.meta.url)(nativeAddonPath) : null;
@@ -95,6 +96,27 @@ async function collectText(turn) {
   for await (const event of turn) if (event.type === "text_delta") chunks.push(event.delta);
   const result = await withTimeout(turn.result, "turn.result");
   return { chunks, result };
+}
+
+async function runBackToBackPrompts(homeDir, count) {
+  const agent = await createFxEngine({
+    backend: "native", nativeAddon: nativeAddonPath, home: homeDir, workspaceRoot: homeDir,
+    apiKey: "control-lane-fixture", model: "fixture/control", modelCatalog: catalog,
+    fetch: async () => new Response(delta("ok") + finish),
+  });
+  try {
+    for (let i = 0; i < count; i++) {
+      const turn = agent.prompt(`turn-${i}`);
+      for await (const _ of turn) {}
+      const result = await withTimeout(turn.result, `b2b turn ${i}`);
+      assert.equal(result.stopReason, "end_turn");
+    }
+  } finally { await withTimeout(agent.close(), "close after b2b"); }
+}
+
+if (backend === "native-b2b") {
+  await withHome((home) => runBackToBackPrompts(join(home, "b2b"), 300));
+  process.exit(0);
 }
 
 await withHome(async (home) => {
@@ -422,14 +444,16 @@ await withHome(async (home) => {
       assert.ok(rawOverhead > 0, "expected measured session/update overhead");
       const n = 64;
       const perFrame = maxOut / n;
-      const buildExactBody = (overhead, postUpdate, prefix) => {
+      const buildExactBody = (overhead, postUpdate, prefix, gap = 20) => {
         const parts = [];
         for (let i = 0; i < n - 1; i++) parts.push(delta(uniqueText(perFrame - overhead, `${prefix}${i}`)));
-        parts.push(delta(uniqueText(perFrame - overhead - postUpdate - 20, `${prefix}z`)));
+        parts.push(delta(uniqueText(perFrame - overhead - postUpdate - gap, `${prefix}z`)));
         parts.push(finish);
         return parts.join("");
       };
       for (let trial = 0; trial < 3; trial++) {
+        const gap = trial === 2 ? 0 : 20;
+        const promptId = trial === 1 ? 'prompt-"1"' : 4;
         let outBytes = 0;
         const committed = deferred();
         const raw = await openRawCore(join(home, `end-raw-${trial}`), {
@@ -444,26 +468,45 @@ await withHome(async (home) => {
           await raw.req(2, "libfx/new", { sessionId: "end" });
           await raw.req(3, "libfx/journal_open", { sessionId: "end" });
           outBytes = 0;
-          raw.setBody(buildExactBody(rawOverhead, rawPostUpdate, `r${trial}`));
+          raw.setBody(buildExactBody(rawOverhead, rawPostUpdate, `r${trial}`, gap));
           raw.setPaused(true);
           const promptWait = deferred();
-          raw.waiters.set(4, promptWait);
-          raw.send({ id: 4, method: "session/prompt", params: { sessionId: "end", prompt: [{ type: "text", text: "hi" }] } });
+          let promptSettled = false;
+          void promptWait.promise.then(() => { promptSettled = true; });
+          raw.waiters.set(promptId, promptWait);
+          raw.send({ id: promptId, method: "session/prompt", params: { sessionId: "end", prompt: [{ type: "text", text: "hi" }] } });
           await withTimeout(committed.promise, "raw turn_committed at exact fill");
           await new Promise((r) => setTimeout(r, 80));
           const snap = await raw.req(5, "libfx/snapshot", { sessionId: "end" }, 1500);
-          assert.equal(snap.error?.message, "Prompt already in progress");
+          assert.ok(snap.result ? "snapshotAttachment" in snap.result : snap.error?.message === "Prompt already in progress", JSON.stringify(snap));
           const yld = await raw.req(6, "libfx/yield", { sessionId: "end" }, 1500);
           assert.equal(yld.result, null);
-          const overlap = await raw.req(7, "session/prompt", { sessionId: "end", prompt: [{ type: "text", text: "next" }] }, 1500);
-          assert.equal(overlap.error?.message, "Prompt already in progress");
+          const lateSteer = await raw.req(7, "libfx/steer", { sessionId: "end", id: "in_late", text: "x" }, 1500);
+          assert.equal(lateSteer.error?.message, "No prompt is running");
           const cancel = await raw.req(8, "session/cancel", { sessionId: "end" }, 1500);
           assert.equal(cancel.result, null);
+          assert.equal(promptSettled, false, "prompt response must stay behind unread updates on the output queue");
+          let secondWait = null;
+          if (trial === 2 && snap.result) {
+            // Exercise a subsequent session/update hitting queued > max_output_bytes (headroom occupied).
+            secondWait = deferred();
+            raw.waiters.set(9, secondWait);
+            raw.setBody(delta("after") + finish);
+            raw.send({ id: 9, method: "session/prompt", params: { sessionId: "end", prompt: [{ type: "text", text: "next" }] } });
+            await new Promise((r) => setTimeout(r, 20));
+            const yld2 = await raw.req(10, "libfx/yield", { sessionId: "end" }, 1500);
+            assert.equal(yld2.result, null);
+          }
           raw.setPaused(false);
           raw.drain();
           const promptRes = await withTimeout(promptWait.promise, "raw prompt response after unpause");
           assert.equal(promptRes.result?.stopReason, "end_turn");
-          assert.equal(maxOut - outBytes, 20, `expected 20 bytes free before prompt response, got ${maxOut - outBytes}`);
+          if (secondWait) {
+            const secondRes = await withTimeout(secondWait.promise, "second raw prompt response after unpause");
+            assert.equal(secondRes.result?.stopReason, "end_turn");
+          } else {
+            assert.equal(maxOut - outBytes, gap, `expected ${gap} bytes free before prompt response, got ${maxOut - outBytes}`);
+          }
         } finally { raw.close(); }
       }
 
@@ -511,7 +554,8 @@ await withHome(async (home) => {
         });
         try {
           const turn = agent.prompt("engine-exact-fill");
-          turn.result.catch(() => {});
+          let engineSettled = false;
+          turn.result.then(() => { engineSettled = true; }, () => { engineSettled = true; });
           await withTimeout(pressure.promise, "engine exact-fill pressure");
           await new Promise((r) => setTimeout(r, 50));
           streamCtrl.enqueue(encoder.encode(buildExactBody(engOverhead, engPostUpdate, "g")));
@@ -524,6 +568,7 @@ await withHome(async (home) => {
           await withTimeout(turn.yield(), "yield at exact fill", 1500);
           const lateSteer = turn.steer("late");
           await withTimeout(assert.rejects(lateSteer, /No prompt is running/), "late steer at exact fill", 1500);
+          assert.equal(engineSettled, false, "engine turn.result must stay behind unread updates");
         } finally { await withTimeout(agent.close(), "close after engine exact fill"); }
       }
     }
@@ -572,6 +617,19 @@ await withHome(async (home) => {
         const steerRes = await raw.req(5, "libfx/steer", { sessionId: "nj", id: "in_nj_1", text: "hi" }, 1500);
         assert.equal(steerRes.result, null);
       } finally { raw.close(); }
+    }
+
+    // 7. Back-to-back prompts sent immediately after the prior reply never get rejected as still in progress.
+    {
+      let ranPinned = false;
+      if (process.platform === "linux") {
+        const pinned = spawnSync("taskset", ["-c", "0", process.execPath, fileURLToPath(import.meta.url), "native-b2b", nativeAddonPath], {
+          stdio: "inherit",
+        });
+        if (!pinned.error && pinned.status === 0) ranPinned = true;
+        else if (pinned.error?.code !== "ENOENT") assert.equal(pinned.status, 0, "pinned back-to-back prompt loop failed");
+      }
+      if (!ranPinned) await runBackToBackPrompts(join(home, "b2b"), 300);
     }
   } else {
     // Wasm is single-threaded with JSPI-suspended stdout writes, so draining still yields every event in order.
