@@ -269,7 +269,8 @@ pub fn catalogAccessForCredentialAndAccount(
             else
                 team_context,
             .account_id = if (authenticated_source == .grok_subscription or
-                authenticated_source == .google_subscription) account_id else null,
+                authenticated_source == .google_subscription or
+                authenticated_source == .fx_login) account_id else null,
         },
     };
 }
@@ -1734,6 +1735,7 @@ fn refreshFxSessionSteps(
     };
     mutation.save(alloc, replacement) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={t}", .{err});
+        if (err == error.SessionChanged) return err;
         const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
         // The kept login holds the rotated token, so a later refresh can use it.
         if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
@@ -2018,6 +2020,25 @@ test "selected fx login authorizes its team model catalog" {
     try std.testing.expect(access.authorizationCredential() != null);
     try std.testing.expectEqualStrings("login-token", access.authorizationCredential().?);
     try std.testing.expectEqualStrings("team_123", access.teamContext().?);
+    try std.testing.expect(access.accountId() == null);
+}
+
+test "fx login catalog access preserves non-empty account id" {
+    var login = Credential{
+        .token = try std.testing.allocator.dupe(u8, "login-token"),
+        .source = .fx_login,
+        .account_id = try std.testing.allocator.dupe(u8, "acct_1"),
+        .team_id = try std.testing.allocator.dupe(u8, "team_123"),
+    };
+    defer login.deinit(std.testing.allocator);
+
+    const from_cred = catalogAccessAt(login, 0);
+    try std.testing.expectEqualStrings("acct_1", from_cred.accountId().?);
+
+    const direct = catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", "acct_1");
+    try std.testing.expectEqualStrings("acct_1", direct.accountId().?);
+    try std.testing.expect(catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", null).accountId() == null);
+    try std.testing.expect(catalogAccessForCredentialAndAccount(.fx_login, "login-token", "team_123", "").accountId() == null);
 }
 
 test "fx login catalog access requires a fresh credential and selected team" {

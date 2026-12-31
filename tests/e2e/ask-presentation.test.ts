@@ -3535,6 +3535,97 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  test(
+    "unicode-escaped secrets in a plain-text HTTP 400 error are masked while benign escapes stay",
+    async () => {
+      const decodeAsciiEscapes = (text: string) =>
+        text.replace(/\\u00([0-9a-fA-F]{2})/g, (m, hex) => {
+          const code = Number.parseInt(hex, 16);
+          return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : m;
+        });
+      const root = createRoot();
+      const tracePath = join(root.home, "trace.log");
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            "refused tok\\u005fheldEscMark91 and \\u0076\\u0063\\u0072_CanaryEsc1234567890 keep \\u0041",
+            { status: 400, headers: { "content-type": "text/plain" } },
+          ),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--no-save", "Say hi."], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          AI_GATEWAY_API_KEY: "tok_heldEscMark91",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "gateway,core",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const parsed = JSON.parse(result.stdout) as { output: string };
+      expect({ code: result.code, tracePath }).toEqual({ code: 1, tracePath });
+      for (const surface of [result.stdout, result.stderr, parsed.output, traceText]) {
+        for (const view of [surface, decodeAsciiEscapes(surface)]) {
+          expect({ view, tracePath }.view).not.toContain("heldEscMark91");
+          expect({ view, tracePath }.view).not.toContain("CanaryEsc1234567890");
+        }
+      }
+      expect(parsed.output).toContain("\\u0041");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "unicode-escaped secrets in a double-escaped JSON HTTP 400 error are masked while benign escapes stay",
+    async () => {
+      const decodeAsciiEscapes = (text: string) =>
+        text.replace(/\\u00([0-9a-fA-F]{2})/g, (m, hex) => {
+          const code = Number.parseInt(hex, 16);
+          return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : m;
+        });
+      const root = createRoot();
+      const tracePath = join(root.home, "trace.log");
+      const gateway = startFakeGateway([
+        () =>
+          Response.json(
+            {
+              error: {
+                type: "invalid_request_error",
+                message: "refused \\u0076ck_CanaryJsonEsc1234567 and tok\\u005fheldEscMark91 keep \\u0041",
+              },
+            },
+            { status: 400 },
+          ),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--no-save", "Say hi."], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          AI_GATEWAY_API_KEY: "tok_heldEscMark91",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "gateway,core",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const parsed = JSON.parse(result.stdout) as { output: string };
+      expect({ code: result.code, tracePath }).toEqual({ code: 1, tracePath });
+      for (const surface of [result.stdout, result.stderr, parsed.output, traceText]) {
+        for (const view of [surface, decodeAsciiEscapes(surface)]) {
+          expect({ view, tracePath }.view).not.toContain("heldEscMark91");
+          expect({ view, tracePath }.view).not.toContain("CanaryJsonEsc1234567");
+        }
+      }
+      expect(parsed.output).toContain("\\u0041");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {
@@ -7012,6 +7103,40 @@ test("curl_mask: outside seeded fuzz masks random curl user flags", async () => 
   for (const s of secrets) expect(trace, `trace leaked ${s}; trace: ${tracePath}`).not.toContain(s);
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
   expect(trace, `trace: ${tracePath}`).toContain("kind=curl_user");
+}, TIMEOUT * 3);
+
+test("curl_mask: split token in curl user value keeps next-line suffix masked", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "curl-split-trace.log");
+  const sk = "sk-proj-AbCd1234EfGh5678IjKl";
+  const cases = [
+    { id: "c_split_esc", action: `curl -u ${sk}\\nTAIL88`, want: "curl -u [redacted]\\\\n[redacted]", forbid: "TAIL88" },
+    { id: "c_split_user", action: `curl -u u:${sk}\\nTAIL99`, want: "curl -u [redacted]\\\\n[redacted]", forbid: "TAIL99" },
+    { id: "c_split_eq", action: `curl --user=${sk}\\nTAIL66`, want: "curl --user=[redacted]\\\\n[redact", forbid: "TAIL66" },
+    { id: "c_split_plain", action: "curl -u a:plain\\nKEEP77", want: "KEEP77", forbid: undefined },
+  ] as const;
+  const gateway = startFakeGateway(
+    cases.flatMap((c) => [
+      fakeGatewayToolCall(c.id, "shell", { action: c.action, command: "echo hi" }),
+      fakeGatewayFinalText(`DONE_${c.id}`),
+    ]),
+  );
+  gateways.push(gateway);
+  const env = { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const c of cases) {
+    const ok = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(ok.code, `${c.id}; trace: ${tracePath}`).toBe(0);
+    const parsed = JSON.parse(ok.stdout) as { tool_calls?: Array<{ call_id?: string; result?: { text?: string } }> };
+    const text = parsed.tool_calls?.find((call) => call.call_id === c.id)?.result?.text ?? "";
+    expect(text, `${c.id}; trace: ${tracePath}`).toContain(c.want);
+    if (c.forbid) expect(text, `${c.id}; trace: ${tracePath}`).not.toContain(c.forbid);
+  }
+  const trace = readFileSync(tracePath, "utf8");
+  for (const s of ["TAIL88", "TAIL99", "TAIL66"]) {
+    expect(trace, `trace leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+  }
 }, TIMEOUT * 3);
 
 function randB64Url(rng: () => number, len: number): string {

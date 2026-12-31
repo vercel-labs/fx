@@ -1582,12 +1582,17 @@ test "inFxFolderOrGuidesAgent matches every path under fx's folder across symlin
     try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, inside, inside));
     try std.testing.expect(!try inFxFolderOrGuidesAgent(alloc, sibling, sibling));
 
-    // A top-level symlink pointing to "/" fails closed, and an FX_HOME resolving to "/"
-    // (trimmed to "" by fxFolder) fails closed without calling openDirAbsolute on an empty path.
+    // A top-level symlink pointing to "/" fails closed, "/." is rejected as root, and a
+    // symlinked FX_HOME resolving to "/" (trimmed to "" by fxFolder) fails closed without
+    // calling openDirAbsolute on an empty path.
     profile_paths.resetFxHomeForTest();
     try fx.tmp.dir.symLink(io, "/", "home/.fx/skills", .{ .is_directory = true });
     try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
-    try profile_paths.useFxHome("/.", null);
+    try std.testing.expectError(error.FxHomeIsRoot, profile_paths.useFxHome("/.", null));
+    const root_fx = try std.Io.Dir.path.join(alloc, &.{ fx.top, "root-fx" });
+    defer alloc.free(root_fx);
+    try fx.tmp.dir.symLink(io, "/", "root-fx", .{ .is_directory = true });
+    try profile_paths.useFxHome(root_fx, null);
     try std.testing.expect(try inFxFolderOrGuidesAgent(alloc, plain_ws, plain_ws));
 }
 

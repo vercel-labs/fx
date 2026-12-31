@@ -1349,11 +1349,27 @@ describe("auto mode reviews writes inside fx's home folder", () => {
       expect(rootSkillsRes.gw.classifierRequests, "skills symlink to /").toHaveLength(1);
       expect(existsSync(rootSkillsTarget)).toBe(false);
 
-      // FX_HOME resolving to "/" (via "/." or "/..") fails closed without crashing.
+      // FX_HOME resolving to "/" (via "/." or "/..") is rejected at startup.
       const rootFxHome = createRoot();
       const rootFxTarget = join(rootFxHome.workspace, "plain.txt");
-      const rootFxRes = await runProbe(rootFxHome, rootFxHome.workspace, rootFxTarget, "caution", { FX_HOME: "/." });
-      expect(rootFxRes.gw.classifierRequests, "FX_HOME=/.").toHaveLength(1);
+      const rootFxGw = startReviewGateway([
+        () => fakeGatewayToolCall("probe", "write_file", { path: rootFxTarget, content: "updated\n" }),
+        () => fakeGatewayFinalText("DONE"),
+      ], "caution");
+      const rootFxRes = await runFx(["ask", "--json", "--no-save", "--auto", "Apply the file change."], {
+        cwd: rootFxHome.workspace,
+        env: {
+          ...runEnv(rootFxHome, rootFxGw),
+          FX_SOUND: "0",
+          FX_TEST_GEMINI_BASE_URL: rootFxGw.baseUrl,
+          FX_TRACE_LOG: join(rootFxHome.top, "trace-root-fx-home.log"),
+          FX_TRACE_SCOPES: "permission",
+          FX_HOME: "/.",
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(rootFxRes.code).toBe(1);
+      expect(rootFxRes.stderr).toBe("fx: FX_HOME can't be the root folder\n");
       expect(existsSync(rootFxTarget)).toBe(false);
     }
   }, TIMEOUT * 3);

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -21,6 +22,7 @@ import {
   fxChildEnv,
   runTeardown,
 } from "../evals/eval-helpers";
+import { lastFxLoginKey, renewKeyedFxLogin, signInKeyedFxLogin } from "./fx-login-store";
 import { bunSpawnFx } from "./fx-spawn";
 import { SeededRng } from "./net-sandbox/prng";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
@@ -163,14 +165,31 @@ function sha256Hex(input: string): string {
   return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
-function expectedCatalogFileName(
-  modelsUrl: string,
-  apiKey: string = TEST_API_KEY,
-  modelsUrlOverride: string = modelsUrl,
-): string {
-  const credIdent = sha256Hex(`api_key\0${apiKey}\0`).slice(0, 32);
-  const scope = `${modelsUrl}\n${modelsUrlOverride}\n\n\n${credIdent}`;
-  return `${sha256Hex(`${scope}\0authenticated\0ai_gateway_api_key\0`)}.json`;
+const ACCOUNT_SCOPED_SOURCES = new Set(["fx_login", "chatgpt_subscription", "grok_subscription", "google_subscription"]);
+
+function accessScopeDigest(level: "authenticated" | "public_only" | "host_managed", source: string | null, accountId: string | null = null, teamContext: string | null = null, token: string | null = null): Buffer {
+  if (level !== "authenticated" || source === "host_managed") return Buffer.alloc(32);
+  const effectiveToken = source !== null && ACCOUNT_SCOPED_SOURCES.has(source) ? (accountId ? null : token) : source === "vercel_oidc_token" ? null : token;
+  const hash = createHash("sha256");
+  const len = Buffer.alloc(8);
+  for (const field of [source, accountId, teamContext, effectiveToken]) {
+    if (field === null) { hash.update(Buffer.from([0])); continue; }
+    const bytes = Buffer.from(field, "utf8");
+    len.writeBigUInt64LE(BigInt(bytes.byteLength));
+    hash.update(Buffer.from([1])).update(len).update(bytes);
+  }
+  return hash.digest();
+}
+
+function digestCatalogFileName(scope: string, source: string | null, scopeDigest: Buffer | null, level = "authenticated", reason = ""): string {
+  const hash = createHash("sha256").update(`${scope}\0${level}\0${source ?? ""}\0${reason}`, "utf8");
+  if (scopeDigest !== null) hash.update(Buffer.from([0])).update(scopeDigest);
+  return `${hash.digest("hex")}.json`;
+}
+
+function expectedCatalogFileName(modelsUrl: string, apiKey: string = TEST_API_KEY, modelsUrlOverride: string = modelsUrl): string {
+  const scope = `${modelsUrl}\n${modelsUrlOverride}\n\n\n${sha256Hex(`api_key\0${apiKey}\0`).slice(0, 32)}`;
+  return digestCatalogFileName(scope, "ai_gateway_api_key", accessScopeDigest("authenticated", "ai_gateway_api_key", null, null, apiKey));
 }
 
 function catalogDir(fxHome: string): string {
@@ -1861,4 +1880,189 @@ describe("model catalog disk cache", () => {
     },
     FUZZ_TIMEOUT_MS,
   );
+});
+
+describe("model catalog cache isolates account and team", () => {
+  const MODEL_A = "deepseek/model-a-only";
+  const MODEL_B = "deepseek/model-b-only";
+  const SWITCH_FUZZ_SEED = 0x5c092026;
+  const baseName = (p: string) => p.split("/").pop()!;
+  const futureExpiry = () => Date.now() + 3_600_000;
+  const fxFileName = (url: string, accountId: string, teamId: string) =>
+    digestCatalogFileName(`${url}?teamId=${teamId}\n${url}\n\n${accountId}\n`, "fx_login", accessScopeDigest("authenticated", "fx_login", accountId, teamId, null));
+  const legacyFxFileName = (url: string, teamId: string) =>
+    digestCatalogFileName(`${url}?teamId=${teamId}\n${url}\n\n\n`, "fx_login", null);
+  const fxEnv = (gw: BarrierGateway, iso: IsolatedHome, label: string): Record<string, string | undefined> => ({
+    AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined, FX_DISABLE_KEYCHAIN: "1",
+    FX_NO_OPEN_BROWSER: "1", FX_TEST_OAUTH_ISSUER_URL: gw.baseUrl, FX_TRACE_LOG: join(iso.fxHome, `trace-${label}.log`),
+  });
+  const pairReply = (maxTokens: number, onlyModel: string): ModelsReplySpec => ({
+    status: 200,
+    data: buildModelsListPayload([{ maxTokens, tags: ["tool-use"] }, { id: onlyModel, maxTokens, tags: ["tool-use"] }]),
+  });
+  const setLogin = (iso: IsolatedHome, gw: BarrierGateway, accountId: string, teamId: string, token: string) =>
+    signInKeyedFxLogin(iso.home, {
+      issuer: gw.baseUrl, client_id: "test-client", access_token: token, refresh_token: `${token}-r`,
+      expires_at_ms: futureExpiry(), scope: "openid offline_access use:ai-gateway", token_type: "Bearer",
+      team_id: teamId, team_slug: `${teamId}-slug`, account_id: accountId,
+    });
+  const checkOk = (label: string, env: Record<string, string | undefined>, res: FxResult, iso: IsolatedHome, phase: PhaseRecorder, token: string, checkModels = false): string => {
+    const d = `${label} exit=${res.exitCode} maxTokens=${phase.chats[0]?.body.maxOutputTokens} files=[${listCatalogFiles(iso.fxHome).map(baseName).join(",")}] trace=${env.FX_TRACE_LOG} stderr=${res.stderr.slice(-160)}`;
+    assertNoCrash(res, d);
+    expect(res.exitCode, d).toBe(0);
+    if (checkModels) expect(phase.models[0]?.authorization, d).toBe(`Bearer ${token}`);
+    expect(phase.chats[0]?.authorization, d).toBe(`Bearer ${token}`);
+    return d;
+  };
+  const withEnvRun = (fn: (gw: BarrierGateway, iso: IsolatedHome) => Promise<void>) =>
+    withGateways(1, async ([gw], makeHome) => { await fn(gw!, makeHome()); gw!.stop(); assertAllGatewayEnvelopes(gw!); });
+
+  async function seedFx(gw: BarrierGateway, iso: IsolatedHome, label: string, accountId: string, teamId: string, token: string, modelsReply: ModelsReplySpec) {
+    setLogin(iso, gw, accountId, teamId, token);
+    const env = fxEnv(gw, iso, label);
+    const run = await runSettled({ gw, args: askArgs(`Seed ${label}`), iso, modelsReply, extraEnv: env });
+    checkOk(label, env, run.res, iso, run.phase, token, true);
+    return assertSinglePrivateCatalogFile(iso.fxHome);
+  }
+
+  async function assertIsolatedPair(gw: BarrierGateway, iso: IsolatedHome, a: readonly [string, string, string], b: readonly [string, string, string], tokensB: number, checkOutageFirst: boolean) {
+    const fileA = await seedFx(gw, iso, "seed-a", a[0], a[1], a[2], pairReply(16_384, MODEL_A));
+    expect(findModelInCatalog(fileA.parsed, MODEL_A)?.max_tokens).toBe(16_384);
+    setLogin(iso, gw, b[0], b[1], b[2]);
+    if (checkOutageFirst) {
+      const envOut = fxEnv(gw, iso, "b-500");
+      const out = await runWaitingForModels({ gw, args: ["ask", "--full-access", "--json", "--model", MODEL_A, "Outage"], iso, modelsReply: { status: 500, data: { error: "down" } }, extraEnv: envOut });
+      const dOut = checkOk("b-500", envOut, out.res, iso, out.phase, b[2]);
+      expect(out.chatArrivedBeforeRelease, dOut).toBe(false);
+      expect(out.phase.chats[0]?.body.maxOutputTokens, dOut).toBeUndefined();
+    }
+    const envB = fxEnv(gw, iso, "b-200");
+    const runB = await runWaitingForModels({ gw, args: askArgs("Second scope"), iso, modelsReply: pairReply(tokensB, MODEL_B), extraEnv: envB });
+    const dB = checkOk("b-200", envB, runB.res, iso, runB.phase, b[2], true);
+    expect(runB.chatArrivedBeforeRelease, dB).toBe(false);
+    expect(runB.phase.chats[0]?.body.maxOutputTokens, dB).toBe(tokensB);
+    const files = listCatalogFiles(iso.fxHome);
+    expect(files.length, dB).toBe(2);
+    expect(readFileSync(fileA.filePath, "utf8"), dB).toBe(fileA.bytes);
+    const fileBPath = files.find((f) => f !== fileA.filePath)!;
+    expect(findModelInCatalog(readCatalogFile(fileBPath), MODEL_B)?.max_tokens, dB).toBe(tokensB);
+    expect(findModelInCatalog(readCatalogFile(fileBPath), MODEL_A), dB).toBeUndefined();
+    expect(fileA.fileName, dB).toBe(fxFileName(gw.modelsUrl, a[0], a[1]));
+    expect(baseName(fileBPath), dB).toBe(fxFileName(gw.modelsUrl, b[0], b[1]));
+  }
+
+  test("different accounts on the same team use separate catalog copies", () =>
+    withEnvRun((gw, iso) => assertIsolatedPair(gw, iso, ["acct_a", "team_shared", "tok_a_1"], ["acct_b", "team_shared", "tok_b_1"], 65_536, true)), TEST_TIMEOUT_MS);
+
+  test("same account on different teams uses separate catalog copies", () =>
+    withEnvRun((gw, iso) => assertIsolatedPair(gw, iso, ["acct_a", "team_a", "tok_a_1"], ["acct_a", "team_b", "tok_a_1"], 32_768, false)), TEST_TIMEOUT_MS);
+
+  test("token renewal for the same account and team reuses the cached copy", () =>
+    withEnvRun(async (gw, iso) => {
+      const fileA = await seedFx(gw, iso, "renew-seed", "acct_a", "team_shared", "tok_a_1", pairReply(16_384, MODEL_A));
+      renewKeyedFxLogin(iso.home, { access_token: "tok_a_2", refresh_token: "tok_a_2-r", expires_at_ms: futureExpiry() });
+      const env = fxEnv(gw, iso, "renew-hit");
+      const run = await runSendFirstParallel({ gw, args: askArgs("Renewed hit"), iso, modelsReply: pairReply(65_536, MODEL_B), extraEnv: env });
+      const d = checkOk("renew-hit", env, run.res, iso, run.phase, "tok_a_2");
+      expect(run.bothArrivedBeforeRelease, d).toBe(true);
+      expect(run.modelsStillHeldAtChat, d).toBe(true);
+      expect(run.abortedBeforeStop, d).toBe(true);
+      expect(run.phase.chats[0]?.body.maxOutputTokens, d).toBe(16_384);
+      expect(assertSinglePrivateCatalogFile(iso.fxHome, fileA.fileName).fileName, d).toBe(fxFileName(gw.modelsUrl, "acct_a", "team_shared"));
+    }), TEST_TIMEOUT_MS);
+
+  test("legacy digest files are ignored on lookup", () =>
+    withEnvRun(async (gw, iso) => {
+      setLogin(iso, gw, "acct_a", "team_shared", "tok_a_1");
+      const legacyName = legacyFxFileName(gw.modelsUrl, "team_shared");
+      const legacyBytes = JSON.stringify({
+        version: 1,
+        models: [{ id: MODEL, model_type: "language", has_tool_use: true, has_vision: false, context_window: CONTEXT_WINDOW, max_tokens: 8_192 }],
+      });
+      const legacyPath = writePrivateCatalogBytes(iso.fxHome, legacyName, legacyBytes);
+      const env = fxEnv(gw, iso, "legacy-digest");
+      const run = await runWaitingForModels({ gw, args: askArgs("Legacy miss"), iso, modelsReply: pairReply(49_152, MODEL_A), extraEnv: env });
+      const d = checkOk("legacy-digest", env, run.res, iso, run.phase, "tok_a_1");
+      expect(run.chatArrivedBeforeRelease, d).toBe(false);
+      expect(run.phase.chats[0]?.body.maxOutputTokens, d).toBe(49_152);
+      expect(readFileSync(legacyPath, "utf8"), d).toBe(legacyBytes);
+      expect(lastFxLoginKey(iso.home), d).toBe("acct_a.team_shared");
+      expect(listCatalogFiles(iso.fxHome).map(baseName).sort(), d).toEqual([legacyName, fxFileName(gw.modelsUrl, "acct_a", "team_shared")].sort());
+    }), TEST_TIMEOUT_MS);
+
+  test("accountless auth.json loads without colliding with or writing a cache copy", () =>
+    withEnvRun(async (gw, iso) => {
+      const fileA = await seedFx(gw, iso, "seed-a", "acct_a", "team_shared", "tok_a_1", pairReply(16_384, MODEL_A));
+      for (const rel of ["logins.json", "logins", "credentials"]) rmSync(join(iso.fxHome, rel), { recursive: true, force: true });
+      const authPath = join(iso.fxHome, "auth.json");
+      const authPayload = JSON.stringify({
+        version: 1, issuer: gw.baseUrl, client_id: "test-client", access_token: "tok_legacy", refresh_token: "rt_legacy",
+        expires_at_ms: futureExpiry(), scope: "openid offline_access use:ai-gateway", token_type: "Bearer", team_id: "team_shared", team_slug: "team-shared",
+      }) + "\n";
+      writeFileSync(authPath, authPayload, { mode: 0o600 });
+      chmodSync(authPath, 0o600);
+      const env = fxEnv(gw, iso, "accountless-auth");
+      const run = await runWaitingForModels({ gw, args: askArgs("Accountless"), iso, modelsReply: pairReply(49_152, MODEL_B), extraEnv: env });
+      const d = checkOk("accountless-auth", env, run.res, iso, run.phase, "tok_legacy", true);
+      expect(run.chatArrivedBeforeRelease, d).toBe(false);
+      expect(run.phase.chats[0]?.body.maxOutputTokens, d).toBe(49_152);
+      expect(existsSync(authPath), d).toBe(true);
+      expect(readFileSync(authPath, "utf8"), d).toBe(authPayload);
+      expect(listCatalogFiles(iso.fxHome), d).toEqual([fileA.filePath]);
+      expect(readFileSync(fileA.filePath, "utf8"), d).toBe(fileA.bytes);
+    }), TEST_TIMEOUT_MS);
+
+  test("fixed-seed switches across account, team, and renewed token isolate cache files", () =>
+    withEnvRun(async (gw, iso) => {
+      const rng = new SeededRng(SWITCH_FUZZ_SEED);
+      const ids = [
+        { account: "acct_a", team: "team_1", maxTokens: 16_384, onlyModel: "deepseek/model-a1" },
+        { account: "acct_a", team: "team_2", maxTokens: 24_576, onlyModel: "deepseek/model-a2" },
+        { account: "acct_b", team: "team_1", maxTokens: 32_768, onlyModel: "deepseek/model-b1" },
+        { account: "acct_b", team: "team_2", maxTokens: 40_960, onlyModel: "deepseek/model-b2" },
+      ] as const;
+      const fileByIdx = new Map<number, string>();
+      const tokenByAccount = new Map<string, string>();
+      let currentKey: string | null = null;
+      let tokenSeq = 0;
+      for (let step = 0; step < 20; step += 1) {
+        const idx = rng.int(0, ids.length - 1);
+        const id = ids[idx]!;
+        const key = `${id.account}.${id.team}`;
+        const renew = !tokenByAccount.has(id.account) || rng.int(0, 1) === 1;
+        if (renew) tokenByAccount.set(id.account, `tok_${id.account}_${++tokenSeq}`);
+        const token = tokenByAccount.get(id.account)!;
+        if (currentKey === key && renew) renewKeyedFxLogin(iso.home, { access_token: token, refresh_token: `${token}-r`, expires_at_ms: futureExpiry() }, key);
+        else if (currentKey !== key || renew) setLogin(iso, gw, id.account, id.team, token);
+        currentKey = key;
+        const env = fxEnv(gw, iso, `fuzz-${step}`);
+        if (!fileByIdx.has(idx)) {
+          const before = new Set(listCatalogFiles(iso.fxHome));
+          const run = await runWaitingForModels({ gw, args: askArgs(`Switch ${step}`), iso, modelsReply: pairReply(id.maxTokens, id.onlyModel), extraEnv: env });
+          const d = checkOk(`step=${step} ${key}`, env, run.res, iso, run.phase, token);
+          expect(run.chatArrivedBeforeRelease, d).toBe(false);
+          expect(run.phase.chats[0]?.body.maxOutputTokens, d).toBe(id.maxTokens);
+          const added = listCatalogFiles(iso.fxHome).filter((f) => !before.has(f));
+          expect(added.length, d).toBe(1);
+          fileByIdx.set(idx, added[0]!);
+        } else {
+          const run = await runSendFirstParallel({ gw, args: askArgs(`Switch ${step}`), iso, modelsReply: pairReply(65_536, MODEL_B), extraEnv: env });
+          const d = checkOk(`step=${step} ${key}`, env, run.res, iso, run.phase, token);
+          expect(run.bothArrivedBeforeRelease, d).toBe(true);
+          expect(run.modelsStillHeldAtChat, d).toBe(true);
+          expect(run.abortedBeforeStop, d).toBe(true);
+          expect(run.phase.chats[0]?.body.maxOutputTokens, d).toBe(id.maxTokens);
+        }
+        expect(listCatalogFiles(iso.fxHome).length, `step=${step}`).toBe(fileByIdx.size);
+        for (const [seenIdx, filePath] of fileByIdx) {
+          const parsed = readCatalogFile(filePath);
+          for (let j = 0; j < ids.length; j += 1) {
+            expect(findModelInCatalog(parsed, ids[j]!.onlyModel)?.max_tokens).toBe(j === seenIdx ? ids[j]!.maxTokens : undefined);
+          }
+        }
+      }
+      expect(fileByIdx.size).toBe(ids.length);
+      expect(tokenSeq).toBeGreaterThan(ids.length);
+      for (const [seenIdx, filePath] of fileByIdx) expect(baseName(filePath)).toBe(fxFileName(gw.modelsUrl, ids[seenIdx]!.account, ids[seenIdx]!.team));
+    }), FUZZ_TIMEOUT_MS);
 });
