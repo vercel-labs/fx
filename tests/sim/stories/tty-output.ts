@@ -17,8 +17,8 @@ type ShellJson = {
 const DRAIN_DURATIONS_MS = [4_960, 5_020, 5_080, 5_140, 5_200, 5_260];
 const FORBIDDEN_CTRL = /[\x00-\x08\x0b-\x1f\x7f]/;
 const REPLAY_HANDLE_RE = /^fx-command-replay-[a-zA-Z0-9._-]+$/;
-/// The first digits of the blob's name, which a handle ends in.
-const BLOB_DIGITS_RE = /-([0-9a-f]{16})$/;
+/// The first digits of the blob's name, in the short handle of large output and in a whole handle.
+const BLOB_DIGITS_RE = /-([0-9a-f]{16})(?:[0-9a-f]{48}\.bin)?$/;
 
 const DRAIN_EMITTER_JS = [
   'import { writeSync } from "node:fs";',

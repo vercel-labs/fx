@@ -2141,11 +2141,12 @@ test "a request shortens large shell output that is saved, and nothing else" {
     const saved: types.ToolResultMemory = .{ .command_output_replay = .{ .available = .{ .handle = "fx-command-replay-65aea1a29a74-" ++ text_utils.repeat("6cbef48eb5ceac5f", 4) ++ ".bin", .framed_bytes = 1 } } };
     const messages = [_]ChatMessage{
         .{ .role = .user, .content = large },
-        .{ .role = .tool, .tool_name = "read_file", .content = large, .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "read_file", .content = large, .tool_result_memory = .{} },
         .{ .role = .tool, .tool_name = "shell", .content = large },
         .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = .{ .command_output_replay = .unavailable } },
         .{ .role = .tool, .tool_name = "shell", .content = "state=completed exit_code=0\noutput:\nok\n", .tool_result_memory = saved },
         .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "toolbox", .content = large, .tool_result_memory = saved },
     };
     try std.testing.expectEqual(messages[0..5].ptr, (try projectLargeShellOutput(arena, messages[0..5])).ptr);
     const sent = try projectLargeShellOutput(arena, &messages);
@@ -2153,6 +2154,7 @@ test "a request shortens large shell output that is saved, and nothing else" {
     const view = sent[5].content.?;
     try std.testing.expect(view.len <= 4 * 1024);
     try std.testing.expect(std.mem.find(u8, view, " truncated handle=fx-command-replay-65aea1a29a74-6cbef48eb5ceac5f\nnotice: 21000 bytes of output: ") != null);
+    try std.testing.expectEqualStrings(view, sent[6].content.?);
     // The conversation keeps the whole result, and the next request reads the same.
     try std.testing.expectEqualStrings(large, messages[5].content.?);
     try std.testing.expectEqualStrings(view, (try projectLargeShellOutput(arena, &messages))[5].content.?);
@@ -3108,11 +3110,12 @@ test "subagent history projection cleans every partial allocation failure" {
     );
 }
 
-/// Large shell output as the model reads it (`shell_result.largeOutputView`), in this request only.
+/// Large shell output as the model reads it (`shell_result.largeOutputView`), in this request only. A saved
+/// command output marks a shell result, since a toolbox run of the shell has the toolbox's name.
 fn projectLargeShellOutput(arena: Allocator, source: []const ChatMessage) Allocator.Error![]const ChatMessage {
     var projected: ?[]ChatMessage = null;
     for (source, 0..) |message, index| {
-        if (message.role != .tool or !std.mem.eql(u8, message.tool_name orelse "", "shell")) continue;
+        if (message.role != .tool) continue;
         const memory = message.tool_result_memory orelse continue;
         const replay = switch (memory.command_output_replay orelse continue) {
             .available => |descriptor| artifact_digest.shortHandle(descriptor.handle),

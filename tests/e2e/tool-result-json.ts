@@ -239,7 +239,7 @@ function parseUnsignedInt(raw: string, key: string): number {
 /// carried context-note blocks. Strictly rejects JSON payloads (`{...}`),
 /// out-of-order or unknown header tokens, invalid prose lines, and empty
 /// trailing bodies.
-/// The handle of a command's saved output as the model reads it: the run, then 16 of the 64 hash digits.
+/// The handle of large output as the model reads it: the run, then 16 of the 64 hash digits.
 export const MODEL_REPLAY_HANDLE = /^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{16}$/;
 
 /// The notice above large output: how many bytes it has, shown and omitted, and how the model reads the rest.

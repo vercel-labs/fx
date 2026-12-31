@@ -403,6 +403,22 @@ describe("large shell output", () => {
     ], ["--json", "--resume", session], OLD_BIN);
   }, TIMEOUT);
 
+  test.skipIf(!OLD_BIN)("a chat that an older fx (FX_TEST_OLD_BIN) saved gets the short view, and its short handle reads the middle", async () => {
+    const f = makeFixture("old-chat");
+    const lines = numberedLines(40_000).split("\n");
+    lines[400] = "MIDDLE_LINE the one that was left out";
+    const text = lines.join("\n");
+    writeFileSync(join(f.workspace, "out.txt"), text);
+    const { res } = await ask(f, [
+      () => sseCalls([run("out", "cat out.txt")]),
+      (body) => { expect(parseShellResult(result(body, "out")).output_delta).toBe(text); return done(body); },
+    ], ["--json"], OLD_BIN);
+    await ask(f, [
+      (body) => sseCalls([read("more", expectCut(result(body, "out"), text).handle, { query: "MIDDLE_LINE" })]),
+      (body) => { expect(result(body, "more")).toContain(lines[400]!); return done(body); },
+    ], ["--json", "--resume", (JSON.parse(res.stdout) as { session_id: string }).session_id]);
+  }, TIMEOUT);
+
   test.skipIf(!tmuxAvailable())("the terminal never shows the notice, and names the command in the rows that read more, live and after a resume", async () => {
     const f = makeFixture("tui");
     const lines = Array.from({ length: 150 }, (_, i) => `log-${String(i).padStart(3, "0")} ${"y".repeat(110)}`);
