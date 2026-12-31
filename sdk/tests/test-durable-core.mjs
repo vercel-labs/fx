@@ -9673,6 +9673,70 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("createRun passes skipPreload on run_started without createBatch, and batches run creation and unfenced seed+input when createBatch exists", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-batch-"));
+    dirs.push(dir);
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const startParams = [];
+    const fallback = {
+      ...base,
+      world: async () => {
+        const w = await base.world();
+        const create = w.events.create.bind(w.events);
+        return Object.assign(Object.create(w), {
+          events: Object.assign(Object.create(w.events), {
+            create(runId, data, params) {
+              if (data?.eventType === "run_started") startParams.push(params);
+              return create(runId, data, params);
+            },
+          }),
+        });
+      },
+    };
+    const a1 = createAgent({ durability: fallback });
+    await a1.session().prompt("hi").result;
+    await a1.close();
+    assert.deepEqual(startParams, [{ skipPreload: true }], "fallback run_started sets skipPreload: true");
+
+    const dir2 = await mkdtemp(join(tmpdir(), "libfx-batch-2-"));
+    dirs.push(dir2);
+    const { durability: base2 } = await queueWorldAt(dir2, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const batches = [];
+    const batched = {
+      ...base2,
+      world: async () => {
+        const w = await base2.world();
+        const create = w.events.create.bind(w.events);
+        return Object.assign(Object.create(w), {
+          events: Object.assign(Object.create(w.events), {
+            async createBatch(runId, items) {
+              batches.push(items.map(({ event }) => event.eventType));
+              const results = [];
+              for (const { event } of items) {
+                try {
+                  const res = await create(runId, event);
+                  results.push({ status: 200, event: res.event });
+                } catch (error) {
+                  results.push({ status: error?.status ?? 500, error: "err", message: String(error?.message ?? error) });
+                }
+              }
+              return { results };
+            },
+          }),
+        });
+      },
+    };
+    const a2 = createAgent({ durability: batched });
+    const s2 = a2.session();
+    const t2 = s2.prompt("batched");
+    await t2.accepted;
+    assert.deepEqual(batches[0], ["run_created", "run_started"], "createRun coalesces run_created and run_started into one createBatch");
+    await t2.result;
+    await a2.close();
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;

@@ -1441,15 +1441,41 @@ function createWorldBackend(world, durability) {
       // World creates a run only when none exists (a second one is refused,
       // 409), and its first event takes the first slot. A run that did not
       // exist held no event and no stream.
+      const batchError = (item) => Object.assign(new Error(String(item?.message ?? item?.error ?? `batch event failed with status ${item?.status}`)), {
+        status: item?.status,
+        code: item?.error,
+      });
       const createRun = async () => {
         let made = false;
+        const deploymentId = typeof world.getDeploymentId === "function" ? await world.getDeploymentId() : "libfx";
+        const runCreated = {
+          eventType: "run_created",
+          ...spec,
+          eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}"), executionContext: { queueNamespace } },
+        };
+        const runStarted = { eventType: "run_started", ...spec };
+        if (typeof world.events?.createBatch === "function") {
+          const response = await world.events.createBatch(runId, [{ event: runCreated }, { event: runStarted }]);
+          const results = response?.results;
+          if (!Array.isArray(results) || results.length !== 2) throw new Error("the World returned an unexpected batch result when creating the run");
+          const [createdItem, startedItem] = results;
+          if (createdItem?.error !== undefined) {
+            if (!/exist|conflict|409|already/i.test(String(createdItem.message ?? createdItem.error ?? "")) && createdItem.status !== 409) throw batchError(createdItem);
+          } else {
+            const slot = slotWritten(createdItem);
+            made = slot === firstEventSlot;
+            passOver(slot);
+          }
+          if (startedItem?.error !== undefined) {
+            if (!/exist|conflict|409|already|started|status/i.test(String(startedItem.message ?? startedItem.error ?? "")) && startedItem.status !== 409) throw batchError(startedItem);
+          } else {
+            passOver(slotWritten(startedItem));
+          }
+          created.add(runId);
+          return made;
+        }
         try {
-          const deploymentId = typeof world.getDeploymentId === "function" ? await world.getDeploymentId() : "libfx";
-          const slot = slotWritten(await world.events.create(runId, {
-            eventType: "run_created",
-            ...spec,
-            eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}"), executionContext: { queueNamespace } },
-          }));
+          const slot = slotWritten(await world.events.create(runId, runCreated));
           made = slot === firstEventSlot;
           passOver(slot);
         } catch (error) {
@@ -1457,7 +1483,7 @@ function createWorldBackend(world, durability) {
           if (!/exist|conflict|409|already/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }
         try {
-          passOver(slotWritten(await world.events.create(runId, { eventType: "run_started", ...spec })));
+          passOver(slotWritten(await world.events.create(runId, runStarted, { skipPreload: true })));
         } catch (error) {
           if (!/exist|conflict|409|already|started|status/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }
@@ -1660,6 +1686,40 @@ function createWorldBackend(world, durability) {
             reported = (await newestFirst(after, false)).events;
           }
         },
+        ...(typeof world.events?.createBatch === "function" ? {
+          // Batches multiple unfenced writes into one World RPC. Fenced entries
+          // stay on single-event append() because world-vercel@5.2.1 omits
+          // batch fence reports and maxSlot.
+          async appendBatch(entries) {
+            if (entries.length === 0) return [];
+            if (entries.length === 1 || entries.some(fencedEntry)) {
+              const out = [];
+              for (const entry of entries) out.push({ cursor: await this.append(entry), entry });
+              return out;
+            }
+            await ensureRun();
+            const payload = entries.map((entry) => ({
+              event: {
+                eventType: "step_created",
+                correlationId: `step_${ulid()}`,
+                eventData: { stepName: logStep, input: encoder.encode(JSON.stringify(entry)) },
+              },
+            }));
+            const response = await world.events.createBatch(runId, payload);
+            const results = response?.results;
+            if (!Array.isArray(results) || results.length !== entries.length) throw new Error("the World returned an unexpected batch result");
+            const appended = [];
+            for (let index = 0; index < entries.length; index += 1) {
+              const item = results[index];
+              if (item?.error !== undefined) throw batchError(item);
+              const slot = slotOf(item.event);
+              if (slot > known) known = slot;
+              appended.push({ cursor: String(slot), entry: entries[index] });
+            }
+            changed(runId);
+            return appended;
+          },
+        } : {}),
         watch(fn) {
           let set = watchers.get(runId);
           if (!set) watchers.set(runId, set = new Set());
@@ -1982,6 +2042,9 @@ const messageIdInUse = (message) => Object.assign(
 async function recordMessage(log, state, message) {
   if (idInUse(state, message)) throw messageIdInUse(message);
   const entries = messageEntries(state, message);
+  if (entries.length > 1 && typeof log.appendBatch === "function" && !entries.some(fencedEntry)) {
+    return log.appendBatch(entries);
+  }
   const appended = [];
   for (const entry of entries) appended.push({ cursor: await log.append(entry), entry });
   return appended;

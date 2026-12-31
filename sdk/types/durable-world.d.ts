@@ -12,6 +12,7 @@ export interface World {
   readonly specVersion?: number;
   readonly events: {
     create(runId: string, data: unknown, params?: unknown): unknown;
+    createBatch?(runId: string, events: unknown, params?: unknown): unknown;
     list(params: unknown): unknown;
   };
   readonly streams: {
