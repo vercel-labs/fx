@@ -6469,9 +6469,9 @@ test "reviewer escalates transport retry deadlines, resets on format retry, and 
     defer outcome.deinit(alloc);
     try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 5), state.sends);
-    // 0 -> 10s, 1 -> 20s, 2 -> 30s; malformed retry keeps the exact deadline
+    // 0 -> 5s, 1 -> 20s, 2 -> 30s; malformed retry keeps the exact deadline
     // of attempt 3 and resets `transport_retries` so the next 503 retries at 20s.
-    try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+    try std.testing.expect(state.budgets_ms[0] >= 3_000 and state.budgets_ms[0] <= 6_000);
     try std.testing.expect(state.budgets_ms[1] >= 18_000 and state.budgets_ms[1] <= 21_000);
     try std.testing.expect(state.budgets_ms[2] >= 28_000 and state.budgets_ms[2] <= 31_000);
     try std.testing.expectEqual(state.deadlines[2], state.deadlines[3]);
@@ -6484,6 +6484,84 @@ test "reviewer escalates transport retry deadlines, resets on format retry, and 
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=auto_review_usage ") != null);
     try std.testing.expect(std.mem.find(u8, trace, "input_tokens=120 output_tokens=15 cache_read_tokens=80 cache_write_tokens=10 reasoning_tokens=5") != null);
+}
+
+/// A reviewer that needs `answer_ms` for each answer: a send whose deadline is
+/// shorter ends at that deadline. Its first answer can be malformed or a
+/// proven caution, so the review asks again.
+const FakeSlowReviewer = struct {
+    answer_ms: i64,
+    first: enum { clear, malformed, caution },
+    sends: usize = 0,
+    answers: usize = 0,
+    /// Each send's deadline, rounded to whole seconds.
+    seconds: [16]i64 = @splat(0),
+    calls: [1]types.ToolCall = undefined,
+
+    fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, deadline: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const left_ms: i64 = @intCast(@divTrunc(deadline.raw.nanoseconds - awakeNow().raw.nanoseconds, std.time.ns_per_ms));
+        self.seconds[self.sends] = @divTrunc(left_ms + 500, 1_000);
+        self.sends += 1;
+        const took_ms = @min(@max(left_ms, 0), self.answer_ms);
+        _ = test_awake_offset_ms.fetchAdd(took_ms, .seq_cst);
+        _ = test_retry_now_ms.fetchAdd(@intCast(took_ms), .seq_cst);
+        if (took_ms < self.answer_ms) return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } };
+        self.answers += 1;
+        if (self.answers == 1 and self.first == .malformed) return .{ .completion = .{ .completion = .{ .content = "not a tool call" } } };
+        const caution = self.answers == 1 and self.first == .caution;
+        self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = if (caution)
+            "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"rm -rf fixtures/old\"}"
+        else
+            "{\"decision\":\"clear\"}" }};
+        return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+    }
+
+    /// Runs one review and requires that it clears with these deadlines.
+    fn expectDeadlines(self: *FakeSlowReviewer, expected: []const i64) !void {
+        defer test_awake_offset_ms.store(0, .seq_cst);
+        test_awake_offset_ms.store(0, .seq_cst);
+        var cancel = std.atomic.Value(bool).init(false);
+        const reviewer = Reviewer.withTransport(.{ .context = self, .send_fn = send, .build_fn = buildTestReviewPayload }, &cancel, Reviewer.default_timeout_ms);
+        var outcome = try reviewer.review(std.testing.allocator, ProofFixture.request);
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(i64, expected, self.seconds[0..self.sends]);
+        try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
+    }
+};
+
+test "a review's first send gets five seconds, and a slow reviewer is cut once at most up to twenty seconds" {
+    const Case = struct { answer_ms: i64, first: @FieldType(FakeSlowReviewer, "first") = .clear, deadlines: []const i64 };
+    const cases = [_]Case{
+        .{ .answer_ms = 4_300, .deadlines = &.{5} },
+        .{ .answer_ms = 6_000, .deadlines = &.{ 5, 20 } },
+        .{ .answer_ms = 15_000, .deadlines = &.{ 5, 20 } },
+        .{ .answer_ms = 28_000, .deadlines = &.{ 5, 20, 30 } },
+        // A confirming review starts at 5 s while nothing failed, and at 10 s
+        // after a failure.
+        .{ .answer_ms = 1_000, .first = .caution, .deadlines = &.{ 5, 5 } },
+        .{ .answer_ms = 6_000, .first = .caution, .deadlines = &.{ 5, 20, 10 } },
+        .{ .answer_ms = 12_000, .first = .caution, .deadlines = &.{ 5, 20, 10, 20 } },
+        // A malformed answer is asked again on what its deadline has left.
+        .{ .answer_ms = 1_000, .first = .malformed, .deadlines = &.{ 5, 4 } },
+        .{ .answer_ms = 6_000, .first = .malformed, .deadlines = &.{ 5, 20, 14 } },
+    };
+    for (cases) |case| {
+        var slow: FakeSlowReviewer = .{ .answer_ms = case.answer_ms, .first = case.first };
+        try slow.expectDeadlines(case.deadlines);
+    }
+    // Seeded: up to 10 s for each answer costs one lost send in the whole
+    // review, with or without a confirming review.
+    var prng = std.Random.DefaultPrng.init(0x6287_0005_0010_0020);
+    const random = prng.random();
+    for (0..300) |_| {
+        const answer_ms = random.intRangeAtMost(i64, 1, 9_900);
+        if (answer_ms > 4_900 and answer_ms < 5_100) continue;
+        const confirms = random.boolean();
+        var slow: FakeSlowReviewer = .{ .answer_ms = answer_ms, .first = if (confirms) .caution else .clear };
+        const deadlines: []const i64 = if (answer_ms > 5_000) &.{ 5, 20, 10 } else &.{ 5, 5 };
+        try slow.expectDeadlines(deadlines[0 .. deadlines.len - @intFromBool(!confirms)]);
+    }
 }
 
 test "slow completion past attempt deadline succeeds within review budget while transport timeout retries" {
@@ -6519,7 +6597,7 @@ test "slow completion past attempt deadline succeeds within review budget while 
                 },
                 .transport_timeouts => {
                     if (self.sends == 1) {
-                        _ = test_awake_offset_ms.fetchAdd(10_000, .seq_cst);
+                        _ = test_awake_offset_ms.fetchAdd(5_000, .seq_cst);
                         return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } };
                     }
                     if (self.sends == 2) {
@@ -6533,7 +6611,7 @@ test "slow completion past attempt deadline succeeds within review budget while 
         }
     };
 
-    // Valid decision completing at 15 s (past the 10 s attempt deadline, within
+    // Valid decision completing at 15 s (past the 5 s attempt deadline, within
     // the 120 s overall budget) succeeds without retrying.
     {
         test_awake_offset_ms.store(0, .seq_cst);
@@ -6550,7 +6628,7 @@ test "slow completion past attempt deadline succeeds within review budget while 
         var outcome = try reviewer.review(alloc, request);
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), state.sends);
-        try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+        try std.testing.expect(state.budgets_ms[0] >= 3_000 and state.budgets_ms[0] <= 6_000);
         try std.testing.expectEqual(std.meta.Tag(ParseOutcome).valid, std.meta.activeTag(outcome));
         try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
         try std.testing.expectEqual(AttemptLog.Result.answered, log.last().?.result);
@@ -6573,7 +6651,7 @@ test "slow completion past attempt deadline succeeds within review budget while 
         try std.testing.expectEqual(InvalidReason.construction_timed_out, outcome.invalid);
     }
 
-    // A provider that times out at 10 s and 20 s still retries on 10 / 20 / 30 s.
+    // A provider that times out at 5 s and 20 s still retries on 5 / 20 / 30 s.
     {
         test_awake_offset_ms.store(0, .seq_cst);
         var state: State = .{ .mode = .transport_timeouts };
@@ -6586,7 +6664,7 @@ test "slow completion past attempt deadline succeeds within review budget while 
         var outcome = try reviewer.review(alloc, ProofFixture.request);
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 3), state.sends);
-        try std.testing.expect(state.budgets_ms[0] >= 8_000 and state.budgets_ms[0] <= 11_000);
+        try std.testing.expect(state.budgets_ms[0] >= 3_000 and state.budgets_ms[0] <= 6_000);
         try std.testing.expect(state.budgets_ms[1] >= 18_000 and state.budgets_ms[1] <= 21_000);
         try std.testing.expect(state.budgets_ms[2] >= 28_000 and state.budgets_ms[2] <= 31_000);
         try std.testing.expectEqual(std.meta.Tag(ParseOutcome).valid, std.meta.activeTag(outcome));
