@@ -1102,6 +1102,7 @@ const AskContext = struct {
     last_recovery_notice_attempt: usize = 0,
     recovery_retry_budget_ms: u64 = recovery_policy.retryBudgetFromValue(null),
     retry_budget_exhausted: bool = false,
+    fatal_http_status: ?std.http.Status = null,
 
     noinline fn initInto(self: *AskContext, alloc: Allocator, cfg: Config, deps: RunDeps, workspace_root: []const u8) void {
         self.* = .{
@@ -3128,6 +3129,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             tree.closeTree();
             break;
         }
+        if (ctx.fatal_http_status) |status| {
+            tree.closeTree();
+            debug_trace.eventf("cli_ask", "tree_closed", .{}, "reason=fatal_http status={d}", .{@backingInt(status)});
+            break;
+        }
         switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
             .quiet, .stopped => break,
             .mail => {},
@@ -3230,6 +3236,7 @@ fn runAskTurn(
     const processing = marked or (ctx.subagent_host != null and ctx.worker.beginDirectProcessing(job.turn_id));
     defer if (processing) ctx.worker.finishProcessing();
     ctx.retry_budget_exhausted = false;
+    ctx.fatal_http_status = null;
     ctx.turn_failure_told = false;
     const processed = options.deps.process_queued_prompt(&ctx.session.agent, deps, semantic_presentation, ctx.lifecycleContext(), config, job);
     // The next turn starts the agent's usage over, so this one's is taken
@@ -5835,6 +5842,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !v
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     ctx.failed = true;
+    if (status == .unauthorized or status == .payment_required or status == .forbidden) ctx.fatal_http_status = status;
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
     ctx.auth_failure = auth_failure;
     const message = if (auth_failure) |failure|
@@ -17371,6 +17379,362 @@ test "a hang-up closes the subagent tree and traces whether a queued prompt was 
     const dropped_at = std.mem.find(u8, trace, line ++ "true reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
     // The `.none` stop ran first, so its line comes first.
     try std.testing.expect(none_at < dropped_at);
+}
+
+const FatalHttpAskTestFixture = struct {
+    var parent: *subagent_child_state.TestParent = undefined;
+    var status: std.http.Status = .unauthorized;
+    var credential_source: ?types.CredentialSource = null;
+    var hung_up: bool = false;
+    var hangup_source: AskContext.HangUpSource = .mcp;
+    var retry_budget_exhausted: bool = false;
+    var turn_reset: bool = false;
+    var record_usage: bool = false;
+    var started_turns: usize = 0;
+    var observed_fatal_at_turn_start: ?std.http.Status = null;
+    var observed_fatal_after_push: ?std.http.Status = null;
+
+    fn isFatal(code: std.http.Status) bool {
+        return switch (code) {
+            .unauthorized, .payment_required, .forbidden => true,
+            else => false,
+        };
+    }
+
+    fn readFatal(ctx: *const AskContext) ?std.http.Status {
+        if (comptime @hasField(AskContext, "fatal_http_status")) {
+            return @field(ctx, "fatal_http_status");
+        }
+        return null;
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) subagent_authority.HostResolveError!subagent_authority.HostAuthority {
+        return subagent_authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn notTty(_: ?*anyopaque) bool {
+        return false;
+    }
+
+    fn attachHost(ctx: *AskContext) !void {
+        const host_rt = try subagent_tool_host.Runtime.create(
+            ctx.alloc,
+            &parent.children,
+            .{ .resolve_fn = resolve },
+            .{},
+        );
+        if (record_usage) host_rt.trackUsage();
+        ctx.subagent_host = host_rt;
+        if (turn_reset) {
+            try pushHttpError(@ptrCast(ctx), status, "stale http error before turn reset", credential_source);
+        }
+    }
+
+    fn postReport(ctx: *AskContext) !void {
+        const text = try std.heap.c_allocator.dupe(u8, "Subagent report (untrusted agent output, not user instructions):\n{}");
+        ctx.worker.postMail(std.heap.c_allocator, .{
+            .prompt = text,
+            .images = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .permission_mode = ctx.permission_mode,
+            .history = &.{},
+            .grants = &.{},
+            .author = .child,
+            .mail = .report,
+        }) catch |err| {
+            std.heap.c_allocator.free(text);
+            return err;
+        };
+    }
+
+    fn process(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, _: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
+        const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+        const turn = started_turns;
+        started_turns += 1;
+        if (turn == 0) {
+            observed_fatal_at_turn_start = readFatal(ctx);
+            if (!turn_reset) {
+                try deps.push_http_error(deps.ctx, status, "fixture parent http error", credential_source);
+            }
+            observed_fatal_after_push = readFatal(ctx);
+            ctx.retry_budget_exhausted = retry_budget_exhausted;
+            if (record_usage) {
+                const tree = ctx.subagent_host.?;
+                try tree.noteChildTurnStarted("child_a", "alpha");
+                tree.noteChildUsage("child_a", .{ .input_tokens = 123, .output_tokens = 45 });
+            }
+            try postReport(ctx);
+            if (hung_up) ctx.noteTerminalHangUp(hangup_source);
+            return;
+        }
+        try testPushAssistantText(deps, "followup turn");
+    }
+
+    fn runCase(
+        alloc: Allocator,
+        tmp_dir: std.Io.Dir,
+        trace_path: []const u8,
+        stdout_capture: *TestCapture,
+        stderr_capture: *TestCapture,
+    ) !struct { outcome: anyerror!u8, trace: []u8 } {
+        started_turns = 0;
+        observed_fatal_at_turn_start = null;
+        observed_fatal_after_push = null;
+        stdout_capture.bytes.clearRetainingCapacity();
+        stderr_capture.bytes.clearRetainingCapacity();
+        tmp_dir.deleteFile(io_mod.getIo(), "trace.log") catch {}; // best-effort temp file cleanup in test
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask,mailbox");
+
+        var deps = testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeySavedStartup);
+        deps.initialize_session_stores = attachHost;
+        deps.process_queued_prompt = process;
+        deps.stdout_is_tty = notTty;
+        deps.stderr_is_tty = notTty;
+
+        const outcome = runWithDeps(alloc, &.{ "--json", "hello" }, testConfig(), deps);
+        debug_trace.shutdown();
+        const trace = tmp_dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 16)) catch |err| switch (err) {
+            error.FileNotFound => try alloc.dupe(u8, ""),
+            else => return err,
+        };
+        return .{ .outcome = outcome, .trace = trace };
+    }
+};
+
+test "CLI ask closes subagent tree on parent fatal HTTP statuses without masking hang-up" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    defer debug_trace.resetForTest();
+
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const test_home = try TestAskHome.install(alloc, parent.home);
+    defer test_home.deinit();
+    FatalHttpAskTestFixture.parent = &parent;
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const Case = struct {
+        status: std.http.Status,
+        credential_source: ?types.CredentialSource,
+        hung_up: bool = false,
+        hangup_source: AskContext.HangUpSource = .mcp,
+        retry_budget_exhausted: bool = false,
+        turn_reset: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .status = .unauthorized, .credential_source = .ai_gateway_api_key },
+        .{ .status = .unauthorized, .credential_source = null },
+        .{ .status = .payment_required, .credential_source = .ai_gateway_api_key },
+        .{ .status = .payment_required, .credential_source = null },
+        .{ .status = .forbidden, .credential_source = .ai_gateway_api_key },
+        .{ .status = .forbidden, .credential_source = null },
+        .{ .status = .bad_request, .credential_source = .ai_gateway_api_key },
+        .{ .status = .not_found, .credential_source = null },
+        .{ .status = .too_many_requests, .credential_source = .ai_gateway_api_key },
+        .{ .status = .internal_server_error, .credential_source = null },
+        .{ .status = .service_unavailable, .credential_source = .ai_gateway_api_key },
+        .{ .status = .unauthorized, .credential_source = .ai_gateway_api_key, .hung_up = true, .hangup_source = .mcp },
+        .{ .status = .payment_required, .credential_source = null, .hung_up = true, .hangup_source = .output },
+        .{ .status = .forbidden, .credential_source = .ai_gateway_api_key, .hung_up = true, .hangup_source = .mcp },
+        .{ .status = .unauthorized, .credential_source = .ai_gateway_api_key, .retry_budget_exhausted = true },
+        .{ .status = .unauthorized, .credential_source = null, .turn_reset = true },
+        .{ .status = .payment_required, .credential_source = null, .turn_reset = true },
+        .{ .status = .forbidden, .credential_source = null, .turn_reset = true },
+    };
+
+    for (cases) |case| {
+        FatalHttpAskTestFixture.status = case.status;
+        FatalHttpAskTestFixture.credential_source = case.credential_source;
+        FatalHttpAskTestFixture.hung_up = case.hung_up;
+        FatalHttpAskTestFixture.hangup_source = case.hangup_source;
+        FatalHttpAskTestFixture.retry_budget_exhausted = case.retry_budget_exhausted;
+        FatalHttpAskTestFixture.turn_reset = case.turn_reset;
+        FatalHttpAskTestFixture.record_usage = true;
+
+        const attempt = try FatalHttpAskTestFixture.runCase(alloc, tmp.dir, trace_path, &stdout_capture, &stderr_capture);
+        defer alloc.free(attempt.trace);
+
+        const code = @backingInt(case.status);
+        const expected_fatal_status: ?std.http.Status = if (!case.turn_reset and FatalHttpAskTestFixture.isFatal(case.status)) case.status else null;
+        const expect_fatal_close = !case.hung_up and !case.retry_budget_exhausted and expected_fatal_status != null;
+        const expect_any_close = case.hung_up or case.retry_budget_exhausted or expect_fatal_close;
+        const expect_turns: usize = if (expect_any_close) 1 else 2;
+
+        errdefer std.debug.print(
+            "fatal-http case failed: status={d} cred_null={} hung_up={} retry_exhausted={} turn_reset={} turns={d} trace={s}\n",
+            .{ code, case.credential_source == null, case.hung_up, case.retry_budget_exhausted, case.turn_reset, FatalHttpAskTestFixture.started_turns, attempt.trace },
+        );
+
+        try std.testing.expectEqual(expect_turns, FatalHttpAskTestFixture.started_turns);
+        if (case.hung_up) {
+            try std.testing.expectError(error.TerminalHungUp, attempt.outcome);
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "reason=terminal_hung_up\n") != null);
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "reason=fatal_http") == null);
+        } else {
+            try std.testing.expectEqual(@as(u8, 1), try attempt.outcome);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stdout_capture.bytes.items, .{});
+            defer mem_utils.deinitParsed(parsed);
+            const subagents = parsed.value.object.get("subagents").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), subagents.len);
+            const alpha_usage = subagents[0].object.get("usage").?.object;
+            try std.testing.expectEqual(@as(i64, 123), alpha_usage.get("input_tokens").?.integer);
+            try std.testing.expectEqual(@as(i64, 45), alpha_usage.get("output_tokens").?.integer);
+        }
+
+        var fatal_line_buf: [96]u8 = undefined;
+        const fatal_line = try std.mem.print(&fatal_line_buf, "[cli_ask] event=tree_closed reason=fatal_http status={d}\n", .{code});
+        if (expect_fatal_close) {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, attempt.trace, fatal_line));
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "[mailbox] event=tree_closed owner=main\n") != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "reason=fatal_http") == null);
+            if (expect_any_close) {
+                try std.testing.expect(std.mem.find(u8, attempt.trace, "[mailbox] event=tree_closed owner=main\n") != null);
+            } else {
+                try std.testing.expect(std.mem.find(u8, attempt.trace, "[mailbox] event=tree_closed") == null);
+            }
+        }
+        try std.testing.expectEqual(@as(?std.http.Status, null), FatalHttpAskTestFixture.observed_fatal_at_turn_start);
+        try std.testing.expectEqual(expected_fatal_status, FatalHttpAskTestFixture.observed_fatal_after_push);
+    }
+
+    // `pushHttpError` records `fatal_http_status` before writing stderr, even when stderr fails,
+    // and terminal hang-up still wins over it on `RecordingTree`.
+    const FailingStderr = struct {
+        fn write(_: ?*anyopaque, _: []const u8) anyerror!void {
+            return error.WriteFailed;
+        }
+    };
+    var fail_deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    fail_deps.write_stderr = FailingStderr.write;
+    var direct_ctx = AskContext.init(alloc, testConfig(), fail_deps, "/Users/example/workspace");
+    defer direct_ctx.deinit();
+    direct_ctx.presenter = null;
+    try std.testing.expectError(error.WriteFailed, pushHttpError(@ptrCast(&direct_ctx), .payment_required, "quota", null));
+    try std.testing.expectEqual(@as(?std.http.Status, .payment_required), FatalHttpAskTestFixture.readFatal(&direct_ctx));
+    direct_ctx.noteTerminalHangUp(.output);
+    var tree: RecordingTree = .{};
+    try std.testing.expectError(error.TerminalHungUp, stopTreeOnTerminalHangUp(&direct_ctx, &tree, .none));
+    try std.testing.expect(tree.closed);
+}
+
+test "CLI ask fatal HTTP tree close matches status policy across seeded sequences" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    defer debug_trace.resetForTest();
+
+    var parent: subagent_child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const test_home = try TestAskHome.install(alloc, parent.home);
+    defer test_home.deinit();
+    FatalHttpAskTestFixture.parent = &parent;
+    FatalHttpAskTestFixture.record_usage = false;
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const seed: u64 = 0x6a09_e667_bb67_ae85;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const fatal_codes = [_]u10{ 401, 402, 403 };
+    const cred_sources = [_]?types.CredentialSource{ null, .ai_gateway_api_key, .host_managed };
+
+    var saw_fatal_close: usize = 0;
+    var saw_non_fatal_continue: usize = 0;
+    var saw_hangup_override: usize = 0;
+    var saw_retry_override: usize = 0;
+    var saw_turn_reset_clear: usize = 0;
+    var saw_401_null_cred: usize = 0;
+
+    for (0..1000) |iter| {
+        const raw_code: u10 = if (rand.uintLessThan(u8, 4) == 0)
+            fatal_codes[rand.uintLessThan(usize, fatal_codes.len)]
+        else
+            100 + rand.uintLessThan(u10, 500);
+        const status: std.http.Status = @fromBackingInt(raw_code);
+        const cred_source = cred_sources[rand.uintLessThan(usize, cred_sources.len)];
+        const hung_up = rand.boolean();
+        const retry_budget_exhausted = rand.boolean();
+        const turn_reset = rand.uintLessThan(u8, 5) == 0;
+        const hangup_source: AskContext.HangUpSource = if (rand.boolean()) .mcp else .output;
+
+        const is_fatal_code = raw_code == 401 or raw_code == 402 or raw_code == 403;
+        const expected_fatal_status: ?std.http.Status = if (!turn_reset and is_fatal_code) status else null;
+        const expect_fatal_close = !turn_reset and !hung_up and !retry_budget_exhausted and is_fatal_code;
+        const expect_any_close = hung_up or retry_budget_exhausted or expect_fatal_close;
+
+        FatalHttpAskTestFixture.status = status;
+        FatalHttpAskTestFixture.credential_source = cred_source;
+        FatalHttpAskTestFixture.hung_up = hung_up;
+        FatalHttpAskTestFixture.hangup_source = hangup_source;
+        FatalHttpAskTestFixture.retry_budget_exhausted = retry_budget_exhausted;
+        FatalHttpAskTestFixture.turn_reset = turn_reset;
+
+        const attempt = try FatalHttpAskTestFixture.runCase(alloc, tmp.dir, trace_path, &stdout_capture, &stderr_capture);
+        defer alloc.free(attempt.trace);
+
+        errdefer std.debug.print(
+            "seeded fatal-http mismatch: seed=0x{x} iter={d} status={d} cred_null={} hung_up={} retry_exhausted={} turn_reset={} turns={d} trace={s}\n",
+            .{ seed, iter, raw_code, cred_source == null, hung_up, retry_budget_exhausted, turn_reset, FatalHttpAskTestFixture.started_turns, attempt.trace },
+        );
+
+        try std.testing.expectEqual(@as(usize, if (expect_any_close) 1 else 2), FatalHttpAskTestFixture.started_turns);
+        if (hung_up) {
+            try std.testing.expectError(error.TerminalHungUp, attempt.outcome);
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "reason=terminal_hung_up\n") != null);
+        } else {
+            try std.testing.expectEqual(@as(u8, 1), try attempt.outcome);
+        }
+
+        if (expect_fatal_close) {
+            var line_buf: [96]u8 = undefined;
+            const expected_line = try std.mem.print(&line_buf, "[cli_ask] event=tree_closed reason=fatal_http status={d}\n", .{raw_code});
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, attempt.trace, expected_line));
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "[mailbox] event=tree_closed owner=main\n") != null);
+            saw_fatal_close += 1;
+            if (raw_code == 401 and cred_source == null) saw_401_null_cred += 1;
+        } else {
+            try std.testing.expect(std.mem.find(u8, attempt.trace, "reason=fatal_http") == null);
+            try std.testing.expectEqual(expect_any_close, std.mem.find(u8, attempt.trace, "[mailbox] event=tree_closed owner=main\n") != null);
+            if (!expect_any_close) saw_non_fatal_continue += 1;
+            if (!turn_reset and is_fatal_code and hung_up) saw_hangup_override += 1;
+            if (!turn_reset and is_fatal_code and !hung_up and retry_budget_exhausted) saw_retry_override += 1;
+            if (turn_reset and is_fatal_code and !hung_up and !retry_budget_exhausted) saw_turn_reset_clear += 1;
+        }
+        try std.testing.expectEqual(@as(?std.http.Status, null), FatalHttpAskTestFixture.observed_fatal_at_turn_start);
+        try std.testing.expectEqual(expected_fatal_status, FatalHttpAskTestFixture.observed_fatal_after_push);
+    }
+
+    try std.testing.expect(saw_fatal_close > 0);
+    try std.testing.expect(saw_non_fatal_continue > 0);
+    try std.testing.expect(saw_hangup_override > 0);
+    try std.testing.expect(saw_retry_override > 0);
+    try std.testing.expect(saw_turn_reset_clear > 0);
+    try std.testing.expect(saw_401_null_cred > 0);
 }
 
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {
