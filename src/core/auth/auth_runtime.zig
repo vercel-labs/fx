@@ -3075,6 +3075,8 @@ pub const StatusSnapshot = struct {
     required_source: ?credentials.Source = null,
     team: ?[]const u8 = null,
     owned_team: ?[]u8 = null,
+    google_email_buf: [256]u8 = undefined,
+    google_email_len: usize = 0,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     failure: ?CredentialFailure = null,
@@ -3092,6 +3094,11 @@ pub const StatusSnapshot = struct {
     pub fn deinit(self: *StatusSnapshot, alloc: Allocator) void {
         if (self.owned_team) |team| alloc.free(team);
         self.* = .{};
+    }
+
+    /// The signed-in Google account's email, only while the Google AI Ultra plan is active.
+    pub fn account(self: *const StatusSnapshot) ?[]const u8 {
+        return if (self.google_email_len == 0) null else self.google_email_buf[0..self.google_email_len];
     }
 
     pub fn activeSourceLabel(self: StatusSnapshot) []const u8 {
@@ -3368,7 +3375,7 @@ pub fn loadStatusSnapshotForProviderWithOptions(
         defer credential.deinit(alloc);
         const expired = credential.needsRefreshAt(io_mod.milliTimestamp());
         const owned_team = takeDisplayTeam(alloc, &credential);
-        return .{
+        var snapshot: StatusSnapshot = .{
             .active_source = credential.source,
             .team = owned_team,
             .owned_team = owned_team,
@@ -3380,6 +3387,10 @@ pub fn loadStatusSnapshotForProviderWithOptions(
             .google_connected = google_connected,
             .expired = expired,
         };
+        if (credential.source == .google_subscription) {
+            if (google_oauth.activeEmailInto(alloc, &snapshot.google_email_buf)) |email| snapshot.google_email_len = email.len;
+        }
+        return snapshot;
     }
     return .{
         .required_source = if (provider) |selected_provider| requestedSource(selected_provider, preferred) else preferred,
