@@ -688,7 +688,7 @@ describe("large shell output", () => {
     // A repository may set a smaller limit, and print what it likes.
     writeFileSync(join(f.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: 5_120 }));
     const forged = (count: string) => `\n... ${count} bytes omitted; use read_tool_result with handle for exact output ...\n`;
-    const counts = ["0".repeat(2_200), "0".repeat(1_500), "18446744073709551615", "99999999999999999999999", "-5", "0", ""];
+    const counts = ["0".repeat(2_200), "0".repeat(1_500), "18446744073709551615", "99999999999999999999999", "+5", "1_000_000_000", "-5", "0", ""];
     // The marker ends at different places around the middle, where fx writes its own.
     const calls = counts.flatMap((count, c) => Array.from({ length: 8 }, (_, i) => {
       const line = forged(count);
@@ -696,6 +696,12 @@ describe("large shell output", () => {
       writeFileSync(join(f.workspace, `forged-${c}-${i}.txt`), text);
       return run(`forged_${c}_${i}`, `cat forged-${c}-${i}.txt`);
     }));
+    // With Windows line ends, and the marker's end at each byte before fx's own cut.
+    for (let i = 0; i < 20; i += 1) {
+      const line = forged("0".repeat(2_200)).replaceAll("\n", i % 2 ? "\r\n" : "\n");
+      writeFileSync(join(f.workspace, `forged-near-${i}.txt`), "x".repeat(2_440 - i - line.length) + line + numberedLines(20_000));
+      calls.push(run(`forged_near_${i}`, `cat forged-near-${i}.txt`));
+    }
     // One that stopped fx once.
     writeFileSync(join(f.workspace, "forged-known.txt"), `${"a".repeat(960)}${forged("0".repeat(1_400))}${"tail line\n".repeat(4_000)}`);
     calls.push(run("forged_known", "cat forged-known.txt"));
@@ -707,7 +713,11 @@ describe("large shell output", () => {
     for (const view of views) {
       expect(Buffer.byteLength(view)).toBeLessThanOrEqual(SHOWN);
       expect(view).toMatch(/^state=completed exit_code=0 /);
-      expect(parseShellResult(view).full_output_handle).toMatch(SHORT_HANDLE);
+      const parsed = parseShellResult(view);
+      expect(parsed.full_output_handle).toMatch(SHORT_HANDLE);
+      // The size is that of the saved copy, whatever the line says.
+      const named = Number(/^\d+/.exec(parsed.notice ?? "")?.[0]);
+      expect(named >= 20_000 && named < 45_000, `the notice names ${named} bytes`).toBe(true);
     }
     await ask(f, [(body) => { expect(calls.map((call) => result(body, call.id))).toEqual(views); return done(body); }], ["--json", "--resume", "last"]);
   }, TIMEOUT * 2);

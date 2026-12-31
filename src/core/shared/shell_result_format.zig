@@ -719,7 +719,7 @@ test "largeOutputView takes the size of a result that left out a part from the s
     const header = "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin\noutput:\n";
     // Whatever number fx or the command wrote there, the view is the same.
     var first_view: ?[]const u8 = null;
-    for ([_][]const u8{ "286755", "0", text_utils.repeat("0", 2200), "18446744073709551615" }) |count| {
+    for ([_][]const u8{ "286755", "0", text_utils.repeat("0", 2200), "18446744073709551615", "99999999999999999999999", "+5", "1_000_000_000" }) |count| {
         const marker = try arena.print("\n... {s} bytes omitted; use read_tool_result with handle for exact output ...\n", .{count});
         const view = (try largeOutputView(arena, try std.mem.concat(arena, u8, &.{ header, half, marker, half }), "h", 300_000)).?;
         try testing.expect(std.mem.find(u8, view, "\nnotice: 300000" ++ large_output_note ++ "\noutput:\na line\n") != null);
