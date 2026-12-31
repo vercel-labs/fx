@@ -5,6 +5,7 @@ const command_admission = @import("../permissions/command_admission.zig");
 const direct_command = @import("../permissions/direct_command.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
+const safe_git = @import("../shell_command/safe_git.zig");
 const launch = @import("../runner/runner.zig");
 
 /// An admitted foreground command prepared for local execution.
@@ -46,7 +47,7 @@ pub fn foregroundResultComparisonLimit(
     approved_shell_limit: usize,
 ) usize {
     return switch (command) {
-        .direct_read_only => direct_command.direct_output_limit_bytes,
+        .direct_read_only => |plan| if ((comptime command_runner.supports_foreground_session) and plan.stages.len == 1 and plan.stages[0].environment_profile == .git_read_only) approved_shell_limit else direct_command.direct_output_limit_bytes,
         .approved_shell => approved_shell_limit,
     };
 }
@@ -67,7 +68,11 @@ pub fn executePreparedCommand(
 ) !CommandResult {
     return switch (command) {
         .direct_read_only => |plan| .{
-            .result = try direct_command.executeDirectReadOnly(cfg, alloc, plan),
+            .result = if ((comptime command_runner.supports_foreground_session) and plan.stages.len == 1 and plan.stages[0].environment_profile == .git_read_only) blk: {
+                var env = try safe_git.environment(alloc);
+                defer env.deinit();
+                break :blk try command_runner.executeDirectArgv(cfg, alloc, plan.command, plan.cwd, plan.stages[0].argv, &env);
+            } else try direct_command.executeDirectReadOnly(cfg, alloc, plan),
         },
         .approved_shell => |shell| blk: {
             var result = if (shell.run_command) |launch_text|
@@ -184,4 +189,68 @@ test "approved shell hands its termination grace to the runner config" {
     try std.testing.expectEqual(@as(?u64, 7), bound.shell_grant_epoch);
     try std.testing.expectEqual(@as(?i64, 1500), bound.termination_grace_ms);
     try std.testing.expect(bound.safe_git_env);
+}
+
+test "local executor uses approved shell limit only for single-stage git direct plans" {
+    const argv = [_][]const u8{"/usr/bin/git"};
+    const git_stage = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/git",
+        .argv = &argv,
+        .environment_profile = .git_read_only,
+    }};
+    const basic_stage = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/printf",
+        .argv = &argv,
+        .environment_profile = .basic_read_only,
+    }};
+    const two_git_stages = [_]command_effect.DirectStage{ git_stage[0], git_stage[0] };
+    const single_git = PreparedCommand{ .direct_read_only = .{ .command = "git diff", .cwd = "/tmp", .stages = &git_stage } };
+    const single_basic = PreparedCommand{ .direct_read_only = .{ .command = "printf x", .cwd = "/tmp", .stages = &basic_stage } };
+    const multi_git = PreparedCommand{ .direct_read_only = .{ .command = "git diff | git diff", .cwd = "/tmp", .stages = &two_git_stages } };
+
+    const expected_single_git = if (comptime command_runner.supports_foreground_session)
+        @as(usize, 1234)
+    else
+        direct_command.direct_output_limit_bytes;
+    try std.testing.expectEqual(expected_single_git, foregroundResultComparisonLimit(single_git, 1234));
+    try std.testing.expectEqual(direct_command.direct_output_limit_bytes, foregroundResultComparisonLimit(single_basic, 1234));
+    try std.testing.expectEqual(direct_command.direct_output_limit_bytes, foregroundResultComparisonLimit(multi_git, 1234));
+}
+
+test "local executor runs single-stage git direct plan past 64 KiB with exact safe-git environment and exit code" {
+    if (comptime !command_runner.supports_foreground_session) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Verify safe_git.environment is passed verbatim without extra_environment or safe_git_env mutations.
+    const env_argv = [_][]const u8{"/usr/bin/env"};
+    const env_stage = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/env",
+        .argv = &env_argv,
+        .environment_profile = .git_read_only,
+    }};
+    const extra = [_]command_runner.EnvironmentVariable{.{ .name = "LOCAL_EXEC_EXTRA", .value = "leak" }};
+    const env_res = try executePreparedCommand(.{
+        .max_command_output_bytes = 4096,
+        .extra_environment = &extra,
+        .safe_git_env = true,
+    }, arena, .{ .direct_read_only = .{ .command = "env", .cwd = "/tmp", .stages = &env_stage } });
+    try std.testing.expect(std.mem.find(u8, env_res.result.output, "GIT_OPTIONAL_LOCKS=0") != null);
+    try std.testing.expect(std.mem.find(u8, env_res.result.output, "PATH=/usr/bin:/bin") != null);
+    try std.testing.expect(std.mem.find(u8, env_res.result.output, "LOCAL_EXEC_EXTRA=") == null);
+    try std.testing.expect(std.mem.find(u8, env_res.result.output, "PYTHONUNBUFFERED=") == null);
+
+    // Verify > 64 KiB output completes instead of failing with DirectOutputLimitExceeded, and preserves non-zero exit code.
+    const big_argv = [_][]const u8{ "/usr/bin/awk", "BEGIN { for (i = 0; i < 80000; i++) printf \"x\"; exit 3 }" };
+    const big_stage = [_]command_effect.DirectStage{.{
+        .executable = "/usr/bin/awk",
+        .argv = &big_argv,
+        .environment_profile = .git_read_only,
+    }};
+    const big_res = try executePreparedCommand(.{
+        .max_command_output_bytes = 16_384,
+    }, arena, .{ .direct_read_only = .{ .command = "awk", .cwd = "/tmp", .stages = &big_stage } });
+    try std.testing.expectEqual(@as(?i64, 3), big_res.result.command_result.?.exit_code);
+    try std.testing.expectEqual(@as(usize, 80_000), big_res.result.command_result.?.stdout_bytes);
 }
