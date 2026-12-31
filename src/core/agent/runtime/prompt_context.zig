@@ -99,7 +99,7 @@ const OpaqueSpan = struct {
     end: u32 = 0,
     pub noinline fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !OpaqueSpan {
         const start = if (try source.peekNextTokenType() == .string) source.cursor else null;
-        try source.skipValue();
+        try json_decode.skipValue(source);
         return if (start != null and source.cursor <= std.math.maxInt(u32)) .{ .start = @intCast(start.?), .end = @intCast(source.cursor) } else .{};
     }
 };
@@ -199,7 +199,7 @@ const MessageContent = struct {
         if (try source.peekNextTokenType() == .array_begin) {
             return .{ .parts = try json_decode.innerParse([]const ImagePart, alloc, source, options) };
         }
-        try source.skipValue();
+        try json_decode.skipValue(source);
         return .{};
     }
 };
@@ -2230,4 +2230,138 @@ test "opaque reasoning: legacy pre-fix resume counts 500 KB thoughtSignature at 
     const real_513 = base_tokens + (500_000 * 100 + 512) / 513;
     try std.testing.expect(real_4676 - out.estimated_input_tokens < 7_000);
     try std.testing.expect(out.estimated_input_tokens - real_513 < 3_000);
+}
+
+const SimdOracleTest = struct {
+    const Span = struct {
+        start: u32 = 0,
+        end: u32 = 0,
+        pub fn jsonParse(_: Allocator, source: anytype, _: std.json.ParseOptions) !Span {
+            const start = if (try source.peekNextTokenType() == .string) source.cursor else null;
+            try source.skipValue();
+            return if (start != null and source.cursor <= std.math.maxInt(u32)) .{ .start = @intCast(start.?), .end = @intCast(source.cursor) } else .{};
+        }
+    };
+    const Content = struct {
+        parts: []const Part = &.{},
+        pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !Content {
+            if (try source.peekNextTokenType() == .array_begin) {
+                return .{ .parts = try std.json.innerParse([]const Part, alloc, source, options) };
+            }
+            try source.skipValue();
+            return .{};
+        }
+    };
+    const Part = struct {
+        type: []const u8 = "",
+        mediaType: ?[]const u8 = null,
+        data: ?struct { type: []const u8 = "", data: ?[]const u8 = null } = null,
+        signature: Span = .{},
+    };
+    const Msg = struct {
+        role: []const u8 = "",
+        type: []const u8 = "",
+        content: Content = .{},
+        encrypted_content: Span = .{},
+        signature: Span = .{},
+    };
+    const Req = struct {
+        prompt: ?[]const Msg = null,
+        input: ?[]const Msg = null,
+        messages: ?[]const Msg = null,
+    };
+};
+
+test "measureProviderRequest SIMD scan matches std.json.Scanner oracle on lane boundaries, escapes, UTF-8, and truncations" {
+    const alloc = std.testing.allocator;
+    const req_both = OpaqueTest.requestWith(true, true);
+    const req_img = OpaqueTest.requestWith(true, false);
+
+    // Base64 image payload at every lane boundary 0..66 plus 1023..1025.
+    var lengths: [70]usize = undefined;
+    for (0..67) |i| lengths[i] = i;
+    lengths[67] = 1023;
+    lengths[68] = 1024;
+    lengths[69] = 1025;
+    for (lengths) |n| {
+        const b64 = try alloc.alloc(u8, n);
+        defer alloc.free(b64);
+        for (b64, 0..) |*ch, i| ch.* = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i % 64];
+        const body = try alloc.print(
+            "{{\"prompt\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{{\"type\":\"data\",\"data\":\"{s}\"}}}}]}}]}}",
+            .{b64},
+        );
+        defer alloc.free(body);
+        const stripped = "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"\"}}]}]}";
+        const got = try measureProviderRequest(alloc, body, req_img);
+        try std.testing.expectEqual(body.len, got.serialized_bytes);
+        try std.testing.expectEqual(textTokens(stripped), got.text_tokens);
+        try std.testing.expect(got.image_identity != null);
+    }
+
+    // Compare OpaqueSpan and MessageContent parsing against std.json.Scanner oracle
+    // on escapes, UTF-8, long skipped strings, and every truncation cut point.
+    const pad = "0123456789abcdef0123456789abcdef";
+    const bodies = [_][]const u8{
+        "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"" ++ pad ++ "\"},{\"role\":\"user\",\"content\":\"" ++ pad ++ "\\n" ++ pad ++ "\\\"" ++ pad ++ "\xc3\xa9" ++ "\"}]}",
+        "{\"input\":[{\"type\":\"thought\",\"signature\":\"" ++ pad ++ "\\u003c" ++ pad ++ "\"},{\"role\":\"assistant\",\"content\":\"" ++ pad ++ "\"}]}",
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"" ++ pad ++ "\\n" ++ pad ++ "\",\"signature\":\"" ++ pad ++ "\"}]}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"" ++ pad ++ "\x00" ++ "\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"" ++ pad ++ "\xed\xa0\x80" ++ "\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"" ++ pad ++ "\\x" ++ "\"}]}",
+    };
+    for (bodies) |body| {
+        for (0..body.len + 1) |cut| {
+            const prefix = body[0..cut];
+            var ref_arena: std.heap.ArenaAllocator = .init(alloc);
+            defer ref_arena.deinit();
+            const ref_res = std.json.parseFromSliceLeaky(SimdOracleTest.Req, ref_arena.allocator(), prefix, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed });
+            const got_res = measureProviderRequest(alloc, prefix, req_both);
+            if (ref_res) |rv| {
+                const gc = try got_res;
+                try std.testing.expectEqual(prefix.len, gc.serialized_bytes);
+                const msgs = rv.input orelse rv.messages orelse &.{};
+                if (msgs.len > 0 and std.mem.eql(u8, msgs[0].type, "reasoning")) {
+                    const s = msgs[0].encrypted_content;
+                    const want_opaque: usize = if (s.end > s.start + 2) s.end - s.start - 2 else 0;
+                    try std.testing.expectEqual(@as(?usize, want_opaque), gc.opaque_bytes);
+                }
+            } else |re| {
+                try std.testing.expectError(if (re == error.OutOfMemory) error.OutOfMemory else error.InvalidRequestMeasurement, got_res);
+            }
+        }
+    }
+
+    // Randomized replay bodies with 1,000 fixed-seed samples.
+    var prng: std.Random.DefaultPrng = .init(0x5043_5349_4d44_0001);
+    const rng = prng.random();
+    const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=\\n\" \x01\x80\xc3\xa9";
+    var raw_buf: [512]u8 = undefined;
+    for (0..1_000) |_| {
+        const s_len = rng.uintLessThan(usize, 80);
+        const c_len = rng.uintLessThan(usize, 80);
+        var w: std.Io.Writer = .fixed(&raw_buf);
+        try w.writeAll("{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"");
+        for (0..s_len) |_| try w.writeByte(alpha[rng.uintLessThan(usize, alpha.len)]);
+        try w.writeAll("\"},{\"role\":\"user\",\"content\":\"");
+        for (0..c_len) |_| try w.writeByte(alpha[rng.uintLessThan(usize, alpha.len)]);
+        try w.writeAll("\"}]}");
+        const end = if (rng.uintLessThan(u8, 4) == 0) rng.uintLessThan(usize, w.end + 1) else w.end;
+        const sample = raw_buf[0..end];
+        var ref_arena: std.heap.ArenaAllocator = .init(alloc);
+        defer ref_arena.deinit();
+        const ref_res = std.json.parseFromSliceLeaky(SimdOracleTest.Req, ref_arena.allocator(), sample, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed });
+        const got_res = measureProviderRequest(alloc, sample, req_both);
+        if (ref_res) |rv| {
+            const gc = try got_res;
+            try std.testing.expectEqual(sample.len, gc.serialized_bytes);
+            if (rv.input) |msgs| {
+                const s = msgs[0].encrypted_content;
+                const want_opaque: usize = if (s.end > s.start + 2) s.end - s.start - 2 else 0;
+                try std.testing.expectEqual(@as(?usize, want_opaque), gc.opaque_bytes);
+            }
+        } else |_| {
+            try std.testing.expectError(error.InvalidRequestMeasurement, got_res);
+        }
+    }
 }
