@@ -1,6 +1,6 @@
 // Random command output around the sizes where fx starts to cut it. For each
-// case: the result fits its limit, its numbers add up, and the handle reads
-// every byte back.
+// case: what the model reads fits its limit, its numbers add up, the saved chat
+// has the whole result, and the handle reads every byte back.
 import { describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -12,8 +12,6 @@ import { parseShellResult } from "./tool-result-json";
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const LIMIT = 16 * 1024;
 const SHOWN = 4 * 1024;
-// The beginning and the end stop at the end of a word: at one of these bytes.
-const WORD_ENDS = Buffer.from(" \t\r\n\"',{}");
 
 function envNumber(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -50,7 +48,7 @@ const PIECES: Record<string, (rng: Rng) => Buffer> = {
   color: (rng) => Buffer.from(`\x1b[${between(rng, 30, 37)}mcolor\x1b[0m\x1b]0;title\x07\n`),
   nul: () => Buffer.from([0x61, 0x00, 0x62, 0x0a]),
   broken: (rng) => Buffer.from(pick(rng, [[0xff, 0xfe], [0xc3], [0xe4, 0xb8], [0xf0, 0x9f, 0x98], [0x80, 0x80], [0xed, 0xa0, 0x80]])),
-  marker: (rng) => Buffer.from(`\n... ${between(rng, 0, 20_000)} bytes omitted ...\n`),
+  marker: (rng) => Buffer.from(`\n... ${between(rng, 0, 20_000)} bytes omitted${pick(rng, ["", "; use read_tool_result with handle for exact output"])} ...\n`),
   notice: () => Buffer.from("\noutput:\nnotice: 7 bytes of output: only its beginning and its end are below, no\n"),
 };
 const MIXES: ReadonlyArray<readonly string[]> = [
@@ -108,63 +106,6 @@ function unescape(text: string): Buffer {
   return Buffer.concat(parts);
 }
 
-/// How many bytes fx writes for the first `n` bytes of the output, for each `n`,
-/// read from the saved text, in which every unsafe byte is an escape.
-function writtenSizes(saved: string[], size: number): Uint32Array {
-  const sizes = new Uint32Array(size + 1);
-  let at = 0;
-  let written = 0;
-  const add = (raw: number, cost: number) => {
-    for (let i = 0; i < raw; i += 1) sizes[++at] = i === raw - 1 ? (written += cost) : written;
-  };
-  for (const text of saved) {
-    for (const m of text.matchAll(/\\x[0-9a-f]{2}|\\u\{[0-9a-f]+\}|[^\\]+/g)) {
-      if (m[0].startsWith("\\")) add(unescape(m[0]).length, m[0].length);
-      else for (let left = Buffer.byteLength(m[0]); left > 0; left -= 1) add(1, 1);
-    }
-  }
-  expect(at, "bytes behind the saved text").toBe(size);
-  return sizes;
-}
-
-/// The most bytes that fit at each side, before fx goes back to a word's end.
-/// `rest` is the size of everything else in the result, without `escaped`.
-function fittingSide(all: Buffer, sizes: Uint32Array, rest: number): number {
-  const inside = (at: number) => at > 0 && at < all.length && (all[at]! & 0xc0) === 0x80;
-  let low = 0;
-  let high = SHOWN;
-  while (low < high) {
-    const side = (low + high + 1) >> 1;
-    let head = side;
-    let tail = all.length - side;
-    while (inside(head)) head -= 1;
-    while (inside(tail)) tail += 1;
-    const plain = isText(all.subarray(0, head)) && isText(all.subarray(tail));
-    const written = plain ? head + all.length - tail : sizes[head]! + sizes[all.length]! - sizes[tail]! + " escaped".length;
-    if (rest + written <= SHOWN) low = side; else high = side - 1;
-  }
-  return low;
-}
-
-/// Whether both parts stop at the last word's end that fits. The fitting size
-/// is right to a few bytes: fx also counts digits and whole characters.
-function wordEndProblem(all: Buffer, head: number, tail: number, side: number): string | undefined {
-  const isEnd = (byte: number) => WORD_ENDS.includes(byte);
-  const near = Array.from({ length: 33 }, (_, i) => side - 16 + i);
-  const heads = near.map((fits) => {
-    let at = fits - 1;
-    while (at > 0 && !isEnd(all[at]!)) at -= 1;
-    return Math.max(0, at);
-  });
-  const tails = near.map((fits) => {
-    const at = all.subarray(all.length - fits).findIndex(isEnd);
-    return at < 0 ? 0 : fits - at;
-  });
-  if (!heads.includes(head)) return `the beginning has ${head} bytes, and must have ${[...new Set(heads)].join(" or ")}`;
-  if (!tails.includes(tail)) return `the end has ${tail} bytes, and must have ${[...new Set(tails)].join(" or ")}`;
-  return undefined;
-}
-
 const sorted = (bytes: Buffer) => Buffer.from(bytes).sort();
 const isText = (bytes: Buffer) => !bytes.includes(0) && Buffer.from(bytes.toString("utf8")).equals(bytes);
 
@@ -213,6 +154,13 @@ async function runCase(c: ReturnType<typeof makeCase>) {
     if (failed !== undefined) throw failed;
     expect(res.code, res.stderr.slice(-1_000)).toBe(0);
 
+    const { session_id: session } = JSON.parse(res.stdout) as { session_id: string };
+    const kept = await runFx(["session", "--id", session, "--json"], {
+      bin: BIN, cwd: f.workspace, timeoutMs: 60_000, env: { HOME: f.home, FX_HOME: join(f.home, ".fx"), FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
+    });
+    expect(kept.code, kept.stderr.slice(-1_000)).toBe(0);
+    const whole: string = JSON.parse(kept.stdout).history[0].execution.tool_steps[0].tool_results[0].output;
+
     const parsed = parseShellResult(raw);
     const bytes = Buffer.byteLength(raw);
     const handle = parsed.full_output_handle;
@@ -221,7 +169,6 @@ async function runCase(c: ReturnType<typeof makeCase>) {
     // fx writes a broken byte as an escape, so none is replaced on the way.
     expect(raw.includes("\ufffd"), "the result is valid UTF-8").toBe(false);
     expect(raw.includes("\0"), "the result has no NUL").toBe(false);
-    if (handle) expect(handle).toMatch(/^fx-command-replay-[0-9a-f]{12}-[0-9a-f]{16}$/);
 
     // The two streams race, so what fx saved gives their order.
     const saved = pages.join("");
@@ -231,44 +178,52 @@ async function runCase(c: ReturnType<typeof makeCase>) {
       expect(ended, "the pages end").toBe(true);
       expect(runs.map((r) => r[0]).join("") === saved, "the pages hold nothing else").toBe(true);
       for (const stream of ["stdout", "stderr"]) {
-        const read = Buffer.concat(runs.filter((r) => r[1] === stream).map((r) => unescape(r[2]!)));
+        const got = Buffer.concat(runs.filter((r) => r[1] === stream).map((r) => unescape(r[2]!)));
         const wrote = Buffer.concat(c.parts.filter((part) => part.stream === stream).map((part) => part.bytes));
-        expect(read.equals(wrote), `the handle reads all of ${stream}: ${read.length} of ${wrote.length} bytes`).toBe(true);
+        expect(got.equals(wrote), `the handle reads all of ${stream}: ${got.length} of ${wrote.length} bytes`).toBe(true);
       }
     }
 
-    // How long the whole result is, if fx does not cut it.
-    const text = isText(all);
-    const shownWhole = text ? all.length : runs.reduce((sum, r) => sum + Buffer.byteLength(r[2]!), 0);
-    const header = `state=completed exit_code=${c.exit} duration_ms=${parsed.duration_ms}${text ? "" : ` escaped handle=${handle}`}\noutput:\n`;
-    if (!parsed.output_truncated) {
-      expect(bytes, "a whole result").toBeLessThanOrEqual(LIMIT);
-      expect(raw.slice(0, header.length)).toBe(header);
-      expect(parsed.notice).toBeUndefined();
-      const shown = text ? Buffer.from(parsed.output_delta) : unescape(parsed.output_delta);
-      if (handle || c.parts.length === 1) expect(shown.equals(all), "a whole result has every byte").toBe(true);
-      else expect(sorted(shown).equals(sorted(all)), "a whole result has every byte of both streams").toBe(true);
+    // The saved chat has the whole result, or both ends of very large output.
+    const full = parseShellResult(whole);
+    const body = Buffer.from(full.output_delta);
+    const read = (part: string) => (full.output_terminal_safe ? unescape(part) : Buffer.from(part));
+    expect(full.notice, "the saved result has no notice").toBeUndefined();
+    expect(full.output_terminal_safe === true || isText(all) || full.output_truncated === true, "unsafe bytes are written as escapes").toBe(true);
+    let total = body.length;
+    if (!full.output_truncated) {
+      const shown = read(full.output_delta);
+      if (handle || c.parts.length === 1) expect(shown.equals(all), "the saved result has every byte").toBe(true);
+      else expect(sorted(shown).equals(sorted(all)), "the saved result has every byte of both streams").toBe(true);
+    } else {
+      // The output can hold markers of its own: the real one fits.
+      const real = [...full.output_delta.matchAll(/\n\.\.\. (\d+) bytes omitted; use read_tool_result with handle for exact output \.\.\.\n/g)].find((mark) => {
+        const head = read(full.output_delta.slice(0, mark.index));
+        const tail = read(full.output_delta.slice(mark.index + mark[0].length));
+        return head.length + Number(mark[1]) + tail.length === c.size && all.subarray(0, head.length).equals(head) && all.subarray(all.length - tail.length).equals(tail);
+      });
+      expect(real, "the saved result says how much it left out").toBeDefined();
+      total += Number(real![1]) - real![0].length;
+    }
+
+    if (Buffer.byteLength(whole) <= LIMIT && !full.output_truncated) {
+      expect(raw === whole, "the model reads a small result as it is").toBe(true);
       return "whole";
     }
-    expect(header.length + shownWhole, "only a result over the limit is cut").toBeGreaterThan(LIMIT);
-    expect(bytes, "a cut result").toBeLessThanOrEqual(SHOWN);
-    expect(Number(/^(\d+) bytes of output: only its beginning and its end are below, /.exec(parsed.notice ?? "")?.[1]), "bytes in the notice").toBe(c.size);
-    const read = (part: string) => (parsed.output_terminal_safe ? unescape(part) : Buffer.from(part));
-    const sizes = writtenSizes(runs.map((r) => r[2]!), all.length);
-    // The output can hold its own markers: one of them must fit exactly.
-    const problems = [...parsed.output_delta.matchAll(/\n\.\.\. (\d+) bytes omitted \.\.\.(?=\n)/g)].map((mark) => {
-      const head = read(parsed.output_delta.slice(0, mark.index));
-      const tail = read(parsed.output_delta.slice(mark.index + mark[0].length + 1));
-      if (head.length + Number(mark[1]) + tail.length !== c.size) return `${head.length} + ${mark[1]} + ${tail.length} is not ${c.size}`;
-      if (!all.subarray(0, head.length).equals(head)) return "not the real beginning";
-      if (!all.subarray(all.length - tail.length).equals(tail)) return "not the real end";
-      const rest = bytes - Buffer.byteLength(parsed.output_delta) - (parsed.output_terminal_safe ? " escaped".length : 0) + mark[0].length + 1;
-      const side = fittingSide(all, sizes, rest);
-      const hasEnds = [all.subarray(side - 200, side - 16), all.subarray(all.length - side + 16, all.length - side + 200)].every((part) => part.some((byte) => WORD_ENDS.includes(byte)));
-      if (hasEnds && !parsed.output_terminal_safe && isText(all) && bytes <= 3.6 * 1024) return `only ${bytes} bytes, with word ends near both cuts`;
-      return wordEndProblem(all, head.length, tail.length, side);
+    expect(bytes, "a large result").toBeLessThanOrEqual(SHOWN);
+    expect(bytes, "a large result uses its room").toBeGreaterThan(3.9 * 1024);
+    expect(handle).toMatch(/^fx-command-replay-[0-9a-f]{12}-[0-9a-f]{16}$/);
+    expect(parsed.output_truncated).toBe(true);
+    expect(parsed.output_terminal_safe).toBe(full.output_terminal_safe);
+    expect(Number(/^(\d+) bytes of output: only its beginning and its end are below, /.exec(parsed.notice ?? "")?.[1]), "bytes in the notice").toBe(total);
+    // Again, one of the markers must fit exactly.
+    const fits = [...parsed.output_delta.matchAll(/\n\.\.\. (\d+) bytes omitted \.\.\.(?=\n)/g)].some((mark) => {
+      const head = Buffer.from(parsed.output_delta.slice(0, mark.index));
+      const tail = Buffer.from(parsed.output_delta.slice(mark.index + mark[0].length + 1));
+      return head.length > 1_000 && tail.length > 1_000 && head.length + Number(mark[1]) + tail.length === total &&
+        body.subarray(0, head.length).equals(head) && body.subarray(body.length - tail.length).equals(tail);
     });
-    expect(problems.includes(undefined), `${problems.join("; ")}:\n${parsed.output_delta.slice(0, 300)}`).toBe(true);
+    expect(fits, `beginning + omitted + end = ${total}:\n${parsed.output_delta.slice(0, 300)}`).toBe(true);
     return "cut";
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

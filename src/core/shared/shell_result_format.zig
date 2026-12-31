@@ -63,10 +63,11 @@ pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []con
     if (result.body.len == 0 or std.mem.eql(u8, result.state, "running")) return null;
     const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse return null];
     var total = result.body.len;
-    // The result itself left out the middle of very large output, and its marker says how much.
-    if (result.truncated) if (std.mem.findLast(u8, result.body, " bytes omitted; use read_tool_result with handle for exact output ...\n")) |end| {
-        const start = if (std.mem.findLast(u8, result.body[0..end], "\n... ")) |at| at + 5 else end;
-        total += std.fmt.parseInt(usize, result.body[start..end], 10) catch 0;
+    // The result itself left out the middle of very large output, and its marker there says how much.
+    const left_out = " bytes omitted; use read_tool_result with handle for exact output ...\n";
+    if (result.truncated) if (std.mem.findPos(u8, result.body, result.body.len / 2 -| 128, left_out) orelse std.mem.find(u8, result.body, left_out)) |end| {
+        const start = std.mem.findLast(u8, result.body[0..end], "\n... ") orelse end;
+        if (std.fmt.parseInt(usize, result.body[@min(start + 5, end)..end], 10) catch null) |bytes| total = total - (end + left_out.len - start) +| bytes;
     };
     // The header keeps its order: the flags, the handle, then an error.
     var flags = line.len;
@@ -715,8 +716,11 @@ test "largeOutputView counts what the result already left out" {
     const half = text_utils.repeat("a line\n", 1000);
     const marker = "\n... 282755 bytes omitted; use read_tool_result with handle for exact output ...\n";
     const text = "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin\noutput:\n" ++ half ++ marker ++ half;
-    const view = (try largeOutputView(arena, text, "h")).?;
     const total = 2 * half.len + 282755;
+    // A line of the output that looks like the marker changes nothing.
+    const look_alike = text[0 .. text.len - 100] ++ marker ++ text[text.len - 100 + marker.len ..];
+    try testing.expect(std.mem.find(u8, (try largeOutputView(arena, look_alike, "h")).?, try arena.print("\nnotice: {d}{s}\n", .{ total, large_output_note })) != null);
+    const view = (try largeOutputView(arena, text, "h")).?;
     try testing.expect(std.mem.find(u8, view, try arena.print("\nnotice: {d}{s}\n", .{ total, large_output_note })) != null);
     const shown = parse(view).?.body;
     const end = std.mem.find(u8, shown, " bytes omitted ...\n").?;

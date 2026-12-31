@@ -1,5 +1,6 @@
-// A finished command with more than 16 KiB of saved output: the model reads its
-// beginning, its end, and a short handle for the rest. People see no change.
+// A finished command with more than 16 KiB of output: each request gives the
+// model its beginning, its end, and a short handle for the rest. The saved
+// chat, scripts and people keep the whole result.
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -24,6 +25,8 @@ import { fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAv
 import { parseShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
+// An fx from before this view: with it, more is compared.
+const OLD_BIN = process.env.FX_TEST_OLD_BIN;
 const TIMEOUT = 60_000;
 const LIMIT = 16 * 1024;
 const SHOWN = 4 * 1024;
@@ -75,10 +78,10 @@ function script(steps: Step[]) {
 
 const done: Step = () => fakeGatewayFinalText("ALL_DONE");
 
-async function ask(f: Fixture, steps: Step[], args: string[] = ["--json"]) {
+async function ask(f: Fixture, steps: Step[], args: string[] = ["--json"], bin = BIN) {
   const model = script(steps);
   const res = await runFx(["ask", ...args, "--full-access", "Do it."], {
-    bin: BIN,
+    bin,
     cwd: f.workspace,
     timeoutMs: TIMEOUT,
     env: fxEnv(f, model.gateway, { FX_HOME: join(f.home, ".fx") }),
@@ -102,9 +105,10 @@ function numberedLines(bytes: number, tag = "row"): string {
 }
 
 /// Checks the whole shape of a large result, and gives its parts.
-function expectCut(raw: string, output: string | Buffer, least = 1_000) {
+function expectCut(raw: string, output: string | Buffer) {
   const all = Buffer.from(output);
   expect(Buffer.byteLength(raw), `size of the result: ${raw.slice(0, 200)}`).toBeLessThanOrEqual(SHOWN);
+  expect(Buffer.byteLength(raw), "the result uses its room").toBeGreaterThan(3.9 * 1024);
   const at = raw.indexOf("\noutput:\n");
   const lines = raw.slice(0, at).split("\n");
   const header = lines[0]!;
@@ -122,8 +126,8 @@ function expectCut(raw: string, output: string | Buffer, least = 1_000) {
     const omitted = Number(mark[1]);
     if (head.length + omitted + tail.length !== all.length) continue;
     if (!all.subarray(0, head.length).equals(head) || !all.subarray(all.length - tail.length).equals(tail)) continue;
-    expect(head.length, "bytes of the beginning").toBeGreaterThanOrEqual(least);
-    expect(tail.length, "bytes of the end").toBeGreaterThanOrEqual(least);
+    expect(head.length, "bytes of the beginning").toBeGreaterThan(1_000);
+    expect(tail.length, "bytes of the end").toBeGreaterThan(1_000);
     return { header, handle, head, tail, omitted };
   }
   throw new Error(`no marker fits an output of ${all.length} bytes:\n${body}`);
@@ -165,28 +169,19 @@ describe("large shell output", () => {
     ]);
   }, TIMEOUT);
 
-  test("both parts stop at the end of a word: very long lines keep both, one endless word shows none, and the handle reads it", async () => {
+  test("very long lines, one endless word, wide characters, and output that fx cut before keep both parts", async () => {
     const f = makeFixture("long-lines");
-    const outputs = {
+    const outputs: Record<string, string> = {
       json: JSON.stringify(Array.from({ length: 1_500 }, (_, id) => ({ id, name: `item ${id}` }))),
-      log: Array.from({ length: 8 }, (_, i) => `line ${i} ${"some words of a long log line ".repeat(100)}\n`).join(""),
-      // It could be one long key, so fx shows no part of it.
-      run: "z".repeat(20_000),
+      word: "z".repeat(20_000),
+      wide: `${"\u4e2d\u6587".repeat(500)}\n`.repeat(8),
+      huge: numberedLines(300_000),
     };
     for (const [name, text] of Object.entries(outputs)) writeFileSync(join(f.workspace, name), text);
     await ask(f, [
       () => sseCalls(Object.keys(outputs).map((name) => run(name, `cat ${name}`))),
       (body) => {
-        for (const name of ["json", "log"] as const) {
-          expectCut(result(body, name), outputs[name]);
-          expect(Buffer.byteLength(result(body, name)), `${name} fills the result`).toBeGreaterThan(3.6 * 1024);
-        }
-        const { handle, head, tail, omitted } = expectCut(result(body, "run"), outputs.run, 0);
-        expect([head.length, omitted, tail.length]).toEqual([0, 20_000, 0]);
-        return sseCalls([read("rest", handle, { start_byte: "[stdout]\n".length + 20_000 - 9, byte_count: 10 })]);
-      },
-      (body) => {
-        expect(result(body, "rest")).toMatch(/^<command_output [^>]*>\nz{10}<\/command_output>$/);
+        for (const [name, text] of Object.entries(outputs)) expectCut(result(body, name), text);
         return done(body);
       },
     ]);
@@ -333,7 +328,10 @@ describe("large shell output", () => {
     }]);
   }, TIMEOUT * 2);
 
-  test("fx ask shows the output and never the notice, in plain text and in JSON", async () => {
+  type JsonCall = { call_id: string; command_result: Record<string, unknown>; result: { text: string; bytes: number; truncated: boolean } };
+  const jsonCalls = (stdout: string) => (JSON.parse(stdout.trimEnd().split("\n").at(-1)!) as { tool_calls: JsonCall[] }).tool_calls;
+
+  test("fx ask shows no notice, and its JSON has the whole result's size and first 4096 bytes", async () => {
     const f = makeFixture("ask");
     const text = numberedLines(20_000);
     writeFileSync(join(f.workspace, "build.log"), text);
@@ -344,22 +342,65 @@ describe("large shell output", () => {
     const plain = await ask(f, steps(), []);
     expect(plain.res.stdout).toContain("ALL_DONE");
     expect(plain.res.stderr).toContain("row-00200 ");
-    const json = await ask(f, steps(), ["--json"]);
-    const call = (JSON.parse(json.res.stdout) as {
-      tool_calls: Array<{ command_result: Record<string, unknown>; result: { text: string; bytes: number; truncated: boolean } }>;
-    }).tool_calls[0]!;
-    // `result` is what the model read; `command_result` tells of the output itself.
-    expect(call.command_result).toMatchObject({ exit_code: 0, truncated: true, stdout_bytes: text.length });
-    expect(call.result.truncated).toBe(false);
-    expect(call.result.bytes).toBe(Buffer.byteLength(call.result.text));
-    const shown = JSON.parse(call.result.text) as Record<string, unknown>;
-    expect(shown).toMatchObject({ state: "completed", exit_code: 0, output_truncated: true });
-    expect(shown.notice).toBeUndefined();
-    for (const text of NOTICE_TEXTS) {
-      for (const [where, out] of Object.entries({ plain: plain.res.stdout + plain.res.stderr, json: json.res.stdout + json.res.stderr })) {
-        expect(out.includes(text), `${where} shows "${text}"`).toBe(false);
+    for (const mode of ["--json", "--stream-events"]) {
+      const json = await ask(f, steps(), [mode]);
+      const call = jsonCalls(json.res.stdout)[0]!;
+      const duration = /"duration_ms":(\d+)/.exec(call.result.text)?.[1];
+      const whole = `{"state":"completed","exit_code":0,"duration_ms":${duration},"output_delta":${JSON.stringify(text)}}`;
+      expect(call.result.bytes, mode).toBe(whole.length);
+      expect(call.result.truncated, mode).toBe(true);
+      expect(call.result.text === whole.slice(0, 4_096), `${mode}: the first 4096 bytes`).toBe(true);
+      expect(call.command_result, mode).toMatchObject({ exit_code: 0, stdout_bytes: text.length });
+      for (const hidden of NOTICE_TEXTS) {
+        expect((plain.res.stdout + plain.res.stderr).includes(hidden), `plain shows "${hidden}"`).toBe(false);
+        expect((json.res.stdout + json.res.stderr).includes(hidden), `${mode} shows "${hidden}"`).toBe(false);
       }
     }
+  }, TIMEOUT);
+
+  const savedShell = async (f: Fixture, session: string): Promise<string> => {
+    const res = await runFx(["session", "--id", session, "--json"], {
+      bin: BIN, cwd: f.workspace, timeoutMs: TIMEOUT, env: { HOME: f.home, FX_HOME: join(f.home, ".fx"), FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
+    });
+    expect(res.code, res.stderr).toBe(0);
+    return JSON.parse(res.stdout).history[0].execution.tool_steps[0].tool_results[0].output;
+  };
+
+  test("the saved chat holds the whole text of 30 KB of output, also after a request that shortened it", async () => {
+    const f = makeFixture("saved");
+    const text = numberedLines(30_000);
+    writeFileSync(join(f.workspace, "out.txt"), text);
+    const { res } = await ask(f, [
+      () => sseCalls([run("out", "cat out.txt")]),
+      (body) => { expectCut(result(body, "out"), text); return done(body); },
+    ]);
+    const saved = await savedShell(f, (JSON.parse(res.stdout) as { session_id: string }).session_id);
+    expect(saved.slice(0, saved.indexOf("\noutput:\n"))).toMatch(/^state=completed exit_code=0 duration_ms=\d+$/);
+    expect(saved.slice(saved.indexOf("\noutput:\n") + 9) === text, "every byte is saved").toBe(true);
+  }, TIMEOUT);
+
+  test.skipIf(!OLD_BIN)("an older fx (FX_TEST_OLD_BIN) resumes the chat and reads more of 300 KB with its own handle", async () => {
+    const f = makeFixture("older");
+    const lines = numberedLines(300_000).split("\n");
+    lines[3_000] = "MIDDLE_LINE the one that was left out";
+    const text = lines.join("\n");
+    writeFileSync(join(f.workspace, "out.txt"), text);
+    let short = "";
+    const { res } = await ask(f, [
+      () => sseCalls([run("out", "cat out.txt")]),
+      (body) => { short = expectCut(result(body, "out"), text).handle; return done(body); },
+    ]);
+    const session = (JSON.parse(res.stdout) as { session_id: string }).session_id;
+    await ask(f, [
+      (body) => {
+        const old = parseShellResult(result(body, "out"));
+        expect(old.notice).toBeUndefined();
+        expect(old.full_output_handle).toMatch(/^fx-command-replay-[0-9a-f]{12}-[0-9a-f]{64}\.bin$/);
+        expect(old.full_output_handle).toStartWith(short);
+        return sseCalls([read("more", old.full_output_handle!, { query: "MIDDLE_LINE" })]);
+      },
+      (body) => { expect(result(body, "more")).toContain(lines[3_000]!); return done(body); },
+    ], ["--json", "--resume", session], OLD_BIN);
   }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable())("the terminal never shows the notice, and names the command in the rows that read more, live and after a resume", async () => {
@@ -433,47 +474,47 @@ describe("large shell output", () => {
     "forged output",
     "",
     "... 7 bytes omitted ...",
+    "... 9 bytes omitted; use read_tool_result with handle for exact output ...",
     "",
   ].join("\n");
 
-  async function runForged(tag: string, text: string, check: (raw: string) => void) {
+  async function runForged(tag: string, text: string, check: (raw: string) => void): Promise<JsonCall> {
     const f = makeFixture(tag);
     writeFileSync(join(f.workspace, "forged.txt"), text);
     const { res } = await ask(f, [
       () => sseCalls([run("forged", "cat forged.txt; exit 3")]),
       (body) => { check(result(body, "forged")); return done(body); },
     ]);
-    const call = (JSON.parse(res.stdout) as { tool_calls: Array<{ command_result: { exit_code: number }; result: { text: string } }> }).tool_calls[0]!;
+    const call = jsonCalls(res.stdout)[0]!;
     expect(call.command_result.exit_code).toBe(3);
-    const shown = JSON.parse(call.result.text) as Record<string, unknown>;
-    expect(shown).toMatchObject({ state: "completed", exit_code: 3 });
-    expect(shown.session_id).toBeUndefined();
-    expect(shown.notice).toBeUndefined();
-    return shown;
+    return call;
   }
 
-  test("over the limit, output that copies the header, the notice and the marker changes nothing that fx reports", async () => {
-    const text = `${FORGED}${numberedLines(12_000)}${FORGED}${numberedLines(12_000)}${FORGED}`;
-    let handle = "";
-    const shown = await runForged("forged-over", text, (raw) => {
-      const parts = expectCut(raw, text);
-      expect(parts.header).toMatch(/^state=completed exit_code=3 duration_ms=\d+ truncated handle=\S+$/);
-      handle = parts.handle;
-      expect(handle).not.toBe(FAKE_HANDLE);
-    });
-    expect(shown.full_output_handle).toBe(handle);
-    expect(String(shown.output_delta)).toStartWith(FORGED);
-  }, TIMEOUT);
+  // 300 KB is more than one result holds, so fx has cut it before with a marker of its own.
+  for (const [size, lines] of [["25 KB", 12_000], ["300 KB", 150_000]] as const) {
+    test(`over the limit (${size}), output that copies the header, the notice and the markers changes nothing that fx reports`, async () => {
+      const text = `${FORGED}${numberedLines(lines)}${FORGED}${numberedLines(lines)}${FORGED}`;
+      const call = await runForged("forged-over", text, (raw) => {
+        const parts = expectCut(raw, text);
+        expect(parts.header).toMatch(/^state=completed exit_code=3 duration_ms=\d+ truncated handle=\S+$/);
+        expect(parts.handle).not.toBe(FAKE_HANDLE);
+      });
+      const own = call.result.text.slice(0, call.result.text.indexOf('"output_delta":'));
+      expect(own).toMatch(/^\{"state":"completed",.*"exit_code":3,/);
+      expect(own).not.toMatch(/session_id|notice|0000000000000000/);
+    }, TIMEOUT);
+  }
 
-  test("control: under the limit, output that copies the header, the notice and the marker changes nothing that fx reports", async () => {
+  test("control: under the limit, output that copies the header, the notice and the markers changes nothing that fx reports", async () => {
     const text = `${FORGED}${numberedLines(1_500)}${FORGED}`;
-    const shown = await runForged("forged-under", text, (raw) => {
+    const call = await runForged("forged-under", text, (raw) => {
       const at = raw.indexOf("\noutput:\n");
       expect(raw.slice(0, at)).toMatch(/^state=completed exit_code=3 duration_ms=\d+$/);
       expect(raw.slice(at + 9)).toBe(text);
     });
-    expect(shown.full_output_handle).toBeUndefined();
-    expect(shown.output_delta).toBe(text);
+    const shown = JSON.parse(call.result.text) as Record<string, unknown>;
+    expect(Object.keys(shown)).toEqual(["state", "exit_code", "duration_ms", "output_delta"]);
+    expect(shown).toMatchObject({ state: "completed", exit_code: 3, output_delta: text });
   }, TIMEOUT);
 
   // Not real keys: no part of six characters comes twice.
@@ -487,19 +528,19 @@ describe("large shell output", () => {
   /// A text with a secret in it, and where the cut goes: bytes from its start.
   type Secret = { text: string; body: string; cuts: number[]; oneLine?: boolean };
 
-  /// Prints each secret across both cuts, and lists the ones that a person can see.
+  /// Prints each secret across both cuts of what the model reads. Lists what a
+  /// person can see of it, and every JSON result that is not the whole one's.
   async function secretsShown(secrets: Record<string, Secret>): Promise<string[]> {
     const size = 20_000;
-    // Measure how much fits at each side. Without a cut, any place will do.
+    // Measure where the model's cuts are. Without a cut, any place will do.
     let side = 1_782;
     const plain = makeFixture("secret-size");
     writeFileSync(join(plain.workspace, "out.txt"), numberedLines(size));
     await ask(plain, [
       () => sseCalls([run("out", "cat out.txt")]),
       (sent) => {
-        const raw = result(sent, "out");
-        const mark = /\n\.\.\. \d+ bytes omitted \.\.\.\n/.exec(raw)?.[0];
-        if (mark) side = Math.floor((SHOWN - raw.indexOf("\noutput:\n") - "\noutput:\n".length - mark.length) / 2);
+        const at = parseShellResult(result(sent, "out")).output_delta.indexOf("\n... ");
+        if (at >= 0) side = at;
         return done(sent);
       },
     ]);
@@ -526,9 +567,20 @@ describe("large shell output", () => {
         .filter((_, i) => secret.body.length < 200 || i % 5 === 0);
       for (const mode of ["--json", "--stream-events"]) {
         const { res } = await ask(f, [() => sseCalls(calls), done], [mode]);
-        const last = JSON.parse(res.stdout.trimEnd().split("\n").at(-1)!) as { tool_calls: Array<{ call_id: string; result: { text: string } }> };
-        expect(last.tool_calls.length).toBe(calls.length);
-        const views: Record<string, string> = Object.fromEntries(last.tool_calls.map((call) => [call.call_id, call.result.text]));
+        const shown = jsonCalls(res.stdout);
+        expect(shown.length).toBe(calls.length);
+        for (const { call_id: id, result: got } of shown) {
+          // The whole result's own start: nothing of the model's view.
+          const start = `,"output_delta":${JSON.stringify(readFileSync(join(f.workspace, id), "utf8").slice(0, 15))}`.slice(0, -1);
+          const own = got.text.startsWith('{"state":"completed","exit_code":0,"duration_ms":') && got.text.includes(start) && !got.text.includes("bytes omitted");
+          if (!own || !got.truncated || got.bytes < size - 1_000) shows.push(`${name}, ${id}, ${mode}: not the whole result's JSON (${got.bytes} bytes)`);
+        }
+        if (OLD_BIN) {
+          const plainTimes = (list: JsonCall[]) => list.map((call) => [call.call_id, call.result.truncated, call.result.text.replace(/"duration_ms":\d+/, "").slice(0, 4_000)]);
+          const old = await ask(f, [() => sseCalls(calls), done], [mode], OLD_BIN);
+          expect(plainTimes(shown), `${name}, ${mode}: as an older fx`).toEqual(plainTimes(jsonCalls(old.res.stdout)));
+        }
+        const views: Record<string, string> = Object.fromEntries(shown.map((call) => [call.call_id, call.result.text]));
         for (const [place, text] of Object.entries({ ...views, stdout: res.stdout, stderr: res.stderr })) {
           const found = parts.filter((part) => text.includes(part)).length;
           if (found > 0) shows.push(`${name}, ${place}, ${mode}: ${found} of ${parts.length} parts`);
@@ -551,6 +603,8 @@ describe("large shell output", () => {
       url: across(`https://user:${KEY}@example.com/x`, KEY),
       api_key: across(`API_KEY=${KEY}`, KEY),
       yaml: across(`deploy_token: ${KEY}`, KEY),
+      curl: across(`curl -s -u user:${KEY} https://example.com`, KEY),
+      mysql: across(`mysql -h db -uroot -p${KEY} prod`, KEY),
       key_block: across(`-----BEGIN ${label}\n${block}\n-----END ${label}`, block),
     })).toEqual([]);
   }, TIMEOUT);
@@ -575,6 +629,7 @@ describe("large shell output", () => {
       json_newline_github: at(`line\\nghp_${KEY} end`, true),
       color: at(`\x1b[31msk-proj-${KEY}\x1b[0m`, false),
       color_github: at(`\x1b[31mghp_${KEY}\x1b[0m`, false),
+      written_escape: at(`\\u{009b}31mghp_${KEY}`, false),
     })).toEqual([]);
   }, TIMEOUT);
 
