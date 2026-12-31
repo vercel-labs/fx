@@ -172,9 +172,11 @@ jobs:
           # limit there.
           - runner: macos-15-intel
             package_platform: darwin-x64
+            target_flags: -Dtarget=x86_64-macos -Dcpu=baseline
             profile: false
           - runner: macos-15
             package_platform: darwin-arm64
+            target_flags: -Dtarget=aarch64-macos -Dcpu=baseline
             profile: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
