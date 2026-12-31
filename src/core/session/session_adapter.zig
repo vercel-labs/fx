@@ -47,6 +47,7 @@ pub const CloseTrace = sm.CloseTrace;
 /// The session manager's rule for a session id, for code that may not
 /// import the session manager itself.
 pub const validSessionId = sm.validId;
+pub const max_blob_bytes: usize = sm.max_blob_bytes;
 const debug_trace = @import("../shared/debug_trace.zig");
 const write_test_controls = @import("write_test_controls.zig");
 const cancel_marker = @import("cancel_marker.zig");
@@ -2036,7 +2037,7 @@ const BlobHost = struct {
     }
 
     fn blobs(host: *BlobHost) session_child_store.Blobs {
-        return .{ .ctx = host, .vtable = &vtable };
+        return .{ .ctx = host, .vtable = &vtable, .max_blob_bytes = sm.max_blob_bytes };
     }
 
     fn from(ctx: *anyopaque) *BlobHost {

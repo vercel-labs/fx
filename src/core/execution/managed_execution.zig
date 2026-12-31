@@ -1078,6 +1078,7 @@ const Entry = struct {
     fn finalizeReplayLocked(self: *Entry) void {
         if (self.output_handle != null) return;
         const capture = self.replay_capture orelse return;
+        const exceeded = capture.exceededMaxBytes();
         const replay = capture.retain(self.arena.allocator()) orelse return;
         switch (replay) {
             .available => |descriptor| {
@@ -1087,7 +1088,10 @@ const Entry = struct {
                 ) catch null;
                 self.output_framed_bytes = descriptor.framed_bytes;
             },
-            .unavailable => {},
+            .unavailable => if ((self.output_truncated or self.ever_output_truncated) and exceeded) {
+                self.output_incomplete = true;
+                debug_trace.eventf("core", "command_replay_incomplete", .{}, "output_truncated={}", .{true});
+            },
         }
         capture.releaseRetained(self.arena.allocator());
     }
@@ -6443,5 +6447,139 @@ test "registerTty and updateTty propagate output_truncated and output_incomplete
         try std.testing.expect(p3.snapshot.prior_output_truncated);
         try std.testing.expect(p3.snapshot.output_file != null);
         try runtime.commitDelivery(p3.snapshot.execution_id, p3.reservation_id);
+    }
+}
+
+test "finalizeReplayLocked marks output_incomplete only when replay exceeded max_bytes while truncated" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const sample = "0123456789abcdef0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root_dir);
+    const missing_dir = try std.Io.Dir.path.join(alloc, &.{ root_dir, "missing-spool-dir" });
+    defer alloc.free(missing_dir);
+
+    // (1) Unavailable + output_truncated + exceeded_max_bytes -> output_incomplete = true and trace emitted.
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "incomplete-truncated.log", "core");
+        defer trace.deinit(alloc);
+
+        var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+        defer memory.deinit();
+        memory.max_blob_bytes = 24;
+        var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+        defer capability.deinit();
+
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+        var prepared = try runtime.registerTty(alloc, .{
+            .execution_id = "replay-cap-truncated",
+            .command = "emit",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = sample,
+            .max_output_bytes = 8,
+            .published_running = true,
+            .replay_capability = &capability,
+        });
+        defer prepared.deinit(alloc);
+        try std.testing.expect(prepared.snapshot.output_truncated);
+        try std.testing.expect(prepared.snapshot.output_incomplete);
+        try std.testing.expect(prepared.snapshot.output_file == null);
+        try std.testing.expectEqual(@as(usize, 0), memory.puts);
+        try runtime.commitDelivery(prepared.snapshot.execution_id, prepared.reservation_id);
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "event=command_replay_incomplete"));
+        try std.testing.expect(std.mem.find(u8, log, "output_truncated=true") != null);
+    }
+
+    // (2) Unavailable + ever_output_truncated (output_truncated cleared) + exceeded_max_bytes -> output_incomplete = true.
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "incomplete-ever-truncated.log", "core");
+        defer trace.deinit(alloc);
+
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+        runtime.replay_store.max_bytes = 24;
+        const entry = try Entry.initTty(&runtime, .{
+            .execution_id = "replay-cap-ever-truncated",
+            .command = "emit",
+            .state = .running,
+            .output = sample,
+            .max_output_bytes = 8,
+            .published_running = true,
+        });
+        defer entry.deinit();
+        try std.testing.expect(entry.replay_capture.?.exceededMaxBytes());
+        try std.testing.expect(entry.output_truncated);
+        try std.testing.expect(entry.ever_output_truncated);
+        entry.output_truncated = false;
+        entry.finalizeReplayLocked();
+        try std.testing.expect(entry.output_incomplete);
+        try std.testing.expect(entry.output_handle == null);
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "event=command_replay_incomplete"));
+        try std.testing.expect(std.mem.find(u8, log, "output_truncated=true") != null);
+    }
+
+    // (3) Unavailable + exceeded_max_bytes WITHOUT truncation -> output_incomplete stays false.
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "incomplete-not-truncated.log", "core");
+        defer trace.deinit(alloc);
+
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+        runtime.replay_store.max_bytes = 24;
+        const entry = try Entry.initTty(&runtime, .{
+            .execution_id = "replay-cap-untruncated",
+            .command = "emit",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = sample,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer entry.deinit();
+        try std.testing.expect(!entry.output_truncated);
+        try std.testing.expect(!entry.ever_output_truncated);
+        try std.testing.expect(!entry.output_incomplete);
+        try std.testing.expect(entry.output_handle == null);
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, log, "event=command_replay_incomplete"));
+    }
+
+    // (4) Unavailable + output_truncated WITHOUT exceeded_max_bytes (missing temp dir) -> output_incomplete stays false.
+    {
+        var trace = try debug_trace.TestTraceFile.start(alloc, "incomplete-non-size.log", "core");
+        defer trace.deinit(alloc);
+
+        var runtime = Runtime.init(alloc);
+        defer runtime.deinit();
+        runtime.replay_store.deinit();
+        runtime.replay_store = command_replay_store.EphemeralStore.initForTesting(alloc, missing_dir);
+        const entry = try Entry.initTty(&runtime, .{
+            .execution_id = "replay-non-size-failure",
+            .command = "emit",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = sample,
+            .max_output_bytes = 8,
+            .published_running = true,
+        });
+        defer entry.deinit();
+        try std.testing.expect(entry.output_truncated);
+        try std.testing.expect(!entry.replay_capture.?.exceededMaxBytes());
+        try std.testing.expect(!entry.output_incomplete);
+        try std.testing.expect(entry.output_handle == null);
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, log, "event=command_replay_incomplete"));
     }
 }

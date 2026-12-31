@@ -89,6 +89,7 @@ pub const RecordError = BlobError || error{SessionPersistenceUncertain};
 pub const Blobs = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
+    max_blob_bytes: usize = std.math.maxInt(usize),
 
     pub const Hash = [artifact_digest.blob_hex_bytes]u8;
 
@@ -601,6 +602,7 @@ pub const MemoryBlobsForTesting = struct {
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,
+    max_blob_bytes: usize = std.math.maxInt(usize),
 
     const vtable: Blobs.VTable = .{
         .put = put,
@@ -637,7 +639,7 @@ pub const MemoryBlobsForTesting = struct {
     }
 
     pub fn blobs(self: *MemoryBlobsForTesting) Blobs {
-        return .{ .ctx = self, .vtable = &vtable };
+        return .{ .ctx = self, .vtable = &vtable, .max_blob_bytes = self.max_blob_bytes };
     }
 
     pub fn count(self: *MemoryBlobsForTesting) usize {
@@ -652,6 +654,7 @@ pub const MemoryBlobsForTesting = struct {
 
     fn put(ctx: *anyopaque, bytes: []const u8) BlobError!Blobs.Hash {
         const self = from(ctx);
+        if (bytes.len > self.max_blob_bytes) return error.BlobTooLarge;
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const hash = std.fmt.bytesToHex(digest, .lower);
@@ -680,7 +683,9 @@ pub const MemoryBlobsForTesting = struct {
 
     fn putFile(ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Blobs.Hash {
         const self = from(ctx);
-        const bytes = try self.alloc.alloc(u8, std.math.cast(usize, len) orelse return error.BlobTooLarge);
+        const size = std.math.cast(usize, len) orelse return error.BlobTooLarge;
+        if (size > self.max_blob_bytes) return error.BlobTooLarge;
+        const bytes = try self.alloc.alloc(u8, size);
         defer self.alloc.free(bytes);
         const got = file.readPositionalAll(io_mod.getIo(), bytes, 0) catch return error.BlobStoreFailed;
         if (got != bytes.len) return error.BlobStoreFailed;
@@ -794,6 +799,10 @@ pub const SessionChildCapability = struct {
     /// Whether bodies are blobs of a v2 session rather than files (D44).
     pub fn holdsBlobs(self: *const SessionChildCapability) bool {
         return self.impl.blobs != null;
+    }
+
+    pub fn maxBlobBytes(self: SessionChildCapability) usize {
+        return if (self.impl.blobs) |blobs| blobs.max_blob_bytes else std.math.maxInt(usize);
     }
 
     /// Stores a body as a blob and returns its hash; `holdsBlobs` only.

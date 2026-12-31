@@ -7137,6 +7137,345 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
+  async function runAskIgnoringStderr(
+    args: string[],
+    opts: { cwd: string; env: Record<string, string | undefined>; timeoutMs: number },
+  ): Promise<{ stdout: string; code: number | null; signal: string | null; timedOut: boolean; elapsedMs: number }> {
+    const startedAtMs = performance.now();
+    const proc = bunSpawnFx(args, {
+      cwd: opts.cwd,
+      env: fxChildEnv({ NO_COLOR: "1", FX_SOUND: "0", ...opts.env }),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { proc.kill("SIGKILL"); } catch {}
+    }, opts.timeoutMs);
+    try {
+      const [stdout, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+      return { stdout, code, signal: proc.signalCode, timedOut, elapsedMs: performance.now() - startedAtMs };
+    } finally {
+      clearTimeout(timer);
+      if (proc.exitCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+        await proc.exited;
+      }
+    }
+  }
+
+  function expectNoOversizedBlobs(home: string, sessionId: string, maxBytes: number): void {
+    const blobsDir = join(sessionDir(home, sessionId), "blobs");
+    if (!existsSync(blobsDir)) return;
+    for (const name of readdirSync(blobsDir)) {
+      const size = statSync(join(blobsDir, name)).size;
+      expect(size).toBeLessThanOrEqual(maxBytes);
+    }
+  }
+
+  test("shell replay exceeding max blob size stops early and marks output_incomplete", async () => {
+    const MAX_BLOB_BYTES = 512 * 1024 * 1024;
+    const root = createFixtureRoot("shell-replay-max-blob");
+    const tmpDir = join(root.root, "tmp");
+    const tracePath = join(root.root, "trace.log");
+    const callId = "shell_replay_max_blob_1";
+    mkdirSync(tmpDir, { recursive: true });
+    let observedToolResult = "";
+    let step = 0;
+    const gateway = startGateway((body) => {
+      switch (step++) {
+        case 0:
+          // 1048576 = 1 MiB (portable across BSD and GNU dd).
+          return fakeShellRun(callId, "dd if=/dev/zero bs=1048576 count=513 2>/dev/null", {
+            timeout_ms: 45_000,
+            yield_time_ms: 45_000,
+          });
+        case 1:
+          observedToolResult = toolResultOutput(body, callId);
+          return fakeGatewayFinalText("Replay cap acknowledged without retry.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      const result = await runAskIgnoringStderr(
+        ["ask", "--json", "--yolo", "Emit 513 MiB of zeros once."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_HOME: join(root.home, ".fx"),
+            FX_SOUND: "0",
+            FX_TRACE_SCOPES: "session,core,agent",
+            TMPDIR: tmpDir,
+          },
+          timeoutMs: 60_000,
+        },
+      );
+      if (result.timedOut || result.code !== 0) {
+        throw new Error(
+          `fx exited code=${result.code} signal=${result.signal} timedOut=${result.timedOut} elapsedMs=${Math.round(result.elapsedMs)} trace=${tracePath}`,
+        );
+      }
+      const json = JSON.parse(result.stdout) as {
+        exit_code: number;
+        session_id: string;
+        output: string;
+        tool_calls: Array<{
+          name: string;
+          status: string;
+          command_result?: {
+            exit_code?: number;
+            output_incomplete?: boolean;
+            output_file?: string | null;
+          };
+        }>;
+      };
+
+      expect(json.exit_code).toBe(0);
+      expect(gateway.requestCount()).toBe(2);
+      expect(json.tool_calls).toHaveLength(1);
+      expect(json.tool_calls[0]).toMatchObject({
+        name: "shell",
+        status: "error",
+        command_result: {
+          exit_code: 0,
+          output_incomplete: true,
+          output_file: null,
+        },
+      });
+      expect(observedToolResult).toContain('"output_incomplete":true');
+      expect(observedToolResult).toContain("do not blindly rerun");
+      expect(parseToolResultJson(observedToolResult)).toMatchObject({
+        state: "completed",
+        exit_code: 0,
+        output_incomplete: true,
+      });
+      expect(readdirSync(tmpDir)).toEqual([]);
+      expectNoOversizedBlobs(root.home, json.session_id, MAX_BLOB_BYTES);
+
+      const trace = readFileSync(tracePath, "utf8");
+      const unavailableLine = trace
+        .split("\n")
+        .find((line) => line.includes("event=command_replay_unavailable"));
+      expect(unavailableLine).toBeDefined();
+      expect(unavailableLine).toContain("err=ReplayTooLarge");
+      expect(unavailableLine).toContain(`max_bytes=${MAX_BLOB_BYTES}`);
+      expect(trace).not.toContain("BlobTooLarge");
+      expect(trace.indexOf("event=command_replay_incomplete")).toBeGreaterThan(
+        trace.indexOf("event=command_replay_unavailable"),
+      );
+    } finally {
+      gateway.stop();
+      rmSync(tmpDir, { recursive: true, force: true });
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("seeded fuzz keeps command replay bounded without false output_incomplete", async () => {
+    const MAX_BLOB_BYTES = 512 * 1024 * 1024;
+    const root = createFixtureRoot("shell-replay-fuzz");
+    let state = 0x9b05688c >>> 0;
+    const nextInt = (maxExclusive: number): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % maxExclusive;
+    };
+    const blockSizes = [16, 64, 253, 512, 1024, 4096, 16384, 65536] as const;
+    const ddExact = (bytes: number, bs: number): string => {
+      if (bytes === 0) return "";
+      const full = Math.floor(bytes / bs);
+      const rem = bytes % bs;
+      const parts: string[] = [];
+      if (full > 0) parts.push(`dd if=/dev/zero bs=${bs} count=${full} 2>/dev/null`);
+      if (rem > 0) parts.push(`dd if=/dev/zero bs=${rem} count=1 2>/dev/null`);
+      return parts.join("; ");
+    };
+    const emitParts = (segments: Array<{ stream: "stdout" | "stderr"; bytes: number }>, bs: number): string => {
+      const cmds = segments
+        .filter((seg) => seg.bytes > 0)
+        .map((seg) => {
+          const cmd = ddExact(seg.bytes, bs);
+          return seg.stream === "stderr" ? `(${cmd}) >&2` : cmd;
+        });
+      return cmds.length === 0 ? ":" : cmds.join("; ");
+    };
+
+    type Trial = {
+      id: string;
+      saved: boolean;
+      expectOverflow: boolean;
+      command: string;
+    };
+    const trials: Trial[] = [];
+    for (let i = 0; i < 18; i++) {
+      const total = i === 0 ? 0 : nextInt(65_537);
+      const bs = blockSizes[nextInt(blockSizes.length)]!;
+      const mode = nextInt(4);
+      let segments: Array<{ stream: "stdout" | "stderr"; bytes: number }>;
+      if (mode === 0) {
+        segments = [{ stream: "stdout", bytes: total }];
+      } else if (mode === 1) {
+        segments = [{ stream: "stderr", bytes: total }];
+      } else if (mode === 2) {
+        const outBytes = nextInt(total + 1);
+        segments = [
+          { stream: "stdout", bytes: outBytes },
+          { stream: "stderr", bytes: total - outBytes },
+        ];
+      } else {
+        const a = nextInt(total + 1);
+        const b = nextInt(total - a + 1);
+        const c = nextInt(total - a - b + 1);
+        const d = total - a - b - c;
+        segments = [
+          { stream: "stdout", bytes: a },
+          { stream: "stderr", bytes: b },
+          { stream: "stdout", bytes: c },
+          { stream: "stderr", bytes: d },
+        ];
+      }
+      trials.push({
+        id: `replay_fuzz_${i}`,
+        saved: i % 2 === 0,
+        expectOverflow: false,
+        command: emitParts(segments, bs),
+      });
+    }
+    // 513 MiB saved with 1 MiB blocks on stdout, and 513 MiB saved with 64 KiB blocks split across stdout + stderr.
+    trials.push({
+      id: "replay_fuzz_18",
+      saved: true,
+      expectOverflow: true,
+      command: "dd if=/dev/zero bs=1048576 count=513 2>/dev/null",
+    });
+    trials.push({
+      id: "replay_fuzz_19",
+      saved: true,
+      expectOverflow: true,
+      command: "dd if=/dev/zero bs=65536 count=4104 2>/dev/null; (dd if=/dev/zero bs=65536 count=4104 2>/dev/null) >&2",
+    });
+
+    let activeTrial = trials[0]!;
+    let trialStep = 0;
+    let observedToolResult = "";
+    const gateway = startGateway((body) => {
+      switch (trialStep++) {
+        case 0:
+          return fakeShellRun(activeTrial.id, activeTrial.command, {
+            timeout_ms: activeTrial.expectOverflow ? 45_000 : 15_000,
+            yield_time_ms: activeTrial.expectOverflow ? 45_000 : 15_000,
+          });
+        case 1:
+          observedToolResult = toolResultOutput(body, activeTrial.id);
+          return fakeGatewayFinalText("Done.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    });
+
+    try {
+      for (let i = 0; i < trials.length; i++) {
+        const trial = trials[i]!;
+        activeTrial = trial;
+        trialStep = 0;
+        observedToolResult = "";
+        const trialTmpDir = join(root.root, `tmp-${i}`);
+        const trialTracePath = join(root.root, `trace-${i}.log`);
+        mkdirSync(trialTmpDir, { recursive: true });
+        try {
+          const args = ["ask", "--json", "--yolo"];
+          if (!trial.saved) args.push("--no-save");
+          args.push(`Run trial ${i}.`);
+          const result = await runAskIgnoringStderr(args, {
+            cwd: root.workspace,
+            env: {
+              ...fixtureEnv(root, gateway, trialTracePath),
+              FX_HOME: join(root.home, ".fx"),
+              FX_SOUND: "0",
+              FX_TRACE_SCOPES: "session,core,agent",
+              TMPDIR: trialTmpDir,
+            },
+            timeoutMs: trial.expectOverflow ? 60_000 : 20_000,
+          });
+          if (result.timedOut || result.code !== 0) {
+            throw new Error(
+              `trial ${i} (${trial.id}) exited code=${result.code} signal=${result.signal} timedOut=${result.timedOut} elapsedMs=${Math.round(result.elapsedMs)} trace=${trialTracePath}`,
+            );
+          }
+          const json = JSON.parse(result.stdout) as {
+            exit_code: number;
+            session_id?: string;
+            tool_calls: Array<{
+              name: string;
+              status: string;
+              command_result?: {
+                exit_code?: number;
+                output_incomplete?: boolean;
+                output_file?: string | null;
+              };
+            }>;
+          };
+          expect(json.exit_code).toBe(0);
+          expect(trialStep).toBe(2);
+          expect(json.tool_calls).toHaveLength(1);
+          expect(readdirSync(trialTmpDir)).toEqual([]);
+
+          const trace = readFileSync(trialTracePath, "utf8");
+          if (trial.expectOverflow) {
+            expect(json.tool_calls[0]).toMatchObject({
+              name: "shell",
+              status: "error",
+              command_result: {
+                exit_code: 0,
+                output_incomplete: true,
+                output_file: null,
+              },
+            });
+            expect(observedToolResult).toContain('"output_incomplete":true');
+            expect(observedToolResult).toContain("do not blindly rerun");
+            const unavailableLine = trace
+              .split("\n")
+              .find((line) => line.includes("event=command_replay_unavailable"));
+            expect(unavailableLine).toBeDefined();
+            expect(unavailableLine).toContain("err=ReplayTooLarge");
+            expect(unavailableLine).toContain(`max_bytes=${MAX_BLOB_BYTES}`);
+            expect(trace).not.toContain("BlobTooLarge");
+            expect(trace.indexOf("event=command_replay_incomplete")).toBeGreaterThan(
+              trace.indexOf("event=command_replay_unavailable"),
+            );
+            if (trial.saved && json.session_id) {
+              expectNoOversizedBlobs(root.home, json.session_id, MAX_BLOB_BYTES);
+            }
+          } else {
+            expect(json.tool_calls[0]).toMatchObject({
+              name: "shell",
+              status: "success",
+              command_result: {
+                exit_code: 0,
+              },
+            });
+            expect(json.tool_calls[0]?.command_result?.output_incomplete).not.toBe(true);
+            expect(observedToolResult).not.toContain('"output_incomplete":true');
+            expect(trace).not.toContain("event=command_replay_unavailable");
+            expect(trace).not.toContain("event=command_replay_incomplete");
+            expect(trace).not.toContain("BlobTooLarge");
+          }
+        } finally {
+          rmSync(trialTmpDir, { recursive: true, force: true });
+          rmSync(trialTracePath, { force: true });
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   test("an off shell termination test switch reports the command's real exit status without replaying effects", async () => {
     const root = createFixtureRoot("terminal-indeterminate-switch-off");
     const tracePath = join(root.root, "trace.log");

@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const artifact_digest = @import("artifact_digest.zig");
+const session_adapter = @import("session_adapter.zig");
 const session_child_store = @import("session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -170,6 +171,7 @@ pub const EphemeralStore = struct {
     /// so `init` stays usable in comptime struct field defaults.
     temp_dir: ?[]const u8 = null,
     fallback_to_tmp: bool = true,
+    max_bytes: usize = std.math.maxInt(usize),
     files: collections.StringArrayMap(std.Io.File) = .empty,
     mutex: std.Io.Mutex = .init,
 
@@ -178,6 +180,7 @@ pub const EphemeralStore = struct {
             .alloc = alloc,
             .temp_dir = null,
             .fallback_to_tmp = true,
+            .max_bytes = session_adapter.max_blob_bytes,
         };
     }
 
@@ -358,6 +361,8 @@ pub const Capture = struct {
     inline_limit: usize,
     comparison_limit: usize,
     backing: ?ReplayBacking,
+    max_bytes: usize = std.math.maxInt(usize),
+    exceeded_max_bytes: bool = false,
     capture_policy: CapturePolicy = .best_effort,
     state: CaptureState = .{ .buffered = .empty },
     had_output: bool = false,
@@ -375,6 +380,7 @@ pub const Capture = struct {
             .inline_limit = inline_limit,
             .comparison_limit = inline_limit,
             .backing = if (capability) |value| ReplayBacking.of(value) else null,
+            .max_bytes = if (capability) |value| value.maxBlobBytes() else std.math.maxInt(usize),
         };
         return capture;
     }
@@ -389,8 +395,13 @@ pub const Capture = struct {
             .inline_limit = inline_limit,
             .comparison_limit = inline_limit,
             .backing = .{ .ephemeral = store },
+            .max_bytes = store.max_bytes,
         };
         return capture;
+    }
+
+    pub fn exceededMaxBytes(self: *const Capture) bool {
+        return self.exceeded_max_bytes;
     }
 
     pub fn setPolicyBeforeCapture(self: *Capture, replay_policy: CapturePolicy) void {
@@ -411,6 +422,7 @@ pub const Capture = struct {
         bytes: []const u8,
     ) void {
         if (bytes.len == 0 or self.sealed) return;
+        if (self.state != .buffered and self.state != .streaming) return;
         self.had_output = true;
         self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
@@ -438,6 +450,7 @@ pub const Capture = struct {
     }
 
     fn updateDigest(self: *Capture, stream: Stream, bytes: []const u8) void {
+        if (self.state != .buffered and self.state != .streaming) return;
         if (!self.digest_started) {
             self.content_hasher.update(replay_magic);
             self.digest_started = true;
@@ -447,6 +460,14 @@ pub const Capture = struct {
         std.mem.writeInt(u64, header[1..], @intCast(bytes.len), .little);
         self.content_hasher.update(&header);
         self.content_hasher.update(bytes);
+    }
+
+    fn checkFramedBytes(self: *Capture, base_len: usize, payload_len: usize) !usize {
+        errdefer self.exceeded_max_bytes = true;
+        const with_header = std.math.add(usize, base_len, frame_header_bytes) catch return error.ReplayTooLarge;
+        const next = std.math.add(usize, with_header, payload_len) catch return error.ReplayTooLarge;
+        if (next > self.max_bytes) return error.ReplayTooLarge;
+        return next;
     }
 
     fn appendAcceptedFallible(
@@ -467,8 +488,7 @@ pub const Capture = struct {
                     replay_magic.len
                 else
                     buffered.items.len;
-                const with_header = try std.math.add(usize, base_len, header.len);
-                const required = try std.math.add(usize, with_header, bytes.len);
+                const required = try self.checkFramedBytes(base_len, bytes.len);
                 if (required <= self.inline_limit) {
                     try buffered.ensureTotalCapacityPrecise(alloc, required);
                     if (buffered.items.len == 0) buffered.appendSliceAssumeCapacity(replay_magic);
@@ -479,13 +499,10 @@ pub const Capture = struct {
                 try self.promoteAndAppend(alloc, buffered, &header, bytes);
             },
             .streaming => |*spool| {
+                const next_framed_bytes = try self.checkFramedBytes(spool.framed_bytes, bytes.len);
                 try spool.file.writeAll(&header);
                 try spool.file.writeAll(bytes);
-                spool.framed_bytes = try std.math.add(
-                    usize,
-                    spool.framed_bytes,
-                    try std.math.add(usize, header.len, bytes.len),
-                );
+                spool.framed_bytes = next_framed_bytes;
             },
             .unavailable, .retained, .consumed, .sealed_file => {},
         }
@@ -869,6 +886,13 @@ pub const Capture = struct {
     }
 
     fn makeUnavailable(self: *Capture, alloc: Allocator, err: anyerror) void {
+        if (self.state == .unavailable) return;
+        const framed_bytes: usize = switch (self.state) {
+            .buffered => |buffered| buffered.items.len,
+            .streaming => |spool| spool.framed_bytes,
+            .sealed_file => |descriptor| descriptor.framed_bytes,
+            .unavailable, .retained, .consumed => 0,
+        };
         switch (self.state) {
             .buffered => |*buffered| buffered.deinit(alloc),
             .streaming => |*spool| {
@@ -883,10 +907,12 @@ pub const Capture = struct {
             .unavailable, .retained, .consumed => {},
         }
         self.state = .unavailable;
-        @import("../shared/debug_trace.zig").logf(
+        @import("../shared/debug_trace.zig").eventf(
             "session",
-            "command replay capture unavailable err={s}",
-            .{@errorName(err)},
+            "command_replay_unavailable",
+            .{},
+            "framed_bytes={d} max_bytes={d} err={t}",
+            .{ framed_bytes, self.max_bytes, err },
         );
     }
 
@@ -3655,6 +3681,412 @@ test "command replay whitespace: fixed-seed fuzz paging keeps UTF-8, terminal sa
             try expectOutsideEscapeSpansForTest(spans.items, parsed.start_byte - 1);
             try expectOutsideEscapeSpansForTest(spans.items, parsed.end_byte);
             try std.testing.expectEqualStrings(projected.items[parsed.start_byte - 1 .. parsed.end_byte], parsed.body);
+        }
+    }
+}
+
+test "command replay capture enforces max_bytes before buffering or spooling and stops hashing once unavailable" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const debug_trace = @import("../shared/debug_trace.zig");
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "blobs", std.Io.File.Permissions.fromMode(0o700));
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "blobs");
+    defer alloc.free(blob_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "saved", std.Io.File.Permissions.fromMode(0o700));
+    var saved_dir = try tmp.dir.openDir(io_mod.getIo(), "saved", .{ .iterate = true, .follow_symlinks = false });
+    defer saved_dir.close(io_mod.getIo());
+    const saved_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved");
+    defer alloc.free(saved_path);
+    const missing_dir = try std.Io.Dir.path.join(alloc, &.{ root_dir, "missing-spool-dir" });
+    defer alloc.free(missing_dir);
+
+    // Capability cap forwarding, non-blob default, and MemoryBlobsForTesting direct enforcement.
+    {
+        var saved_cap = try session_child_store.SessionChildCapability.initForTesting(
+            alloc,
+            saved_dir,
+            saved_path,
+            .writable,
+            .{},
+        );
+        defer saved_cap.deinit();
+        try std.testing.expectEqual(std.math.maxInt(usize), saved_cap.maxBlobBytes());
+
+        var raw_mem = session_child_store.MemoryBlobsForTesting.init(alloc);
+        defer raw_mem.deinit();
+        raw_mem.max_blob_bytes = 5;
+        var raw_cap = try session_child_store.SessionChildCapability.initBlobs(alloc, raw_mem.blobs(), "", .writable);
+        defer raw_cap.deinit();
+        try std.testing.expectEqual(@as(usize, 5), raw_cap.maxBlobBytes());
+        try std.testing.expectError(error.BlobTooLarge, raw_cap.putBlob("123456"));
+        var oversized_file = try createUnlinkedFile(alloc, root_dir, "oversized-blob-direct");
+        defer oversized_file.close(io_mod.getIo());
+        try oversized_file.writeStreamingAll(io_mod.getIo(), "123456");
+        try std.testing.expectError(error.BlobTooLarge, raw_cap.putBlobFile(oversized_file, 6));
+        try std.testing.expectEqual(@as(usize, 0), raw_mem.count());
+    }
+
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    const capture_alloc = capture_arena.allocator();
+
+    // Exact boundary (framed_bytes == max_bytes) succeeds and decodes cleanly in both buffered and streaming modes.
+    for ([_]usize{ 4096, 0 }) |inline_limit| {
+        _ = capture_arena.reset(.retain_capacity);
+        try tmp.dir.createDir(io_mod.getIo(), "exact-case", std.Io.File.Permissions.fromMode(0o700));
+        defer tmp.dir.deleteTree(io_mod.getIo(), "exact-case") catch {};
+        const exact_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "exact-case");
+        defer alloc.free(exact_dir);
+
+        const first = "alpha";
+        const second = "beta!\n";
+        const exact_framed = replay_magic.len + frame_header_bytes + first.len + frame_header_bytes + second.len;
+
+        var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, exact_dir);
+        defer memory.deinit();
+        memory.max_blob_bytes = exact_framed;
+        var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+        defer capability.deinit();
+
+        const capture = try Capture.create(capture_alloc, inline_limit, &capability);
+        capture.appendAccepted(capture_alloc, .stdout, first);
+        capture.appendAccepted(capture_alloc, .stderr, second);
+        try std.testing.expect(!capture.exceededMaxBytes());
+        const retained = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+        const descriptor = switch (retained) {
+            .available => |value| value,
+            .unavailable => return error.TestExpectedReplay,
+        };
+        defer capture.releaseRetained(capture_alloc);
+        try std.testing.expectEqual(exact_framed, descriptor.framed_bytes);
+        try std.testing.expectEqual(@as(usize, 1), memory.puts);
+
+        var reader = try Reader.open(alloc, &capability, descriptor);
+        defer reader.deinit();
+        const f1 = (try reader.next(alloc)).?;
+        defer alloc.free(f1.payload);
+        try std.testing.expectEqual(Stream.stdout, f1.stream);
+        try std.testing.expectEqualStrings(first, f1.payload);
+        const f2 = (try reader.next(alloc)).?;
+        defer alloc.free(f2.payload);
+        try std.testing.expectEqual(Stream.stderr, f2.stream);
+        try std.testing.expectEqualStrings(second, f2.payload);
+        try std.testing.expect((try reader.next(alloc)) == null);
+    }
+
+    // max_bytes + 1 in .streaming: closes spool, emits one ReplayTooLarge trace, zero BlobTooLarge, stops hashing.
+    {
+        _ = capture_arena.reset(.retain_capacity);
+        var trace = try debug_trace.TestTraceFile.start(alloc, "streaming-cap.log", "session");
+        defer trace.deinit(alloc);
+
+        const first = "head";
+        const second = "tail01";
+        const first_framed = replay_magic.len + frame_header_bytes + first.len;
+        const cap_bytes = first_framed + frame_header_bytes + second.len - 1;
+
+        var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+        defer memory.deinit();
+        memory.max_blob_bytes = cap_bytes;
+        var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+        defer capability.deinit();
+
+        const capture = try Capture.create(capture_alloc, 0, &capability);
+        capture.appendAccepted(capture_alloc, .stdout, first);
+        try std.testing.expect(capture.state == .streaming);
+        try std.testing.expect(!capture.exceededMaxBytes());
+        const hash_len_before = capture.content_hasher.total_len;
+        const digest_before = capture.content_hasher.peek();
+        try std.testing.expectEqual(@as(u64, @intCast(first_framed)), hash_len_before);
+
+        capture.appendAccepted(capture_alloc, .stderr, second);
+        try std.testing.expect(capture.state == .unavailable);
+        try std.testing.expect(capture.exceededMaxBytes());
+        try std.testing.expectEqual(hash_len_before, capture.content_hasher.total_len);
+        try std.testing.expectEqualSlices(u8, &digest_before, &capture.content_hasher.peek());
+
+        for (0..10) |_| {
+            capture.appendAccepted(capture_alloc, .stdout, "ignored-after-unavailable");
+        }
+        try std.testing.expectEqual(hash_len_before, capture.content_hasher.total_len);
+        try std.testing.expectEqualSlices(u8, &digest_before, &capture.content_hasher.peek());
+
+        const retained = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+        try std.testing.expect(retained == .unavailable);
+        capture.releaseRetained(capture_alloc);
+        try std.testing.expectEqual(@as(usize, 0), memory.puts);
+        try std.testing.expectEqual(@as(usize, 0), memory.count());
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "event=command_replay_unavailable"));
+        try std.testing.expect(std.mem.find(u8, log, "err=ReplayTooLarge") != null);
+        try std.testing.expect(std.mem.find(u8, log, "BlobTooLarge") == null);
+    }
+
+    // Single oversized chunk in .buffered (both inline_limit < max_bytes and inline_limit > max_bytes):
+    // rejects before allocating buffer or opening a spool, leaves memory.puts == 0, never touches digest.
+    for ([_]usize{ 0, 1024 }) |inline_limit| {
+        _ = capture_arena.reset(.retain_capacity);
+        var trace = try debug_trace.TestTraceFile.start(alloc, "buffered-cap.log", "session");
+        defer trace.deinit(alloc);
+
+        const payload = "1234";
+        const cap_bytes = replay_magic.len + frame_header_bytes + payload.len - 1;
+        var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+        defer memory.deinit();
+        memory.max_blob_bytes = cap_bytes;
+        var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+        defer capability.deinit();
+
+        const capture = try Capture.create(capture_alloc, inline_limit, &capability);
+        const initial_digest = capture.content_hasher.peek();
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        capture.appendAccepted(failing.allocator(), .stdout, payload);
+
+        try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+        try std.testing.expect(capture.state == .unavailable);
+        try std.testing.expect(capture.exceededMaxBytes());
+        try std.testing.expectEqual(@as(u64, 0), capture.content_hasher.total_len);
+        try std.testing.expectEqualSlices(u8, &initial_digest, &capture.content_hasher.peek());
+
+        for (0..10) |_| {
+            capture.appendAccepted(capture_alloc, .stderr, "trailing-after-buffered-cap");
+        }
+        try std.testing.expectEqual(@as(u64, 0), capture.content_hasher.total_len);
+        try std.testing.expectEqualSlices(u8, &initial_digest, &capture.content_hasher.peek());
+
+        const retained = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+        try std.testing.expect(retained == .unavailable);
+        capture.releaseRetained(capture_alloc);
+        try std.testing.expectEqual(@as(usize, 0), memory.puts);
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "event=command_replay_unavailable"));
+        try std.testing.expect(std.mem.find(u8, log, "err=ReplayTooLarge") != null);
+        try std.testing.expect(std.mem.find(u8, log, "BlobTooLarge") == null);
+    }
+
+    // EphemeralStore with small max_bytes: rejects before opening spool (missing dir) and leaves files empty.
+    {
+        _ = capture_arena.reset(.retain_capacity);
+        var trace = try debug_trace.TestTraceFile.start(alloc, "ephemeral-cap.log", "session");
+        defer trace.deinit(alloc);
+
+        var store = EphemeralStore.initForTesting(alloc, missing_dir);
+        defer store.deinit();
+        store.max_bytes = replay_magic.len + frame_header_bytes + 2;
+
+        const capture = try Capture.createEphemeral(capture_alloc, 0, &store);
+        capture.appendAccepted(capture_alloc, .stdout, "xyz");
+        try std.testing.expect(capture.state == .unavailable);
+        try std.testing.expect(capture.exceededMaxBytes());
+        try std.testing.expectEqual(@as(usize, 0), store.files.count());
+
+        const retained = capture.retain(capture_alloc) orelse return error.TestExpectedReplay;
+        try std.testing.expect(retained == .unavailable);
+        capture.releaseRetained(capture_alloc);
+        try std.testing.expectEqual(@as(usize, 0), store.files.count());
+
+        const log = try trace.finish(alloc, 256 * 1024);
+        defer alloc.free(log);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "event=command_replay_unavailable"));
+        try std.testing.expect(std.mem.find(u8, log, "err=ReplayTooLarge") != null);
+        try std.testing.expect(std.mem.find(u8, log, "EphemeralReplayUnavailable") == null);
+    }
+
+    // Required capture policy returns error.CommandOutputCaptureFailed at cap and keeps digest frozen.
+    {
+        _ = capture_arena.reset(.retain_capacity);
+        var store = EphemeralStore.initForTesting(alloc, root_dir);
+        defer store.deinit();
+        const first = "ok";
+        const first_framed = replay_magic.len + frame_header_bytes + first.len;
+        store.max_bytes = first_framed;
+
+        const capture = try Capture.createEphemeral(capture_alloc, 0, &store);
+        capture.setPolicyBeforeCapture(.required);
+        try capture.appendAcceptedRequired(capture_alloc, .stdout, first);
+        const digest_at_cap = capture.content_hasher.peek();
+        try std.testing.expectError(
+            error.CommandOutputCaptureFailed,
+            capture.appendAcceptedRequired(capture_alloc, .stdout, "!"),
+        );
+        try std.testing.expect(capture.exceededMaxBytes());
+        try std.testing.expectEqual(@as(usize, 0), store.files.count());
+        try std.testing.expectError(
+            error.CommandOutputCaptureFailed,
+            capture.appendAcceptedRequired(capture_alloc, .stderr, "more"),
+        );
+        try std.testing.expectEqual(@as(u64, @intCast(first_framed)), capture.content_hasher.total_len);
+        try std.testing.expectEqualSlices(u8, &digest_at_cap, &capture.content_hasher.peek());
+        capture.abort(capture_alloc);
+    }
+}
+
+test "command replay capture: fixed-seed fuzz keeps max_bytes, framing, cleanup, and digest invariants" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xa54f_f53a_5f1d_36f1);
+    const rng = prng.random();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "blobs", std.Io.File.Permissions.fromMode(0o700));
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "blobs");
+    defer alloc.free(blob_dir);
+    try tmp.dir.createDir(io_mod.getIo(), "ephemeral", std.Io.File.Permissions.fromMode(0o700));
+    const ephemeral_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ephemeral");
+    defer alloc.free(ephemeral_dir);
+
+    const ExpectedFrame = struct {
+        stream: Stream,
+        payload: []u8,
+    };
+
+    var cap_arena = std.heap.ArenaAllocator.init(alloc);
+    defer cap_arena.deinit();
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+    var expected_frames: std.ArrayList(ExpectedFrame) = .empty;
+    defer expected_frames.deinit(alloc);
+
+    for (0..1000) |iter| {
+        _ = cap_arena.reset(.retain_capacity);
+        _ = scratch_arena.reset(.retain_capacity);
+        expected_frames.clearRetainingCapacity();
+        const carena = cap_arena.allocator();
+        const scratch = scratch_arena.allocator();
+
+        const max_bytes = rng.intRangeAtMost(usize, 0, 2048);
+        const inline_limit = rng.intRangeAtMost(usize, 0, 2048);
+        const use_blobs = rng.boolean();
+        const chunk_count = rng.intRangeAtMost(usize, 0, 10);
+
+        var memory = session_child_store.MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+        defer {
+            for (memory.bodies.keys()) |hash| {
+                const file_path = std.Io.Dir.path.join(alloc, &.{ blob_dir, hash }) catch continue;
+                defer alloc.free(file_path);
+                std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), file_path) catch {};
+            }
+            memory.deinit();
+        }
+        memory.max_blob_bytes = max_bytes;
+        var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+        defer capability.deinit();
+
+        var store = EphemeralStore.initForTesting(alloc, ephemeral_dir);
+        defer store.deinit();
+        store.max_bytes = max_bytes;
+
+        const capture = if (use_blobs)
+            try Capture.create(carena, inline_limit, &capability)
+        else
+            try Capture.createEphemeral(carena, inline_limit, &store);
+
+        var total_framed: usize = 0;
+        var overflowed = false;
+        var frozen_hash_len: u64 = 0;
+        var frozen_digest: [Sha256.digest_length]u8 = undefined;
+
+        for (0..chunk_count) |c| {
+            const stream: Stream = if (rng.boolean()) .stdout else .stderr;
+            const len: usize = if (c == 0 and iter % 16 == 0 and max_bytes > replay_magic.len + frame_header_bytes)
+                max_bytes - replay_magic.len - frame_header_bytes
+            else if (c == 0 and iter % 16 == 8 and max_bytes > replay_magic.len + frame_header_bytes)
+                max_bytes - replay_magic.len - frame_header_bytes + 1
+            else if (rng.uintLessThan(u8, 8) == 0)
+                0
+            else if (rng.uintLessThan(u8, 4) == 0)
+                rng.intRangeAtMost(usize, 1, 2048)
+            else
+                rng.intRangeAtMost(usize, 1, 256);
+
+            const payload = try scratch.alloc(u8, len);
+            rng.bytes(payload);
+
+            if (len == 0) {
+                const before_len = capture.content_hasher.total_len;
+                capture.appendAccepted(carena, stream, payload);
+                try std.testing.expectEqual(before_len, capture.content_hasher.total_len);
+                continue;
+            }
+
+            const base = if (total_framed == 0) replay_magic.len else total_framed;
+            const next_framed = base + frame_header_bytes + len;
+            const will_overflow = !overflowed and next_framed > max_bytes;
+            if (will_overflow) {
+                frozen_hash_len = capture.content_hasher.total_len;
+                frozen_digest = capture.content_hasher.peek();
+            }
+
+            capture.appendAccepted(carena, stream, payload);
+
+            if (will_overflow) {
+                overflowed = true;
+                try std.testing.expect(capture.exceededMaxBytes());
+                try std.testing.expectEqual(frozen_hash_len, capture.content_hasher.total_len);
+                try std.testing.expectEqualSlices(u8, &frozen_digest, &capture.content_hasher.peek());
+            } else if (overflowed) {
+                try std.testing.expectEqual(frozen_hash_len, capture.content_hasher.total_len);
+                try std.testing.expectEqualSlices(u8, &frozen_digest, &capture.content_hasher.peek());
+            } else {
+                try std.testing.expect(!capture.exceededMaxBytes());
+                try std.testing.expectEqual(@as(u64, @intCast(next_framed)), capture.content_hasher.total_len);
+                try expected_frames.append(alloc, .{ .stream = stream, .payload = payload });
+            }
+            total_framed = next_framed;
+        }
+
+        if (total_framed == 0) {
+            try std.testing.expect(!capture.exceededMaxBytes());
+            try std.testing.expect(capture.retain(carena) == null);
+            try std.testing.expectEqual(@as(usize, 0), memory.puts);
+            try std.testing.expectEqual(@as(usize, 0), store.files.count());
+        } else if (overflowed) {
+            try std.testing.expect(capture.exceededMaxBytes());
+            const retained = capture.retain(carena) orelse return error.TestExpectedReplay;
+            try std.testing.expect(retained == .unavailable);
+            capture.releaseRetained(carena);
+            try std.testing.expectEqual(@as(usize, 0), memory.puts);
+            try std.testing.expectEqual(@as(usize, 0), store.files.count());
+            try std.testing.expectEqual(frozen_hash_len, capture.content_hasher.total_len);
+            try std.testing.expectEqualSlices(u8, &frozen_digest, &capture.content_hasher.peek());
+        } else {
+            try std.testing.expect(!capture.exceededMaxBytes());
+            const retained = capture.retain(carena) orelse return error.TestExpectedReplay;
+            const descriptor = switch (retained) {
+                .available => |value| value,
+                .unavailable => return error.TestExpectedReplay,
+            };
+            defer capture.releaseRetained(carena);
+            try std.testing.expectEqual(total_framed, descriptor.framed_bytes);
+            if (use_blobs) {
+                try std.testing.expectEqual(@as(usize, 1), memory.puts);
+            }
+            var reader = if (use_blobs)
+                try Reader.open(alloc, &capability, descriptor)
+            else
+                try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+            defer reader.deinit();
+            for (expected_frames.items) |expected| {
+                const actual = (try reader.next(alloc)).?;
+                defer alloc.free(actual.payload);
+                try std.testing.expectEqual(expected.stream, actual.stream);
+                try std.testing.expectEqualSlices(u8, expected.payload, actual.payload);
+            }
+            try std.testing.expect((try reader.next(alloc)) == null);
+            if (!use_blobs) {
+                store.delete(descriptor.handle);
+                try std.testing.expectEqual(@as(usize, 0), store.files.count());
+            }
         }
     }
 }
