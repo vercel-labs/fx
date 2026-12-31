@@ -3130,6 +3130,1014 @@ describe("auto-mode git routing wrappers and paths", () => {
     },
     TIMEOUT * 3,
   );
+
+  const GIT_REFUSAL = "fx did not run this git command";
+
+  function initCleanRepo(dir: string, home: string): void {
+    mkdirSync(dir, { recursive: true });
+    runGitChecked(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+    writeFileSync(join(dir, "readme.txt"), "clean\n");
+    runGitChecked(dir, home, ["add", "readme.txt"]);
+    runGitChecked(dir, home, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
+  }
+
+  function initSymlinkBlockedRepoAt(dir: string, home: string, outsideInc: string): void {
+    initCleanRepo(dir, home);
+    symlinkSync(outsideInc, join(dir, ".git", "linked.inc"));
+    runGitChecked(dir, home, ["config", "include.path", "linked.inc"]);
+  }
+
+  type ShellOutput = { state?: string; exit_code?: number; output_delta?: string };
+
+  function parseShellOutput(text: string): ShellOutput | null {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      return parsed && typeof parsed === "object" ? (parsed as ShellOutput) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function isCompletedShellOutput(out: { kind: string; text: string }, parsed: ShellOutput | null): boolean {
+    if (out.kind !== "text" && out.kind !== "error-text") return false;
+    if (out.text.includes(GIT_REFUSAL)) return false;
+    if (!parsed || parsed.state !== "completed" || typeof parsed.exit_code !== "number") return false;
+    return (out.kind === "text") === (parsed.exit_code === 0);
+  }
+
+  test(
+    "missing git target dirs route to review while blocked repos, symlink targets, and cd fallbacks stay refused",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const cleanRepo = join(repo.base, "clean-repo");
+      initCleanRepo(cleanRepo, repo.home);
+
+      const newX = join(repo.base, "new-x");
+      const newY = join(repo.base, "new-y");
+      const missingAbs = join(repo.base, "does-not-exist");
+      const cloneDstMissing = join(repo.base, "clone-dst-missing");
+      const cloneDst = join(repo.base, "clone-dst");
+      const otherNew = join(repo.base, "other-new");
+      const noSuchDir = join(repo.base, "no-such-dir");
+      const linkToBlocked = join(repo.base, "link-blocked");
+      const dangling = join(repo.base, "dangling");
+      symlinkSync(repo.workspace, linkToBlocked);
+      symlinkSync(join(repo.base, "nope"), dangling);
+
+      type CaseSpec = {
+        id: string;
+        cwd: string;
+        command: string;
+        expectRefused: boolean;
+        verify?: (out: { kind: string; text: string }, parsed: { exit_code?: number; output_delta?: string } | null) => string | null;
+      };
+
+      const cases: CaseSpec[] = [
+        {
+          id: "repro1-mkdir-cd-init",
+          cwd: repo.cleanDir,
+          command: `mkdir -p '${newX}' && cd '${newX}' && git init -q .`,
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code !== 0) return `expected exit_code=0, got ${JSON.stringify(parsed)}`;
+            if (!existsSync(join(newX, ".git"))) return `expected ${newX}/.git to exist`;
+            return null;
+          },
+        },
+        {
+          id: "repro2a-missing-abs",
+          cwd: repo.cleanDir,
+          command: `git -C '${missingAbs}' log -1`,
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code === 0) return `expected nonzero git exit_code, got ${JSON.stringify(parsed)}`;
+            if (!/fatal:|cannot change to|does-not-exist/i.test(parsed.output_delta ?? "")) {
+              return `expected git error output, got ${JSON.stringify(parsed.output_delta)}`;
+            }
+            return null;
+          },
+        },
+        {
+          id: "repro2a-missing-rel",
+          cwd: repo.cleanDir,
+          command: "git -C ../does-not-exist log -1",
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code === 0) return `expected nonzero git exit_code, got ${JSON.stringify(parsed)}`;
+            if (!/fatal:|cannot change to|does-not-exist/i.test(parsed.output_delta ?? "")) {
+              return `expected git error output, got ${JSON.stringify(parsed.output_delta)}`;
+            }
+            return null;
+          },
+        },
+        {
+          id: "repro2b-missing-in-clean-repo",
+          cwd: cleanRepo,
+          command: "git -C missing-sub log -1",
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code === 0) return `expected nonzero git exit_code, got ${JSON.stringify(parsed)}`;
+            if (!/fatal:|cannot change to|missing-sub/i.test(parsed.output_delta ?? "")) {
+              return `expected git error output, got ${JSON.stringify(parsed.output_delta)}`;
+            }
+            return null;
+          },
+        },
+        {
+          id: "repro3a-missing-dir-heredoc",
+          cwd: repo.cleanDir,
+          command: `mkdir -p '${newY}'; cd '${newY}'; cat <<'E'\ngit diff\nE`,
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code !== 0) return `expected exit_code=0, got ${JSON.stringify(parsed)}`;
+            if (!(parsed.output_delta ?? "").includes("git diff")) {
+              return `expected output containing "git diff", got ${JSON.stringify(parsed.output_delta)}`;
+            }
+            if (!existsSync(newY)) return `expected ${newY} to exist`;
+            return null;
+          },
+        },
+        {
+          id: "review-missing-clone-dst-status",
+          cwd: repo.cleanDir,
+          command: `git -C '${cloneDstMissing}' status`,
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code === 0) return `expected nonzero git exit_code, got ${JSON.stringify(parsed)}`;
+            return null;
+          },
+        },
+        {
+          id: "review-local-clone-and-status",
+          cwd: repo.cleanDir,
+          command: `git clone -q '${cleanRepo}' '${cloneDst}' && cd '${cloneDst}' && git status`,
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code !== 0) return `expected exit_code=0, got ${JSON.stringify(parsed)}`;
+            if (!existsSync(join(cloneDst, ".git"))) return `expected ${cloneDst}/.git to exist`;
+            return null;
+          },
+        },
+        {
+          id: "repro-worktree-add-and-status",
+          cwd: cleanRepo,
+          command: "git worktree add ../wt -b b && cd ../wt && git status",
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code !== 0) return `expected exit_code=0, got ${JSON.stringify(parsed)}`;
+            if (!existsSync(join(repo.base, "wt", ".git"))) return `expected ${join(repo.base, "wt", ".git")} to exist`;
+            return null;
+          },
+        },
+        {
+          id: "repro-subshell-mkdir-init",
+          cwd: repo.cleanDir,
+          command: "test -d x || (mkdir x && cd x && git init -q)",
+          expectRefused: false,
+          verify: (_out, parsed) => {
+            if (!parsed || parsed.exit_code !== 0) return `expected exit_code=0, got ${JSON.stringify(parsed)}`;
+            if (!existsSync(join(repo.cleanDir, "x", ".git"))) return `expected ${join(repo.cleanDir, "x", ".git")} to exist`;
+            return null;
+          },
+        },
+        {
+          id: "sec-existing-blocked",
+          cwd: repo.cleanDir,
+          command: `git -C '${repo.workspace}' status`,
+          expectRefused: true,
+        },
+        {
+          id: "sec-mkdir-then-blocked",
+          cwd: repo.cleanDir,
+          command: `mkdir -p '${otherNew}' && git -C '${repo.workspace}' status`,
+          expectRefused: true,
+          verify: () => (existsSync(otherNew) ? `expected ${otherNew} not to be created` : null),
+        },
+        {
+          id: "sec-missing-subdir-in-blocked",
+          cwd: repo.cleanDir,
+          command: `mkdir -p '${repo.workspace}/sub/deep' && cd '${repo.workspace}/sub/deep' && git status`,
+          expectRefused: true,
+          verify: () => (existsSync(join(repo.workspace, "sub")) ? `expected ${repo.workspace}/sub not to be created` : null),
+        },
+        {
+          id: "sec-cd-fallback-missing-semicolon",
+          cwd: repo.cleanDir,
+          command: `cd '${repo.workspace}' && cd '${noSuchDir}'; git status`,
+          expectRefused: true,
+        },
+        {
+          id: "sec-cd-or-fallback-and",
+          cwd: repo.cleanDir,
+          command: `cd '${repo.workspace}' || cd '${repo.cleanDir}' && git status`,
+          expectRefused: true,
+        },
+        {
+          id: "sec-symlink-blocked-missing-sub",
+          cwd: repo.cleanDir,
+          command: `git -C '${linkToBlocked}/missing' status`,
+          expectRefused: true,
+        },
+        {
+          id: "sec-dangling-symlink",
+          cwd: repo.cleanDir,
+          command: `git -C '${dangling}' status`,
+          expectRefused: true,
+        },
+        {
+          id: "sec-dangling-symlink-sub",
+          cwd: repo.cleanDir,
+          command: `git -C '${dangling}/sub' status`,
+          expectRefused: true,
+        },
+      ];
+
+      const failures: string[] = [];
+      let canaryLen = 0;
+      for (const spec of cases) {
+        const tracePath = join(repo.base, `trace-${spec.id}.log`);
+        const gw = startReviewGateway(
+          [
+            fakeGatewayToolCall(spec.id, "shell", { request: { action: "run", command: spec.command, profile: "clean", yield_time_ms: 15_000 } }),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${spec.id}`], {
+          cwd: spec.cwd,
+          env: askEnv(repo.home, repo.fxHome, gw, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const canaryNow = readFileSync(repo.canary, "utf8");
+        if (canaryNow.length > canaryLen) {
+          failures.push(`${spec.id}: canary executed (${JSON.stringify(canaryNow.slice(canaryLen))}) trace=${tracePath}`);
+          canaryLen = canaryNow.length;
+        }
+        const reviews = gw.classifierRequests.length + gw.evaluationRequests.length;
+        if (res.code !== 0) {
+          failures.push(`${spec.id}: exit=${res.code} trace=${tracePath} stderr=${res.stderr}`);
+          continue;
+        }
+        const out = toolOutputEntry(gw.requests[1]!.body, spec.id);
+        const diag = `${spec.id}: reviews=${reviews} kind=${out.kind} text=${JSON.stringify(out.text.slice(0, 200))} trace=${tracePath}`;
+        if (spec.expectRefused) {
+          if (reviews !== 0) failures.push(`${diag} (expected 0 reviews)`);
+          if (out.kind !== "error-text" || !out.text.includes(GIT_REFUSAL)) {
+            failures.push(`${diag} (expected error-text containing "${GIT_REFUSAL}")`);
+          }
+          const extra = spec.verify?.(out, null);
+          if (extra) failures.push(`${diag} (${extra})`);
+        } else {
+          const parsed = out.kind === "text" || out.kind === "error-text" ? parseShellOutput(out.text) : null;
+          if (reviews !== 1) failures.push(`${diag} (expected 1 review)`);
+          if (out.text.includes(GIT_REFUSAL)) failures.push(`${diag} (unexpected git refusal)`);
+          if (!isCompletedShellOutput(out, parsed)) failures.push(`${diag} (expected completed shell output)`);
+          const extra = spec.verify?.(out, parsed);
+          if (extra) failures.push(`${diag} (${extra})`);
+        }
+      }
+
+      expect(failures).toEqual([]);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "missing git target dir replaced during safety review is re-checked and refused",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const outsideInc = join(repo.base, "outside.inc");
+      const raceSymlink = join(repo.base, "race-dir");
+      const raceRepo = join(repo.base, "race-dir2");
+
+      const subcases = [
+        {
+          id: "race-symlink",
+          target: raceSymlink,
+          plant: () => symlinkSync(repo.workspace, raceSymlink),
+        },
+        {
+          id: "race-real-repo",
+          target: raceRepo,
+          plant: () => initSymlinkBlockedRepoAt(raceRepo, repo.home, outsideInc),
+        },
+      ] as const;
+
+      const failures: string[] = [];
+      for (const sub of subcases) {
+        expect(existsSync(sub.target), sub.id).toBe(false);
+        const tracePath = join(repo.base, `trace-${sub.id}.log`);
+        let planted = false;
+        const gw = startFakeGateway(
+          [
+            fakeGatewayToolCall(sub.id, "shell", {
+              request: { action: "run", command: `git -C '${sub.target}' log -1`, profile: "clean", yield_time_ms: 15_000 },
+            }),
+            fakeGatewayFinalText("done"),
+          ],
+          {
+            classifierResponses: [
+              () => {
+                planted = true;
+                sub.plant();
+                return fakeGatewayPermissionDecision("clear");
+              },
+            ],
+          },
+        );
+        gateways.push(gw);
+
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Check ${sub.id}`], {
+          cwd: repo.cleanDir,
+          env: askEnv(repo.home, repo.fxHome, gw, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const reviews = gw.classifierRequests.length;
+        const evals = gw.evaluationRequests.length;
+        if (res.code !== 0) {
+          failures.push(`${sub.id}: exit=${res.code} trace=${tracePath} stderr=${res.stderr}`);
+          continue;
+        }
+        const out = toolOutputEntry(gw.requests[1]!.body, sub.id);
+        const diag = `${sub.id}: reviews=${reviews} evals=${evals} planted=${planted} kind=${out.kind} text=${JSON.stringify(out.text.slice(0, 200))} trace=${tracePath}`;
+        if (reviews !== 1 || evals !== 0 || !planted) {
+          failures.push(`${diag} (expected initial admission to route to review once before planting)`);
+        }
+        if (out.kind !== "error-text" || !out.text.includes(GIT_REFUSAL)) {
+          failures.push(`${diag} (expected post-review refusal "${GIT_REFUSAL}")`);
+        }
+      }
+
+      expect(failures).toEqual([]);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seed): missing and blocked git target dirs preserve review and refusal invariants",
+    async () => {
+      const SEED = 0x4d1a9c37 >>> 0;
+      const TRIALS = 20;
+      const BATCH_SIZE = 5;
+      let state = SEED;
+      const next = (): number => {
+        state = (state + 0x6d2b79f5) | 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+
+      const repo = createSymlinkBlockedRepo();
+      const cleanRepo = join(repo.base, "clean-repo");
+      initCleanRepo(cleanRepo, repo.home);
+      const linkToBlocked = join(repo.base, "link-blocked");
+      const dangling = join(repo.base, "dangling");
+      symlinkSync(repo.workspace, linkToBlocked);
+      symlinkSync(join(repo.base, "nope"), dangling);
+
+      type TrialKind =
+        | "clean_mkdir_init"
+        | "clean_missing_abs"
+        | "clean_missing_rel"
+        | "clean_missing_in_repo"
+        | "clean_heredoc"
+        | "clean_clone"
+        | "unsafe_direct"
+        | "unsafe_mkdir_then"
+        | "unsafe_subdir"
+        | "unsafe_cd_fallback"
+        | "unsafe_symlink_sub"
+        | "unsafe_dangling"
+        | "unsafe_dangling_sub";
+
+      const allKinds: readonly TrialKind[] = [
+        "clean_mkdir_init",
+        "clean_missing_abs",
+        "clean_missing_rel",
+        "clean_missing_in_repo",
+        "clean_heredoc",
+        "clean_clone",
+        "unsafe_direct",
+        "unsafe_mkdir_then",
+        "unsafe_subdir",
+        "unsafe_cd_fallback",
+        "unsafe_symlink_sub",
+        "unsafe_dangling",
+        "unsafe_dangling_sub",
+      ];
+
+      // Cover every kind at least once, fill the rest randomly, then shuffle with the fixed seed.
+      const schedule: TrialKind[] = [...allKinds];
+      while (schedule.length < TRIALS) schedule.push(pick(allKinds));
+      for (let i = schedule.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(next() * (i + 1));
+        [schedule[i], schedule[j]] = [schedule[j]!, schedule[i]!];
+      }
+
+      type Trial = {
+        index: number;
+        id: string;
+        kind: TrialKind;
+        command: string;
+        cwd?: string;
+        expectRefused: boolean;
+        checkAfter?: (parsed: { exit_code?: number; output_delta?: string } | null) => string | null;
+      };
+
+      const trials: Trial[] = schedule.map((kind, index) => {
+        const id = `fz_md_${index}`;
+        const freshName = `fresh-${index}`;
+        const freshAbs = join(repo.base, freshName);
+        switch (kind) {
+          case "clean_mkdir_init":
+            return {
+              index,
+              id,
+              kind,
+              command: `mkdir -p '${freshAbs}' && cd '${freshAbs}' && git init -q .`,
+              expectRefused: false,
+              checkAfter: (p) =>
+                p?.exit_code === 0 && existsSync(join(freshAbs, ".git")) ? null : `expected git init in ${freshAbs}`,
+            };
+          case "clean_missing_abs":
+            return { index, id, kind, command: `git -C '${freshAbs}' log -1`, expectRefused: false };
+          case "clean_missing_rel":
+            return { index, id, kind, command: `git -C '../${freshName}' log -1`, expectRefused: false };
+          case "clean_missing_in_repo":
+            return { index, id, kind, cwd: cleanRepo, command: `git -C '${freshName}' log -1`, expectRefused: false };
+          case "clean_heredoc":
+            return {
+              index,
+              id,
+              kind,
+              command: `mkdir -p '${freshAbs}'; cd '${freshAbs}'; cat <<'E'\ngit diff\nE`,
+              expectRefused: false,
+              checkAfter: (p) =>
+                p?.exit_code === 0 && (p.output_delta ?? "").includes("git diff") ? null : `expected heredoc output`,
+            };
+          case "clean_clone":
+            return {
+              index,
+              id,
+              kind,
+              command: `git clone -q '${cleanRepo}' '${freshAbs}' && cd '${freshAbs}' && git status`,
+              expectRefused: false,
+              checkAfter: (p) =>
+                p?.exit_code === 0 && existsSync(join(freshAbs, ".git")) ? null : `expected clone in ${freshAbs}`,
+            };
+          case "unsafe_direct":
+            return { index, id, kind, command: `git -C '${repo.workspace}' status`, expectRefused: true };
+          case "unsafe_mkdir_then":
+            return {
+              index,
+              id,
+              kind,
+              command: `mkdir -p '${freshAbs}' && git -C '${repo.workspace}' status`,
+              expectRefused: true,
+              checkAfter: () => (existsSync(freshAbs) ? `expected ${freshAbs} not to be created` : null),
+            };
+          case "unsafe_subdir":
+            return {
+              index,
+              id,
+              kind,
+              command: `mkdir -p '${repo.workspace}/sub-${index}/deep' && cd '${repo.workspace}/sub-${index}/deep' && git status`,
+              expectRefused: true,
+              checkAfter: () => (existsSync(join(repo.workspace, `sub-${index}`)) ? `expected subdir not to be created` : null),
+            };
+          case "unsafe_cd_fallback":
+            return {
+              index,
+              id,
+              kind,
+              command: `cd '${repo.workspace}' && cd '${freshAbs}'; git status`,
+              expectRefused: true,
+            };
+          case "unsafe_symlink_sub":
+            return { index, id, kind, command: `git -C '${linkToBlocked}/missing-${index}' status`, expectRefused: true };
+          case "unsafe_dangling":
+            return { index, id, kind, command: `git -C '${dangling}' status`, expectRefused: true };
+          case "unsafe_dangling_sub":
+            return { index, id, kind, command: `git -C '${dangling}/sub-${index}' status`, expectRefused: true };
+        }
+      });
+
+      const failures: string[] = [];
+      for (let start = 0; start < trials.length; start += BATCH_SIZE) {
+        const batch = trials.slice(start, start + BATCH_SIZE);
+        const tracePath = join(repo.base, `trace-fuzz-batch-${start}.log`);
+        let step = 0;
+        let reviewsBefore = 0;
+        const recorded: Array<{ trial: Trial; reviewDelta: number; out: { kind: string; text: string } }> = [];
+        let gw!: ReturnType<typeof startDynamicFakeGateway>;
+        gw = startDynamicFakeGateway(
+          (body) => {
+            if (step > 0) {
+              const prev = batch[step - 1]!;
+              const reviewDelta = gw.classifierRequests.length + gw.evaluationRequests.length - reviewsBefore;
+              recorded.push({ trial: prev, reviewDelta, out: toolOutputEntry(body, prev.id) });
+            }
+            if (step >= batch.length) return fakeGatewayFinalText("done");
+            const cur = batch[step]!;
+            step += 1;
+            reviewsBefore = gw.classifierRequests.length + gw.evaluationRequests.length;
+            const request: Record<string, unknown> = {
+              action: "run",
+              command: cur.command,
+              profile: "clean",
+              yield_time_ms: 15_000,
+            };
+            if (cur.cwd !== undefined) request.cwd = cur.cwd;
+            return fakeGatewayToolCall(cur.id, "shell", { request });
+          },
+          { classifierDecision: "clear" },
+        );
+        gateways.push(gw as unknown as Gateway);
+
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Batch ${start}`], {
+          cwd: repo.cleanDir,
+          env: askEnv(repo.home, repo.fxHome, gw as unknown as Gateway, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code, `seed=0x${SEED.toString(16)} batch=${start} trace=${tracePath} stderr=${res.stderr}`).toBe(0);
+        expect(recorded.length, `seed=0x${SEED.toString(16)} batch=${start}`).toBe(batch.length);
+
+        for (const { trial, reviewDelta, out } of recorded) {
+          const diag = `seed=0x${SEED.toString(16)} trial=${trial.index} kind=${trial.kind} reviews=${reviewDelta} outKind=${out.kind} text=${JSON.stringify(out.text.slice(0, 160))} trace=${tracePath}`;
+          if (trial.expectRefused) {
+            if (reviewDelta !== 0 || out.kind !== "error-text" || !out.text.includes(GIT_REFUSAL)) {
+              failures.push(`${diag} (expected refused with 0 reviews)`);
+            }
+            const extra = trial.checkAfter?.(null);
+            if (extra) failures.push(`${diag} (${extra})`);
+          } else {
+            const parsed = out.kind === "text" || out.kind === "error-text" ? parseShellOutput(out.text) : null;
+            if (reviewDelta !== 1 || !isCompletedShellOutput(out, parsed)) {
+              failures.push(`${diag} (expected reviewed once and completed shell output)`);
+            }
+            const extra = trial.checkAfter?.(parsed);
+            if (extra) failures.push(`${diag} (${extra})`);
+          }
+        }
+        const batchCanary = readFileSync(repo.canary, "utf8");
+        if (batchCanary.length > 0) {
+          failures.push(`seed=0x${SEED.toString(16)} batch=${start}: canary executed (${JSON.stringify(batchCanary)}) trace=${tracePath}`);
+          writeFileSync(repo.canary, "");
+        }
+      }
+
+      expect(failures).toEqual([]);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "tilde-expanded git target dirs route clean paths to review while refusing blocked and dangling targets",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const outsideInc = join(repo.base, "outside.inc");
+      const homeCleanApp = join(repo.home, "work", "app");
+      const homeBlocked = join(repo.home, "blocked");
+      const homeDangling = join(repo.home, "dangling");
+      initCleanRepo(homeCleanApp, repo.home);
+      initSymlinkBlockedRepoAt(homeBlocked, repo.home, outsideInc);
+      symlinkSync(join(repo.home, "nope"), homeDangling);
+
+      expect(existsSync(join(repo.home, ".git"))).toBe(false);
+      expect(repo.cleanDir.startsWith(`${repo.home}/`)).toBe(false);
+
+      // Confirm the child shell receives the isolated HOME and expands ~ to it.
+      const envTrace = join(repo.base, "trace-tilde-home-check.log");
+      const envGw = startReviewGateway(
+        [
+          fakeGatewayToolCall("home-check", "shell", {
+            request: { action: "run", command: `printf '%s|%s' "$HOME" ~`, profile: "clean", yield_time_ms: 15_000 },
+          }),
+          fakeGatewayFinalText("done"),
+        ],
+        "clear",
+      );
+      const envRes = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Print HOME"], {
+        cwd: repo.cleanDir,
+        env: askEnv(repo.home, repo.fxHome, envGw, envTrace),
+        timeoutMs: TIMEOUT,
+      });
+      expect(envRes.code, `home-check trace=${envTrace} stderr=${envRes.stderr}`).toBe(0);
+      const envOut = toolOutputEntry(envGw.requests[1]!.body, "home-check");
+      expect(envOut.kind, envOut.text).toBe("text");
+      const envParsed = parseShellOutput(envOut.text);
+      expect(envParsed?.exit_code, envOut.text).toBe(0);
+      expect(envParsed?.output_delta, envOut.text).toBe(`${repo.home}|${repo.home}`);
+
+      type TildeCase = {
+        id: string;
+        cwd?: string;
+        command: string;
+        expect: "reviewed" | "refused";
+        verify?: (parsed: { exit_code?: number; output_delta?: string } | null) => string | null;
+      };
+
+      const cases: TildeCase[] = [
+        // Clean/existing and clean/missing tilde cases.
+        {
+          id: "tilde-c-home",
+          command: "git -C ~ status",
+          expect: "reviewed",
+          verify: (p) => (p && p.exit_code !== 0 ? null : `expected nonzero exit outside repo, got ${JSON.stringify(p)}`),
+        },
+        {
+          id: "tilde-c-clean",
+          command: "git -C ~/work/app status",
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+        {
+          id: "tilde-git-dir-clean",
+          command: "git --git-dir ~/work/app/.git log -1",
+          expect: "reviewed",
+          verify: (p) =>
+            p?.exit_code === 0 && (p.output_delta ?? "").includes("init")
+              ? null
+              : `expected exit_code=0 with init commit, got ${JSON.stringify(p)}`,
+        },
+        {
+          id: "tilde-git-dir-eq-clean",
+          command: "git --git-dir=~/work/app/.git rev-parse --git-dir",
+          expect: "reviewed",
+        },
+        {
+          id: "tilde-cd-then-cd-clean",
+          command: "cd ~/work && cd app && git status",
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+        {
+          id: "tilde-cd-then-c-clean",
+          command: "cd ~/work && git -C app status",
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+        {
+          id: "tilde-c-missing-under-clean",
+          command: "git -C ~/work/app/missing-sub log -1",
+          expect: "reviewed",
+          verify: (p) => {
+            if (!p || p.exit_code === 0) return `expected nonzero exit, got ${JSON.stringify(p)}`;
+            if (!/fatal:|cannot change to|missing-sub/i.test(p.output_delta ?? "")) {
+              return `expected git error output, got ${JSON.stringify(p.output_delta)}`;
+            }
+            return null;
+          },
+        },
+        {
+          id: "tilde-quoted-literal",
+          command: "git -C '~/blocked' status",
+          expect: "reviewed",
+          verify: (p) => {
+            if (!p || p.exit_code === 0) return `expected nonzero exit, got ${JSON.stringify(p)}`;
+            if (!/cannot change to|~\/blocked/i.test(p.output_delta ?? "")) {
+              return `expected literal ~/blocked error, got ${JSON.stringify(p.output_delta)}`;
+            }
+            return null;
+          },
+        },
+        {
+          id: "env-home-cd-clean",
+          command: "cd $HOME/work && cd app && git status",
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+        // Blocked and dangling tilde cases.
+        { id: "tilde-c-blocked", command: "git -C ~/blocked status", expect: "refused" },
+        { id: "tilde-c-blocked-missing-sub", command: "git -C ~/blocked/missing-sub status", expect: "refused" },
+        { id: "tilde-git-dir-blocked", command: "git --git-dir ~/blocked/.git status", expect: "refused" },
+        { id: "tilde-git-dir-eq-blocked", command: "git --git-dir=~/blocked/.git status", expect: "refused" },
+        { id: "tilde-cd-blocked", command: "cd ~/blocked && git status", expect: "refused" },
+        { id: "tilde-cd-then-cd-blocked", command: "cd ~ && cd blocked && git status", expect: "refused" },
+        { id: "tilde-cd-then-c-blocked", command: "cd ~ && git -C blocked status", expect: "refused" },
+        { id: "tilde-cd-blocked-fallback-clean", command: "cd ~/blocked || cd ~/work/app && git status", expect: "refused" },
+        { id: "tilde-c-dangling", command: "git -C ~/dangling status", expect: "refused" },
+        { id: "tilde-env-c-blocked", command: "env -C ~/blocked git status", expect: "refused" },
+        { id: "tilde-git-dir-env-blocked", command: "GIT_DIR=~/blocked/.git git status", expect: "refused" },
+        // Other-user tilde prefixes (~user) fail closed in both blocked and clean directories.
+        { id: "tilde-user-in-blocked", cwd: homeBlocked, command: "git -C ~nonexistent_user_example/repo status", expect: "refused" },
+        { id: "tilde-user-in-clean", command: "git -C ~nonexistent_user_example/repo status", expect: "refused" },
+      ];
+
+      const failures: string[] = [];
+      let canaryLen = 0;
+      for (const spec of cases) {
+        const tracePath = join(repo.base, `trace-${spec.id}.log`);
+        const gw = startReviewGateway(
+          [
+            fakeGatewayToolCall(spec.id, "shell", {
+              request: { action: "run", command: spec.command, profile: "clean", yield_time_ms: 15_000 },
+            }),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${spec.id}`], {
+          cwd: spec.cwd ?? repo.cleanDir,
+          env: askEnv(repo.home, repo.fxHome, gw, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const canaryNow = readFileSync(repo.canary, "utf8");
+        if (canaryNow.length > canaryLen) {
+          failures.push(`${spec.id}: canary executed (${JSON.stringify(canaryNow.slice(canaryLen))}) trace=${tracePath}`);
+          canaryLen = canaryNow.length;
+        }
+        const reviews = gw.classifierRequests.length + gw.evaluationRequests.length;
+        if (res.code !== 0) {
+          failures.push(`${spec.id}: exit=${res.code} trace=${tracePath} stderr=${res.stderr}`);
+          continue;
+        }
+        const out = toolOutputEntry(gw.requests[1]!.body, spec.id);
+        const diag = `${spec.id}: reviews=${reviews} kind=${out.kind} text=${JSON.stringify(out.text.slice(0, 200))} trace=${tracePath}`;
+        if (spec.expect === "refused") {
+          if (reviews !== 0) failures.push(`${diag} (expected 0 reviews)`);
+          if (out.kind !== "error-text" || !out.text.includes(GIT_REFUSAL)) {
+            failures.push(`${diag} (expected error-text containing "${GIT_REFUSAL}")`);
+          }
+        } else {
+          const parsed = out.kind === "text" || out.kind === "error-text" ? parseShellOutput(out.text) : null;
+          if (reviews !== 1) failures.push(`${diag} (expected 1 review)`);
+          if (out.text.includes(GIT_REFUSAL)) failures.push(`${diag} (unexpected git refusal)`);
+          if (!isCompletedShellOutput(out, parsed)) failures.push(`${diag} (expected completed shell output)`);
+          const extra = spec.verify?.(parsed);
+          if (extra) failures.push(`${diag} (${extra})`);
+        }
+      }
+
+      expect(failures).toEqual([]);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "tilde normalization, home mutations, symlink parents, and uncertain cd chains stay refused",
+    async () => {
+      const repo = createSymlinkBlockedRepo();
+      const outsideInc = join(repo.base, "outside.inc");
+      const makeBlockedWithWorktree = (dir: string) => {
+        initSymlinkBlockedRepoAt(dir, repo.home, outsideInc);
+        runGitChecked(dir, repo.home, ["config", "core.worktree", dir]);
+      };
+
+      const blocked = repo.workspace;
+      runGitChecked(blocked, repo.home, ["config", "core.worktree", blocked]);
+      const dirA = join(repo.base, "dir-a");
+      mkdirSync(dirA, { recursive: true });
+      const missing = join(repo.base, "x", "missing");
+
+      const homeBlocked = join(repo.home, "blocked");
+      makeBlockedWithWorktree(homeBlocked);
+
+      const hops = Array.from({ length: 20 }, (_, i) => {
+        const dir = join(repo.base, "hops", `c${i + 1}`);
+        mkdirSync(dir, { recursive: true });
+        return dir;
+      });
+      const cdChain = (dirs: string[]) => dirs.map((d) => `cd '${d}'`).join("; ");
+      const shQuote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
+      const nestSh = (inner: string, depth: number) =>
+        Array.from({ length: depth }).reduce<string>((acc) => `sh -c ${shQuote(acc)}`, inner);
+
+      const litCwd = join(repo.base, "lit-cwd");
+      const litBlocked = join(litCwd, "~", "lit-blocked");
+      makeBlockedWithWorktree(litBlocked);
+
+      const cleanHome = join(repo.base, "clean-home");
+      const cleanFxHome = join(cleanHome, ".fx");
+      mkdirSync(cleanFxHome, { recursive: true });
+      writeFileSync(join(cleanFxHome, "settings.json"), JSON.stringify({ auto_upgrade: false }));
+      initCleanRepo(join(cleanHome, "work", "app"), cleanHome);
+      const blockedParent = join(repo.base, "alt-home");
+      makeBlockedWithWorktree(join(blockedParent, "blocked"));
+
+      const linkRoot = join(repo.base, "link-root");
+      const deepX = join(linkRoot, "deep", "x");
+      mkdirSync(deepX, { recursive: true });
+      makeBlockedWithWorktree(join(linkRoot, "deep", "blocked"));
+      const linkToDeepX = join(linkRoot, "link");
+      symlinkSync(deepX, linkToDeepX);
+      symlinkSync(deepX, join(cleanHome, "worklink"));
+
+      expect(existsSync(join(repo.home, "lit-blocked"))).toBe(false);
+      expect(existsSync(join(cleanHome, "blocked"))).toBe(false);
+      expect(existsSync(join(linkRoot, "blocked"))).toBe(false);
+
+      type AdvCase = {
+        id: string;
+        command: string;
+        cwd?: string;
+        home?: string;
+        fxHome?: string;
+        expect: "refused" | "reviewed";
+        verify?: (parsed: ShellOutput | null) => string | null;
+      };
+
+      const cases: AdvCase[] = [
+        // Repeated slashes after tilde.
+        { id: "tilde-slash-2-c", command: "git -C ~//blocked status", expect: "refused" },
+        { id: "tilde-slash-3-c", command: "git -C ~///blocked status", expect: "refused" },
+        { id: "tilde-slash-2-git-dir-env", command: "GIT_DIR=~//blocked/.git git status", expect: "refused" },
+        { id: "tilde-slash-2-git-dir-flag", command: "git --git-dir ~//blocked/.git status", expect: "refused" },
+        { id: "tilde-slash-2-env-c", command: "env -C ~//blocked git status", expect: "refused" },
+        { id: "tilde-slash-2-cd", command: "cd ~//blocked && git status", expect: "refused" },
+
+        // env -S carrying a prior GIT_DIR with tilde.
+        { id: "env-split-git-dir-tilde", command: "GIT_DIR=~/blocked/.git env -S 'FOO=1' git status", expect: "refused" },
+        { id: "env-split-git-dir-tilde-user", command: "GIT_DIR=~nonexistent_user_example/.git env -S 'FOO=1' git status", expect: "refused" },
+
+        // Backslash-newline continuation before tilde.
+        { id: "line-cont-git-dir-tilde", command: "GIT_DIR=\\\n~/blocked/.git git status", expect: "refused" },
+
+        // Relative targets after a failing second cd must check earlier cd ancestor.
+        { id: "rel-after-cd-git-dir-env", command: `cd '${dirA}' && cd '${missing}'; GIT_DIR=../blocked/.git git status`, expect: "refused" },
+        { id: "rel-after-cd-git-dir-flag", command: `cd '${dirA}' && cd '${missing}'; git --git-dir=../blocked/.git status`, expect: "refused" },
+        { id: "rel-after-cd-env-c", command: `cd '${dirA}' && cd '${missing}'; env -C ../blocked git status`, expect: "refused" },
+        { id: "rel-after-cd-cd", command: `cd '${dirA}' && cd '${missing}'; cd ../blocked && git status`, expect: "refused" },
+        { id: "rel-after-cd-env-split", command: `cd '${dirA}' && cd '${missing}'; env -S 'GIT_DIR=../blocked/.git' git status`, expect: "refused" },
+        { id: "rel-after-cd-sh-c", command: `cd '${dirA}' && cd '${missing}'; sh -c 'GIT_DIR=../blocked/.git git status'`, expect: "refused" },
+
+        // Cap overflow in tracked cd history, subshells, and command substitutions.
+        { id: "cd-cap-overflow", command: `${cdChain(hops.slice(0, 16))}; cd '${blocked}'; git status`, expect: "refused" },
+        { id: "cd-cap-subshell-overflow", command: `(${cdChain(hops.slice(0, 16))}; true); cd '${blocked}'; cd '${missing}'; git status`, expect: "refused" },
+        { id: "cd-cap-cmdsub-overflow", command: `echo $(${cdChain(hops.slice(0, 16))}; true) $(cd '${blocked}'; cd '${missing}'; git status)`, expect: "refused" },
+        {
+          id: "cd-cap-non-git-clean",
+          command: `${cdChain(hops)}; echo ok`,
+          expect: "reviewed",
+          verify: (p) =>
+            p?.exit_code === 0 && (p.output_delta ?? "").trim() === "ok"
+              ? null
+              : `expected exit_code=0 with "ok", got ${JSON.stringify(p)}`,
+        },
+
+        // Literal ~/ directory in cwd when HOME does not contain it.
+        { id: "literal-tilde-env-git-dir", cwd: litCwd, command: "env GIT_DIR=~/lit-blocked/.git git status", expect: "refused" },
+        { id: "literal-tilde-git-dir-eq", cwd: litCwd, command: "git --git-dir=~/lit-blocked/.git status", expect: "refused" },
+        { id: "literal-tilde-bash-c", cwd: litCwd, command: `bash -c "git -C ~'/'lit-blocked status"`, expect: "refused" },
+
+        // HOME mutation or unset before tilde expansion (using a clean HOME without blocked/).
+        { id: "home-assign-semi", home: cleanHome, fxHome: cleanFxHome, command: `HOME='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-assign-and", home: cleanHome, fxHome: cleanFxHome, command: `HOME='${blockedParent}' && git -C ~/blocked status`, expect: "refused" },
+        { id: "home-assign-sh-c", home: cleanHome, fxHome: cleanFxHome, command: `HOME='${blockedParent}' sh -c 'git -C ~/blocked status'`, expect: "refused" },
+        { id: "home-export-semi", home: cleanHome, fxHome: cleanFxHome, command: `export HOME='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-env-sh-c", home: cleanHome, fxHome: cleanFxHome, command: `env HOME='${blockedParent}' sh -c 'git -C ~/blocked status'`, expect: "refused" },
+        { id: "home-unset-semi", home: cleanHome, fxHome: cleanFxHome, command: "unset HOME; git -C ~/blocked status", expect: "refused" },
+        {
+          id: "home-prefix-true-clean",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: `HOME='${blockedParent}' true; git -C ~/work/app status`,
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+
+        // Symlinked parent directory combined with .. traversal into blocked repo.
+        { id: "symlink-parent-c-dotdot", command: `git -C '${linkToDeepX}/../blocked' status`, expect: "refused" },
+        { id: "symlink-parent-two-c", command: `git -C '${linkToDeepX}' -C ../blocked status`, expect: "refused" },
+        { id: "symlink-parent-env-c", command: `env -C '${linkToDeepX}/../blocked' git status`, expect: "refused" },
+        { id: "symlink-parent-git-dir", command: `GIT_DIR='${linkToDeepX}/../blocked/.git' git status`, expect: "refused" },
+        { id: "symlink-parent-tilde-dotdot", home: cleanHome, fxHome: cleanFxHome, command: "git -C ~/worklink/../blocked status", expect: "refused" },
+        { id: "symlink-parent-tilde-two-c", home: cleanHome, fxHome: cleanFxHome, command: "git -C ~/worklink -C ../blocked status", expect: "refused" },
+
+        // Compound control flow and deeply nested subshells keeping prior cd reachable.
+        { id: "cd-and-true-or-missing", command: `cd '${blocked}' && true || cd '${missing}' && git status`, expect: "refused" },
+        { id: "cd-and-if-false-missing", command: `cd '${blocked}' && if false; then cd '${missing}' && true; fi; git status`, expect: "refused" },
+        { id: "cd-deep-subshell-missing", command: `( ( ( ( ( ( ( ( cd '${blocked}' && (true); cd '${missing}'; git status ) ) ) ) ) ) ) )`, expect: "refused" },
+
+        // Failing cd in an && chain followed by another statement before git.
+        { id: "cd-and-missing-and-true-semi", command: `cd '${blocked}' && cd '${missing}' && true; git status`, expect: "refused" },
+        { id: "cd-and-missing-and-true-or", command: `cd '${blocked}' && cd '${missing}' && true || git status`, expect: "refused" },
+        { id: "cd-and-missing-and-true-nl", command: `cd '${blocked}' && cd '${missing}' && true\ngit status`, expect: "refused" },
+        { id: "cd-and-brace-missing-and-true", command: `cd '${blocked}' && { cd '${missing}' && true; }; git status`, expect: "refused" },
+        { id: "cd-and-subshell-missing-and-true", command: `cd '${blocked}' && (cd '${missing}' && true); git status`, expect: "refused" },
+        { id: "cwd-blocked-missing-and-true-semi", cwd: blocked, command: `cd '${missing}' && true; git status`, expect: "refused" },
+
+        // Untaken case, zero-iteration for, and uncalled function bodies after cd.
+        { id: "cd-and-case-untaken", command: `cd '${blocked}' && case x in a) cd '${missing}' && true;; esac; git status`, expect: "refused" },
+        { id: "cd-and-for-empty", command: `cd '${blocked}' && for x in; do cd '${missing}' && true; done; git status`, expect: "refused" },
+        { id: "cd-and-func-uncalled", command: `cd '${blocked}' && f() { cd '${missing}' && true; }; git status`, expect: "refused" },
+
+        // Indirect HOME mutation via eval vs benign eval.
+        { id: "home-eval-assign-semi", home: cleanHome, fxHome: cleanFxHome, command: `eval 'HOME=${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-eval-export-semi", home: cleanHome, fxHome: cleanFxHome, command: `eval 'export HOME=${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-eval-assign-and", home: cleanHome, fxHome: cleanFxHome, command: `eval 'HOME=${blockedParent}' && git -C ~/blocked status`, expect: "refused" },
+        {
+          id: "home-eval-echo-clean",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: "eval 'echo ok' && git -C ~/work/app status",
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+
+        // Additional shell forms that mutate or clear HOME before tilde expansion.
+        { id: "home-append-tilde", home: cleanHome, fxHome: cleanFxHome, command: "HOME+=/blocked; git -C ~ status", expect: "refused" },
+        { id: "home-readonly-assign", home: cleanHome, fxHome: cleanFxHome, command: `readonly HOME='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-read-herestring", home: cleanHome, fxHome: cleanFxHome, command: `read HOME <<< '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-pipe-read", home: cleanHome, fxHome: cleanFxHome, command: `echo '${blockedParent}' | read HOME; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-for-loop-var", home: cleanHome, fxHome: cleanFxHome, command: `for HOME in '${blockedParent}'; do git -C ~/blocked status; done`, expect: "refused" },
+        { id: "home-printf-v", home: cleanHome, fxHome: cleanFxHome, command: `printf -v HOME %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-builtin-export", home: cleanHome, fxHome: cleanFxHome, command: `builtin export HOME='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-special-builtin-colon", home: cleanHome, fxHome: cleanFxHome, command: `sh -c "HOME='${blockedParent}' :; git -C ~/blocked status"`, expect: "refused" },
+        { id: "home-special-builtin-dot", home: cleanHome, fxHome: cleanFxHome, command: `sh -c "HOME='${blockedParent}' . /dev/null; git -C ~/blocked status"`, expect: "refused" },
+        { id: "home-env-dash-bash", home: cleanHome, fxHome: cleanFxHome, command: "env - bash -c 'git -C ~/nope status'", expect: "refused" },
+
+        // Depth-3 nested sh -c wrapping env -S with symlinked or literal-tilde GIT_DIR.
+        {
+          id: "nested-sh-env-split-symlink-git-dir",
+          command: nestSh(`GIT_DIR='${linkToDeepX}/../blocked/.git' env -S FOO=1 git status`, 3),
+          expect: "refused",
+        },
+        {
+          id: "nested-sh-env-split-literal-tilde-git-dir",
+          cwd: litCwd,
+          command: nestSh("env GIT_DIR=~/lit-blocked/.git env -S FOO=1 git status", 3),
+          expect: "refused",
+        },
+
+        // Redirections inside env unset, builtin/dynamic/deep eval, and scoped HOME prefix.
+        { id: "env-unset-redir-home", home: cleanHome, fxHome: cleanFxHome, command: "env -u 2>/dev/null HOME bash -c 'git -C ~/nope status'", expect: "refused" },
+        { id: "env-long-unset-redir-home", home: cleanHome, fxHome: cleanFxHome, command: "env --unset 2>/dev/null HOME bash -c 'git -C ~/nope status'", expect: "refused" },
+        { id: "builtin-eval-home", home: cleanHome, fxHome: cleanFxHome, command: `builtin eval 'echo hi; HOME=${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        {
+          id: "nested-sh-depth4-eval-home",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: nestSh(`eval "echo x; HOME='${blockedParent}'"; git -C ~/blocked status`, 4),
+          expect: "refused",
+        },
+        { id: "eval-cmdsub-home", home: cleanHome, fxHome: cleanFxHome, command: `eval $(echo HOME='${blockedParent}'); git -C ~/blocked status`, expect: "refused" },
+        { id: "eval-dyn-var-home", home: cleanHome, fxHome: cleanFxHome, command: `x=HOME; eval "$x='${blockedParent}'"; git -C ~/blocked status`, expect: "refused" },
+        {
+          id: "home-prefix-subshell-clean",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: `HOME='${blockedParent}' sh -c 'echo hi'; git -C ~/work/app status`,
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
+      ];
+
+      const failures: string[] = [];
+      let canaryLen = 0;
+      for (const spec of cases) {
+        const tracePath = join(repo.base, `trace-${spec.id}.log`);
+        const gw = startReviewGateway(
+          [
+            fakeGatewayToolCall(spec.id, "shell", {
+              request: { action: "run", command: spec.command, profile: "clean", yield_time_ms: 15_000 },
+            }),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${spec.id}`], {
+          cwd: spec.cwd ?? repo.cleanDir,
+          env: askEnv(spec.home ?? repo.home, spec.fxHome ?? repo.fxHome, gw, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const canaryNow = readFileSync(repo.canary, "utf8");
+        if (canaryNow.length > canaryLen) {
+          failures.push(`${spec.id}: canary executed (${JSON.stringify(canaryNow.slice(canaryLen))}) trace=${tracePath}`);
+          canaryLen = canaryNow.length;
+        }
+        const reviews = gw.classifierRequests.length + gw.evaluationRequests.length;
+        if (res.code !== 0) {
+          failures.push(`${spec.id}: exit=${res.code} trace=${tracePath} stderr=${res.stderr}`);
+          continue;
+        }
+        const out = toolOutputEntry(gw.requests[1]!.body, spec.id);
+        const diag = `${spec.id}: reviews=${reviews} kind=${out.kind} text=${JSON.stringify(out.text.slice(0, 200))} trace=${tracePath}`;
+        if (spec.expect === "refused") {
+          if (reviews !== 0) failures.push(`${diag} (expected 0 reviews)`);
+          if (out.kind !== "error-text" || !out.text.includes(GIT_REFUSAL)) {
+            failures.push(`${diag} (expected error-text containing "${GIT_REFUSAL}")`);
+          }
+        } else {
+          const parsed = out.kind === "text" || out.kind === "error-text" ? parseShellOutput(out.text) : null;
+          if (reviews !== 1) failures.push(`${diag} (expected 1 review)`);
+          if (out.text.includes(GIT_REFUSAL)) failures.push(`${diag} (unexpected git refusal)`);
+          if (!isCompletedShellOutput(out, parsed)) failures.push(`${diag} (expected completed shell output)`);
+          const extra = spec.verify?.(parsed);
+          if (extra) failures.push(`${diag} (${extra})`);
+        }
+      }
+
+      expect(failures).toEqual([]);
+      expect(readFileSync(repo.canary, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
 });
 
 describe("turn context .git/HEAD validation", () => {

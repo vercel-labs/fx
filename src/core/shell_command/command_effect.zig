@@ -61,7 +61,7 @@ fn prepareGit(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error
 /// timeout, which route to normal review).
 pub fn isGitRepoSafe(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!bool {
     const os = @import("builtin").target.os.tag;
-    return (os != .macos and os != .linux) or isPreparedRepoSafe(try prepareGit(arena, cwd));
+    return (os != .macos and os != .linux) or isPreparedRepoSafe(try prepareGit(arena, if (@import("builtin").is_test and git_prepared_for_test != null) cwd else (try safe_git.existingTargetDir(arena, cwd)) orelse return false));
 }
 
 const shell_prefixes = packed_words.pack(.{ "!", "if", "then", "else", "elif", "while", "until", "do", "nohup", "noglob", "nocorrect", "coproc" });
@@ -69,9 +69,9 @@ const shell_bins = packed_words.pack(.{ "sh", "bash", "zsh", "dash" });
 const git_val_opts = packed_words.pack(.{ "-c", "--config-env", "--work-tree", "--namespace", "--super-prefix" });
 const sudo_val_opts = packed_words.pack(.{ "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T" });
 const xargs_val_opts = packed_words.pack(.{ "-I", "-L", "-l", "-n", "-P", "-R", "-S", "-s", "-E", "-e", "-d", "-a", "-J" });
-const wrappers = packed_words.pack(.{ "env", "command", "exec", "time", "nice", "stdbuf", "timeout", "sudo", "doas", "xargs" });
+const wrappers = packed_words.pack(.{ "env", "command", "exec", "time", "nice", "stdbuf", "timeout", "sudo", "doas", "xargs", "builtin" });
 const SubSpan = struct { start: usize, body: []const u8, bt: bool = false, dq: bool = false };
-const CwdMark = struct { off: usize, cwd: []const u8, unc: bool };
+const CwdMark = struct { off: usize, cwd: []const u8, unc: bool, s: struct { cwds: []const []const u8 = &.{}, alt: []const []const u8 = &.{}, unc: bool = false, ov: bool = false, ht: bool = false } = .{} };
 
 pub const GitTargetScan = struct {
     dirs: []const []const u8,
@@ -80,6 +80,7 @@ pub const GitTargetScan = struct {
     /// stopping, and the caller must send the command to normal review (never
     /// treat it as review-free and never synthesize `resolved_cwd`).
     incomplete: bool = false,
+    overflow: bool = false,
 };
 
 /// Deduplicated directories targeted by `git` in command position (cap 16, depth 4).
@@ -89,9 +90,10 @@ pub const GitTargetScan = struct {
 pub fn collectGitTargetDirs(arena: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8) std.mem.Allocator.Error!GitTargetScan {
     if (std.mem.trim(u8, command, command_lex.whitespace).len == 0) return .{ .dirs = &.{} };
     var col: GitTargetCollector = .{ .arena = arena, .resolved_cwd = try arena.dupe(u8, resolved_cwd) };
+    col.s.cwds = try arena.dupe([]const u8, &.{col.resolved_cwd});
     try col.scan(command, col.resolved_cwd, false, 0);
     const dirs: []const []const u8 = if (col.len == 0) &.{} else try arena.dupe([]const u8, col.targets[0..col.len]);
-    return .{ .dirs = dirs, .incomplete = col.incomplete };
+    return .{ .dirs = dirs, .incomplete = col.incomplete, .overflow = col.t.overflow };
 }
 
 const GitTargetCollector = struct {
@@ -100,16 +102,33 @@ const GitTargetCollector = struct {
     targets: [max_git_target_dirs][]const u8 = undefined,
     len: usize = 0,
     incomplete: bool = false,
+    s: @FieldType(CwdMark, "s") = .{},
+    t: struct { overflow: bool = false, keep: bool = false, last_ht: bool = false, gd: struct { raw: []const u8 = "", flags: u2 = 0 } = .{} } = .{},
 
-    fn add(self: *GitTargetCollector, dir: []const u8) void {
+    noinline fn add(self: *GitTargetCollector, dir: []const u8) void {
+        if (self.s.ov) self.t.overflow = true;
         for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, dir)) return;
+        if (self.len == max_git_target_dirs) self.t.overflow = true;
         if (self.len < max_git_target_dirs) {
             self.targets[self.len] = dir;
             self.len += 1;
         } else self.incomplete = true;
     }
 
+    noinline fn stepDirs(self: *GitTargetCollector, bases: []const []const u8, raw: []const u8, p: []const u8, extra: []const []const u8, flags: u4) std.mem.Allocator.Error![]const []const u8 {
+        var buf: [max_git_target_dirs][]const u8, var n: usize = .{ undefined, 0 };
+        for ([_][]const []const u8{ bases, extra }, 0..) |xs, j| for (xs) |b| if (j == 1 or flags == 8 or !std.Io.Dir.path.isAbsolute(b)) pushDir(&buf, &n, b, &self.s.ov, &self.incomplete, false);
+        const r = if (flags & 1 == 0) raw else if (std.mem.findScalar(u8, raw, '=')) |e| if (command_lex.byteAfterContinuations(raw, 0) != '\'' and command_lex.byteAfterContinuations(raw, 0) != '"') raw[command_lex.skipLineContinuations(raw, e + 1)..] else "" else "";
+        const tilde = flags != 8 and p.len > 0 and p[0] == '~' and command_lex.byteAfterContinuations(r, 0) == '~';
+        const home = if (tilde and !self.s.ht and (p.len == 1 or p[1] == '/')) safe_git.homeDir() else null;
+        for ([_]struct { []const []const u8, []const u8, bool, bool }{ .{ &.{p}, "", tilde and home == null, true }, .{ &.{home orelse ""}, if (home != null) std.mem.trimStart(u8, p[1..], "/") else "", home != null, false }, .{ bases, p, !tilde or (flags & 2 != 0) or (p.len > 1 and p[1] == '/' and command_lex.byteAfterContinuations(r, command_lex.skipLineContinuations(r, 0) + 1) != '/'), false } }) |g| if (flags != 8 and g[2]) for (g[0]) |b| for ([_]u1{ 0, 1 }) |m| if (m == 0 or (g[1].len > 0 and (std.Io.Dir.path.isAbsolute(b) or std.Io.Dir.path.isAbsolute(g[1])) and (std.mem.eql(u8, b, "..") or std.mem.startsWith(u8, b, "../") or std.mem.endsWith(u8, b, "/..") or std.mem.find(u8, b, "/../") != null or std.mem.eql(u8, g[1], "..") or std.mem.startsWith(u8, g[1], "../") or std.mem.endsWith(u8, g[1], "/..") or std.mem.find(u8, g[1], "/../") != null))) pushDir(&buf, &n, if (g[1].len == 0 or (!std.Io.Dir.path.isAbsolute(b) and !std.Io.Dir.path.isAbsolute(g[1]))) b else if (m == 0) try std.Io.Dir.path.resolveAlloc(self.arena, &.{ b, g[1] }) else if (std.Io.Dir.path.isAbsolute(g[1])) g[1] else try safe_git.joinWithoutCollapsing(self.arena, b, g[1]), &self.s.ov, &self.incomplete, g[3]);
+        if (flags & 4 != 0 and n > 1) self.s.ov = true;
+        return self.arena.dupe([]const u8, buf[0..n]);
+    }
+
     fn scan(self: *GitTargetCollector, command: []const u8, init_cwd: []const u8, init_unc: bool, depth: usize) std.mem.Allocator.Error!void {
+        const saved = self.s;
+        defer self.s = saved;
         if (depth > max_git_scan_depth) {
             self.incomplete = true;
             return;
@@ -153,17 +172,21 @@ const GitTargetCollector = struct {
             }
             if (!t.quoted and command_lex.isControlOperator(t.value)) {
                 if (std.mem.eql(u8, t.value, "(") and sp < stack.len) {
-                    stack[sp] = .{ .off = t.end, .cwd = cwd, .unc = unc };
+                    stack[sp] = .{ .off = t.end, .cwd = cwd, .unc = unc, .s = self.s };
                     sp += 1;
                 } else if (std.mem.eql(u8, t.value, "(")) {
+                    sp += 1;
                     self.incomplete = true;
                     unc = true;
+                } else if (std.mem.eql(u8, t.value, ")") and sp > stack.len) {
+                    sp -= 1;
                 } else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
                     sp -= 1;
                     cwd = stack[sp].cwd;
                     unc = stack[sp].unc;
+                    self.s = stack[sp].s;
                     if (ml < marks.len) {
-                        marks[ml] = .{ .off = t.end, .cwd = cwd, .unc = unc };
+                        marks[ml] = .{ .off = t.end, .cwd = cwd, .unc = unc, .s = self.s };
                         ml += 1;
                     } else if (sl > 0) self.incomplete = true;
                 }
@@ -176,45 +199,55 @@ const GitTargetCollector = struct {
             const sep = if (end < toks.len and !sep_nl and !toks[end].quoted) toks[end].value else "";
             var cd_dir: ?[]const u8 = null;
             var cd_dyn = false;
+            const pre, self.t.keep = .{ self.s, unc or self.s.unc or !std.mem.eql(u8, sep, "&&") };
             try self.scanSimple(toks[i..end], cwd, unc, depth, &cd_dir, &cd_dyn);
+            if (cd_dir == null or std.mem.eql(u8, sep, "|") or (sep.len == 0 and !sep_nl)) self.s = .{ .cwds = pre.cwds, .alt = pre.alt, .ov = pre.ov, .ht = self.s.ht, .unc = self.s.unc } else if (std.mem.eql(u8, sep, "&&") and !self.t.keep and !self.s.unc) self.s.alt = try self.stepDirs(pre.alt, "", "", pre.cwds, 8);
+            if (!std.mem.eql(u8, sep, "&&")) self.s = .{ .cwds = if (self.s.alt.len > 0) try self.stepDirs(self.s.cwds, "", "", self.s.alt, 8) else self.s.cwds, .ov = self.s.ov, .ht = self.s.ht, .unc = self.s.unc or std.mem.eql(u8, sep, "||") or std.mem.eql(u8, sep, "&") };
             if (cd_dyn) unc = true else if (cd_dir) |d| if (!std.mem.eql(u8, sep, "|") and (sep.len > 0 or sep_nl)) {
                 unc = unc or !std.mem.eql(u8, sep, "&&");
                 cwd = d;
             };
-            if (cd_dyn or cd_dir != null) {
+            if (cd_dyn or cd_dir != null or self.s.ht != pre.ht or self.s.unc != pre.unc or self.s.cwds.ptr != pre.cwds.ptr) {
                 if (ml < marks.len) {
-                    marks[ml] = .{ .off = toks[end - 1].end, .cwd = cwd, .unc = unc };
+                    marks[ml] = .{ .off = toks[end - 1].end, .cwd = cwd, .unc = unc, .s = self.s };
                     ml += 1;
                 } else if (sl > 0) self.incomplete = true;
             }
             i = end;
         }
+        const end_ht = self.s.ht;
         for (spans[0..sl]) |s| {
-            var m: CwdMark = .{ .off = 0, .cwd = init_cwd, .unc = init_unc };
+            var m: CwdMark = .{ .off = 0, .cwd = init_cwd, .unc = init_unc, .s = saved };
             for (marks[0..ml]) |x| m = if (x.off <= s.start) x else m;
+            self.s = m.s;
             try self.scan(if (s.bt) try unescapeBacktick(self.arena, s.body, s.dq) else s.body, m.cwd, m.unc, depth + 1);
         }
+        self.t.last_ht = end_ht;
     }
 
-    fn scanSimple(self: *GitTargetCollector, toks: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, depth: usize, cd_dir: *?[]const u8, cd_dyn: *bool) std.mem.Allocator.Error!void {
-        var cmd_cwd = cwd;
+    noinline fn scanSimple(self: *GitTargetCollector, toks: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, depth: usize, cd_dir: *?[]const u8, cd_dyn: *bool) std.mem.Allocator.Error!void {
+        const cmd_cwd, var outer_ht = .{ cwd, self.s.ht };
         var cmd_unc = unc;
         var gd: ?[]const u8 = null;
         var gd_dyn = false;
         var in_env = false;
         var i: usize = 0;
         var base: []const u8 = "";
+        defer self.s.ht = outer_ht or (self.s.ht and ((base.len == 0 and !in_env) or packed_words.contains(&packed_words.pack(.{ ":", ".", "source", "set", "shift", "eval", "exec", "export", "readonly", "unset", "local", "declare", "typeset", "return", "trap", "builtin" }), base)));
         while (nextWord(toks, &i)) |tok| {
+            self.s.unc, cmd_unc = if (!tok.quoted and packed_words.contains(&packed_words.pack(.{ "if", "then", "else", "elif", "while", "until", "case", "for", "select" }), tok.value)) .{ true, true } else .{ self.s.unc, cmd_unc or self.s.unc };
             if (!tok.quoted and packed_words.contains(&shell_prefixes, tok.value)) continue;
             if (isEnvAssign(if (in_env) tok.value else tok.raw)) {
+                if ((std.mem.eql(u8, tok.value, "HOME") or std.mem.startsWith(u8, tok.value, "HOME=") or std.mem.startsWith(u8, tok.value, "HOME+="))) self.s.ht = true;
                 if (std.mem.startsWith(u8, tok.value, "GIT_DIR=")) {
                     gd_dyn = hasDyn(tok.raw) or tok.value.len == 8;
                     if (!gd_dyn) gd = tok.value[8..];
+                    if (!gd_dyn) self.t.gd = .{ .raw = tok.raw, .flags = 1 | (@as(u2, @intFromBool(in_env)) << 1) };
                 }
                 continue;
             }
             if (hasDyn(tok.raw)) {
-                self.add(cmd_cwd);
+                for (self.s.cwds) |d| self.add(d);
                 if (cmd_unc) self.add(self.resolved_cwd);
                 self.incomplete = true;
                 return;
@@ -226,14 +259,13 @@ const GitTargetCollector = struct {
                 const v = a.value;
                 if (std.mem.eql(u8, v, "--")) break;
                 if (std.mem.eql(u8, base, "command") and (std.mem.eql(u8, v, "-v") or std.mem.eql(u8, v, "-V"))) return;
+                if (is_env and (std.mem.eql(u8, v, "-") or std.mem.eql(u8, v, "--ignore-environment") or std.mem.eql(u8, v, "--unset=HOME") or (v.len >= 2 and v[0] == '-' and v[1] != '-' and std.mem.findScalar(u8, v[1 .. 1 + (std.mem.findAny(u8, v[1..], "SCu") orelse v.len - 1)], 'i') != null))) self.s.ht = true;
                 if (is_env and v.len >= 2 and v[0] == '-' and v[1] != '-') {
                     for (v[1..], 1..) |ch, k| if (ch == 'S' or ch == 'C' or ch == 'u') {
                         const val = if (k + 1 < v.len) a else nextWord(toks, &i) orelse break;
                         const s = if (k + 1 < v.len) v[k + 1 ..] else val.value;
                         if (ch == 'S') return self.scanEnvSplit(s, toks[i..], cmd_cwd, cmd_unc, gd, gd_dyn, depth + 1);
-                        if (ch == 'C') {
-                            if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, s });
-                        }
+                        if (ch == 'u' and std.mem.eql(u8, s, "HOME")) self.s.ht = true else if (ch == 'C' and hasDyn(val.raw)) cmd_unc = true else if (ch == 'C') self.s.cwds = try self.stepDirs(self.s.cwds, val.raw, s, &.{}, 0);
                         break;
                     };
                 } else if (is_env and (std.mem.eql(u8, v, "--split-string") or std.mem.startsWith(u8, v, "--split-string="))) {
@@ -241,12 +273,10 @@ const GitTargetCollector = struct {
                     return self.scanEnvSplit(s, toks[i..], cmd_cwd, cmd_unc, gd, gd_dyn, depth + 1);
                 } else if (is_env and (std.mem.eql(u8, v, "--chdir") or std.mem.startsWith(u8, v, "--chdir="))) {
                     const val = if (v.len > 7) a else nextWord(toks, &i) orelse break;
-                    if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, if (v.len > 7) v[8..] else val.value });
+                    if (hasDyn(val.raw)) cmd_unc = true else self.s.cwds = try self.stepDirs(self.s.cwds, val.raw, if (v.len > 7) v[8..] else val.value, &.{}, if (v.len > 7) 3 else 0);
                 } else if (wrapperTakesVal(base, v)) {
                     const val = nextWord(toks, &i) orelse break;
-                    if (std.mem.eql(u8, base, "sudo") and std.mem.eql(u8, v, "-D")) {
-                        if (hasDyn(val.raw)) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, val.value });
-                    }
+                    if (is_env and std.mem.eql(u8, v, "--unset") and std.mem.eql(u8, val.value, "HOME")) self.s.ht = true else if (std.mem.eql(u8, base, "sudo") and std.mem.eql(u8, v, "-D") and hasDyn(val.raw)) cmd_unc = true else if (std.mem.eql(u8, base, "sudo") and std.mem.eql(u8, v, "-D")) self.s.cwds = try self.stepDirs(self.s.cwds, val.raw, val.value, &.{}, 0);
                 } else if (v.len == 0 or v[0] != '-') {
                     i -= 1;
                     break;
@@ -256,13 +286,14 @@ const GitTargetCollector = struct {
             in_env = is_env;
             base = "";
         }
+        for (if (base.len > 0) toks[i - 1 ..] else @as([]const command_lex.ArgvToken, &.{})) |a| outer_ht = outer_ht or std.mem.eql(u8, a.value, "HOME") or std.mem.startsWith(u8, a.value, "HOME=") or std.mem.startsWith(u8, a.value, "HOME+=");
         if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
             var target: ?command_lex.ArgvToken = null;
             while (nextWord(toks, &i)) |a| if (std.mem.eql(u8, a.value, "--") or (!std.mem.eql(u8, a.value, "-L") and !std.mem.eql(u8, a.value, "-P") and !std.mem.eql(u8, a.value, "-n"))) {
                 target = if (std.mem.eql(u8, a.value, "--")) nextWord(toks, &i) else a;
                 break;
             };
-            if (target == null or hasDyn(target.?.raw) or target.?.value.len == 0 or std.mem.eql(u8, target.?.value, "-") or target.?.value[0] == '~') cd_dyn.* = true else cd_dir.* = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, target.?.value });
+            if (target == null or hasDyn(target.?.raw) or target.?.value.len == 0 or std.mem.eql(u8, target.?.value, "-")) cd_dyn.* = true else self.s.cwds, cd_dir.* = .{ try self.stepDirs(self.s.cwds, target.?.raw, target.?.value, if (self.t.keep or self.s.unc) self.s.cwds else &.{}, 0), "" };
         } else if (packed_words.contains(&shell_bins, base)) {
             var saw_c = false;
             var script: ?[]const u8 = null;
@@ -279,11 +310,13 @@ const GitTargetCollector = struct {
         } else if (std.mem.eql(u8, base, "eval")) {
             var buf: std.ArrayList(u8) = .empty;
             while (nextWord(toks, &i)) |a| {
+                if (hasDyn(a.raw)) self.s.ht = true;
                 if (buf.items.len == 0 and std.mem.eql(u8, a.value, "--")) continue;
                 if (buf.items.len > 0) try buf.append(self.arena, ' ');
                 try buf.appendSlice(self.arena, a.value);
             }
             if (buf.items.len > 0) try self.scan(buf.items, cmd_cwd, cmd_unc, depth + 1);
+            if (buf.items.len > 0 and (self.t.last_ht or depth >= max_git_scan_depth)) self.s.ht = true;
         } else if (std.mem.eql(u8, base, "git")) {
             while (nextWord(toks, &i)) |a| {
                 const v = a.value;
@@ -291,37 +324,42 @@ const GitTargetCollector = struct {
                 if (std.mem.startsWith(u8, v, "-C")) {
                     const val = if (v.len > 2) a else nextWord(toks, &i) orelse break;
                     const p = if (v.len > 2) v[2..] else val.value;
-                    if (hasDyn(val.raw) or p.len == 0) cmd_unc = true else cmd_cwd = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, p });
+                    if (hasDyn(val.raw) or p.len == 0) cmd_unc = true else self.s.cwds = try self.stepDirs(self.s.cwds, val.raw, p, &.{}, 0);
                 } else if (std.mem.eql(u8, v, "--git-dir") or std.mem.startsWith(u8, v, "--git-dir=")) {
                     const val = if (v.len > 9) a else nextWord(toks, &i) orelse break;
                     const p = if (v.len > 9) v[10..] else val.value;
                     gd_dyn = hasDyn(val.raw) or p.len == 0;
                     if (!gd_dyn) gd = p;
+                    if (!gd_dyn) self.t.gd = .{ .raw = val.raw, .flags = if (v.len > 9) 3 else 0 };
                 } else if (packed_words.contains(&git_val_opts, v)) _ = nextWord(toks, &i);
             }
             if (cmd_unc or gd_dyn) {
                 self.add(self.resolved_cwd);
                 self.incomplete = true;
             }
-            if (gd_dyn or gd == null) return self.add(cmd_cwd);
-            const res = try std.Io.Dir.path.resolveAlloc(self.arena, &.{ cmd_cwd, gd.? });
-            self.add(if (std.mem.eql(u8, std.Io.Dir.path.basename(res), ".git")) std.Io.Dir.path.dirname(res) orelse "/" else res);
+            for (if (!gd_dyn and gd != null) try self.stepDirs(self.s.cwds, self.t.gd.raw, gd.?, &.{}, self.t.gd.flags) else self.s.cwds) |res| self.add(if (!gd_dyn and gd != null and std.Io.Dir.path.isAbsolute(res) and std.mem.eql(u8, std.Io.Dir.path.basename(res), ".git")) std.Io.Dir.path.dirname(res) orelse "/" else res);
         }
     }
 
-    fn scanEnvSplit(self: *GitTargetCollector, s: []const u8, rest: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, gd: ?[]const u8, gd_dyn: bool, depth: usize) std.mem.Allocator.Error!void {
+    noinline fn scanEnvSplit(self: *GitTargetCollector, s: []const u8, rest: []const command_lex.ArgvToken, cwd: []const u8, unc: bool, gd: ?[]const u8, gd_dyn: bool, depth: usize) std.mem.Allocator.Error!void {
         if (depth > max_git_scan_depth) {
             self.incomplete = true;
             return;
         }
         if (gd_dyn) self.incomplete = true;
         var parts: std.ArrayList([]const u8) = .empty;
-        if (!gd_dyn) if (gd) |g| try parts.appendSlice(self.arena, &.{ "GIT_DIR=", try command_lex.quoteWord(self.arena, g), " " });
         try parts.appendSlice(self.arena, &.{ "env ", s });
         for (rest) |t| try parts.appendSlice(self.arena, &.{ " ", t.raw });
-        try self.scan(try std.mem.concat(self.arena, u8, parts.items), cwd, unc or gd_dyn, depth);
+        const tail = try std.mem.concat(self.arena, u8, parts.items);
+        for (if (!gd_dyn and gd != null) try self.stepDirs(self.s.cwds, self.t.gd.raw, gd.?, &.{}, @as(u4, self.t.gd.flags) | (@as(u4, @intFromBool(depth >= max_git_scan_depth)) << 2)) else @as([]const []const u8, &.{""}), 0..) |gr, k| if (gr.len > 0 and !std.Io.Dir.path.isAbsolute(gr)) self.add(gr) else try self.scan(if (gr.len > 0) try std.mem.concat(self.arena, u8, &.{ "GIT_DIR=", try command_lex.quoteWord(self.arena, gr), " ", tail }) else tail, cwd, unc or gd_dyn, depth + @intFromBool(k > 0));
     }
 };
+
+noinline fn pushDir(buf: *[max_git_target_dirs][]const u8, len: *usize, dir: []const u8, ov: *bool, inc: *bool, mark: bool) void {
+    if (mark) inc.* = true;
+    for (buf[0..len.*]) |seen| if (std.mem.eql(u8, seen, dir)) return;
+    if (len.* < max_git_target_dirs) buf[len.*], len.* = .{ dir, len.* + 1 } else ov.*, inc.* = .{ true, true };
+}
 
 fn wrapperTakesVal(base: []const u8, v: []const u8) bool {
     return if (std.mem.eql(u8, base, "env")) std.mem.eql(u8, v, "--unset") else if (std.mem.eql(u8, base, "sudo")) packed_words.contains(&sudo_val_opts, v) else if (std.mem.eql(u8, base, "xargs")) packed_words.contains(&xargs_val_opts, v) else if (std.mem.eql(u8, base, "exec")) std.mem.eql(u8, v, "-a") else if (std.mem.eql(u8, base, "nice")) std.mem.eql(u8, v, "-n") else if (std.mem.eql(u8, base, "time")) std.mem.eql(u8, v, "-o") or std.mem.eql(u8, v, "-f") else if (std.mem.eql(u8, base, "doas")) std.mem.eql(u8, v, "-u") or std.mem.eql(u8, v, "-C") else if (std.mem.eql(u8, base, "stdbuf")) std.mem.eql(u8, v, "-i") or std.mem.eql(u8, v, "-o") or std.mem.eql(u8, v, "-e") else std.mem.eql(u8, base, "timeout") and (std.mem.eql(u8, v, "-k") or std.mem.eql(u8, v, "--kill-after") or std.mem.eql(u8, v, "-s") or std.mem.eql(u8, v, "--signal"));
@@ -3079,4 +3117,334 @@ test "collectGitTargetDirs stays bounded and fails closed on fuzzed commands" {
 
 test "every saved input of the collect_git_target_dirs fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").collect_git_target_dirs, collect_git_target_dirs_buffer_bytes);
+}
+
+test "isGitRepoSafe checks nearest existing ancestor and rejects dangling links and non-dirs" {
+    const os = @import("builtin").target.os.tag;
+    if (comptime os != .macos and os != .linux) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "clean");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.inc", .data = "[core]\n\tfsmonitor = /bin/true\n" });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "outside.inc" }), "blocked/.git/linked.inc", .{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "missing-target" }), "dangling", .{});
+    (try tmp.dir.createFile(std.testing.io, "file", .{})).close(std.testing.io);
+
+    try std.testing.expect(try isGitRepoSafe(arena, try std.Io.Dir.path.join(arena, &.{ root, "clean/sub/missing" })));
+    try std.testing.expect(!try isGitRepoSafe(arena, try std.Io.Dir.path.join(arena, &.{ root, "blocked/sub/missing" })));
+    try std.testing.expect(!try isGitRepoSafe(arena, try std.Io.Dir.path.join(arena, &.{ root, "dangling" })));
+    try std.testing.expect(!try isGitRepoSafe(arena, try std.Io.Dir.path.join(arena, &.{ root, "dangling/sub" })));
+    try std.testing.expect(!try isGitRepoSafe(arena, try std.Io.Dir.path.join(arena, &.{ root, "file/sub" })));
+
+    defer setGitPreparedForTest(null);
+    setGitPreparedForTest(.{ .refused = .repo_config_unavailable });
+    try std.testing.expect(!try isGitRepoSafe(arena, "/ws"));
+    setGitPreparedForTest(.{ .refused = .git_missing });
+    try std.testing.expect(try isGitRepoSafe(arena, "/ws"));
+}
+
+test "collectGitTargetDirs preserves fallback directories across uncertain cd transitions" {
+    const hasDir = struct {
+        fn check(command: []const u8, needle: []const u8, want: bool) !void {
+            var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena_state.deinit();
+            const scan = try collectGitTargetDirs(arena_state.allocator(), command, "/ws");
+            var found = false;
+            for (scan.dirs) |d| if (std.mem.eql(u8, d, needle)) {
+                found = true;
+            };
+            try std.testing.expectEqual(want, found);
+        }
+    }.check;
+
+    try hasDir("cd /p && cd /missing; git status", "/p", true);
+    try hasDir("cd /p || cd /c && git status", "/p", true);
+    try hasDir("cd /p && cd /missing || git status", "/p", true);
+    try hasDir("cd /p\ncd /missing\ngit status", "/p", true);
+    try hasDir("cd /p && cd /missing; echo $(git status)", "/p", true);
+    try hasDir("(cd /p; true); git status", "/p", false);
+    try hasDir("cd /p && (cd /missing; git status)", "/p", true);
+    try hasDir("cd /a && cd /x/y; git -C ../p status", "/p", true);
+    try hasDir("cd /ws/a && cd /ws/x/y; git -C ../p status", "/ws/p", true);
+    try expectTargets("cd /p && cd /c && git status", &.{"/c"});
+    try expectTargets("(cd /p; true); git status", &.{"/ws"});
+    try expectScan("cd /p; git status", &.{ "/ws", "/p" }, true);
+}
+
+test "collectGitTargetDirs expands unquoted tilde targets and fails closed on unknown tilde users" {
+    if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").target.os.tag == .freestanding) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // Unset and relative HOME fail closed for unquoted `~` / `~/`.
+    const unset_scan = try collectGitTargetDirs(arena, "git -C ~/work status", "/ws");
+    try std.testing.expect(unset_scan.incomplete);
+    var saw_unset = false;
+    for (unset_scan.dirs) |d| if (std.mem.eql(u8, d, "~/work")) {
+        saw_unset = true;
+    };
+    try std.testing.expect(saw_unset);
+    try env.put("HOME", "rel/home");
+    const rel_scan = try collectGitTargetDirs(arena, "cd ~/work && git status", "/ws");
+    try std.testing.expect(rel_scan.incomplete);
+    try std.testing.expectEqualStrings("~/work", rel_scan.dirs[0]);
+
+    const home = "/Users/example/home";
+    try env.put("HOME", home);
+    const work = try std.Io.Dir.path.resolveAlloc(arena, &.{ home, "work" });
+    const app = try std.Io.Dir.path.resolveAlloc(arena, &.{ work, "app" });
+    const blocked = try std.Io.Dir.path.resolveAlloc(arena, &.{ home, "blocked" });
+
+    try expectTargets("git -C ~ status", &.{home});
+    try expectTargets("git -C ~/work/app status", &.{app});
+    try expectTargets("git -C ~/'work' status", &.{work});
+    try expectTargets("git --git-dir ~/work/app/.git log", &.{app});
+    try expectTargets("git --git-dir=~/work/app/.git log", &.{ app, "/ws/~/work/app" });
+    try expectTargets("GIT_DIR=~/work/app/.git git status", &.{app});
+    try expectTargets("cd ~/work && cd app && git status", &.{app});
+    try expectTargets("cd ~/work && git -C app status", &.{app});
+    try expectTargets("env -C ~/work git status", &.{work});
+    try expectTargets("env --chdir=~/work git status", &.{ work, "/ws/~/work" });
+    try expectTargets("sudo -D ~/work git status", &.{work});
+    try expectTargets("git -C '~/work' status", &.{"/ws/~/work"});
+    try expectTargets("git -C~/work status", &.{"/ws/~/work"});
+    try expectTargets("git --git-dir='~/work/.git' status", &.{"/ws/~/work"});
+    try expectTargets("env 'GIT_DIR=~/work/.git' git status", &.{"/ws/~/work"});
+
+    const or_scan = try collectGitTargetDirs(arena, "cd ~/blocked || cd ~/work/app && git status", "/ws");
+    var saw_blocked = false;
+    var saw_app = false;
+    for (or_scan.dirs) |d| {
+        if (std.mem.eql(u8, d, blocked)) saw_blocked = true;
+        if (std.mem.eql(u8, d, app)) saw_app = true;
+    }
+    try std.testing.expect(saw_blocked and saw_app);
+
+    const c_user = try collectGitTargetDirs(arena, "git -C ~nonexistent/repo status", "/ws");
+    try std.testing.expect(c_user.incomplete);
+    var saw_c_user = false;
+    for (c_user.dirs) |d| if (std.mem.eql(u8, d, "~nonexistent/repo")) {
+        saw_c_user = true;
+    };
+    try std.testing.expect(saw_c_user);
+
+    const cd_user = try collectGitTargetDirs(arena, "cd ~nonexistent && git status", "/ws");
+    try std.testing.expect(cd_user.incomplete);
+    try std.testing.expectEqual(@as(usize, 1), cd_user.dirs.len);
+    try std.testing.expectEqualStrings("~nonexistent", cd_user.dirs[0]);
+
+    const cd_user_sub = try collectGitTargetDirs(arena, "cd ~nonexistent && cd sub && git status", "/ws");
+    try std.testing.expectEqualStrings("~nonexistent", cd_user_sub.dirs[0]);
+
+    const cd_user_echo = try collectGitTargetDirs(arena, "cd ~nonexistent && echo hi", "/ws");
+    try std.testing.expectEqual(@as(usize, 0), cd_user_echo.dirs.len);
+
+    const gd_user = try collectGitTargetDirs(arena, "git --git-dir ~nonexistent/.git status", "/ws");
+    try std.testing.expect(gd_user.incomplete);
+    var saw_gd_user = false;
+    for (gd_user.dirs) |d| if (std.mem.eql(u8, d, "~nonexistent/.git")) {
+        saw_gd_user = true;
+    };
+    try std.testing.expect(saw_gd_user);
+}
+
+test "collectGitTargetDirs closes double-slash tilde, env-split, continuations, relative-after-cd, overflow, dual-literal, home taint, dotdot, and branches" {
+    if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").target.os.tag == .freestanding) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("HOME", "/Users/example/home");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const has = struct {
+        fn check(a: std.mem.Allocator, cmd: []const u8, needle: []const u8) !bool {
+            const scan = try collectGitTargetDirs(a, cmd, "/ws");
+            for (scan.dirs) |d| if (std.mem.eql(u8, d, needle)) return true;
+            return false;
+        }
+    }.check;
+
+    // B1: double/triple slash after ~ keeps HOME prefix.
+    try expectTargets("git -C ~//blocked status", &.{"/Users/example/home/blocked"});
+    try expectTargets("git -C ~///blocked status", &.{"/Users/example/home/blocked"});
+    try expectTargets("git -C ~// status", &.{"/Users/example/home"});
+
+    // B2: GIT_DIR=~ expands before env -S quoting.
+    try expectTargets("GIT_DIR=~/blocked/.git env -S 'FOO=1' git status", &.{"/Users/example/home/blocked"});
+
+    // B3: line continuations around = and ~.
+    try expectTargets("GIT_DIR=\\\n~/blocked/.git git status", &.{"/Users/example/home/blocked"});
+    try expectTargets("git -C \\\n~/blocked status", &.{"/Users/example/home/blocked"});
+    try expectTargets("git --git-dir=\\\n~/blocked/.git status", &.{ "/Users/example/home/blocked", "/ws/~/blocked" });
+    try expectTargets("git -C ~\\\n/blocked status", &.{"/Users/example/home/blocked"});
+
+    // B4: relative GIT_DIR, --git-dir, env -C, and cd after uncertain cd.
+    try std.testing.expect(try has(arena, "cd /a && cd /x/missing; git --git-dir=../blocked/.git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /a && cd /x/missing; GIT_DIR=../blocked/.git git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /a && cd /x/missing; env -C ../blocked git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /a && cd /x/missing; cd ../blocked && git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /a && cd /x/missing; env -S 'GIT_DIR=../blocked/.git' git status", "/blocked"));
+
+    // B5: overflow fails closed only when reaching git, and never leaks out of subshells or $().
+    var cds: std.Io.Writer.Allocating = .init(arena);
+    for (0..18) |idx| try cds.writer.print("cd /c{d}; ", .{idx});
+    const ov_git = try collectGitTargetDirs(arena, try arena.print("{s}git status", .{cds.written()}), "/ws");
+    try std.testing.expect(ov_git.overflow and ov_git.incomplete);
+    const ov_nongit = try collectGitTargetDirs(arena, try arena.print("{s}echo hi", .{cds.written()}), "/ws");
+    try std.testing.expect(!ov_nongit.overflow and ov_nongit.dirs.len == 0);
+    const ov_sub = try collectGitTargetDirs(arena, try arena.print("({s}true); git status", .{cds.written()}), "/ws");
+    try std.testing.expect(!ov_sub.overflow);
+    const ov_cmdsub = try collectGitTargetDirs(arena, try arena.print("echo \"$({s}echo hi)\"; git status", .{cds.written()}), "/ws");
+    try std.testing.expect(!ov_cmdsub.overflow);
+
+    // B6: dual-literal emission for env GIT_DIR=, --git-dir=, and split-quoted ~'/'.
+    try expectTargets("env GIT_DIR=~/blocked/.git git status", &.{ "/Users/example/home/blocked", "/ws/~/blocked" });
+    try expectTargets("git --git-dir=~/blocked/.git status", &.{ "/Users/example/home/blocked", "/ws/~/blocked" });
+    try expectTargets("git -C ~'/'blocked status", &.{ "/Users/example/home/blocked", "/ws/~/blocked" });
+
+    // B7: HOME tainting fails closed; single-command prefix on non-shell/non-builtin does not leak.
+    for ([_][]const u8{
+        "HOME=/blocked; git -C ~ status",
+        "export HOME=/blocked; git -C ~ status",
+        "unset HOME; git -C ~ status",
+        "HOME=/blocked sh -c 'git -C ~ status'",
+        "env HOME=/blocked sh -c 'git -C ~ status'",
+        "env -u HOME sh -c 'git -C ~ status'",
+        "env -uHOME sh -c 'git -C ~ status'",
+        "env --unset=HOME sh -c 'git -C ~ status'",
+        "env --unset HOME sh -c 'git -C ~ status'",
+        "env -i sh -c 'git -C ~ status'",
+        "env --ignore-environment sh -c 'git -C ~ status'",
+        "HOME=/blocked && echo $(git -C ~ status)",
+    }) |cmd| {
+        try std.testing.expect(try has(arena, cmd, "~"));
+    }
+    try expectTargets("HOME=/blocked true; git -C ~/clean status", &.{"/Users/example/home/clean"});
+    try expectTargets("(HOME=/blocked); git -C ~/clean status", &.{"/Users/example/home/clean"});
+    // Non-absolute ~user stays retained even if followed by an absolute -C.
+    try std.testing.expect(try has(arena, "git -C ~nonexistent -C /clean status", "~nonexistent"));
+
+    // B8: physical `..` preserved alongside lexically collapsed path.
+    try std.testing.expect(try has(arena, "git -C /link/../blocked status", "/link/../blocked"));
+    try std.testing.expect(try has(arena, "git -C /link/../blocked status", "/blocked"));
+    try std.testing.expect(try has(arena, "git -C ~/../blocked status", "/Users/example/home/../blocked"));
+    try std.testing.expect(try has(arena, "git -C ~/../blocked status", "/Users/example/blocked"));
+
+    // B9: branch operators, conditional prefixes, and >8 nested subshells.
+    try std.testing.expect(try has(arena, "cd /blocked && true || cd /missing && git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /blocked && if false; then cd /missing && true; fi; git status", "/blocked"));
+    try std.testing.expect(try has(arena, "cd /blocked && (((((((((cd /missing && true))))))))) && git status", "/blocked"));
+    try std.testing.expect(try has(arena, "(((((((((true))))))))) && cd /blocked && (cd /missing && true) && git status", "/blocked"));
+}
+
+test "collectGitTargetDirs closes and-chain merge, case/for/select, eval home taint, alternate home mutations, and env-split depth overflow" {
+    if (comptime @import("builtin").target.os.tag == .wasi or @import("builtin").target.os.tag == .freestanding) return error.SkipZigTest;
+    const io_mod = @import("../shared/io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("HOME", "/Users/example/home");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const hasFrom = struct {
+        fn check(a: std.mem.Allocator, cmd: []const u8, cwd: []const u8, needle: []const u8) !bool {
+            const scan = try collectGitTargetDirs(a, cmd, cwd);
+            for (scan.dirs) |d| if (std.mem.eql(u8, d, needle)) return true;
+            return false;
+        }
+    }.check;
+
+    // N1: ending an `&&` chain after `cd /missing &&` restores prior cwds; staying inside `&&` does not.
+    try std.testing.expect(try hasFrom(arena, "cd /blocked && cd /missing && true; git status", "/ws", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "cd /blocked && cd /missing && true || git status", "/ws", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "cd /blocked && cd /missing && true\ngit status", "/ws", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "cd /blocked && { cd /missing && true; }; git status", "/ws", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "cd /blocked && cd /missing && true; echo $(git status)", "/ws", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "cd /missing && true; git status", "/blocked", "/blocked"));
+    try std.testing.expect(!try hasFrom(arena, "cd /blocked && cd /missing && git status", "/ws", "/blocked"));
+    try std.testing.expect(!try hasFrom(arena, "(cd /blocked && cd /missing && true); git status", "/ws", "/blocked"));
+    var ands: std.Io.Writer.Allocating = .init(arena);
+    for (0..18) |idx| try ands.writer.print("cd /a{d} && ", .{idx});
+    const and_ov = try collectGitTargetDirs(arena, try arena.print("{s}true; git status", .{ands.written()}), "/ws");
+    try std.testing.expect(and_ov.overflow and and_ov.incomplete);
+
+    // N2: case, for, select, and function definitions.
+    try std.testing.expect(try hasFrom(arena, "case x in y) cd /missing && true;; esac; git status", "/blocked", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "for x in 1; do cd /missing && true; done; git status", "/blocked", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "select x in 1; do cd /missing && true; done; git status", "/blocked", "/blocked"));
+    try std.testing.expect(try hasFrom(arena, "f() { cd /missing && true; }; git status", "/blocked", "/blocked"));
+
+    // N3: eval HOME taint propagates out, including when a substitution precedes HOME= inside eval.
+    for ([_][]const u8{
+        "eval 'HOME=/blocked'; git -C ~ status",
+        "eval 'export HOME=/blocked'; git -C ~ status",
+        "eval 'HOME=/blocked' && git -C ~ status",
+        "eval 'echo $(echo x); HOME=/blocked'; git -C ~ status",
+    }) |cmd| {
+        try std.testing.expect(try hasFrom(arena, cmd, "/ws", "~"));
+    }
+    try expectTargets("eval 'echo hi' && git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+
+    // N4: alternate HOME mutations and special builtins persist; prefix on non-persist cmds does not.
+    for ([_][]const u8{
+        "HOME+=/blocked; git -C ~ status",
+        "readonly HOME=/blocked; git -C ~ status",
+        "read HOME <<< /blocked; git -C ~ status",
+        "echo /blocked | read HOME; git -C ~ status",
+        "for HOME in /blocked; do git -C ~ status; done",
+        "printf -v HOME %s /blocked; git -C ~ status",
+        "builtin export HOME=/blocked; git -C ~ status",
+        "sh -c 'HOME=/blocked :; git -C ~ status'",
+        "sh -c 'HOME=/blocked . /dev/null; git -C ~ status'",
+    }) |cmd| {
+        try std.testing.expect(try hasFrom(arena, cmd, "/ws", "~"));
+    }
+    try std.testing.expect(try hasFrom(arena, "env - bash -c 'git -C ~/nope status'", "/ws", "~/nope"));
+    try expectTargets("HOME=/other true; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("env -u HOME true; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+
+    // N5: scanEnvSplit depth bump marks overflow when k >= 1 would exceed max_git_scan_depth.
+    const deep_cmd = "sh -c \"sh -c \\\"sh -c 'GIT_DIR=/link/../blocked/.git env -S FOO=1 git status'\\\"\"";
+    const deep_scan = try collectGitTargetDirs(arena, deep_cmd, "/ws");
+    try std.testing.expect(deep_scan.overflow and deep_scan.incomplete);
+
+    // P1: redirection before HOME in env -u / env --unset still taints HOME.
+    try std.testing.expect(try hasFrom(arena, "env -u 2>/dev/null HOME bash -c 'git -C ~/nope status'", "/ws", "~/nope"));
+    try std.testing.expect(try hasFrom(arena, "env --unset 2>/dev/null HOME bash -c 'git -C ~/nope status'", "/ws", "~/nope"));
+
+    // P2: builtin eval and eval at max_git_scan_depth taint HOME.
+    try std.testing.expect(try hasFrom(arena, "builtin eval 'echo hi; HOME=/blocked'; git -C ~ status", "/ws", "~"));
+    var d4: []const u8 = "eval \"echo x; HOME=/blocked\"; git -C ~ status";
+    for (0..4) |_| d4 = try arena.print("sh -c {s}", .{try command_lex.quoteWord(arena, d4)});
+    try std.testing.expect(try hasFrom(arena, d4, "/ws", "~"));
+
+    // P3: dynamic eval args taint HOME.
+    try std.testing.expect(try hasFrom(arena, "eval $(echo HOME=/blocked); git -C ~ status", "/ws", "~"));
+    try std.testing.expect(try hasFrom(arena, "x=HOME; eval \"$x=/blocked\"; git -C ~ status", "/ws", "~"));
+
+    // P4k: child shell prefix HOME= does not leak out of the child shell.
+    try expectTargets("HOME=/other sh -c 'echo hi'; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
 }

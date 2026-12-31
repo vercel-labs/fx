@@ -2023,6 +2023,7 @@ fn resolveOrdinaryPermissionOutcome(
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     var warning: ?[]const u8 = null;
+    var auto_local_git_dirs: []const []const u8 = &.{};
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
@@ -2032,6 +2033,8 @@ fn resolveOrdinaryPermissionOutcome(
             if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
             if (git_scan.dirs.len > 0) {
                 if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
+                    if (git_scan.overflow) return .{ .tool_failure = unsafe_git_hold_output };
+                    auto_local_git_dirs = git_scan.dirs;
                     for (git_scan.dirs) |dir| {
                         if (checked_cwd and std.mem.eql(u8, dir, command.resolved_cwd)) continue;
                         if (!try command_effect.isGitRepoSafe(arena, dir)) return .{ .tool_failure = unsafe_git_hold_output };
@@ -2071,6 +2074,7 @@ fn resolveOrdinaryPermissionOutcome(
             null,
             warning,
         );
+        if (comptime !host_target.is_wasm) if (auto_local_git_dirs.len > 0 and !reviewed.decision.isDenied()) for (auto_local_git_dirs) |dir| if (!try command_effect.isGitRepoSafe(arena, dir)) return .{ .tool_failure = unsafe_git_hold_output };
         reviewed.warning = warning;
         return reviewed;
     }
@@ -11705,6 +11709,60 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
             try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
         }
     }
+}
+
+test "auto git admission allows missing target dir to review and holds if replaced with dangling link during review" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const target_dir = try std.Io.Dir.path.join(arena, &.{ root, "late-target" });
+    const absent = try std.Io.Dir.path.join(arena, &.{ root, "nowhere" });
+
+    const MutatingClassifier = struct {
+        dir: std.Io.Dir,
+        absent_path: []const u8,
+        plant_link: bool = false,
+        calls: usize = 0,
+
+        fn classify(raw_ctx: *anyopaque, alloc: Allocator, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            self.calls += 1;
+            if (self.plant_link) try self.dir.symLink(std.testing.io, self.absent_path, "late-target", .{});
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try alloc.dupe(u8, "clear") } };
+        }
+    };
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var mut: MutatingClassifier = .{ .dir = tmp.dir, .absent_path = absent };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&mut), MutatingClassifier.classify));
+    input.workspace_root = root;
+
+    const command = try arena.print("git -C '{s}' log -1", .{target_dir});
+    const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
+    const call: ToolCall = .{ .id = "missing-recheck", .name = "shell", .arguments_json = args };
+
+    const cleared = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), mut.calls);
+    try std.testing.expect(cleared.tool_failure == null);
+    try std.testing.expectEqual(ToolPermissionDecision.once, cleared.decision);
+
+    mut.plant_link = true;
+    const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), mut.calls);
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+
+    var cds: std.Io.Writer.Allocating = .init(arena);
+    for (0..18) |idx| try cds.writer.print("cd /c{d}; ", .{idx});
+    const ov_cmd = try arena.print("{s}git status", .{cds.written()});
+    const ov_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(ov_cmd, .{})});
+    const ov_held = try requestPermissionOutcome(input, arena, .{ .id = "ov-hold", .name = "shell", .arguments_json = ov_args }, .auto, &.{});
+    try std.testing.expectEqualStrings(unsafe_git_hold_output, ov_held.tool_failure orelse return error.TestExpectedHold);
 }
 
 test "session deny narrows configured command allow" {

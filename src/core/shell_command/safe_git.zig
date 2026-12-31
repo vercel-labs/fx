@@ -99,6 +99,23 @@ pub const Subcommand = enum { status, diff, log, branch, rev_parse };
 /// (such as a FIFO without a writer) cannot stall admission or `fx doctor`.
 const default_prepare_timeout_ms: i64 = 5_000;
 
+/// Returns `HOME` when local git is supported and it is a non-empty absolute path.
+pub noinline fn homeDir() ?[]const u8 {
+    return if (comptime supports_local_git) io_mod.getenvAbsolutePath("HOME") else null;
+}
+
+/// Nearest existing canonical directory at or above the absolute `path`, or
+/// null when `path` is relative, non-local, at or beneath a non-directory or
+/// dangling symlink, or cannot be inspected safely. Memory belongs to `arena`.
+pub noinline fn existingTargetDir(arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    if ((comptime !supports_local_git) or !std.Io.Dir.path.isAbsolute(path)) return null;
+    var cur = trimTrailingSep(path);
+    while (true) : (cur = std.Io.Dir.path.dirname(cur) orelse return null) {
+        if (io_mod.realpathAlloc(arena, cur)) |real| return if ((io_mod.statFile(std.Io.Dir.cwd(), real, .{ .follow_symlinks = false }) catch return null).kind == .directory) real else null else |err| if (err == error.OutOfMemory) return error.OutOfMemory else if (err != error.FileNotFound) return null;
+        if (io_mod.statFile(std.Io.Dir.cwd(), cur, .{ .follow_symlinks = false })) |_| return null else |err| if (err != error.FileNotFound) return null;
+    }
+}
+
 /// Decides whether git may run in the absolute directory `cwd`: reads the
 /// repository's config as data, checks the trusted git's version once per
 /// process, and confirms git resolves the same repository fx read, all within
@@ -892,7 +909,7 @@ fn isIncludePathKey(key: []const u8) bool {
 /// Concatenates `dir` and `rel` without lexically collapsing `..`, so symlinks
 /// in `dir` (such as a repository's own `.git` symlink) resolve before `..`,
 /// matching POSIX and git.
-fn joinWithoutCollapsing(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Error![]const u8 {
+pub noinline fn joinWithoutCollapsing(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Error![]const u8 {
     if (dir.len > 0 and isPathSep(dir[dir.len - 1])) {
         return fmt_rt.allocPrint(arena, "{s}{s}", .{ dir, rel });
     }
@@ -4825,4 +4842,55 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     const past: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(arena, repo.repo, .{ .deadline = past })).refused);
     try std.testing.expect(default_prepare_timeout_ms > 0);
+}
+
+test "existingTargetDir resolves nearest canonical directory and rejects non-dirs and broken links" {
+    if (comptime !supports_local_git or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "dir");
+    (try tmp.dir.createFile(std.testing.io, "file", .{})).close(std.testing.io);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const dir_real = try std.Io.Dir.path.join(arena, &.{ root, "dir" });
+    const file_real = try std.Io.Dir.path.join(arena, &.{ root, "file" });
+    try tmp.dir.symLink(std.testing.io, dir_real, "dir-link", .{ .is_directory = true });
+    try tmp.dir.symLink(std.testing.io, file_real, "file-link", .{});
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "absent" }), "dangling", .{});
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "loop-b" }), "loop-a", .{});
+    try tmp.dir.symLink(std.testing.io, try std.Io.Dir.path.join(arena, &.{ root, "loop-a" }), "loop-b", .{});
+
+    try std.testing.expectEqualStrings(dir_real, (try existingTargetDir(arena, dir_real)).?);
+    try std.testing.expectEqualStrings(dir_real, (try existingTargetDir(arena, try std.Io.Dir.path.join(arena, &.{ root, "dir/a/b/c" }))).?);
+    try std.testing.expectEqualStrings(dir_real, (try existingTargetDir(arena, try arena.print("{s}/dir/missing/", .{root}))).?);
+    try std.testing.expectEqualStrings(dir_real, (try existingTargetDir(arena, try std.Io.Dir.path.join(arena, &.{ root, "dir-link" }))).?);
+    try std.testing.expectEqualStrings(dir_real, (try existingTargetDir(arena, try std.Io.Dir.path.join(arena, &.{ root, "dir-link/sub/missing" }))).?);
+    try std.testing.expectEqualStrings("/", (try existingTargetDir(arena, "/")).?);
+    try std.testing.expectEqualStrings("/", (try existingTargetDir(arena, "///")).?);
+
+    for ([_][]const u8{
+        file_real,
+        try std.Io.Dir.path.join(arena, &.{ root, "file/sub" }),
+        try std.Io.Dir.path.join(arena, &.{ root, "file-link" }),
+        try std.Io.Dir.path.join(arena, &.{ root, "file-link/sub" }),
+        try std.Io.Dir.path.join(arena, &.{ root, "dangling" }),
+        try arena.print("{s}/dangling/", .{root}),
+        try std.Io.Dir.path.join(arena, &.{ root, "dangling/sub" }),
+        try std.Io.Dir.path.join(arena, &.{ root, "loop-a" }),
+        "relative/path",
+        "",
+    }) |bad| {
+        try std.testing.expectEqual(@as(?[]const u8, null), try existingTargetDir(arena, bad));
+    }
+    var env = std.process.Environ.Map.init(arena);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDir());
+    try env.put("HOME", "relative/home");
+    try std.testing.expectEqual(@as(?[]const u8, null), homeDir());
+    try env.put("HOME", "/Users/example/home");
+    try std.testing.expectEqualStrings("/Users/example/home", homeDir().?);
 }
