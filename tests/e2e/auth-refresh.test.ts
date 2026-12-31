@@ -4987,3 +4987,206 @@ describe("provider error masking for rotated keys", () => {
     }
   }, 60_000);
 });
+
+describe("concurrent sign-out and sign-in preserve key mutation pins", () => {
+  const KEY = "team_fixture";
+  const envOf = (home: string, issuer: string, gw: ReturnType<typeof startSharedDynamicFakeGateway>, trace: string): Record<string, string | undefined> => ({
+    HOME: home, AI_GATEWAY_API_KEY: undefined, VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_AUTO_UPGRADE: "0", FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0",
+    FX_OAUTH_CLIENT_ID: "test-client", FX_TEST_OAUTH_ISSUER_URL: issuer,
+    FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`, FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "auth,gateway",
+  });
+  const seed = (home: string, issuer: string, access: string, refresh: string, expiresAtMs: number) =>
+    signInKeyedFxLogin(home, {
+      issuer, client_id: "test-client", access_token: access, refresh_token: refresh,
+      expires_at_ms: expiresAtMs, scope: "openid offline_access use:ai-gateway",
+      token_type: "Bearer", team_id: KEY, team_slug: "example-team",
+    });
+  const entryPath = (home: string) => join(home, ".fx", "logins", `${KEY}.json`);
+  const readJson = (path: string): Record<string, unknown> | null => (existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null);
+  const entryCred = (home: string): string | null => (readJson(entryPath(home))?.credential as string | undefined) ?? null;
+  const seedLegacy = (home: string, issuer: string, withEntry: boolean) => {
+    writeSharedFxLogin(home, issuer, "tok-leg-1", { refreshToken: "rt-leg-1", expiresAtMs: Date.now() - 60_000, fxAccount: null });
+    if (!withEntry) return;
+    mkdirSync(join(home, ".fx", "logins"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, ".fx", "credentials"), { recursive: true, mode: 0o700 });
+    writeFileSync(entryPath(home), JSON.stringify({ version: 2, team_id: KEY, team_slug: "example-team", credential: OLD_RECORD_CREDENTIAL }) + "\n", { mode: 0o600 });
+    writeFileSync(join(home, ".fx", "logins.json"), JSON.stringify({ version: 2, last: KEY, keys: [KEY] }) + "\n", { mode: 0o600 });
+  };
+  const diagOf = (label: string, trace: string, res: Awaited<ReturnType<typeof runFx>>, gw: ReturnType<typeof startSharedDynamicFakeGateway>, home: string) =>
+    `${label} trace=${trace} code=${res.code} signal=${res.signal} timedOut=${res.timedOut} bearers=${JSON.stringify(allGatewayBearers(gw, []))} store=${JSON.stringify(fxLoginStoreSnapshot(home))} stderr=${res.stderr}`;
+  const expectRejected = (res: Awaited<ReturnType<typeof runFx>>, gw: ReturnType<typeof startSharedDynamicFakeGateway>, retired: string[], diag: string) => {
+    expect(res.timedOut, diag).toBe(false);
+    expect(res.signal, diag).toBeNull();
+    expect(res.code, diag).not.toBe(0);
+    expect(gw.requests, diag).toHaveLength(0);
+    const bearers = allGatewayBearers(gw, []);
+    for (const tok of retired) expect(bearers, diag).not.toContain(tok);
+  };
+
+  async function runPaused(
+    prefix: string,
+    seedInitial: (home: string, issuer: string) => void,
+    rotated: [string, string],
+    mid: (ctx: { home: string; issuer: string; env: Record<string, string | undefined> }) => Promise<void>,
+    reply?: () => Response | undefined,
+  ) {
+    const home = tempHome(prefix);
+    const trace = join(home, "trace.log");
+    const started = heldUntil();
+    const gate = heldUntil();
+    let hit = false;
+    const oauth = startFakeOAuth([rotated[0]], "", async () => { hit = true; started.release(); await gate.hold; }, [rotated[1]], reply);
+    const gw = startDynamicFakeGateway(() => fakeGatewayFinalText("OK"));
+    const env = envOf(home, oauth.issuerUrl, gw, trace);
+    seedInitial(home, oauth.issuerUrl);
+    const ask = runFx(["ask", "--json", "--no-save", "hello"], { cwd: home, env, timeoutMs: TIMEOUT });
+    try {
+      await Promise.race([started.hold, ask.then((r) => { if (!hit) throw new Error(`exited before refresh code=${r.code} stderr=${r.stderr}`); })]);
+      await mid({ home, issuer: oauth.issuerUrl, env });
+      gate.release();
+      return { home, trace, oauth, gw, res: await ask };
+    } finally { gate.release(); }
+  }
+
+  test("paused refresh does not overwrite a newer credential or send the retired token", async () => {
+    let c1Cred = "";
+    let c1Path = "";
+    let c2Cred = "";
+    const run = await runPaused(
+      "fx-keymut-swing-",
+      (home, issuer) => { seed(home, issuer, "tok-c1", "rt-c1", Date.now() - 60_000); c1Cred = entryCred(home)!; c1Path = fxLoginCredentialPath(home, KEY)!; },
+      ["tok-c1-rot", "rt-c1-rot"],
+      async ({ home, issuer }) => { seed(home, issuer, "tok-c2", "rt-c2", Date.now() + 3_600_000); c2Cred = entryCred(home)!; expect(c2Cred).not.toBe(c1Cred); },
+    );
+    const diag = diagOf("swing", run.trace, run.res, run.gw, run.home);
+    expectRejected(run.res, run.gw, ["tok-c1", "tok-c1-rot"], diag);
+    expect(entryCred(run.home), diag).toBe(c2Cred);
+    expect(storedKeyedFxLogin(run.home, KEY)?.access_token, diag).toBe("tok-c2");
+    expect(readJson(c1Path)?.access_token, diag).toBe("tok-c1");
+    expect(readJson(c1Path)?.refresh_token, diag).toBe("rt-c1");
+  }, TIMEOUT);
+
+  test("paused refresh after swing and fx logout does not resurrect the entry or rewrite c1", async () => {
+    let c1Path = "";
+    const run = await runPaused(
+      "fx-keymut-logout-",
+      (home, issuer) => { seed(home, issuer, "tok-c1", "rt-c1", Date.now() - 60_000); c1Path = fxLoginCredentialPath(home, KEY)!; },
+      ["tok-c1-rot", "rt-c1-rot"],
+      async ({ home, issuer, env }) => {
+        seed(home, issuer, "tok-c2", "rt-c2", Date.now() + 3_600_000);
+        const out = await runFx(["logout"], { cwd: home, env, timeoutMs: TIMEOUT });
+        expect(out.code, out.stderr).toBe(0);
+        expect(anyFxLoginStored(home)).toBe(false);
+      },
+    );
+    const diag = diagOf("swing-logout", run.trace, run.res, run.gw, run.home);
+    expectRejected(run.res, run.gw, ["tok-c1", "tok-c1-rot"], diag);
+    expect(existsSync(entryPath(run.home)), diag).toBe(false);
+    expect(anyFxLoginStored(run.home), diag).toBe(false);
+    expect(readJson(c1Path)?.access_token, diag).toBe("tok-c1");
+    expect(readJson(c1Path)?.refresh_token, diag).toBe("rt-c1");
+  }, TIMEOUT);
+
+  test("legacy 0.0.21 auth.json refreshes cleanly with and without a keyed entry", async () => {
+    for (const withEntry of [false, true]) {
+      const home = tempHome(`fx-keymut-leg-${withEntry ? "e" : "p"}-`);
+      const trace = join(home, "trace.log");
+      const oauth = startFakeOAuth(["tok-leg-2"], "", undefined, ["rt-leg-2"]);
+      const gw = startDynamicFakeGateway(() => fakeGatewayFinalText("LEGACY_OK"));
+      const env = envOf(home, oauth.issuerUrl, gw, trace);
+      seedLegacy(home, oauth.issuerUrl, withEntry);
+      const r1 = await runFx(["ask", "--json", "--no-save", "first"], { cwd: home, env, timeoutMs: TIMEOUT });
+      const d1 = diagOf(`legacy1:${withEntry}`, trace, r1, gw, home);
+      expect(r1.code, d1).toBe(0);
+      expect(oldFxRecord(home)?.access_token, d1).toBe("tok-leg-2");
+      expect(oldFxRecord(home)?.refresh_token, d1).toBe("rt-leg-2");
+      expect(withEntry ? entryCred(home) : existsSync(join(home, ".fx", "logins.json")), d1).toBe(withEntry ? OLD_RECORD_CREDENTIAL : false);
+      const r2 = await runFx(["ask", "--json", "--no-save", "second"], { cwd: home, env, timeoutMs: TIMEOUT });
+      const d2 = diagOf(`legacy2:${withEntry}`, trace, r2, gw, home);
+      expect(r2.code, d2).toBe(0);
+      expect(gw.requests.map((r) => bearer(r.headers)), d2).toEqual(["tok-leg-2", "tok-leg-2"]);
+      expect(oauth.requests.filter((r) => r.path === "/oauth/token"), d2).toHaveLength(1);
+    }
+  }, TIMEOUT);
+
+  test("legacy 0.0.21 keyed entry keeps a newer credential after a swing during paused refresh", async () => {
+    let c2Cred = "";
+    const run = await runPaused(
+      "fx-keymut-leg-swing-",
+      (home, issuer) => seedLegacy(home, issuer, true),
+      ["tok-leg-rot", "rt-leg-rot"],
+      async ({ home, issuer }) => { seed(home, issuer, "tok-c2", "rt-c2", Date.now() + 3_600_000); c2Cred = entryCred(home)!; },
+    );
+    const diag = diagOf("legacy-swing", run.trace, run.res, run.gw, run.home);
+    expectRejected(run.res, run.gw, ["tok-leg-1", "tok-leg-rot"], diag);
+    expect(entryCred(run.home), diag).toBe(c2Cred);
+    expect(storedKeyedFxLogin(run.home, KEY)?.access_token, diag).toBe("tok-c2");
+    expect(oldFxRecord(run.home)?.access_token, diag).toBe("tok-leg-rot");
+    expect(oldFxRecord(run.home)?.refresh_token, diag).toBe("rt-leg-rot");
+  }, TIMEOUT);
+
+  test("fixed-seed fuzz preserves key pins across logout, invalid_grant, and credential swings", async () => {
+    const SEED = 20261201;
+    const rng = mulberry32(SEED);
+    const modes = ["swing", "swing_logout", "swing_logout_swing", "logout_direct", "none"] as const;
+    for (let i = 0; i < 24; i += 1) {
+      const mode = pick(rng, modes);
+      const reply = pick(rng, ["ok", "invalid_grant"] as const);
+      const [tok1, rt1, tok1Rot, rt1Rot] = [`tok-1-${i}`, `rt-1-${i}`, `tok-1r-${i}`, `rt-1r-${i}`];
+      let [c1Cred, c1Path] = ["", ""];
+      let expected: { tok: string; cred: string; path: string } | null = null;
+      let pendingLogout: ReturnType<typeof runFx> | null = null;
+      const run = await runPaused(
+        `fx-keymut-fz-${i}-`,
+        (home, issuer) => { seed(home, issuer, tok1, rt1, Date.now() - 60_000); c1Cred = entryCred(home)!; c1Path = fxLoginCredentialPath(home, KEY)!; },
+        [tok1Rot, rt1Rot],
+        async ({ home, issuer, env }) => {
+          if (mode === "logout_direct") {
+            pendingLogout = runFx(["logout"], { cwd: home, env: { ...env, FX_TEST_AUTH_LOCK_CONTENTION: "1" }, timeoutMs: TIMEOUT });
+            await waitForFileText(join(home, ".fx", "auth-lock-contention"), "contended");
+          } else if (mode.startsWith("swing")) {
+            seed(home, issuer, `tok-2-${i}`, `rt-2-${i}`, Date.now() + 3_600_000);
+            let tok: string | null = `tok-2-${i}`;
+            if (mode !== "swing") { expect((await runFx(["logout"], { cwd: home, env, timeoutMs: TIMEOUT })).code).toBe(0); tok = null; }
+            if (mode === "swing_logout_swing") { seed(home, issuer, `tok-3-${i}`, `rt-3-${i}`, Date.now() + 3_600_000); tok = `tok-3-${i}`; }
+            if (tok) expected = { tok, cred: entryCred(home)!, path: fxLoginCredentialPath(home, KEY)! };
+          }
+        },
+        () => (reply === "invalid_grant" ? Response.json({ error: "invalid_grant" }, { status: 400 }) : undefined),
+      );
+      try {
+        const outRes = pendingLogout ? await pendingLogout : null;
+        const diag = diagOf(`seed=${SEED} iter=${i} mode=${mode} reply=${reply}`, run.trace, run.res, run.gw, run.home);
+        expect(run.res.timedOut, diag).toBe(false);
+        expect(run.res.signal, diag).toBeNull();
+        if (outRes) expect(outRes.code, `${diag} logout=${outRes.stderr}`).toBe(0);
+        if (mode === "logout_direct" || mode === "swing_logout" || (mode === "none" && reply === "invalid_grant")) {
+          expect(existsSync(entryPath(run.home)), diag).toBe(false);
+          expect(anyFxLoginStored(run.home), diag).toBe(false);
+        }
+        if (mode === "swing_logout") {
+          expect(readJson(c1Path)?.refresh_token, diag).not.toBe(rt1Rot);
+          if (reply === "ok") expect(readJson(c1Path)?.refresh_token, diag).toBe(rt1);
+        }
+        if (expected) {
+          expect(readJson(expected.path)?.access_token, diag).toBe(expected.tok);
+          expect(entryCred(run.home), diag).not.toBe(c1Cred);
+          expect(readJson(c1Path)?.refresh_token, diag).not.toBe(rt1Rot);
+          if (reply === "ok") {
+            expect(entryCred(run.home), diag).toBe(expected.cred);
+            expect(storedKeyedFxLogin(run.home, KEY)?.access_token, diag).toBe(expected.tok);
+          }
+        }
+        if (mode === "none" && reply === "ok") {
+          expect(run.res.code, diag).toBe(0);
+          expect(storedKeyedFxLogin(run.home, KEY)?.access_token, diag).toBe(tok1Rot);
+        } else if (mode !== "logout_direct" || reply === "invalid_grant") {
+          expectRejected(run.res, run.gw, [tok1, tok1Rot], diag);
+        }
+      } finally { run.oauth.stop(); run.gw.stop(); rmSync(run.home, { recursive: true, force: true }); }
+    }
+  }, 120_000);
+});
