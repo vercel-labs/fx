@@ -510,6 +510,7 @@ noinline fn awaitPendingCall(ctx: *const Context, request: *const tool_contracts
     dispatch_ctx.scratch_allocator = request.call_allocator;
     dispatch_ctx.steer_yield_immediate = request.steer_yield_immediate;
     dispatch_ctx.output_chunk_lifecycle_id = request.lifecycle_id;
+    dispatch_ctx.max_tool_result_bytes = request.agent_settings.max_tool_result_bytes;
     var dispatch_metadata: DispatchMetadata = .{};
     dispatch_metadata.attach(&dispatch_ctx);
     var result_commit_token: ?result_commit.Token = null;

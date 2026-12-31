@@ -15811,7 +15811,7 @@ const PendingCallScope = struct {
 
     noinline fn execAwait(self: *PendingCallScope, slot: *const PendingCallSlot, action: @FieldType(runtime_tool_contracts.AwaitCall, "action"), since_seq: u64, steer_immediate: bool) !ToolExecutionResult {
         const await_c: runtime_tool_contracts.AwaitCall = .{ .call = slot.pending, .action = action, .since_seq = since_seq };
-        return self.deps.executeToolCall(.{ .call_allocator = self.arena, .result_allocator = self.arena, .handoff_allocator = self.arena, .call = slot.execution_call, .authority = .ordinary, .root_user_intent_context = "", .current_turn_messages = &.{}, .session_grants = &.{}, .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names, .agent_settings = .{}, .lifecycle_id = .{ .turn_id = self.turn_id, .step_id = self.step_ctx.step_id, .call_id = slot.execution_call.id }, .presentation_group_id = self.provisional_statuses.presentation_group_id, .trace_turn_id = self.step_ctx.turn_id, .trace_step_id = self.step_ctx.step_id, .has_trailing_ready_call = slot.has_trailing_ready_call, .steer_yield_immediate = steer_immediate, .await_call = &await_c });
+        return self.deps.executeToolCall(.{ .call_allocator = self.arena, .result_allocator = self.arena, .handoff_allocator = self.arena, .call = slot.execution_call, .authority = .ordinary, .root_user_intent_context = "", .current_turn_messages = &.{}, .session_grants = &.{}, .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names, .agent_settings = .{ .max_tool_result_bytes = self.max_tool_result_bytes }, .lifecycle_id = .{ .turn_id = self.turn_id, .step_id = self.step_ctx.step_id, .call_id = slot.execution_call.id }, .presentation_group_id = self.provisional_statuses.presentation_group_id, .trace_turn_id = self.step_ctx.turn_id, .trace_step_id = self.step_ctx.step_id, .has_trailing_ready_call = slot.has_trailing_ready_call, .steer_yield_immediate = steer_immediate, .await_call = &await_c });
     }
 
     fn findByHandle(self: *const PendingCallScope, handle_id: []const u8) ?usize {
@@ -15893,13 +15893,20 @@ const PendingCallScope = struct {
         var settled_count: usize = 0;
         while (self.len > 0) {
             if (mode == .at_least_one and settled_count > 0) return;
+            var unfinished: usize = 0;
+            var active: usize = 0;
+            for (self.slots[0..self.len]) |s| if (s.finished == null and !s.cancelled) {
+                unfinished += 1;
+                if (!s.pending.run.ceiling_reached) active += 1;
+            };
+            const hold_ceiling = mode == .all and !steering_yielded.* and unfinished > 1 and active > 0;
             var progressed = false;
             var i: usize = 0;
             while (i < self.len) : (i += 1) {
                 const slot = self.slots[i];
                 if (slot.finished != null or slot.cancelled) continue;
                 const call = self.slotCall(slot);
-                const res = self.execAwait(slot, .poll, slot.pending.change_seq, steering_yielded.*) catch |err| {
+                const res = self.execAwait(slot, if (hold_ceiling and !steering_yielded.*) .poll_hold else .poll, slot.pending.change_seq, steering_yielded.*) catch |err| {
                     if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
                     if (err == error.Cancelled) {
                         self.cancelled_any = true;
@@ -15938,9 +15945,14 @@ const PendingCallScope = struct {
             }
             if (self.len == 0 or (mode == .at_least_one and settled_count > 0) or self.cancelled_any) return;
             if (!progressed) {
-                const wi: usize = for (self.slots[0..self.len], 0..) |s, si| {
-                    if (s.finished == null and !s.cancelled) break si;
-                } else return;
+                var wi_opt: ?usize = null;
+                var any_active = false;
+                for (self.slots[0..self.len], 0..) |s, si| if (s.finished == null and !s.cancelled) {
+                    wi_opt = wi_opt orelse si;
+                    if (!s.pending.run.ceiling_reached) any_active = true;
+                };
+                const wi = wi_opt orelse return;
+                if (hold_ceiling and !any_active) continue;
                 const waiter = self.execAwait(self.slots[wi], .wait, self.slots[wi].pending.change_seq, steering_yielded.*) catch |err| {
                     if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
                     continue;

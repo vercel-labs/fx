@@ -2015,6 +2015,12 @@
       "module": "fx",
       "test": "stale_read_stamp preserves equality and priority invariants on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "pending_run_hold_ceiling",
+      "module": "fx",
+      "test": "pending_run_hold_ceiling preserves ceiling hold and cancel delete invariants",
+      "iterations": 200000
     }
   ]
 }
