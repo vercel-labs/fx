@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
-import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
+import { tapeHoldsText, writtenBytes, writtenBytesHolding, writtenBytesThroughEcho } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
 import { parseToolResultJson } from "./tool-result-json";
 import {
@@ -1434,6 +1434,54 @@ describe("tape helpers", () => {
       );
       expect(outcome).toBeInstanceOf(Error);
       expect((outcome as Error).message).toBe(`the tape ${tapePath} did not hold the missing write within 200 ms`);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // FXC-4464: the echo was searched from the tape's start, so a second call
+  // with the same marker matched the first call's echo and returned before
+  // fx recorded the writes it was to wait for.
+  test("writtenBytesThroughEcho waits for its own echo when the tape holds an earlier one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const marker = "tapebarrier";
+      const tapePath = join(dir, "echo.fxtape");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, `first ${marker}`)]));
+      const typed: string[] = [];
+      let echoes = true;
+      // The composer's draw that the test saw, and the marker's echo after
+      // it, both reach the tape late.
+      const session = {
+        sendLiteral: async (text: string) => {
+          typed.push(text);
+          if (!echoes) return;
+          timers.push(setTimeout(() => appendFileSync(tapePath, Buffer.concat([
+            tapeFrameBytes(1, 4, " SCREEN_DRAWN "),
+            tapeFrameBytes(1, 5, text),
+          ])), 300));
+        },
+        sendKeys: async () => {},
+        waitForPane: async (predicate: (pane: string) => boolean) => {
+          expect(predicate("")).toBe(true);
+          return "";
+        },
+      } as unknown as TmuxSession;
+
+      const bytes = await writtenBytesThroughEcho(session, tapePath, marker, 5_000);
+      expect(typed).toEqual([marker]);
+      expect(bytes.toString()).toBe(`first ${marker} SCREEN_DRAWN ${marker}`);
+
+      echoes = false;
+      const outcome = await settledWithin(
+        "writtenBytesThroughEcho of an echo that never comes",
+        writtenBytesThroughEcho(session, tapePath, marker, 200),
+        5_000,
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toBe(`the tape ${tapePath} did not hold the echo of ${marker} within 200 ms`);
     } finally {
       for (const timer of timers) clearTimeout(timer);
       rmSync(dir, { recursive: true, force: true });

@@ -50,9 +50,14 @@ export async function writtenBytesHolding(
 /// before it, such as the one that drew a screen state the test saw. A check
 /// for bytes that must not be there reads these when no bytes of its own
 /// mark the write it needs, such as a reply that streams in word by word.
+/// Only an echo after the writes that were on the tape before the marker was
+/// typed counts, so a second call with the same marker waits for its own echo,
+/// not the first call's.
 export async function writtenBytesThroughEcho(session: TmuxSession, tapePath: string, marker: string, timeoutMs: number): Promise<Buffer> {
+  const echo = Buffer.from(marker);
+  const writtenBefore = existsSync(tapePath) ? (await writtenBytes(tapePath, timeoutMs)).length : 0;
   await session.sendLiteral(marker);
-  const bytes = await writtenBytesHolding(tapePath, `the echo of ${marker}`, (written) => written.includes(Buffer.from(marker)), timeoutMs);
+  const bytes = await writtenBytesHolding(tapePath, `the echo of ${marker}`, (written) => written.indexOf(echo, writtenBefore) >= 0, timeoutMs);
   await session.sendKeys("C-u");
   await session.waitForPane((pane) => !pane.includes(marker), timeoutMs);
   return bytes;
