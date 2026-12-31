@@ -107,18 +107,12 @@ const GitTargetCollector = struct {
 
     noinline fn add(self: *GitTargetCollector, dir: []const u8) void {
         if (self.s.ov) self.t.overflow = true;
-        for (self.targets[0..self.len]) |seen| if (std.mem.eql(u8, seen, dir)) return;
-        if (self.len == max_git_target_dirs) self.t.overflow = true;
-        if (self.len < max_git_target_dirs) {
-            self.targets[self.len] = dir;
-            self.len += 1;
-        } else self.incomplete = true;
+        pushDir(&self.targets, &self.len, dir, &self.t.overflow, &self.incomplete, false);
     }
 
     noinline fn stepDirs(self: *GitTargetCollector, bases: []const []const u8, raw: []const u8, p: []const u8, extra: []const []const u8, flags: u4) std.mem.Allocator.Error![]const []const u8 {
-        var buf: [max_git_target_dirs][]const u8, var n: usize = .{ undefined, 0 };
+        var buf: [max_git_target_dirs][]const u8, var n: usize, const r = .{ undefined, 0, if (flags & 1 == 0) raw else if (std.mem.findScalar(u8, raw, '=')) |e| if (command_lex.byteAfterContinuations(raw, 0) != '\'' and command_lex.byteAfterContinuations(raw, 0) != '"') raw[command_lex.skipLineContinuations(raw, e + 1)..] else "" else "" };
         for ([_][]const []const u8{ bases, extra }, 0..) |xs, j| for (xs) |b| if (j == 1 or flags == 8 or !std.Io.Dir.path.isAbsolute(b)) pushDir(&buf, &n, b, &self.s.ov, &self.incomplete, false);
-        const r = if (flags & 1 == 0) raw else if (std.mem.findScalar(u8, raw, '=')) |e| if (command_lex.byteAfterContinuations(raw, 0) != '\'' and command_lex.byteAfterContinuations(raw, 0) != '"') raw[command_lex.skipLineContinuations(raw, e + 1)..] else "" else "";
         const tilde = flags != 8 and p.len > 0 and p[0] == '~' and command_lex.byteAfterContinuations(r, 0) == '~';
         const home = if (tilde and !self.s.ht and (p.len == 1 or p[1] == '/')) safe_git.homeDir() else null;
         for ([_]struct { []const []const u8, []const u8, bool, bool }{ .{ &.{p}, "", tilde and home == null, true }, .{ &.{home orelse ""}, if (home != null) std.mem.trimStart(u8, p[1..], "/") else "", home != null, false }, .{ bases, p, !tilde or (flags & 2 != 0) or (p.len > 1 and p[1] == '/' and command_lex.byteAfterContinuations(r, command_lex.skipLineContinuations(r, 0) + 1) != '/'), false } }) |g| if (flags != 8 and g[2]) for (g[0]) |b| for ([_]u1{ 0, 1 }) |m| if (m == 0 or (g[1].len > 0 and (std.Io.Dir.path.isAbsolute(b) or std.Io.Dir.path.isAbsolute(g[1])) and (std.mem.eql(u8, b, "..") or std.mem.startsWith(u8, b, "../") or std.mem.endsWith(u8, b, "/..") or std.mem.find(u8, b, "/../") != null or std.mem.eql(u8, g[1], "..") or std.mem.startsWith(u8, g[1], "../") or std.mem.endsWith(u8, g[1], "/..") or std.mem.find(u8, g[1], "/../") != null))) pushDir(&buf, &n, if (g[1].len == 0 or (!std.Io.Dir.path.isAbsolute(b) and !std.Io.Dir.path.isAbsolute(g[1]))) b else if (m == 0) try std.Io.Dir.path.resolveAlloc(self.arena, &.{ b, g[1] }) else if (std.Io.Dir.path.isAbsolute(g[1])) g[1] else try safe_git.joinWithoutCollapsing(self.arena, b, g[1]), &self.s.ov, &self.incomplete, g[3]);
@@ -178,9 +172,7 @@ const GitTargetCollector = struct {
                     sp += 1;
                     self.incomplete = true;
                     unc = true;
-                } else if (std.mem.eql(u8, t.value, ")") and sp > stack.len) {
-                    sp -= 1;
-                } else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
+                } else if (std.mem.eql(u8, t.value, ")") and sp > stack.len) sp -= 1 else if (std.mem.eql(u8, t.value, ")") and sp > 0) {
                     sp -= 1;
                     cwd = stack[sp].cwd;
                     unc = stack[sp].unc;
@@ -238,7 +230,7 @@ const GitTargetCollector = struct {
             self.s.unc, cmd_unc = if (!tok.quoted and packed_words.contains(&packed_words.pack(.{ "if", "then", "else", "elif", "while", "until", "case", "for", "select" }), tok.value)) .{ true, true } else .{ self.s.unc, cmd_unc or self.s.unc };
             if (!tok.quoted and packed_words.contains(&shell_prefixes, tok.value)) continue;
             if (isEnvAssign(if (in_env) tok.value else tok.raw)) {
-                if ((std.mem.eql(u8, tok.value, "HOME") or std.mem.startsWith(u8, tok.value, "HOME=") or std.mem.startsWith(u8, tok.value, "HOME+="))) self.s.ht = true;
+                if (std.mem.startsWith(u8, tok.value, "HOME") and (tok.value.len == 4 or std.mem.findScalar(u8, "=+?[", tok.value[4]) != null)) self.s.ht = true;
                 if (std.mem.startsWith(u8, tok.value, "GIT_DIR=")) {
                     gd_dyn = hasDyn(tok.raw) or tok.value.len == 8;
                     if (!gd_dyn) gd = tok.value[8..];
@@ -247,12 +239,13 @@ const GitTargetCollector = struct {
                 continue;
             }
             if (hasDyn(tok.raw)) {
+                for (toks[i - 1 ..]) |a| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or (std.mem.startsWith(u8, a.raw, "HOME") and (a.raw.len == 4 or std.mem.findScalar(u8, "=+?[", a.raw[4]) != null));
                 for (self.s.cwds) |d| self.add(d);
                 if (cmd_unc) self.add(self.resolved_cwd);
                 self.incomplete = true;
                 return;
             }
-            base = std.Io.Dir.path.basename(tok.value);
+            base = if (std.mem.findScalar(u8, tok.value, '=') != null) tok.value else std.Io.Dir.path.basename(tok.value);
             if (!packed_words.contains(&wrappers, base)) break;
             const is_env = std.mem.eql(u8, base, "env");
             while (nextWord(toks, &i)) |a| {
@@ -286,7 +279,7 @@ const GitTargetCollector = struct {
             in_env = is_env;
             base = "";
         }
-        for (if (base.len > 0) toks[i - 1 ..] else @as([]const command_lex.ArgvToken, &.{})) |a| outer_ht = outer_ht or std.mem.eql(u8, a.value, "HOME") or std.mem.startsWith(u8, a.value, "HOME=") or std.mem.startsWith(u8, a.value, "HOME+=");
+        for (if (base.len > 0) toks[i - 1 ..] else @as([]const command_lex.ArgvToken, &.{})) |a| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or ((std.mem.eql(u8, base, "printf") or std.mem.eql(u8, base, "print")) and std.mem.startsWith(u8, a.value, "-") and std.mem.find(u8, a.value, "vHOME") != null) or ((std.mem.eql(u8, base, "declare") or std.mem.eql(u8, base, "typeset") or std.mem.eql(u8, base, "local")) and std.mem.find(u8, a.value, "=HOME") != null);
         if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
             var target: ?command_lex.ArgvToken = null;
             while (nextWord(toks, &i)) |a| if (std.mem.eql(u8, a.value, "--") or (!std.mem.eql(u8, a.value, "-L") and !std.mem.eql(u8, a.value, "-P") and !std.mem.eql(u8, a.value, "-n"))) {
@@ -3447,4 +3440,64 @@ test "collectGitTargetDirs closes and-chain merge, case/for/select, eval home ta
 
     // P4k: child shell prefix HOME= does not leak out of the child shell.
     try expectTargets("HOME=/other sh -c 'echo hi'; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+}
+
+test "collectGitTargetDirs taints indexed, wrapper-basename, attached-flag, prompt-read, and nameref HOME writes" {
+    const io_mod = @import("../shared/io.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env = std.process.Environ.Map.init(arena);
+    try env.put("HOME", "/Users/example/home");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][]const u8{
+        // Indexed writes and dynamic command-word early return.
+        "HOME[0]=/blocked; git -C ~ status",
+        "HOME[$i]=/blocked; git -C ~ status",
+        "HOME[$(echo 0)]=/blocked; git -C ~ status",
+        "HOME[0]=$(echo /blocked); git -C ~ status",
+        "export HOME[0]=/blocked; git -C ~ status",
+        "read 'HOME[0]'; git -C ~ status",
+        "printf -v 'HOME[0]' %s /blocked; git -C ~ status",
+        "declare -a HOME=(/blocked); git -C ~ status",
+        // Wrapper-basename and git-basename assignment values.
+        "HOME[0]=/blocked/env; git -C ~ status",
+        "HOME+=/env; git -C ~ status",
+        "HOME[0]+=/env; git -C ~ status",
+        "HOME[1,99]=/blocked/env; git -C ~ status",
+        "HOME[0]=/blocked/git; git -C ~ status",
+        // Attached printf/print target flags and prompt-delimited read.
+        "printf -vHOME %s /blocked; git -C ~ status",
+        "print -vHOME /blocked; git -C ~ status",
+        "print -rn -vHOME /blocked; git -C ~ status",
+        "printf -rvHOME %s /blocked; git -C ~ status",
+        "read 'HOME?p'; git -C ~ status",
+        "read -r 'HOME?prompt'; git -C ~ status",
+        // Nameref aliases.
+        "declare -n ref=HOME; ref=/blocked; git -C ~ status",
+        "typeset -n ref=HOME; ref=/blocked; git -C ~ status",
+        "local -n ref=HOME; ref=/blocked; git -C ~ status",
+        "declare -n ref=HOME[0]; ref=/blocked; git -C ~ status",
+    }) |cmd| {
+        const scan = try collectGitTargetDirs(arena, cmd, "/ws");
+        var found = false;
+        for (scan.dirs) |d| if (std.mem.eql(u8, d, "~")) {
+            found = true;
+        };
+        try std.testing.expect(found);
+    }
+
+    // Assignment words ending in /git or /env do not trigger git target collection or wrappers.
+    try expectTargets("HOME[0]=/blocked/git", &.{});
+    try expectTargets("'FOO=1' git status", &.{});
+    try expectTargets("env 'FOO=1' git status", &.{"/ws"});
+
+    // Benign reads and unrelated variables do not taint HOME.
+    try expectTargets("printf '%s' \"$HOME\"; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("echo $HOME; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("HOMEBREW_PREFIX=1; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("HOMEDIR=1; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("git log --grep=HOME && git -C ~/work/app status", &.{ "/ws", "/Users/example/home/work/app" });
 }

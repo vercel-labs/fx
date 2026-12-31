@@ -4086,6 +4086,30 @@ describe("auto-mode git routing wrappers and paths", () => {
           expect: "reviewed",
           verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
         },
+
+        // Indexed, wrapper-basename, attached-flag, prompt-read, and nameref HOME mutations.
+        { id: "home-indexed-assign", home: cleanHome, fxHome: cleanFxHome, command: `HOME[0]='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-dyn-index", home: cleanHome, fxHome: cleanFxHome, command: `i=0; HOME[$i]='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-cmdsub-index", home: cleanHome, fxHome: cleanFxHome, command: `HOME[$(echo 0)]='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-cmdsub-value", home: cleanHome, fxHome: cleanFxHome, command: `HOME[0]=$(echo '${blockedParent}'); git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-export", home: cleanHome, fxHome: cleanFxHome, command: `export HOME[0]='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-read", home: cleanHome, fxHome: cleanFxHome, command: `read 'HOME[0]' <<< '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-printf-v", home: cleanHome, fxHome: cleanFxHome, command: `printf -v 'HOME[0]' %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-indexed-env-basename", home: cleanHome, fxHome: cleanFxHome, command: `HOME[0]='${blockedParent}/env'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-append-env-basename", home: cleanHome, fxHome: cleanFxHome, command: "HOME+=/env; git -C ~ status", expect: "refused" },
+        { id: "home-indexed-git-basename", home: cleanHome, fxHome: cleanFxHome, command: `HOME[0]='${blockedParent}/git'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-printf-attached-v", home: cleanHome, fxHome: cleanFxHome, command: `printf -vHOME %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-print-attached-v", home: cleanHome, fxHome: cleanFxHome, command: `print -vHOME '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-read-prompt-delim", home: cleanHome, fxHome: cleanFxHome, command: `read 'HOME?p' <<< '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-declare-nameref", home: cleanHome, fxHome: cleanFxHome, command: `declare -n ref=HOME; ref='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        {
+          id: "home-printf-read-clean",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: `printf '%s\\n' "$HOME" >/dev/null && git -C ~/work/app status`,
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
       ];
 
       const failures: string[] = [];
