@@ -3068,6 +3068,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .live_target = live_target,
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
+        .subagent_action = source.subagent_action,
         .invalid_field_count = source.invalid_field_count,
     };
 }

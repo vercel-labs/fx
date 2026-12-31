@@ -8783,6 +8783,7 @@ pub fn dupeToolLifecycleEvent(
                 .cancelled_summary = cancelled_summary,
                 .target = target,
                 .toolbox_entry = started.toolbox_entry,
+                .subagent_action = started.subagent_action,
             } };
         },
         .authoritative_started => |started| blk: {

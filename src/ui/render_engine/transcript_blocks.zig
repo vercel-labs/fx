@@ -143,6 +143,7 @@ pub const ToolDetailRecord = struct {
     cancelled_summary: ?[]u8 = null,
     stopped_question: bool = false,
     toolbox_entry: ?types.ToolboxEntryKind = null,
+    subagent_action: ?types.SubagentActionKind = null,
     /// What a streaming call's arguments name so far, as core sent it with
     /// the call (`ToolLifecycleEvent.provisional.target`). The compact rows
     /// place a call that is still streaming by it. Null for a call core has
