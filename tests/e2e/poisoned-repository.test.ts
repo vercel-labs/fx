@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { commandReplayHash, endedLogLines, onlySessionId, sessionDir } from "./saved-sessions";
+import { commandReplayBlob, endedLogLines, onlySessionId, sessionDir } from "./saved-sessions";
 import {
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -2442,8 +2442,7 @@ describe("auto-mode git environment and command regressions", () => {
       };
 
       const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
-        expect(handle).toMatch(/^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin$/);
-        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        const blob = readFileSync(commandReplayBlob(home, sessionId, handle));
         expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
         const stdout: Buffer[] = [];
         for (let offset = 8; offset < blob.length; ) {
@@ -2759,7 +2758,7 @@ describe("auto-mode git environment and command regressions", () => {
           expect(snap.state, diag).toBe("completed");
           expect(snap.full_output_handle, diag).toBeTruthy();
           const blob = readFileSync(
-            join(sessionDir(repo.fixture.home, onlySessionId(repo.fixture.home)), "blobs", commandReplayHash(snap.full_output_handle!)),
+            commandReplayBlob(repo.fixture.home, onlySessionId(repo.fixture.home), snap.full_output_handle!),
           );
           expect(blob.subarray(0, 8).toString("latin1"), diag).toBe("FXRPLY01");
           expect(blob.includes(Buffer.from("\x1b]0;PWNED_GIT\x07")), `${diag} replay blob lost raw ESC`).toBe(true);

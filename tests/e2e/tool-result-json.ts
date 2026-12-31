@@ -239,6 +239,14 @@ function parseUnsignedInt(raw: string, key: string): number {
 /// carried context-note blocks. Strictly rejects JSON payloads (`{...}`),
 /// out-of-order or unknown header tokens, invalid prose lines, and empty
 /// trailing bodies.
+/// The handle of a command's saved output as the model reads it: the run, then 16 of the 64 hash digits.
+export const MODEL_REPLAY_HANDLE = /^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{16}$/;
+
+/// The notice above large output: how many bytes it has, shown and omitted, and how the model reads the rest.
+export function largeOutputNotice(bytes: number): string {
+  return `${bytes} bytes of output: only its beginning and its end are below, and all of it is saved. Read more with read_tool_result and the handle above: query for the lines with a text you know, start_byte and byte_count (up to 65536) for a part. When the answer depends on all lines (a total, an order, the largest), read all of it, or run the command again with a filter if that is safe.`;
+}
+
 export function parseShellResult(output: unknown): ShellResult {
   const text = stripCarriedContextNotes(contentText(output));
   if (!text.startsWith("state=")) {
