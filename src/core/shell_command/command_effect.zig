@@ -12,6 +12,55 @@ pub const max_direct_pipeline_stages = 8;
 pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
 pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
 
+var git_prepared_for_test: if (@import("builtin").is_test) ?safe_git.Prepared else void = if (@import("builtin").is_test) null else {};
+
+pub fn setGitPreparedForTest(prepared: ?safe_git.Prepared) void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    git_prepared_for_test = prepared;
+}
+
+/// Whether a `safe_git.prepare` refusal comes from the repository itself rather
+/// than the host git binary or a deadline/cancel check. Exhaustive so any new
+/// `safe_git.Refusal` variant must be classified explicitly.
+pub fn isRepoUnsafeRefusal(reason: safe_git.Refusal) bool {
+    return switch (reason) {
+        .repo_config_unavailable,
+        .unsupported_filter_name,
+        .repository_mismatch,
+        .hook_config_unavailable,
+        .unsupported_hook_name,
+        => true,
+        .git_missing,
+        .git_version_unknown,
+        .git_too_old,
+        .timed_out,
+        .cancelled,
+        => false,
+    };
+}
+
+fn isPreparedRepoSafe(prepared: safe_git.Prepared) bool {
+    return switch (prepared) {
+        .ready => true,
+        .refused => |reason| !isRepoUnsafeRefusal(reason),
+    };
+}
+
+fn prepareGit(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!safe_git.Prepared {
+    if (@import("builtin").is_test) {
+        if (git_prepared_for_test) |fixed| return fixed;
+    }
+    return safe_git.prepare(arena, cwd);
+}
+
+/// Whether `cwd` may proceed without a repository-refusal hold (true outside
+/// macOS and Linux, and on non-repository refusals such as missing/old git or
+/// timeout, which route to normal review).
+pub fn isGitRepoSafe(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!bool {
+    const os = @import("builtin").target.os.tag;
+    return (os != .macos and os != .linux) or isPreparedRepoSafe(try prepareGit(arena, cwd));
+}
+
 /// Whether `command` begins with the bare word `git`.
 pub fn startsWithGit(command: []const u8) bool {
     const trimmed = std.mem.trimStart(u8, command, " \t");
@@ -60,6 +109,7 @@ pub const DirectReadOnlyPlan = struct {
     command: []const u8,
     cwd: []const u8,
     stages: []const DirectStage,
+    has_git_filter: bool = false,
 
     pub fn deinit(self: *DirectReadOnlyPlan, alloc: std.mem.Allocator) void {
         for (self.stages) |stage| {
@@ -93,7 +143,11 @@ pub fn plan(
     background: bool,
     target_os: std.Target.Os.Tag,
 ) std.mem.Allocator.Error!Admission {
-    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare);
+    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare, null);
+}
+
+pub fn planWithCheckedGit(alloc: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8, checked_git_cwd: ?*bool, target_os: std.Target.Os.Tag) std.mem.Allocator.Error!Admission {
+    return planWithGit(alloc, command, resolved_cwd, false, target_os, .prepare, checked_git_cwd);
 }
 
 /// How git stages learn whether safe git can run: prepared in the command's
@@ -112,7 +166,7 @@ const GitResolver = struct {
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
         if (self.prepared) |prepared| return prepared;
         const prepared = switch (self.source) {
-            .prepare => try safe_git.prepare(arena, self.cwd),
+            .prepare => try prepareGit(arena, self.cwd),
             .fixed => |fixed| fixed,
         };
         self.prepared = prepared;
@@ -127,7 +181,9 @@ fn planWithGit(
     background: bool,
     target_os: std.Target.Os.Tag,
     git_source: GitSource,
+    checked_git_cwd: ?*bool,
 ) std.mem.Allocator.Error!Admission {
+    if (checked_git_cwd) |flag| flag.* = false;
     if (background) return .{ .approval_required = .background_process };
     if (target_os != .macos and target_os != .linux) {
         return .{ .approval_required = .unsupported_platform };
@@ -154,6 +210,9 @@ fn planWithGit(
     }
 
     var git: GitResolver = .{ .source = git_source, .cwd = resolved_cwd };
+    defer {
+        if (checked_git_cwd) |flag| flag.* = git.prepared != null and isPreparedRepoSafe(git.prepared.?);
+    }
     var planned: std.ArrayList(TemporaryStage) = .empty;
     for (segments) |segment| {
         if (segment.text.len == 0) return .{ .approval_required = .unsupported_shell };
@@ -169,7 +228,9 @@ fn planWithGit(
         }
     }
 
-    return ownPlan(alloc, command, resolved_cwd, planned.items);
+    var admission = try ownPlan(alloc, command, resolved_cwd, planned.items);
+    admission.direct_read_only.has_git_filter = git.prepared != null and git.prepared.? == .ready and git.prepared.?.ready.has_filter;
+    return admission;
 }
 
 const TemporaryStage = struct {
@@ -849,6 +910,7 @@ fn expectDirect(command: []const u8, target_os: std.Target.Os.Tag) !Admission {
         false,
         target_os,
         test_git,
+        null,
     );
     if (admission == .approval_required) {
         std.debug.print(
@@ -885,6 +947,7 @@ fn expectApprovalWithGit(
         background,
         target_os,
         git_source,
+        null,
     );
     defer admission.deinit(std.testing.allocator);
 
@@ -1238,7 +1301,7 @@ test "planner pins read-only git inspection to hardened argv and environment" {
 
 test "planner blanks repository filters and falls back to review when safe git refuses" {
     const with_filter: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{"evil"} } } };
-    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter);
+    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter, null);
     defer admission.deinit(std.testing.allocator);
     const argv = admission.direct_read_only.stages[0].argv;
     for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=", "filter.evil.required=false" }) |override| {
@@ -1814,7 +1877,7 @@ const ParityMode = enum { must_run_without_review, if_run_without_review };
 /// sends `command` to review. Allocates from `arena`.
 fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const ParityExpectation {
     var expectations: std.ArrayList(ParityExpectation) = .empty;
-    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
+    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git, null);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
         const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
@@ -2292,7 +2355,7 @@ test "harden auto git routing: planGitStatus admits -sb and pathspecs and reject
     }
 }
 
-test "planGitStatus enforces 64-path cap" {
+test "harden auto git routing: planGitStatus enforces 64-path cap and checked_git_cwd" {
     const alloc = std.testing.allocator;
     var ok_cmd: std.Io.Writer.Allocating = .init(alloc);
     defer ok_cmd.deinit();
@@ -2301,7 +2364,69 @@ test "planGitStatus enforces 64-path cap" {
     var ok_adm = try expectDirect(ok_cmd.written(), .linux);
     defer ok_adm.deinit(alloc);
     try std.testing.expectEqualStrings("f63.txt", ok_adm.direct_read_only.stages[0].argv[ok_adm.direct_read_only.stages[0].argv.len - 1]);
+    try std.testing.expect(!ok_adm.direct_read_only.has_git_filter);
 
     try ok_cmd.writer.writeAll(" f64.txt");
     try expectApproval(ok_cmd.written(), false, .linux, .unsupported_argument);
+
+    // checked_git_cwd is true only when safe_git actually returned ready.
+    var checked = false;
+    var v_adm = try planWithGit(alloc, "git status -v", "/workspace", false, .linux, test_git, &checked);
+    v_adm.deinit(alloc);
+    try std.testing.expect(checked);
+
+    var pipe_adm = try planWithGit(alloc, "wc file | git status", "/workspace", false, .linux, test_git, &checked);
+    pipe_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+
+    const refused: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    var ref_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, refused, &checked);
+    ref_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+
+    const filtered: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = true } } };
+    var flt_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, filtered, &checked);
+    defer flt_adm.deinit(alloc);
+    try std.testing.expect(checked);
+    try std.testing.expect(flt_adm.direct_read_only.has_git_filter);
+}
+
+test "harden auto git routing: isRepoUnsafeRefusal classifies every safe_git.Refusal exhaustively" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    defer setGitPreparedForTest(null);
+
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected_unsafe = switch (reason) {
+            .repo_config_unavailable,
+            .unsupported_filter_name,
+            .repository_mismatch,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected_unsafe, isRepoUnsafeRefusal(reason));
+        setGitPreparedForTest(.{ .refused = reason });
+        try std.testing.expectEqual(!expected_unsafe, try isGitRepoSafe(arena, "/ws"));
+
+        var checked = false;
+        const source: GitSource = .{ .fixed = .{ .refused = reason } };
+        var status_adm = try planWithGit(alloc, "git status", "/ws", false, .linux, source, &checked);
+        defer status_adm.deinit(alloc);
+        try std.testing.expectEqual(ApprovalReason.unsafe_git, status_adm.approval_required);
+        try std.testing.expectEqual(!expected_unsafe, checked);
+
+        var commit_adm = try planWithGit(alloc, "git commit -m hi", "/ws", false, .linux, source, &checked);
+        defer commit_adm.deinit(alloc);
+        try std.testing.expectEqual(ApprovalReason.command_owned_input, commit_adm.approval_required);
+    }
 }

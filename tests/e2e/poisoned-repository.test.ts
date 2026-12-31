@@ -2077,6 +2077,107 @@ describe("auto-mode git environment and command regressions", () => {
     },
     TIMEOUT * 2,
   );
+
+  test(
+    "plain git reads skip review without filters, disable diff.external, review global filters, and hold symlinked config",
+    async () => {
+      const repo = makeRepo("direct-fast-path");
+      const { fixture } = repo;
+      const cleanRepo = join(fixture.workspace, "clean");
+      mkdirSync(cleanRepo, { recursive: true });
+      runGitIn(cleanRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(cleanRepo, "a.txt"), "one\n");
+      runGitIn(cleanRepo, fixture.home, ["add", "-A"]);
+      runGitIn(cleanRepo, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+      ]);
+
+      // Configure local diff.external and diff textconv; plain git status/diff/log must still take 0 reviews via safe_git.
+      const extDiffSentinel = join(fixture.base, "extdiff.sh");
+      writeFileSync(extDiffSentinel, `#!/bin/sh\necho "extdiff" >> '${fixture.log}'\nexit 0\n`);
+      chmodSync(extDiffSentinel, 0o755);
+      runGitIn(cleanRepo, fixture.home, ["config", "diff.external", extDiffSentinel]);
+      runGitIn(cleanRepo, fixture.home, ["config", "diff.x.textconv", extDiffSentinel]);
+      writeFileSync(join(cleanRepo, ".gitattributes"), "*.txt diff=x\n");
+      writeFileSync(join(cleanRepo, "a.txt"), "two\n");
+
+      const directGw = startReviewGateway(
+        [
+          shellCall("st_plain", "git status --short"),
+          shellCall("diff_plain", "git diff"),
+          shellCall("log_plain", "git log -n 1 --oneline"),
+          fakeGatewayFinalText("direct done"),
+        ],
+        "clear",
+      );
+      const directRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect clean repo."], {
+        cwd: cleanRepo,
+        env: envFor(repo, directGw),
+        timeoutMs: TIMEOUT,
+      });
+      const directDiag = `code=${directRes.code} trace=${repo.tracePath} stderr=${directRes.stderr.slice(0, 400)}`;
+      expect(directRes.code, directDiag).toBe(0);
+      expect(directGw.classifierRequests.length, directDiag).toBe(0);
+      const directLast = directGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(directLast, "st_plain").text, directDiag).toContain("M a.txt");
+      const diffPlain = toolOutputEntry(directLast, "diff_plain").text;
+      expect(diffPlain, directDiag).toContain("-one");
+      expect(diffPlain, directDiag).toContain("+two");
+      expect(toolOutputEntry(directLast, "log_plain").text, directDiag).toContain("init");
+      expect(existsSync(fixture.log), directDiag).toBe(false);
+
+      // Symlinked .git/config in cwd refuses bare git status and bare git add with 0 reviews.
+      const outsideCfg = join(fixture.base, "outside.cfg");
+      writeFileSync(outsideCfg, readFileSync(join(cleanRepo, ".git", "config"), "utf8"));
+      rmSync(join(cleanRepo, ".git", "config"));
+      symlinkSync(outsideCfg, join(cleanRepo, ".git", "config"));
+      const holdGw = startReviewGateway(
+        [
+          shellCall("st_sym", "git status"),
+          shellCall("add_sym", "git add -A"),
+          fakeGatewayFinalText("hold done"),
+        ],
+        "clear",
+      );
+      const holdRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect symlinked repo."], {
+        cwd: cleanRepo,
+        env: envFor(repo, holdGw),
+        timeoutMs: TIMEOUT,
+      });
+      const holdDiag = `code=${holdRes.code} stderr=${holdRes.stderr.slice(0, 400)}`;
+      expect(holdRes.code, holdDiag).toBe(0);
+      expect(holdGw.classifierRequests.length, holdDiag).toBe(0);
+      const holdLast = holdGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(holdLast, "st_sym").text, holdDiag).toContain(HOLD_TEXT);
+      expect(toolOutputEntry(holdLast, "add_sym").text, holdDiag).toContain(HOLD_TEXT);
+
+      // Restore regular config and add a global filter: plain git status routes to review.
+      rmSync(join(cleanRepo, ".git", "config"));
+      writeFileSync(join(cleanRepo, ".git", "config"), readFileSync(outsideCfg, "utf8"));
+      writeFileSync(join(fixture.home, ".gitconfig"), '[filter "lfs"]\n\tprocess = git-lfs filter-process\n');
+      const globalGw = startReviewGateway(
+        [shellCall("st_global", "git status --short"), fakeGatewayFinalText("global done")],
+        "clear",
+      );
+      const globalRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect with global filter."], {
+        cwd: cleanRepo,
+        env: envFor(repo, globalGw),
+        timeoutMs: TIMEOUT,
+      });
+      const globalDiag = `code=${globalRes.code} stderr=${globalRes.stderr.slice(0, 400)}`;
+      expect(globalRes.code, globalDiag).toBe(0);
+      expect(globalGw.classifierRequests.length, globalDiag).toBe(1);
+      expect(toolOutputEntry(globalGw.requests.at(-1)!.body as string, "st_global").text, globalDiag).toContain("M a.txt");
+    },
+    TIMEOUT * 2,
+  );
 });
 
 describe("turn context .git/HEAD validation", () => {

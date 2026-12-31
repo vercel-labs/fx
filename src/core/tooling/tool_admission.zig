@@ -10,6 +10,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const vision_contracts = @import("../agent/runtime/vision_contracts.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+const command_runner = @import("../execution/command_runner.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
@@ -2023,11 +2024,17 @@ fn resolveOrdinaryPermissionOutcome(
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     var warning: ?[]const u8 = null;
     if (command_call) {
-        const default_outcome = try defaultRunCommandPermissionOutcome(input, arena, call, permission_mode);
-        if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
         if (try runCommandContextOrNull(input, arena, call)) |command| {
-            if (command_effect.startsWithGit(command.command) and try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd)) {
-                warning = command_effect.git_config_null_byte_warning;
+            const starts_git = command_effect.startsWithGit(command.command);
+            const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
+            var checked_cwd = false;
+            const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
+            if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+            if (starts_git) {
+                if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
+                    if (!checked_cwd and !try command_effect.isGitRepoSafe(arena, command.resolved_cwd)) return .{ .tool_failure = unsafe_git_hold_output };
+                };
+                if (try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd)) warning = command_effect.git_config_null_byte_warning;
             }
         }
     }
@@ -3971,6 +3978,48 @@ test "shell reload detection reads top-level and wrapped arguments" {
     }
 }
 
+/// What a user-profile alias or function means for a routine command that
+/// would skip review in auto mode.
+const StartupNames = union(enum) {
+    /// No startup file redefines its words. For a `user` profile command the
+    /// decision holds only under this shell snapshot epoch, which the runner
+    /// compares with the snapshot it runs with.
+    clear: ?u64,
+    /// A startup file redefines one of its words, or fx cannot tell.
+    review,
+};
+
+/// A `user` profile command runs with the user's aliases and functions, and
+/// either can redefine a routine name, so the command skips review only
+/// when fx knows they redefine none of its words. Admission waits for the
+/// snapshot the command will run with rather than check before its first
+/// capture, and a command that runs the startup files in full is never
+/// known (`tests/tla/terminal/ShellSnapshot.tla` `AutoRunsOnCheckedNames`).
+/// A call that asks to reload the startup files runs them again after
+/// admission, so the names it runs with are not the ones admission could
+/// check, and the epoch it would bind is gone before it runs: it goes to
+/// review, which binds no epoch, as a person's answer to a reload call does.
+fn startupNamesForAuto(input: Input, command: command_admission.CommandContext, reload: bool) StartupNames {
+    const shell_path = switch (command.environment) {
+        .user => |path| path,
+        else => return .{ .clear = null },
+    };
+    if (reload) return .review;
+    // A build that never runs from the snapshot must not reach its capture.
+    if (comptime !command_runner.runs_from_snapshot) return .review;
+    if (!command_runner.snapshotEligible(shell_path, command.command)) return .review;
+    const check = shell_snapshot.processOwner().checkNames(
+        shell_path,
+        command.resolved_cwd,
+        .{ .cancel_flag = input.auto_classifier.provider_input.cancel_flag },
+        command.command,
+    );
+    return switch (check) {
+        .clear => |epoch| .{ .clear = epoch },
+        .redefined, .unknown => .review,
+    };
+}
+
 /// Binds the remembered grant's shell snapshot epoch to a shell admission.
 fn withShellGrantEpoch(
     outcome: command_admission.PermissionOutcome,
@@ -4170,9 +4219,8 @@ fn copyPermissionFeedback(
     return @as([]const u8, try arena.dupe(u8, feedback));
 }
 
-fn defaultRunCommandPermissionOutcome(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode) Allocator.Error!command_admission.PermissionOutcome {
-    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse return .{ .decision = .permission_required };
-    return switch (try command_admission.defaultForRunCommand(arena, command_ctx, permission_mode)) {
+fn defaultRunCommandPermissionOutcome(arena: Allocator, command_ctx: command_admission.CommandContext, permission_mode: PermissionMode, allow_user_git: bool, checked_cwd: *bool) Allocator.Error!command_admission.PermissionOutcome {
+    return switch (try command_admission.defaultForRunCommandWithUserGit(arena, command_ctx, permission_mode, allow_user_git, checked_cwd)) {
         .direct_only => |fingerprint| .{
             .decision = .once,
             .execution_authority = .{ .run_command = .{ .direct_only = fingerprint } },
@@ -10827,6 +10875,76 @@ test "TTY admission fingerprints route and explicit shell startup" {
     ));
 }
 
+fn namedAliasSnapshotCapture(request: shell_snapshot.CaptureRequest, name: []const u8) shell_snapshot.CaptureOutcome {
+    const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
+    const alloc = generation.arena.allocator();
+    generation.shell_path = alloc.dupe(u8, request.shell_path) catch {
+        generation.destroy();
+        return .{ .failed = .out_of_memory };
+    };
+    generation.names.put(alloc, name, {}) catch {
+        generation.destroy();
+        return .{ .failed = .out_of_memory };
+    };
+    return .{ .ready = generation };
+}
+
+fn gitAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "git");
+}
+
+fn otherAliasSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return namedAliasSnapshotCapture(request, "other_cmd");
+}
+
+test "routine commands that a user alias or function redefines go to review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    const lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    lease.release();
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    const redefined = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "aliased", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        redefined.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // An alias on an unrelated command leaves allowlisted `git status` direct.
+    shell_snapshot.resetProcessOwnerForTest(otherAliasSnapshotCapture);
+    const other_lease = (try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})).snapshot;
+    other_lease.release();
+    const routine = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
 /// A snapshot whose startup files define no alias or function.
 fn noNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
     const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
@@ -10837,46 +10955,225 @@ fn noNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot
     return .{ .ready = generation };
 }
 
-test "user profile git commands go to review in auto mode and reload binds no epoch while clean stays direct" {
+// tests/tla/terminal/ShellSnapshot.tla AutoRunsOnCheckedNames: admission
+// checks the names of the snapshot the command runs with, not the empty one
+// before the first capture.
+test "the first routine command waits for the snapshot, so a function that redefines it goes to review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(gitAliasSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    // Nothing is captured yet; admission captures and sees `git`.
+    const first = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "first", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        first.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    // Quotes stop an alias but never a function, so a quoted name is the same name.
+    for ([_][]const u8{ "g\"\"it status", "'git' status" }, 2..) |command, calls| {
+        const arguments = try arena_state.allocator().print(
+            "{{\"action\":\"run\",\"command\":{f}}}",
+            .{std.json.fmt(command, .{})},
+        );
+        const quoted = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "quoted", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            quoted.execution_authority.?.run_command.shell_allowed.source,
+        );
+        try std.testing.expectEqual(calls, fake.calls);
+    }
+}
+
+test "a routine command that skips review rechecks the snapshot after refresh" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    const Toggle = struct {
+        var alias_git = std.atomic.Value(bool).init(false);
+        fn capture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+            return if (alias_git.load(.seq_cst)) gitAliasSnapshotCapture(request) else noNamesSnapshotCapture(request);
+        }
+    };
+    Toggle.alias_git.store(false, .seq_cst);
+    shell_snapshot.resetProcessOwnerForTest(Toggle.capture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    const call: ToolCall = .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" };
+    const ctx = try runCommandContext(input, arena_state.allocator(), call);
+    const before = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    try std.testing.expect(before.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, ctx, false));
+
+    Toggle.alias_git.store(true, .seq_cst);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+    const aliased = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        aliased.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    Toggle.alias_git.store(false, .seq_cst);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+    const after = try requestPermissionOutcome(input, arena_state.allocator(), call, .auto, &.{});
+    try std.testing.expect(after.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(StartupNames{ .clear = 2 }, startupNamesForAuto(input, ctx, false));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+// A reload call checks the names before its own reload, so it binds no
+// epoch: a bound epoch would make the runner refuse it with exit 126 on
+// every try.
+test "a routine command that asks to reload the startup files goes to review and binds no epoch" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
     var worker: WorkerRuntime = .{};
     defer worker.deinit(std.testing.allocator);
     var fake = FakeAutoClassifier{};
-    var input = testInputWithClassifier(
+    const input = testInputWithClassifier(
         &worker,
-        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
     );
-    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-
     for ([_][]const u8{
-        "{\"action\":\"run\",\"command\":\"git status\"}",
-        "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\",\"reload\":true}",
-        "{\"action\":\"run\",\"command\":\"git diff\",\"profile\":\"user\"}",
+        "{\"action\":\"run\",\"command\":\"git status\",\"reload\":true}",
+        "{\"action\":\"run\",\"command\":\"git diff\",\"reload\":true}",
     }, 1..) |arguments, calls| {
-        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "user-git", .name = "shell", .arguments_json = arguments }, .auto, &.{});
+        const outcome = try requestPermissionOutcome(
+            input,
+            arena_state.allocator(),
+            .{ .id = "reload", .name = "shell", .arguments_json = arguments },
+            .auto,
+            &.{},
+        );
         const shell = outcome.execution_authority.?.run_command.shell_allowed;
         try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source);
         try std.testing.expectEqual(@as(?u64, null), shell.grant_epoch);
         try std.testing.expectEqual(calls, fake.calls);
     }
+    // Without the reload, the same command still skips review via the direct route.
+    const routine = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "routine", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"reload\":false}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expect(routine.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+}
 
-    const clean = try requestPermissionOutcome(input, arena, .{
-        .id = "clean-git",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}",
-    }, .auto, &.{});
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
-    try std.testing.expect(clean.execution_authority.?.run_command == .direct_only);
+fn failedSnapshotCapture(_: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    return .{ .failed = .too_large };
+}
+
+test "routine commands go to review while the snapshot has fallen back" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+    shell_snapshot.resetProcessOwnerForTest(failedSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{};
+    const input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(
+            @ptrCast(&fake),
+            FakeAutoClassifier.classify,
+        ),
+    );
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "fallback", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        outcome.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+// A command the snapshot cannot carry runs the startup files in full, so fx
+// cannot tell which names they define. Admission
+// reaches this check only for a routine command, and no routine command holds
+// a NUL today, so the check is called directly.
+test "a routine user command that cannot run from the snapshot goes to review" {
+    if (comptime !command_runner.runs_from_snapshot) return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    // A NUL cannot travel through the snapshot's stdin script.
+    const ineligible: command_admission.CommandContext = .{
+        .command = "git st\x00atus",
+        .resolved_cwd = "/tmp",
+        .target_os = builtin.target.os.tag,
+        .environment = .{ .user = "/bin/zsh" },
+    };
+    try std.testing.expect(!command_runner.snapshotEligible("/bin/zsh", ineligible.command));
+    try std.testing.expect(startupNamesForAuto(input, ineligible, false) == .review);
+    // The same command without the NUL is checked on the snapshot's names.
+    var eligible = ineligible;
+    eligible.command = "git status";
+    try std.testing.expectEqual(StartupNames{ .clear = 0 }, startupNamesForAuto(input, eligible, false));
 }
 
 test "formerly reversible auto commands and tty commands go to review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
     // An earlier test's snapshot could redefine a command name.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
@@ -11069,7 +11366,7 @@ test "git config null byte runs safe reads directly without warning and warns on
     try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
 
-    // User profile routes git commands to review and attaches the NUL warning for bare `git ...`.
+    // User profile routes git status to review with NUL warning when the NUL config defines a filter.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     fake.invalid = false;
@@ -11116,6 +11413,118 @@ test "git config null byte runs safe reads directly without warning and warns on
     const mixed = try requestPermissionOutcome(input, arena, safe_call, .auto, &.{});
     try std.testing.expectEqual(calls_before_mixed, fake.calls);
     try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
+}
+
+test "harden auto git routing: user profile filter routing and bare cwd refusal" {
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer command_effect.setGitPreparedForTest(null);
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.inc", .data = "[core]\n\tfsmonitor = /bin/sh\n" });
+    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.inc");
+    try tmp.dir.symLink(std.testing.io, outside, "blocked/.git/linked.inc", .{});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/config", .data = "# note\x00\n[core]\n\tbare = false\n" });
+    const home_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
+    const nul_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "nul");
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = nul_dir;
+
+    // NUL-only repo without any filter runs directly under default user profile with no warning.
+    const status_user: ToolCall = .{ .id = "st-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" };
+    const status_clean: ToolCall = .{ .id = "st-clean", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    const nul_direct = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(nul_direct.execution_authority.?.run_command == .direct_only);
+    try std.testing.expect(nul_direct.warning == null);
+
+    // has_filter = false -> direct; has_filter = true -> reviewed for user profile, still direct for clean profile.
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = false } });
+    const no_filter = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(no_filter.execution_authority.?.run_command == .direct_only);
+
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = true } });
+    const filtered_user = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        filtered_user.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, filtered_user.warning.?);
+
+    const filtered_clean = try requestPermissionOutcome(input, arena, status_clean, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(filtered_clean.execution_authority.?.run_command == .direct_only);
+
+    // Symlinked config in cwd refuses bare git status, git add, and git status 2>&1 without review.
+    command_effect.setGitPreparedForTest(null);
+    input.workspace_root = blocked_dir;
+    for ([_][]const u8{ "git status", "git add -A", "git status 2>&1" }) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
+        const held = try requestPermissionOutcome(input, arena, .{ .id = "hold", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    // Non-git command in blocked cwd is not refused.
+    const echo_out = try requestPermissionOutcome(input, arena, .{
+        .id = "echo",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo git status\"}",
+    }, .auto, &.{});
+    try std.testing.expect(echo_out.tool_failure == null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+
+    // Exhaustive refusal check for bare git commands.
+    const safe_git = @import("../shell_command/safe_git.zig");
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected_block = command_effect.isRepoUnsafeRefusal(reason);
+        command_effect.setGitPreparedForTest(.{ .refused = reason });
+        const before = fake.calls;
+        const commit_out = try requestPermissionOutcome(input, arena, .{
+            .id = "refusal",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"git add -A\"}",
+        }, .auto, &.{});
+        if (expected_block) {
+            try std.testing.expectEqualStrings(unsafe_git_hold_output, commit_out.tool_failure orelse return error.TestExpectedHold);
+            try std.testing.expectEqual(before, fake.calls);
+        } else {
+            try std.testing.expect(commit_out.tool_failure == null);
+            try std.testing.expectEqual(before + 1, fake.calls);
+        }
+    }
 }
 
 test "session deny narrows configured command allow" {
@@ -20029,6 +20438,8 @@ test "auto mode admission reviews non-direct shell commands" {
 
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20092,7 +20503,7 @@ test "auto mode admission reviews non-direct shell commands" {
 
     for ([_][]const u8{ "git status", "git diff", "git log -n 5" }) |command| {
         try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
-        try Helper.expectReviewed(input, arena, &fake, command, null);
+        try Helper.expectDirectOnly(input, arena, &fake, command, null);
     }
 
     var deny_rules = [_]types.PermissionRule{
@@ -20219,6 +20630,8 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
 
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -20273,7 +20686,8 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
             // only under `clean` when the upstream stage is also direct.
             1 => is_clean and entry.kind != .reviewed,
             else => switch (entry.kind) {
-                .git_read, .clean_read => is_clean,
+                .git_read => true,
+                .clean_read => is_clean,
                 .reviewed => false,
             },
         };

@@ -1140,11 +1140,11 @@ pub fn executeRunnerLaunch(
 /// Whether this build runs `user` profile commands from the shell snapshot at
 /// all. A build without it, such as the single-threaded WebAssembly one,
 /// never starts a capture.
-const runs_from_snapshot = shell_snapshot.isSupported() and supports_foreground_session;
+pub const runs_from_snapshot = shell_snapshot.isSupported() and supports_foreground_session;
 
 /// Whether a `user` profile command runs in a shell restored from the
 /// snapshot. Any other runs the startup files in full.
-fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
+pub fn snapshotEligible(shell_path: []const u8, command: []const u8) bool {
     if (comptime !runs_from_snapshot) return false;
     // A NUL cannot travel through the stdin script; keep today's argv path,
     // where the process door rejects it.

@@ -86,6 +86,8 @@ pub const Ready = struct {
     /// The git directory fx's discovery found for the directory, without
     /// running git; null when no repository holds it.
     git_dir: ?[]const u8 = null,
+    /// Whether any `filter.*.{clean,smudge,process}` is configured in any scope.
+    has_filter: bool = false,
 };
 
 pub const Prepared = union(enum) {
@@ -247,6 +249,7 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
     }
     ready.filter_names = config_names.filter_names;
     ready.hook_names = config_names.hook_names;
+    ready.has_filter = config_names.has_filter;
     return .{ .ready = ready };
 }
 
@@ -1065,6 +1068,7 @@ const ConfigNames = union(enum) {
         filter_names: []const []const u8,
         hook_names: []const []const u8,
         saw_include: bool = false,
+        has_filter: bool = false,
     },
     refused: Refusal,
 };
@@ -1080,6 +1084,7 @@ fn collectConfigNames(
     var filter_names: std.ArrayList([]const u8) = .empty;
     var hook_names: std.ArrayList([]const u8) = .empty;
     var saw_include = false;
+    var has_filter = false;
     var origins = try OriginChecker.init(arena, dirs);
 
     if (use_show_scope) {
@@ -1101,6 +1106,7 @@ fn collectConfigNames(
                 .unsupported => return .{ .refused = .unsupported_hook_name },
                 .name => |name| try appendUnique(arena, &hook_names, name),
             }
+            if (extractFilterName(key) != .none) has_filter = true;
             if (std.mem.eql(u8, scope, "local") or std.mem.eql(u8, scope, "worktree")) {
                 if (dirs.git_dir == null) return .{ .refused = .repository_mismatch };
                 if (try origins.verify(arena, origin) == null) return .{ .refused = .repo_config_unavailable };
@@ -1112,7 +1118,7 @@ fn collectConfigNames(
                 }
             }
         }
-        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items, .saw_include = saw_include } };
+        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items, .saw_include = saw_include, .has_filter = has_filter } };
     }
 
     // Git 2.25.x lacks `--show-scope`: query all hooks first, then `--local`
@@ -1125,16 +1131,18 @@ fn collectConfigNames(
         max_config_output,
     ) orelse return .{ .refused = .hook_config_unavailable };
     if (all_listing.len > 0 and all_listing[all_listing.len - 1] != 0) return .{ .refused = .hook_config_unavailable };
+    var all_it = std.mem.splitScalar(u8, all_listing, 0);
+    while (all_it.next()) |key| has_filter = has_filter or extractFilterName(key) != .none;
     const parsed_hooks = switch (try parseHookNames(arena, all_listing)) {
         .names => |names| names,
         .unsupported => return .{ .refused = .unsupported_hook_name },
     };
 
-    const git_dir = dirs.git_dir orelse return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks } };
+    const git_dir = dirs.git_dir orelse return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks, .has_filter = has_filter } };
     const common_dir = dirs.common_dir orelse git_dir;
     const local_config = try std.Io.Dir.path.join(arena, &.{ common_dir, "config" });
     switch (statRegularNoFollow(local_config)) {
-        .missing => return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks } },
+        .missing => return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks, .has_filter = has_filter } },
         .unsafe => return .{ .refused = .repo_config_unavailable },
         .regular => {},
     }
@@ -1180,7 +1188,7 @@ fn collectConfigNames(
             return .{ .refused = .repo_config_unavailable };
         }
     }
-    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks, .saw_include = saw_include } };
+    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks, .saw_include = saw_include, .has_filter = has_filter } };
 }
 
 /// Appends `-c hook.<name>.enabled=false` for each of `names`.
@@ -4825,4 +4833,78 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     const past: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(arena, repo.repo, .{ .deadline = past })).refused);
     try std.testing.expect(default_prepare_timeout_ms > 0);
+}
+
+test "safe git collectConfigNames tracks has_filter across scopes and git 2.25" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const git_dir = try repo.path("repo/.git");
+    const dirs: RepoDirs = .{ .worktree_root = repo.repo, .git_dir = git_dir, .common_dir = git_dir };
+
+    const Runner = struct {
+        repo: *const SentinelRepo,
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!CheckOutput {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            var real_argv = try alloc.dupe([]const u8, argv);
+            real_argv[0] = self.repo.git;
+            var env = try self.repo.childEnvironment(.{ .safe = null });
+            try env.put("GIT_CEILING_DIRECTORIES", std.Io.Dir.path.dirname(self.repo.repo).?);
+            const res = std.process.run(alloc, std.testing.io, .{
+                .argv = real_argv,
+                .cwd = .{ .path = cwd },
+                .environ_map = &env,
+                .stdout_limit = .limited(output_limit),
+                .stderr_limit = .limited(output_limit),
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed,
+            };
+            return switch (res.term) {
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
+            };
+        }
+    };
+    const runner: Runner = .{ .repo = &repo };
+    const checks: CheckRunner = .{ .context = &runner, .run = Runner.run };
+    const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try repo.path("repo/.git/config"), arena, .limited(64 * 1024));
+    const cases = [_]struct { global: []const u8, local: []const u8, expected: bool }{
+        .{ .global = "", .local = "", .expected = false },
+        .{ .global = "[filter \"lfs\"]\n\trequired = true\n", .local = "", .expected = false },
+        .{ .global = "", .local = "[filter \"x\"]\n\tclean = cat\n", .expected = true },
+        .{ .global = "[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n", .local = "", .expected = true },
+        .{ .global = "[filter \"x\"]\n\tsmudge = cat\n", .local = "", .expected = true },
+    };
+    for (cases) |c| {
+        try repo.write("home/.gitconfig", c.global);
+        try repo.write("repo/.git/config", try std.mem.concat(arena, u8, &.{ base_cfg, c.local }));
+        for ([_]bool{ true, false }) |use_scope| {
+            const res = try collectConfigNames(arena, repo.git, repo.repo, dirs, use_scope, checks);
+            try std.testing.expectEqual(c.expected, res.ok.has_filter);
+        }
+        const ready = (try prepareWith(arena, repo.repo, checks)).ready;
+        try std.testing.expectEqual(c.expected, ready.has_filter);
+    }
+
+    // Outside a repository (no git_dir), global filters still set has_filter on git 2.25 too.
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n");
+    const non_repo = try repo.path("outside");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, non_repo);
+    for ([_]bool{ true, false }) |use_scope| {
+        const res = try collectConfigNames(arena, repo.git, non_repo, .{}, use_scope, checks);
+        try std.testing.expect(res.ok.has_filter);
+    }
+
+    // Global filter does not bypass symlinked local config refusal.
+    try repo.write("outside/ext.cfg", base_cfg);
+    try tmp.dir.deleteFile(std.testing.io, "repo/.git/config");
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("outside/ext.cfg"), try repo.path("repo/.git/config"), .{});
+    for ([_]bool{ true, false }) |use_scope| {
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try collectConfigNames(arena, repo.git, repo.repo, dirs, use_scope, checks)).refused);
+    }
 }
