@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("display_width.zig");
+const fmt_rt = @import("fmt_rt.zig");
 const mem_utils = @import("mem_utils.zig");
 const text_utils = @import("text_utils.zig");
 const state_names = "running\x00completed\x00stopped\x00lost";
@@ -74,14 +75,14 @@ pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []con
     for ([_][]const u8{ " truncated", " incomplete", " escaped", " handle=", " error=" }) |name| flags = @min(flags, std.mem.find(u8, line, name) orelse flags);
     const kept = [_][]const u8{ if (std.mem.find(u8, line, " incomplete") != null) " incomplete" else "", if (std.mem.find(u8, line, " escaped") != null) " escaped" else "" };
     const failed = if (std.mem.find(u8, line, " error=")) |at| line[at..] else "";
-    const head = try arena.print("{s} truncated{s}{s} handle={s}{s}{s}{s}\nnotice: {d}{s}\noutput:\n", .{ line[0..flags], kept[0], kept[1], handle, failed, if (result.prose.len > 0) "\n" else "", result.prose, total, large_output_note });
+    const head = try fmt_rt.allocPrint(arena, "{s} truncated{s}{s} handle={s}{s}{s}{s}\nnotice: {d}{s}\noutput:\n", .{ line[0..flags], kept[0], kept[1], handle, failed, if (result.prose.len > 0) "\n" else "", result.prose, total, large_output_note });
     const room = (large_shown_bytes -| (head.len + "\n... 18446744073709551615 bytes omitted ...\n".len)) / 2;
     var first = text_utils.utf8PrefixByBytes(result.body, room);
     var last = result.body[text_utils.utf8ForwardBoundary(result.body, result.body.len - room)..];
     // Whole lines when a line ends near the cut: easier to read, and a command stays with its arguments.
     if (std.mem.findScalarLast(u8, first[first.len -| 512..], '\n')) |end| first = first[0 .. first.len -| 512 + end];
     if (std.mem.findScalar(u8, last[0..@min(512, last.len)], '\n')) |end| last = last[end + 1 ..];
-    return try arena.print("{s}{s}\n... {d} bytes omitted ...\n{s}", .{ head, first, total - first.len - last.len, last });
+    return try fmt_rt.allocPrint(arena, "{s}{s}\n... {d} bytes omitted ...\n{s}", .{ head, first, total - first.len - last.len, last });
 }
 pub noinline fn leadingSessionId(text: []const u8) ?[]const u8 {
     const sp = if (std.mem.startsWith(u8, text, "state=")) std.mem.findScalar(u8, text, ' ') orelse return null else return null;
