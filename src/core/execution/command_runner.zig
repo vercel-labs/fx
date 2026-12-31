@@ -1137,6 +1137,20 @@ pub fn executeRunnerLaunch(
     return executeRawInvocation(arena, scratch, effective_cfg, launch_text, cwd, &invocation);
 }
 
+/// Runs `argv` directly without a shell or stdin input, using `environ_map`
+/// verbatim through the foreground session supervisor and normal output capture.
+pub fn executeDirectArgv(cfg: Config, arena: Allocator, command: []const u8, cwd: []const u8, argv: []const []const u8, environ_map: *const std.process.Environ.Map) !command_contract.RunCommandResult {
+    if (comptime !supports_foreground_session) return error.OperationUnsupported;
+    var scratch_state = std.heap.ArenaAllocator.init(arena);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
+    var effective_cfg = cfg;
+    effective_cfg.timeout_stop = .graceful;
+    if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
+    try ExecutionControl.init(effective_cfg).check();
+    const result = try executeProcessWithDetachedSession(scratch_state.allocator(), effective_cfg, argv, cwd, "", environ_map);
+    return formatCollectedOutput(arena, command, cwd, result);
+}
+
 /// Whether this build runs `user` profile commands from the shell snapshot at
 /// all. A build without it, such as the single-threaded WebAssembly one,
 /// never starts a capture.
