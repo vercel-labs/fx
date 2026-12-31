@@ -55,12 +55,14 @@ const ImageOrder = struct {
 pub const RequestTokenCalibration = struct {
     request: RequestCost,
     exact_input_tokens: usize,
+    ratio_only: bool = false,
 
     /// The same images, or the same images followed by new ones: the
     /// provider's count of the earlier request still holds for everything
     /// it had. New images add their own cost, which the next count shows.
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
         if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
+        if (self.ratio_only) return self.request.text_tokens != 0 and self.request.image_identity == null and cost.image_identity == null and (cost.opaque_bytes == null or self.request.opaque_bytes != null);
         if (if ((cost.opaque_bytes orelse 0) != 0) self.request.opaque_bytes == null else (self.request.opaque_bytes orelse 0) != 0) return false;
         if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
         const before = self.request.image_order orelse return false;
@@ -129,7 +131,7 @@ const OpaqueOptions = struct {
                         out.unique_thought_mask |= for (out.spans[0..out.len], 0..) |p, j| {
                             if ((out.thought_mask & (@as(u8, 1) << @intCast(j))) != 0 and std.mem.eql(u8, source.input[p.start..p.end], source.input[span.start..span.end])) break 0;
                         } else bit;
-                    }
+                    } else if (std.mem.eql(u8, key, "signature")) out.unique_thought_mask |= @as(u8, 1) << @intCast(out.len);
                     out.spans[out.len] = span;
                     out.len += 1;
                 }
@@ -279,7 +281,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             for (message.content.parts) |part| {
                 const single: OpaqueSpan = if (parsed.value.messages == null) .{} else if (std.mem.eql(u8, part.type, "thinking")) part.signature else if (std.mem.eql(u8, part.type, "redacted_thinking") and part.data != null and part.data.? == .bare) part.data.?.bare else .{};
                 const mask: u8 = if (parsed.value.prompt != null and !std.mem.eql(u8, part.type, "reasoning")) part.providerOptions.thought_mask else 0xff;
-                for (if (parsed.value.prompt != null) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, parsed.value.prompt != null and (part.providerOptions.unique_thought_mask & (@as(u8, 1) << @intCast(i))) != 0);
+                for (if (parsed.value.prompt != null) part.providerOptions.spans[0..part.providerOptions.len] else (&single)[0..1], 0..) |span, i| if ((mask & (@as(u8, 1) << @intCast(i))) != 0) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, if (parsed.value.prompt != null) (part.providerOptions.unique_thought_mask & (@as(u8, 1) << @intCast(i))) != 0 else std.mem.eql(u8, part.type, "thinking"));
             }
             if (parsed.value.messages != null) for (message.reasoning_details orelse &.{}) |d|
                 for (if (d.data.start <= d.signature.start) [2]OpaqueSpan{ d.data, d.signature } else .{ d.signature, d.data }) |span| if (span.start == d.signature.start or std.mem.eql(u8, d.type, "reasoning.encrypted")) skipOpaque(body, &estimator, &cursor, span.start, span.end, &opaque_bytes, false);
@@ -353,11 +355,11 @@ pub fn calibrateProviderRequest(
     calibration: RequestTokenCalibration,
 ) RequestCost {
     if (!calibration.applies(cost)) return cost;
-    const calibrated_tokens = if (cost.image_identity != null or (cost.opaque_bytes orelse 0) != 0)
+    const calibrated_tokens = if (calibration.ratio_only) scaleClamped(cost.text_tokens, calibration) else if (cost.image_identity != null or (cost.opaque_bytes orelse 0) != 0)
         if (cost.text_tokens >= calibration.request.text_tokens)
-            calibration.exact_input_tokens +| (cost.text_tokens - calibration.request.text_tokens)
+            calibration.exact_input_tokens +| if (cost.image_identity == null) scaleClamped(cost.text_tokens - calibration.request.text_tokens, calibration) else cost.text_tokens - calibration.request.text_tokens
         else
-            calibration.exact_input_tokens -| (calibration.request.text_tokens - cost.text_tokens)
+            calibration.exact_input_tokens -| if (cost.image_identity == null) scaleClamped(calibration.request.text_tokens - cost.text_tokens, calibration) else calibration.request.text_tokens - cost.text_tokens
     else
         multiplyDivideCeilSaturating(cost.serialized_bytes, calibration.exact_input_tokens, calibration.request.serialized_bytes);
     var result = cost;
@@ -365,6 +367,11 @@ pub fn calibrateProviderRequest(
     // opaque payloads (encrypted reasoning and images) are excluded from it.
     result.estimated_input_tokens = @max(1, calibrated_tokens);
     return result;
+}
+
+fn scaleClamped(v: usize, c: RequestTokenCalibration) usize {
+    const n, const d = .{ c.exact_input_tokens, c.request.text_tokens };
+    return if (n == 0 or d == 0) v else if (@as(u128, n) * 2 < d) multiplyDivideCeilSaturating(v, 1, 2) else if (n > @as(u128, d) * 2) multiplyDivideCeilSaturating(v, 2, 1) else multiplyDivideCeilSaturating(v, n, d);
 }
 
 fn multiplyDivideCeilSaturating(
@@ -1202,6 +1209,7 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
             .name = "gateway anthropic.signature and redactedData",
             .body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"{s}\",\"providerOptions\":{{\"anthropic\":{{\"signature\":\"{s}\"}}}}}},{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"anthropic\":{{\"redactedData\":\"{s}\"}}}}}}]}}]}}", .{ plain, blob, blob }),
             .stripped = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"{s}\",\"providerOptions\":{{\"anthropic\":{{\"signature\":\"\"}}}}}},{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"anthropic\":{{\"redactedData\":\"\"}}}}}}]}}]}}", .{plain}),
+            .extra_tokens = sig_tokens,
         },
         .{
             .name = "gateway google and vertex thoughtSignature on reasoning/text/tool-call",
@@ -1256,6 +1264,7 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
             .name = "anthropic messages thinking signature and redacted_thinking data keep thinking",
             .body = try alloc.print("{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{s}\",\"signature\":\"{s}\"}},{{\"type\":\"redacted_thinking\",\"data\":\"{s}\"}}]}}]}}", .{ plain, blob, blob }),
             .stripped = try alloc.print("{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{s}\",\"signature\":\"\"}},{{\"type\":\"redacted_thinking\",\"data\":\"\"}}]}}]}}", .{plain}),
+            .extra_tokens = sig_tokens,
         },
         .{
             .name = "chat completions reasoning_details encrypted data/signature and reversed key order",
@@ -1307,7 +1316,7 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
     try std.testing.expectEqual(textTokens(user_literal_body), user_literal.text_tokens);
 }
 
-test "opaque reasoning: subsequent plain text growth stays additive without under-estimation" {
+test "opaque reasoning: subsequent plain text growth scales by clamped prior ratio without under-estimation" {
     const alloc = std.testing.allocator;
     const req = OpaqueTest.requestWith(false, true);
     const step1_body = try OpaqueTest.gatewayOpaqueBody(alloc, &.{}, &.{73_000}, 52_000);
@@ -1318,11 +1327,14 @@ test "opaque reasoning: subsequent plain text growth stays additive without unde
     const step2 = try measureProviderRequest(alloc, step2_body, req);
     const delta_text = step2.text_tokens - step1.text_tokens;
     try std.testing.expectEqual(@as(usize, 25_000), delta_text);
-    const calibrated = calibrateProviderRequest(step2, .{ .request = step1, .exact_input_tokens = 13_057 });
-    if (calibrated.estimated_input_tokens != 13_057 + delta_text) {
-        std.debug.print("plain-text growth: got={d}, expected={d}\n", .{ calibrated.estimated_input_tokens, 13_057 + delta_text });
+    const cal: RequestTokenCalibration = .{ .request = step1, .exact_input_tokens = 13_057 };
+    const expected = 13_057 + scaleClamped(delta_text, cal);
+    const calibrated = calibrateProviderRequest(step2, cal);
+    if (calibrated.estimated_input_tokens != expected) {
+        std.debug.print("plain-text growth: got={d}, expected={d}\n", .{ calibrated.estimated_input_tokens, expected });
     }
-    try std.testing.expectEqual(13_057 + delta_text, calibrated.estimated_input_tokens);
+    try std.testing.expectEqual(expected, calibrated.estimated_input_tokens);
+    try std.testing.expect(calibrated.estimated_input_tokens >= 13_057 + delta_text);
 }
 
 test "opaque reasoning: fixed request rejects calibration from opaque request" {
@@ -1598,7 +1610,7 @@ test "fuzz opaque reasoning calibration bounds" {
                                 else => "\",\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"",
                             };
                             try w.visible(key_open);
-                            const is_thought = s.gateway_variant % 6 >= 3;
+                            const is_thought = s.gateway_variant % 6 == 1 or s.gateway_variant % 6 >= 3;
                             if (s.escaped_opaque) {
                                 try w.hiddenRaw(esc_sample);
                                 if (is_thought) w.noteSig(esc_sample.len);
@@ -1669,7 +1681,13 @@ test "fuzz opaque reasoning calibration bounds" {
                             try w.visibleAligned(s.plain_reasoning_len, s.text_seed +% 1);
                             try w.visible("\",\"signature\":\"");
                             if (emit_opaque) {
-                                if (s.escaped_opaque) try w.hiddenRaw(esc_sample) else try w.hidden('Q', s.opaque_len);
+                                if (s.escaped_opaque) {
+                                    try w.hiddenRaw(esc_sample);
+                                    w.noteSig(esc_sample.len);
+                                } else {
+                                    try w.hidden('Q', s.opaque_len);
+                                    w.noteSig(s.opaque_len);
+                                }
                             }
                             try w.visible("\"}");
                             if (s.opaque_len_2 > 0) {
@@ -1725,13 +1743,14 @@ test "fuzz opaque reasoning calibration bounds" {
     const seed: u64 = 0x5A1E_70CE_0001;
     var prng = std.Random.DefaultPrng.init(seed);
     const rand = prng.random();
-    const Billing = enum(u8) { openai, gemini, gemini_4676, dense };
+    const Billing = enum(u8) { openai, anthropic, gemini, gemini_4676, dense };
     var total_steps: usize = 0;
 
     for (0..512) |trial| {
-        const billing: Billing = @fromBackingInt(@intCast(trial % 4));
+        const billing: Billing = @fromBackingInt(@intCast(trial % 5));
         const wire_shape: u8 = switch (billing) {
-            .openai => ([_]u8{ 0, 1, 3, 4 })[rand.intRangeLessThan(usize, 0, 4)],
+            .openai => ([_]u8{ 0, 1, 4 })[rand.intRangeLessThan(usize, 0, 3)],
+            .anthropic => if (rand.boolean()) 0 else 3,
             .gemini, .gemini_4676 => if (rand.boolean()) 0 else 2,
             .dense => rand.intRangeLessThan(u8, 0, 5),
         };
@@ -1779,7 +1798,8 @@ test "fuzz opaque reasoning calibration bounds" {
                 escaped_in_trial += 1;
             }
             const gv: u8 = switch (billing) {
-                .openai => rand.intRangeLessThan(u8, 0, 3),
+                .openai => if (rand.boolean()) 0 else 2,
+                .anthropic => if (rand.boolean()) 1 else 2,
                 .gemini, .gemini_4676 => 3 + rand.intRangeLessThan(u8, 0, 3),
                 .dense => rand.intRangeLessThan(u8, 0, 6),
             };
@@ -1818,7 +1838,7 @@ test "fuzz opaque reasoning calibration bounds" {
             for (0..image_count) |i| total_img_tokens += img_costs[i];
             const real: usize = @max(1, switch (billing) {
                 .openai => built.vis_tokens + total_img_tokens,
-                .gemini => built.vis_tokens + built.sig_tokens + total_img_tokens,
+                .anthropic, .gemini => built.vis_tokens + built.sig_tokens + total_img_tokens,
                 .gemini_4676 => built.vis_tokens + (built.sig_bytes * 1_000 + 4_675) / 4_676 + total_img_tokens,
                 .dense => (built.vis_bytes + 1) / 2 + built.sig_tokens + total_img_tokens,
             });
@@ -1834,7 +1854,7 @@ test "fuzz opaque reasoning calibration bounds" {
             } else if (!added_image) {
                 const new_step_vis_bytes = built.vis_bytes -| prev_vis_bytes;
                 switch (billing) {
-                    .openai, .gemini => {
+                    .openai, .anthropic, .gemini => {
                         const lo = real -| 128;
                         const hi = real + 256;
                         if (estimated < lo or estimated > hi) {
@@ -2230,4 +2250,157 @@ test "opaque reasoning: legacy pre-fix resume counts 500 KB thoughtSignature at 
     const real_513 = base_tokens + (500_000 * 100 + 512) / 513;
     try std.testing.expect(real_4676 - out.estimated_input_tokens < 7_000);
     try std.testing.expect(out.estimated_input_tokens - real_513 < 3_000);
+}
+
+test "opaque reasoning: anthropic thinking signature priced on empty and nonempty reasoning only" {
+    const alloc = std.testing.allocator;
+    const req = OpaqueTest.requestWith(false, true);
+    const sig_len: usize = 100_001;
+    const sig_tokens = (sig_len - 1) / 5 + 1;
+    const sig = try alloc.alloc(u8, sig_len);
+    defer alloc.free(sig);
+    @memset(sig, 'S');
+    const vis = "plan step one carefully";
+
+    inline for (.{ "", vis }) |reasoning_text| {
+        const gw_body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"{s}\",\"providerOptions\":{{\"anthropic\":{{\"signature\":\"{s}\"}}}}}}]}}]}}", .{ reasoning_text, sig });
+        defer alloc.free(gw_body);
+        const gw_stripped = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"{s}\",\"providerOptions\":{{\"anthropic\":{{\"signature\":\"\"}}}}}}]}}]}}", .{reasoning_text});
+        defer alloc.free(gw_stripped);
+        const gw = try measureProviderRequest(alloc, gw_body, req);
+        try std.testing.expectEqual(textTokens(gw_stripped) + sig_tokens, gw.text_tokens);
+        try std.testing.expectEqual(@as(?usize, sig_len), gw.opaque_bytes);
+
+        const msg_body = try alloc.print("{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{s}\",\"signature\":\"{s}\"}}]}}]}}", .{ reasoning_text, sig });
+        defer alloc.free(msg_body);
+        const msg_stripped = try alloc.print("{{\"messages\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"thinking\",\"thinking\":\"{s}\",\"signature\":\"\"}}]}}]}}", .{reasoning_text});
+        defer alloc.free(msg_stripped);
+        const msg = try measureProviderRequest(alloc, msg_body, req);
+        try std.testing.expectEqual(textTokens(msg_stripped) + sig_tokens, msg.text_tokens);
+        try std.testing.expectEqual(@as(?usize, sig_len), msg.opaque_bytes);
+    }
+
+    // signature on non-reasoning part stays masked out (not skipped as opaque); redactedData/encryptedContent stay 0.
+    const text_part = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\",\"providerOptions\":{{\"anthropic\":{{\"signature\":\"{s}\"}}}}}}]}}]}}", .{sig});
+    defer alloc.free(text_part);
+    const tp = try measureProviderRequest(alloc, text_part, req);
+    try std.testing.expectEqual(@as(?usize, 0), tp.opaque_bytes);
+    try std.testing.expectEqual(textTokens(text_part), tp.text_tokens);
+
+    const unpriced = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}},\"anthropic\":{{\"redactedData\":\"{s}\"}}}}}}]}}]}}", .{ sig, sig });
+    defer alloc.free(unpriced);
+    const unpriced_stripped = "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"\"},\"anthropic\":{\"redactedData\":\"\"}}}]}]}";
+    const up = try measureProviderRequest(alloc, unpriced, req);
+    try std.testing.expectEqual(textTokens(unpriced_stripped), up.text_tokens);
+    try std.testing.expectEqual(@as(?usize, 2 * sig_len), up.opaque_bytes);
+}
+
+test "opaque reasoning: calibrateProviderRequest scales non-image delta by clamped ratio and keeps image 1:1" {
+    const base = RequestCost{ .serialized_bytes = 50_000, .text_tokens = 10_000, .estimated_input_tokens = 10_000, .opaque_bytes = 100 };
+    const grown = RequestCost{ .serialized_bytes = 58_000, .text_tokens = 12_000, .estimated_input_tokens = 12_000, .opaque_bytes = 100 };
+    const shrunk = RequestCost{ .serialized_bytes = 42_000, .text_tokens = 8_000, .estimated_input_tokens = 8_000, .opaque_bytes = 100 };
+
+    // Interior 1.7x (grow & shrink).
+    const dense = RequestTokenCalibration{ .request = base, .exact_input_tokens = 17_000 };
+    try std.testing.expectEqual(@as(usize, 17_000 + 3_400), calibrateProviderRequest(grown, dense).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 17_000 - 3_400), calibrateProviderRequest(shrunk, dense).estimated_input_tokens);
+
+    // Interior 0.75x (grow & shrink).
+    const sparse = RequestTokenCalibration{ .request = base, .exact_input_tokens = 7_500 };
+    try std.testing.expectEqual(@as(usize, 7_500 + 1_500), calibrateProviderRequest(grown, sparse).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 7_500 - 1_500), calibrateProviderRequest(shrunk, sparse).estimated_input_tokens);
+
+    // Below 0.5x clamps to 0.5x; above 2.0x clamps to 2.0x.
+    const tiny = RequestTokenCalibration{ .request = base, .exact_input_tokens = 2_000 };
+    try std.testing.expectEqual(@as(usize, 2_000 + 1_000), calibrateProviderRequest(grown, tiny).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 2_000 - 1_000), calibrateProviderRequest(shrunk, tiny).estimated_input_tokens);
+    const huge = RequestTokenCalibration{ .request = base, .exact_input_tokens = 50_000 };
+    try std.testing.expectEqual(@as(usize, 50_000 + 4_000), calibrateProviderRequest(grown, huge).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 50_000 - 4_000), calibrateProviderRequest(shrunk, huge).estimated_input_tokens);
+
+    // Zero numerator/denominator guards and maxInt(usize) overflow safety.
+    try std.testing.expectEqual(@as(usize, 123), scaleClamped(123, .{ .request = .{ .serialized_bytes = 1, .text_tokens = 0, .estimated_input_tokens = 0 }, .exact_input_tokens = 500 }));
+    try std.testing.expectEqual(@as(usize, 123), scaleClamped(123, .{ .request = base, .exact_input_tokens = 0 }));
+    const max_u = std.math.maxInt(usize);
+    try std.testing.expectEqual(max_u, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = 1, .estimated_input_tokens = 1 }, .exact_input_tokens = max_u }));
+    try std.testing.expectEqual(max_u / 2 + 1, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = max_u, .estimated_input_tokens = max_u }, .exact_input_tokens = 1 }));
+    try std.testing.expectEqual(max_u, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = max_u, .estimated_input_tokens = max_u }, .exact_input_tokens = max_u }));
+
+    // Image calibration stays strictly 1:1 even with opaque bytes.
+    const img_id: [32]u8 = @splat(0x42);
+    const img_base = RequestCost{ .serialized_bytes = 50_000, .text_tokens = 10_000, .estimated_input_tokens = 10_000, .image_identity = img_id, .opaque_bytes = 100 };
+    const img_grown = RequestCost{ .serialized_bytes = 58_000, .text_tokens = 12_000, .estimated_input_tokens = 12_000, .image_identity = img_id, .opaque_bytes = 100 };
+    const img_shrunk = RequestCost{ .serialized_bytes = 42_000, .text_tokens = 8_000, .estimated_input_tokens = 8_000, .image_identity = img_id, .opaque_bytes = 100 };
+    try std.testing.expectEqual(@as(usize, 52_000), calibrateProviderRequest(img_grown, .{ .request = img_base, .exact_input_tokens = 50_000 }).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 48_000), calibrateProviderRequest(img_shrunk, .{ .request = img_base, .exact_input_tokens = 50_000 }).estimated_input_tokens);
+}
+
+test "opaque reasoning: ratio_only applies across compaction and rejects images or legacy null" {
+    const pre = RequestCost{ .serialized_bytes = 100_000, .text_tokens = 10_000, .estimated_input_tokens = 10_000, .opaque_bytes = 80_000 };
+    const post = RequestCost{ .serialized_bytes = 16_000, .text_tokens = 4_000, .estimated_input_tokens = 4_000, .opaque_bytes = 0 };
+    const post_opaque = RequestCost{ .serialized_bytes = 96_000, .text_tokens = 4_000, .estimated_input_tokens = 4_000, .opaque_bytes = 80_000 };
+    const img_id: [32]u8 = @splat(0x7a);
+
+    // Pre-compaction opaque_bytes > 0 -> post-compaction opaque_bytes == 0 (clamped to [0.5, 2.0]).
+    try std.testing.expectEqual(@as(usize, 6_800), calibrateProviderRequest(post, .{ .request = pre, .exact_input_tokens = 17_000, .ratio_only = true }).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 8_000), calibrateProviderRequest(post, .{ .request = pre, .exact_input_tokens = 50_000, .ratio_only = true }).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 2_000), calibrateProviderRequest(post, .{ .request = pre, .exact_input_tokens = 1_000, .ratio_only = true }).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 6_800), calibrateProviderRequest(post_opaque, .{ .request = pre, .exact_input_tokens = 17_000, .ratio_only = true }).estimated_input_tokens);
+
+    // Rejects images before or after.
+    var pre_img = pre;
+    pre_img.image_identity = img_id;
+    var post_img = post;
+    post_img.image_identity = img_id;
+    try std.testing.expect(!(RequestTokenCalibration{ .request = pre_img, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post));
+    try std.testing.expect(!(RequestTokenCalibration{ .request = pre, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post_img));
+    try std.testing.expect(!(RequestTokenCalibration{ .request = pre_img, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post_img));
+
+    // Rejects legacy null opaque_bytes when cost.opaque_bytes != null, and rejects text_tokens == 0.
+    var legacy = pre;
+    legacy.opaque_bytes = null;
+    try std.testing.expect(!(RequestTokenCalibration{ .request = legacy, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post));
+    try std.testing.expect(!(RequestTokenCalibration{ .request = legacy, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post_opaque));
+    var zero_text = pre;
+    zero_text.text_tokens = 0;
+    try std.testing.expect(!(RequestTokenCalibration{ .request = zero_text, .exact_input_tokens = 17_000, .ratio_only = true }).applies(post));
+}
+
+test "fuzz scaleClamped and ratio_only bounds monotonicity and image isolation" {
+    const seed: u64 = 0xCA1B_0001;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const img_id: [32]u8 = @splat(0x11);
+
+    for (0..512) |trial| {
+        const d: usize = if (trial % 17 == 0) 0 else if (trial % 19 == 0) std.math.maxInt(usize) else rand.intRangeAtMost(usize, 1, 500_000);
+        const n: usize = if (trial % 23 == 0) 0 else if (trial % 29 == 0) std.math.maxInt(usize) else rand.intRangeAtMost(usize, 1, 1_500_000);
+        const v1: usize = if (trial % 31 == 0) std.math.maxInt(usize) else rand.intRangeAtMost(usize, 0, 500_000);
+        const v2: usize = if (v1 == std.math.maxInt(usize)) v1 else v1 + rand.intRangeAtMost(usize, 0, 50_000);
+        const cal = RequestTokenCalibration{
+            .request = .{ .serialized_bytes = @max(1, d *| 4), .text_tokens = d, .estimated_input_tokens = d, .opaque_bytes = 64 },
+            .exact_input_tokens = n,
+            .ratio_only = true,
+        };
+        const s1 = scaleClamped(v1, cal);
+        const s2 = scaleClamped(v2, cal);
+        if (d > 0 and n > 0 and d <= 500_000 and n <= 1_500_000 and v1 <= 500_000 and v2 <= 550_000) {
+            try std.testing.expect(s1 >= (v1 + 1) / 2);
+            try std.testing.expect(s1 <= v1 * 2);
+            try std.testing.expect(s2 >= s1);
+            const post = RequestCost{ .serialized_bytes = @max(1, v1 * 4), .text_tokens = v1, .estimated_input_tokens = v1, .opaque_bytes = 0 };
+            try std.testing.expect(cal.applies(post));
+            try std.testing.expectEqual(@max(1, s1), calibrateProviderRequest(post, cal).estimated_input_tokens);
+            var post_img = post;
+            post_img.image_identity = img_id;
+            try std.testing.expect(!cal.applies(post_img));
+            var anchor = cal;
+            anchor.ratio_only = false;
+            anchor.request.image_identity = img_id;
+            post_img.opaque_bytes = 64;
+            const img_out = calibrateProviderRequest(post_img, anchor).estimated_input_tokens;
+            const img_want = @max(1, if (v1 >= d) n +| (v1 - d) else n -| (d - v1));
+            try std.testing.expectEqual(img_want, img_out);
+        }
+    }
 }

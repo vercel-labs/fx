@@ -3060,3 +3060,434 @@ test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 o
     else console.error(`opaque-reasoning gemini e2e evidence retained: ${root}`);
   }
 }, 120_000);
+
+type OpaqueKind = "anthropic_sig" | "openai_cipher" | "google_sig" | "google_sig_4676";
+
+function scaleClampedJs(v: number, n: number, d: number): number {
+  if (v === 0) return 0;
+  if (n === 0 || d === 0) return v;
+  if (n * 2 < d) return Math.ceil(v / 2);
+  if (n > d * 2) return v * 2;
+  return Math.ceil((v * n) / d);
+}
+
+function measureRatioBodyOutside(raw: string): {
+  visibleTokens: number;
+  pricedSigBytes: number;
+  pricedSigTokens: number;
+  unpricedOpaqueBytes: number;
+  imageCount: number;
+} {
+  let pricedSigBytes = 0;
+  let pricedSigTokens = 0;
+  let unpricedOpaqueBytes = 0;
+  let imageCount = 0;
+  let stripped = raw.replace(/"reasoningEncryptedContent":"([^"]*)"/g, (_m, val: string) => {
+    unpricedOpaqueBytes += val.length;
+    return '"reasoningEncryptedContent":""';
+  });
+  stripped = stripped.replace(/"redactedData":"([^"]*)"/g, (_m, val: string) => {
+    unpricedOpaqueBytes += val.length;
+    return '"redactedData":""';
+  });
+  stripped = stripped.replace(/"(?:thoughtSignature|signature)":"([^"]*)"/g, (full, val: string) => {
+    if (val.length === 0) return full;
+    pricedSigBytes += val.length;
+    if (val !== "skip_thought_signature_validator") pricedSigTokens += Math.ceil(val.length / 5);
+    return full.startsWith('"thoughtSignature"') ? '"thoughtSignature":""' : '"signature":""';
+  });
+  stripped = stripped.replace(/"data":\{"type":"data","data":"([A-Za-z0-9+/=]+)"\}/g, () => {
+    imageCount += 1;
+    return '"data":{"type":"data","data":""}';
+  });
+  return { visibleTokens: estimateTextTokens(stripped), pricedSigBytes, pricedSigTokens, unpricedOpaqueBytes, imageCount };
+}
+
+function makeRatioSse(opts: {
+  id: string;
+  kind?: OpaqueKind;
+  payload?: string;
+  plainReasoning?: string;
+  readPath?: string;
+  text?: string;
+  inputTokens?: number;
+}): Response {
+  const events: object[] = [];
+  if (opts.payload !== undefined && opts.kind !== undefined) {
+    events.push({ type: "reasoning-start", id: `rr_${opts.id}` });
+    if (opts.plainReasoning) events.push({ type: "reasoning-delta", id: `rr_${opts.id}`, delta: opts.plainReasoning });
+    const providerMetadata =
+      opts.kind === "anthropic_sig"
+        ? { anthropic: { signature: opts.payload } }
+        : opts.kind === "openai_cipher"
+          ? { openai: { reasoningEncryptedContent: opts.payload } }
+          : { google: { thoughtSignature: opts.payload } };
+    events.push({ type: "reasoning-end", id: `rr_${opts.id}`, providerMetadata });
+  }
+  const usage = opts.inputTokens === undefined ? undefined : { inputTokens: { total: opts.inputTokens }, outputTokens: { total: 20 } };
+  if (opts.readPath !== undefined) {
+    events.push({ type: "tool-call", toolCallId: `rtc_${opts.id}`, toolName: "read_file", input: { path: opts.readPath } });
+    events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(usage ? { usage } : {}) });
+  } else {
+    events.push({ type: "text-delta", id: `rt_${opts.id}`, delta: opts.text ?? "OK" });
+    events.push({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, ...(usage ? { usage } : {}) });
+  }
+  return fakeGatewaySse(events);
+}
+
+test("opaque reasoning: thinking signature pricing and scaled calibration across compaction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-ratio-e2e-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  writeFileSync(join(cwd, "tiny.txt"), "tiny content ok\n", { mode: 0o600 });
+  writeFileSync(join(cwd, "chunk.txt"), makeTokenAlignedFile("chunkaa", 24_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "big1.txt"), makeTokenAlignedFile("bigonea", 40_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "big2.txt"), makeTokenAlignedFile("bigtwoa", 40_000), { mode: 0o600 });
+  writeFileSync(join(cwd, "img1.png"), Buffer.from(PNG_RED_1X1_BASE64, "base64"), { mode: 0o600 });
+
+  const modelSig = "anthropic/reasoning-sig-test";
+  const modelCipher = "openai/cipher-ratio-test";
+  const modelImg = "openai/img-ratio-test";
+  const modelDenseCmp = "anthropic/dense-cmp-test";
+  const modelSparseCmp = "openai/sparse-cmp-test";
+  const modelOther = "fixture/other-route-test";
+
+  let summaryCalls = 0;
+  let handler: (raw: string) => Response = () => makeRatioSse({ id: "idle", text: "IDLE" });
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      if (isSummaryRequest(raw)) {
+        summaryCalls += 1;
+        return finalTextWithoutUsage("Turn 1\nIn between: compacted.");
+      }
+      return handler(raw);
+    },
+    {
+      models: [
+        { id: modelSig, type: "language", tags: ["tool-use", "reasoning"], context_window: 200_000, max_tokens: 8_000 },
+        { id: modelCipher, type: "language", tags: ["tool-use", "reasoning"], context_window: 200_000, max_tokens: 8_000 },
+        { id: modelImg, type: "language", tags: ["tool-use", "vision", "reasoning"], context_window: 200_000, max_tokens: 8_000 },
+        { id: modelDenseCmp, type: "language", tags: ["tool-use", "reasoning"], context_window: 60_000, max_tokens: 8_000 },
+        { id: modelSparseCmp, type: "language", tags: ["tool-use", "reasoning"], context_window: 36_000, max_tokens: 6_000 },
+        { id: modelOther, type: "language", tags: ["tool-use"], context_window: 200_000, max_tokens: 8_000 },
+      ],
+    },
+  );
+
+  const mkHome = (name: string, model: string) => {
+    const home = join(root, name);
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+    return home;
+  };
+
+  let passed = false;
+  try {
+    // Part (a1): anthropic.signature with empty reasoning text (100 KB -> 20,000 tok) + dense 1.7x text scaling.
+    {
+      const home = mkHome("home-sig", modelSig);
+      const sig100k = "ASIG_" + "S".repeat(99_995);
+      const sentExact: number[] = [];
+      const seenBodies: string[] = [];
+      handler = (raw) => {
+        seenBodies.push(raw);
+        const m = measureRatioBodyOutside(raw);
+        const exact = Math.ceil(1.7 * (m.visibleTokens + m.pricedSigTokens));
+        sentExact.push(exact);
+        if (seenBodies.length === 1) return makeRatioSse({ id: "s1", kind: "anthropic_sig", payload: sig100k, readPath: "tiny.txt", inputTokens: exact });
+        if (seenBodies.length === 2) return makeRatioSse({ id: "s2", readPath: "chunk.txt", inputTokens: exact });
+        return makeRatioSse({ id: "s3", text: "SIG_DONE", inputTokens: exact });
+      };
+      const trace = join(root, "trace-sig.log");
+      const res = await runOpaqueAsk({ root, home, cwd, model: modelSig, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: ["Read files."], label: "sig" });
+      expect(res.code, `sig trace=${trace} err=${res.errText}`).toBe(0);
+      expect(seenBodies[1]).toContain("ASIG_");
+      const d = parseDecisionTraces(trace);
+      expect(d.length, `sig trace=${trace}`).toBe(3);
+      const delta1 = d[1]!.text_tokens - d[0]!.text_tokens;
+      expect(delta1, `anthropic.signature (100 KB) must add ~20k tokens: ${d[1]!.raw}`).toBeGreaterThanOrEqual(19_500);
+      expect(delta1, `anthropic.signature (100 KB) must not exceed ~22k tokens: ${d[1]!.raw}`).toBeLessThanOrEqual(22_500);
+      const delta2 = d[2]!.text_tokens - d[1]!.text_tokens;
+      expect(delta2, `chunk.txt should add ~6k text tokens: ${d[2]!.raw}`).toBeGreaterThanOrEqual(5_000);
+      const expectedEst2 = sentExact[1]! + scaleClampedJs(delta2, sentExact[1]!, d[1]!.text_tokens);
+      expect(d[2]!.estimated_tokens, `non-image opaque text delta must scale by ~1.7x: ${d[2]!.raw}`).toBe(expectedEst2);
+      expect(d[2]!.estimated_tokens - sentExact[1]!, `scaled delta must exceed unscaled delta: ${d[2]!.raw}`).toBeGreaterThan(delta2 + 3_000);
+    }
+
+    // Part (a2): openai.reasoningEncryptedContent stays unpriced while text delta scales by 1.7x.
+    {
+      const home = mkHome("home-cipher", modelCipher);
+      const cipher100k = "OCIP_" + "Q".repeat(99_995);
+      const sentExact: number[] = [];
+      let step = 0;
+      handler = (raw) => {
+        step += 1;
+        const m = measureRatioBodyOutside(raw);
+        const exact = Math.ceil(1.7 * m.visibleTokens);
+        sentExact.push(exact);
+        if (step === 1) return makeRatioSse({ id: "c1", kind: "openai_cipher", payload: cipher100k, readPath: "chunk.txt", inputTokens: exact });
+        return makeRatioSse({ id: "c2", text: "CIPHER_DONE", inputTokens: exact });
+      };
+      const trace = join(root, "trace-cipher.log");
+      const res = await runOpaqueAsk({ root, home, cwd, model: modelCipher, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: ["Read chunk."], label: "cipher" });
+      expect(res.code, `cipher trace=${trace} err=${res.errText}`).toBe(0);
+      const d = parseDecisionTraces(trace);
+      expect(d.length, `cipher trace=${trace}`).toBe(2);
+      const delta1 = d[1]!.text_tokens - d[0]!.text_tokens;
+      expect(delta1, `openai cipher (100 KB) must stay unpriced: ${d[1]!.raw}`).toBeLessThan(10_000);
+      const expectedEst1 = sentExact[0]! + scaleClampedJs(delta1, sentExact[0]!, d[0]!.text_tokens);
+      expect(d[1]!.estimated_tokens, `cipher delta must scale by ~1.7x: ${d[1]!.raw}`).toBe(expectedEst1);
+    }
+
+    // Part (a3): image + openai cipher keeps delta strictly 1:1 (not scaled).
+    {
+      const home = mkHome("home-img", modelImg);
+      const cipher100k = "ICIP_" + "Q".repeat(99_995);
+      const sentExact: number[] = [];
+      let step = 0;
+      handler = (raw) => {
+        step += 1;
+        const m = measureRatioBodyOutside(raw);
+        const exact = Math.ceil(1.7 * m.visibleTokens) + 4_000;
+        sentExact.push(exact);
+        if (step === 1) return makeRatioSse({ id: "i1", kind: "openai_cipher", payload: cipher100k, readPath: "chunk.txt", inputTokens: exact });
+        return makeRatioSse({ id: "i2", text: "IMG_DONE", inputTokens: exact });
+      };
+      const trace = join(root, "trace-img.log");
+      const res = await runOpaqueAsk({ root, home, cwd, model: modelImg, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: ["--image", join(cwd, "img1.png"), "Inspect and read."], label: "img" });
+      expect(res.code, `img trace=${trace} err=${res.errText}`).toBe(0);
+      const d = parseDecisionTraces(trace);
+      expect(d.length, `img trace=${trace}`).toBe(2);
+      expect(d[1]!.has_images).toBe(true);
+      expect(d[1]!.estimated_tokens, `image delta must stay 1:1: ${d[1]!.raw}`).toBe(sentExact[0]! + (d[1]!.text_tokens - d[0]!.text_tokens));
+    }
+
+    // Part (b1): post-compaction keeps 1.7x clamped ratio (prior_input_tokens=none), then resets to exact anchor on next reply.
+    let denseSessionId = "";
+    {
+      const home = mkHome("home-dense-cmp", modelDenseCmp);
+      summaryCalls = 0;
+      const cipher80k = "DCIP_" + "Q".repeat(79_995);
+      const sentExact: number[] = [];
+      let step = 0;
+      handler = (raw) => {
+        step += 1;
+        const m = measureRatioBodyOutside(raw);
+        const factor = step <= 2 ? 1.7 : 1.3;
+        const exact = Math.ceil(factor * m.visibleTokens);
+        sentExact.push(exact);
+        if (step === 1) return makeRatioSse({ id: "d1", kind: "openai_cipher", payload: cipher80k, readPath: "big1.txt", inputTokens: exact });
+        if (step === 2) return makeRatioSse({ id: "d2", readPath: "tiny.txt", inputTokens: exact });
+        return makeRatioSse({ id: "d3", text: "DENSE_CMP_DONE", inputTokens: exact });
+      };
+      const trace = join(root, "trace-dense-cmp.log");
+      const prompt = "Read files. " + makeTokenAlignedFile("densein", 48_000);
+      const res = await runOpaqueAsk({ root, home, cwd, model: modelDenseCmp, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: [], label: "dense-cmp", stdinPrompt: prompt });
+      expect(res.code, `dense-cmp trace=${trace} err=${res.errText}`).toBe(0);
+      denseSessionId = res.json.session_id;
+      expect(summaryCalls, `dense-cmp must compact trace=${trace}`).toBeGreaterThanOrEqual(1);
+      const d = parseDecisionTraces(trace);
+      const cmpIdx = d.findIndex((x) => x.decision === "compact");
+      expect(cmpIdx, `dense-cmp missing compact decision: ${d.map((x) => x.raw).join("\n")}`).toBeGreaterThan(0);
+      const beforeCmp = d[cmpIdx - 1]!;
+      const afterCmp = d[cmpIdx + 1]!;
+      expect(afterCmp.decision, afterCmp.raw).toBe("no_op");
+      expect(afterCmp.prior_input_tokens, `post-compaction prior_input_tokens must stay null: ${afterCmp.raw}`).toBeNull();
+      const expectedAfter = scaleClampedJs(afterCmp.text_tokens, sentExact[0]!, beforeCmp.text_tokens);
+      expect(afterCmp.estimated_tokens, `post-compaction must apply ~1.7x ratio: ${afterCmp.raw}`).toBe(expectedAfter);
+      expect(afterCmp.estimated_tokens, `post-compaction must exceed unscaled text_tokens: ${afterCmp.raw}`).toBeGreaterThan(afterCmp.text_tokens + 1_000);
+      const resetStep = d[cmpIdx + 2]!;
+      expect(resetStep.prior_input_tokens, `next step must reset to exact anchor: ${resetStep.raw}`).toBe(sentExact[1]!);
+
+      // Route/model switch after compaction must NOT inherit the 1.7x ratio.
+      const traceSw = join(root, "trace-dense-switch.log");
+      handler = () => makeRatioSse({ id: "sw1", text: "SWITCH_DONE", inputTokens: 4_000 });
+      const resSw = await runOpaqueAsk({ root, home, cwd, model: modelOther, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: traceSw, args: ["--resume", denseSessionId, "After switch."], label: "dense-sw" });
+      expect(resSw.code, `dense-sw trace=${traceSw} err=${resSw.errText}`).toBe(0);
+      const dSw = parseDecisionTraces(traceSw);
+      expect(dSw[0]!.prior_input_tokens, dSw[0]!.raw).toBeNull();
+      expect(dSw[0]!.estimated_tokens, `model switch must not inherit ratio: ${dSw[0]!.raw}`).toBe(dSw[0]!.text_tokens);
+    }
+
+    // Part (b2): post-compaction keeps 0.75x clamped ratio for sparse models.
+    {
+      const home = mkHome("home-sparse-cmp", modelSparseCmp);
+      summaryCalls = 0;
+      const sentExact: number[] = [];
+      let step = 0;
+      handler = (raw) => {
+        step += 1;
+        const m = measureRatioBodyOutside(raw);
+        const exact = Math.ceil(0.75 * m.visibleTokens);
+        sentExact.push(exact);
+        if (step === 1) return makeRatioSse({ id: "sp1", readPath: "big1.txt", inputTokens: exact });
+        if (step === 2) return makeRatioSse({ id: "sp2", readPath: "big2.txt", inputTokens: exact });
+        return makeRatioSse({ id: "sp3", text: "SPARSE_CMP_DONE", inputTokens: exact });
+      };
+      const trace = join(root, "trace-sparse-cmp.log");
+      const prompt = "Read files. " + makeTokenAlignedFile("sparsei", 56_000);
+      const res = await runOpaqueAsk({ root, home, cwd, model: modelSparseCmp, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: [], label: "sparse-cmp", stdinPrompt: prompt });
+      expect(res.code, `sparse-cmp trace=${trace} err=${res.errText}`).toBe(0);
+      expect(summaryCalls, `sparse-cmp must compact trace=${trace}`).toBeGreaterThanOrEqual(1);
+      const d = parseDecisionTraces(trace);
+      const cmpIdx = d.findIndex((x) => x.decision === "compact");
+      expect(cmpIdx, `sparse-cmp missing compact decision: ${d.map((x) => x.raw).join("\n")}`).toBeGreaterThan(0);
+      const sentBefore = d.slice(0, cmpIdx).filter((x) => x.decision === "no_op");
+      const lastSentBefore = sentBefore.at(-1)!;
+      const exactBefore = sentExact[sentBefore.length - 1]!;
+      const afterCmp = d[cmpIdx + 1]!;
+      expect(afterCmp.decision, afterCmp.raw).toBe("no_op");
+      expect(afterCmp.prior_input_tokens, afterCmp.raw).toBeNull();
+      const expectedAfter = scaleClampedJs(afterCmp.text_tokens, exactBefore, lastSentBefore.text_tokens);
+      expect(afterCmp.estimated_tokens, `sparse post-compaction must apply ~0.75x ratio: ${afterCmp.raw}`).toBe(expectedAfter);
+      expect(afterCmp.estimated_tokens, `sparse post-compaction must be below unscaled text_tokens: ${afterCmp.raw}`).toBeLessThan(afterCmp.text_tokens - 500);
+    }
+
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`ratio-e2e evidence retained: ${root}`);
+  }
+}, 120_000);
+
+test("opaque reasoning: outside fixed-seed fuzz clamps ratio and prices thinking signatures", async () => {
+  const masterSeed = 0x09ac0002;
+  const masterRng = mulberry32(masterSeed);
+  const root = mkdtempSync(join(tmpdir(), "fx-ratio-fuzz-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  writeFileSync(join(cwd, "big.txt"), makeTokenAlignedFile("fuzzbig", 44_000), { mode: 0o600 });
+
+  const ratios = [0.3, 0.4, 0.6, 0.75, 1.0, 1.35, 1.7, 2.2, 3.0];
+  const kinds: OpaqueKind[] = ["anthropic_sig", "openai_cipher", "google_sig", "google_sig_4676"];
+  const models: Array<{ id: string; type: string; tags: string[]; context_window: number; max_tokens: number }> = [];
+  for (let t = 0; t < 20; t++) {
+    const wantCompact = t % 3 === 0;
+    const r = ratios[t % ratios.length]!;
+    const eff = Math.max(0.5, Math.min(2.0, r));
+    models.push({
+      id: `fixture/ratio-fuzz-${t}`,
+      type: "language",
+      tags: ["tool-use", "reasoning"],
+      context_window: wantCompact ? Math.round(6_000 + 20_000 * eff / 0.8) : 250_000,
+      max_tokens: 6_000,
+    });
+  }
+
+  let activeHandler: (raw: string) => Response = () => makeRatioSse({ id: "missing", text: "MISSING" });
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => {
+      if (isSummaryRequest(raw)) return finalTextWithoutUsage("Turn 1\nIn between: compacted fuzz.");
+      return activeHandler(raw);
+    },
+    { models },
+  );
+
+  let passed = false;
+  try {
+    for (let trial = 0; trial < 20; trial++) {
+      const trialSeed = Math.floor(masterRng() * 0xffffffff) >>> 0;
+      const rng = mulberry32(trialSeed);
+      const ratio = ratios[trial % ratios.length]!;
+      const kind = kinds[Math.floor(rng() * kinds.length)]!;
+      const wantCompact = trial % 3 === 0;
+      const model = `fixture/ratio-fuzz-${trial}`;
+      const trialRoot = join(root, `t-${trial}`);
+      const home = join(trialRoot, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+
+      const fname = `rf_${trial}.txt`;
+      const fsize = 2_000 + Math.floor(rng() * 10_000);
+      writeFileSync(join(cwd, fname), makeTokenAlignedFile(`rf${trial}`, fsize), { mode: 0o600 });
+
+      const sigLen = 40_000 + Math.floor(rng() * 60_000);
+      const payload = `RF${trial}_` + "K".repeat(sigLen);
+      const plainReasoning = rng() < 0.5 ? makeTokenAlignedFile(`pr${trial}`, 64 + Math.floor(rng() * 128)) : undefined;
+
+      type StepObs = { exact: number; real: number; visibleTokens: number; pricedSigBytes: number; unpricedOpaqueBytes: number };
+      const obs: StepObs[] = [];
+      let call = 0;
+      activeHandler = (raw) => {
+        call += 1;
+        const m = measureRatioBodyOutside(raw);
+        const sigBill = kind === "google_sig_4676" ? Math.ceil((m.pricedSigBytes * 1_000) / 4_676) : m.pricedSigTokens;
+        const real = Math.max(1, Math.ceil(ratio * m.visibleTokens) + sigBill);
+        obs.push({ exact: real, real, visibleTokens: m.visibleTokens, pricedSigBytes: m.pricedSigBytes, unpricedOpaqueBytes: m.unpricedOpaqueBytes });
+        if (call === 1) return makeRatioSse({ id: `f${trial}_1`, kind, payload, plainReasoning, readPath: wantCompact ? "big.txt" : fname, inputTokens: real });
+        if (call === 2) return makeRatioSse({ id: `f${trial}_2`, readPath: wantCompact ? "big.txt" : fname, inputTokens: real });
+        if (call === 3 && wantCompact) return makeRatioSse({ id: `f${trial}_3`, readPath: fname, inputTokens: real });
+        return makeRatioSse({ id: `f${trial}_4`, text: `RFUZZ_${trial}_OK`, inputTokens: real });
+      };
+
+      const trace = join(trialRoot, "trace.log");
+      const promptPad = makeTokenAlignedFile(`pad${trial}`, wantCompact ? 12_000 : 4_000);
+      const prompt = `[RFUZZ:${trial}] Run trial. ${promptPad}`;
+      const res = await runOpaqueAsk({ root: trialRoot, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace, args: [], label: `t${trial}`, stdinPrompt: prompt });
+      const diag = `seed=0x${trialSeed.toString(16)} trial=${trial} ratio=${ratio} kind=${kind} wantCompact=${wantCompact} trace=${trace}`;
+      expect(res.code, `${diag} err=${res.errText}`).toBe(0);
+
+      const d = parseDecisionTraces(trace).filter((x) => x.request_bytes > 0);
+      const rawLines = readFileSync(trace, "utf8").split("\n");
+      let sentIdx = 0;
+      let prevText = 0;
+      let prevExact = 0;
+      let prevOpaque = false;
+      let prevCompacted = false;
+      let sawCompact = false;
+      let lineCursor = 0;
+      for (let i = 0; i < d.length; i++) {
+        const cur = d[i]!;
+        const stepDiag = `${diag} step=${i} cur=${cur.raw}`;
+        const curLineIdx = rawLines.indexOf(cur.raw, lineCursor);
+        const between = curLineIdx > lineCursor ? rawLines.slice(lineCursor, curLineIdx) : [];
+        if (between.some((l) => l.includes("event=installed"))) {
+          sawCompact = true;
+          prevCompacted = true;
+        }
+        if (curLineIdx >= 0) lineCursor = curLineIdx + 1;
+        if (cur.decision === "compact") {
+          const nextLine = curLineIdx >= 0 ? (rawLines[curLineIdx + 1] ?? "") : "";
+          if (!nextLine.includes("reason=nothing_to_compact")) continue;
+        }
+        const o = obs[sentIdx]!;
+        const curOpaque = o.pricedSigBytes > 0 || o.unpricedOpaqueBytes > 0;
+        if (sentIdx > 0) {
+          if (prevCompacted) {
+            expect(cur.prior_input_tokens, stepDiag).toBeNull();
+            expect(cur.estimated_tokens, stepDiag).toBe(Math.max(1, scaleClampedJs(cur.text_tokens, prevExact, prevText)));
+            // Clamped ratio law: estimated stays within [ceil(text/2), 2*text] (or >= 1).
+            expect(cur.estimated_tokens, stepDiag).toBeGreaterThanOrEqual(Math.max(1, Math.ceil(cur.text_tokens / 2)));
+            expect(cur.estimated_tokens, stepDiag).toBeLessThanOrEqual(Math.max(1, cur.text_tokens * 2));
+          } else if (curOpaque) {
+            expect(cur.prior_input_tokens, stepDiag).toBe(prevExact);
+            const delta = Math.abs(cur.text_tokens - prevText);
+            const scaled = scaleClampedJs(delta, prevExact, prevText);
+            const want = cur.text_tokens >= prevText ? prevExact + scaled : Math.max(0, prevExact - scaled);
+            expect(cur.estimated_tokens, stepDiag).toBe(Math.max(1, want));
+            if (!prevOpaque && kind !== "openai_cipher") {
+              const sigDelta = Math.ceil(o.pricedSigBytes / 5);
+              expect(cur.text_tokens - prevText, `priced signature missing: ${stepDiag}`).toBeGreaterThanOrEqual(sigDelta - 16);
+            }
+            if (!prevOpaque && kind === "openai_cipher") {
+              expect(Math.abs(cur.text_tokens - o.visibleTokens), `openai cipher leaked into text_tokens: ${stepDiag}`).toBeLessThanOrEqual(256);
+            }
+          }
+        }
+        prevText = cur.text_tokens;
+        prevExact = o.exact;
+        prevOpaque = curOpaque;
+        prevCompacted = false;
+        sentIdx += 1;
+      }
+      expect(sentIdx, diag).toBe(obs.length);
+      if (wantCompact) expect(sawCompact, `expected compaction: ${diag}`).toBe(true);
+    }
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`ratio-fuzz evidence retained: ${root}`);
+  }
+}, 180_000);

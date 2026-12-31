@@ -220,6 +220,7 @@ pub const Agent = struct {
 
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
         self.dropHistory(alloc);
+        self.request_token_calibration = null;
         // A new conversation lists what the toolbox holds now.
         self.toolbox_menu.clear(alloc);
         // The new conversation's instructions and tools can differ, so its
@@ -236,8 +237,8 @@ pub const Agent = struct {
     pub fn dropHistory(self: *Agent, alloc: Allocator) void {
         for (self.history.items) |turn| types.freeHistoryTurn(alloc, turn);
         self.history.clearRetainingCapacity();
-        // Cleared history no longer resembles the calibrated request.
-        self.request_token_calibration = null;
+        // Cleared history keeps only the calibrated ratio until the next reply.
+        if (self.request_token_calibration) |*c| c.cost.ratio_only = true;
         self.request_byte_limit = null;
         // The notes that carried rule changes may have gone with the turns,
         // so the next turn takes the rules as they are now, not as a kept
@@ -372,7 +373,7 @@ pub const Agent = struct {
     /// took for its `model`, from its calibration, if known.
     pub fn lastTakenRequestBytes(self: *const Agent, provider_label: []const u8, model: []const u8) ?usize {
         const calibration = self.request_token_calibration orelse return null;
-        if (!model_provider.routeKeyMatches(calibration.routeSlice(), provider_label, model)) return null;
+        if (calibration.cost.ratio_only or !model_provider.routeKeyMatches(calibration.routeSlice(), provider_label, model)) return null;
         return calibration.cost.request.serialized_bytes;
     }
 
@@ -501,7 +502,7 @@ pub const Agent = struct {
         var kept_left: usize = 0;
         for (history) |turn| switch (turn) {
             .compacted_summary => |entry| if (compactor.replacesPriorContext(entry.summary)) {
-                self.request_token_calibration = null;
+                if (self.request_token_calibration) |*c| c.cost.ratio_only = true;
                 compactions = entry.compaction_count;
                 kept_left = entry.kept_turns;
             },
@@ -537,7 +538,7 @@ pub const Agent = struct {
     fn restoreCalibrationFromCalls(self: *Agent, execution: types.ExecutionMemory, route: []const u8, place: CallPlace) void {
         for (execution.model_calls) |call| {
             if (call.purpose == .compaction) {
-                if (call.outcome == .completed) self.request_token_calibration = null;
+                if (self.request_token_calibration) |*c| c.cost.ratio_only = c.cost.ratio_only or call.outcome == .completed;
                 continue;
             }
             if (!liveStoresCalibration(call, execution.tool_steps, route)) continue;
@@ -1037,9 +1038,10 @@ test "a resumed Agent accepts a lower same-turn calibration count and scales fro
     try std.testing.expectEqual(60_000 + (img_third.text_tokens - img_second.text_tokens), img_calibrated.estimated_input_tokens);
 }
 
-test "a compaction after a saved estimate leaves no calibration, and a calibrated Agent keeps its own" {
+test "a compaction after a saved estimate keeps only ratio_only calibration, and a calibrated Agent keeps its own" {
     const alloc = std.testing.allocator;
     const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    const next_cost = runtime_prompt_context.RequestCost{ .serialized_bytes = 800, .text_tokens = 200, .estimated_input_tokens = 200 };
     const estimate = runtime_prompt_context.estimateOf(measured);
 
     var compacted_after = [_]types.ModelCallRecord{
@@ -1050,6 +1052,10 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     var compacted: Agent = .{};
     defer compacted.deinit(alloc);
     compacted.restoreRequestTokenCalibration(&compacted_history, fixture_route);
+    try std.testing.expect(compacted.request_token_calibration.?.cost.ratio_only);
+    try std.testing.expectEqual(@as(?usize, null), compacted.lastTakenRequestBytes("gateway", "fixture/model"));
+    try std.testing.expectEqual(@as(usize, 180), runtime_prompt_context.calibrateProviderRequest(next_cost, compacted.request_token_calibration.?.cost).estimated_input_tokens);
+    compacted.restoreRequestTokenCalibration(&compacted_history, "gateway\x00other/model");
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), compacted.request_token_calibration);
 
     // A compaction the provider failed installed nothing, so the estimate before it still counts.
@@ -1061,14 +1067,19 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     var failed: Agent = .{};
     defer failed.deinit(alloc);
     failed.restoreRequestTokenCalibration(&failed_history, fixture_route);
+    try std.testing.expect(!failed.request_token_calibration.?.cost.ratio_only);
+    try std.testing.expectEqual(@as(?usize, 400), failed.lastTakenRequestBytes("gateway", "fixture/model"));
     try std.testing.expectEqual(@as(usize, 90), failed.request_token_calibration.?.cost.exact_input_tokens);
 
-    // A summary that replaces the turns before it clears the calibration too.
+    // A summary that replaces the turns before it leaves ratio_only calibration; clearHistory and restoreHistory drop it.
     const before = calibratedHistory(&failed_compaction);
     var summarized = [_]types.HistoryTurn{ before[0], checkpointTurn("<context_handoff>summary</context_handoff>", 1) };
     var summary_agent: Agent = .{};
     defer summary_agent.deinit(alloc);
     summary_agent.restoreRequestTokenCalibration(&summarized, fixture_route);
+    try std.testing.expect(summary_agent.request_token_calibration.?.cost.ratio_only);
+    try std.testing.expectEqual(@as(?usize, null), summary_agent.lastTakenRequestBytes("gateway", "fixture/model"));
+    summary_agent.clearHistory(alloc);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), summary_agent.request_token_calibration);
 
     var live = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
@@ -1076,8 +1087,14 @@ test "a compaction after a saved estimate leaves no calibration, and a calibrate
     var calibrated: Agent = .{};
     defer calibrated.deinit(alloc);
     calibrated.storeRequestTokenCalibration(fixture_route, .{ .request = measured, .exact_input_tokens = 7 });
+    calibrated.dropHistory(alloc);
+    try std.testing.expect(calibrated.request_token_calibration.?.cost.ratio_only);
+    try std.testing.expectEqual(@as(?usize, null), calibrated.lastTakenRequestBytes("gateway", "fixture/model"));
     calibrated.restoreRequestTokenCalibration(&live_history, fixture_route);
     try std.testing.expectEqual(@as(usize, 7), calibrated.request_token_calibration.?.cost.exact_input_tokens);
+    try std.testing.expect(calibrated.request_token_calibration.?.cost.ratio_only);
+    calibrated.storeRequestTokenCalibration(fixture_route, .{ .request = measured, .exact_input_tokens = 11 });
+    try std.testing.expect(!calibrated.request_token_calibration.?.cost.ratio_only);
 }
 
 test "a resumed Agent skips a saved call the live path would not store" {

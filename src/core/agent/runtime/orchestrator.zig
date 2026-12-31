@@ -14781,6 +14781,12 @@ test "compactionSize applies text correction only when opaque_bytes is explicitl
             try std.testing.expect(correction == null);
         }
     }
+    agent.storeRequestTokenCalibration("gateway\x00m", .{
+        .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = 0 },
+        .exact_input_tokens = 5_000,
+        .ratio_only = true,
+    });
+    try std.testing.expect(compactionSize(&agent, .{}, 80, .gateway, "m").correction == null);
 }
 
 /// The sizes compaction works with for `provider`'s `model`, including what
@@ -14800,7 +14806,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0 and !cost.ratio_only) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
@@ -17404,7 +17410,7 @@ fn processQueuedPromptLoop(
                             request_cost.text_tokens,
                             if (request_cost.image_identity != null) "true" else "false",
                             if (request_cost.image_identity != null and applicable_calibration != null) "true" else "false",
-                            compactor.traceOptUsize(&prior_input_buf, if (applicable_calibration) |calibration| calibration.exact_input_tokens else null),
+                            compactor.traceOptUsize(&prior_input_buf, if (applicable_calibration) |c| if (!c.ratio_only) c.exact_input_tokens else null else null),
                             compactor.traceOptUsize(&usable_buf, usable_tokens),
                             compactor.traceOptUsize(&compact_at_buf, compact_at_tokens),
                             job.agent_settings.auto_compact_percent,
@@ -17706,7 +17712,7 @@ fn processQueuedPromptLoop(
                             .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
-                        agent.request_token_calibration = null;
+                        if (agent.request_token_calibration) |*c| c.cost.ratio_only = true;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
