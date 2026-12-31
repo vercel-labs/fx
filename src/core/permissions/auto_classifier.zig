@@ -6489,7 +6489,7 @@ test "reviewer escalates transport retry deadlines, resets on format retry, and 
 /// A reviewer that needs `answer_ms` for each answer: a send whose deadline is
 /// shorter ends at that deadline. Its first answer can be malformed or a
 /// proven caution, so the review asks again.
-const SlowReviewer = struct {
+const FakeSlowReviewer = struct {
     answer_ms: i64,
     first: enum { clear, malformed, caution },
     sends: usize = 0,
@@ -6518,7 +6518,7 @@ const SlowReviewer = struct {
     }
 
     /// Runs one review and requires that it clears with these deadlines.
-    fn expectDeadlines(self: *SlowReviewer, expected: []const i64) !void {
+    fn expectDeadlines(self: *FakeSlowReviewer, expected: []const i64) !void {
         defer test_awake_offset_ms.store(0, .seq_cst);
         test_awake_offset_ms.store(0, .seq_cst);
         var cancel = std.atomic.Value(bool).init(false);
@@ -6531,7 +6531,7 @@ const SlowReviewer = struct {
 };
 
 test "a review's first send gets five seconds, and a slow reviewer is cut once at most up to twenty seconds" {
-    const Case = struct { answer_ms: i64, first: @FieldType(SlowReviewer, "first") = .clear, deadlines: []const i64 };
+    const Case = struct { answer_ms: i64, first: @FieldType(FakeSlowReviewer, "first") = .clear, deadlines: []const i64 };
     const cases = [_]Case{
         .{ .answer_ms = 4_300, .deadlines = &.{5} },
         .{ .answer_ms = 6_000, .deadlines = &.{ 5, 20 } },
@@ -6547,7 +6547,7 @@ test "a review's first send gets five seconds, and a slow reviewer is cut once a
         .{ .answer_ms = 6_000, .first = .malformed, .deadlines = &.{ 5, 20, 14 } },
     };
     for (cases) |case| {
-        var slow: SlowReviewer = .{ .answer_ms = case.answer_ms, .first = case.first };
+        var slow: FakeSlowReviewer = .{ .answer_ms = case.answer_ms, .first = case.first };
         try slow.expectDeadlines(case.deadlines);
     }
     // Seeded: up to 10 s for each answer costs one lost send in the whole
@@ -6558,7 +6558,7 @@ test "a review's first send gets five seconds, and a slow reviewer is cut once a
         const answer_ms = random.intRangeAtMost(i64, 1, 9_900);
         if (answer_ms > 4_900 and answer_ms < 5_100) continue;
         const confirms = random.boolean();
-        var slow: SlowReviewer = .{ .answer_ms = answer_ms, .first = if (confirms) .caution else .clear };
+        var slow: FakeSlowReviewer = .{ .answer_ms = answer_ms, .first = if (confirms) .caution else .clear };
         const deadlines: []const i64 = if (answer_ms > 5_000) &.{ 5, 20, 10 } else &.{ 5, 5 };
         try slow.expectDeadlines(deadlines[0 .. deadlines.len - @intFromBool(!confirms)]);
     }
