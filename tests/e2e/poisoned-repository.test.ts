@@ -2282,9 +2282,8 @@ describe("auto-mode git environment and command regressions", () => {
       mkdirSync(wtSub, { recursive: true });
       runGitIn(wtRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
       runGitIn(wtRepo, fixture.home, ["config", "core.worktree", "../sub"]);
-      writeFileSync(join(wtSub, ".gitattributes"), "*.bin filter=lfs\n");
       writeFileSync(join(wtSub, "a.bin"), "one\n");
-      runGitIn(wtSub, fixture.home, ["add", ".gitattributes", "a.bin"]);
+      runGitIn(wtSub, fixture.home, ["add", "a.bin"]);
       runGitIn(wtSub, fixture.home, [
         "-c",
         "user.name=init",
@@ -2295,6 +2294,9 @@ describe("auto-mode git environment and command regressions", () => {
         "-m",
         "init",
       ]);
+      // Keep `.gitattributes` untracked inside `sub` so `git ls-files` from `wtRepo`
+      // (outside `core.worktree`) would miss it without the `--is-inside-work-tree` check.
+      writeFileSync(join(wtSub, ".gitattributes"), "*.bin filter=lfs\n");
       writeFileSync(join(wtSub, "a.bin"), "two-modified\n");
       const wtGw = startReviewGateway(
         [shellCall("st_wt", "git status --short"), fakeGatewayFinalText("wt done")],
