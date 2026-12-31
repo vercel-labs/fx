@@ -647,6 +647,7 @@ const ToolCallClock = struct {
 const FinalToolResult = struct {
     call_id: []u8,
     hook_replaced: bool,
+    failed: bool = false,
     preview: ?ask_tool_call_json.ResultPreview,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
@@ -3523,6 +3524,11 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
                 record.result_preview = own;
                 own_shown = true;
             }
+            if (final.failed and !std.mem.eql(u8, record.status, "error")) if (ctx.alloc.dupe(u8, "error")) |err_status| {
+                mem_utils.free(ctx.alloc, record.status);
+                record.status = err_status;
+                if (std.mem.eql(u8, record.name, "shell")) record.error_category = .tool_failed;
+            } else |_| {}; // Keep prior status on OOM; result preview already holds the replacement.
             break;
         }
         if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
@@ -3549,7 +3555,7 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
         .tool_result => |value| value,
         else => return,
     };
-    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced, result.status == .failure) catch |err| {
         // The record then has no `result`, never the tool's own output.
         debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={t}", .{ result.call.name, err });
     };
@@ -3558,14 +3564,14 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
 /// Notes that the runtime settled `call_id`. A hook's replacement is masked
 /// here, on its own; the tool's own output was masked whole when its record
 /// was made, before the runtime's budget could cut a secret from its key.
-fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool, failed: bool) Allocator.Error!void {
     const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
     errdefer if (preview) |value| value.deinit(ctx.alloc);
     const owned_id = try ctx.alloc.dupe(u8, call_id);
     errdefer mem_utils.free(ctx.alloc, owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .failed = failed, .preview = preview });
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
@@ -15656,7 +15662,7 @@ test "CLI ask latches shell result secret cut per session across interact and st
         null,
         null,
     );
-    try appendFinalToolResult(&ctx, "call_hook_latched", "HOOK-UNMASKED", true);
+    try appendFinalToolResult(&ctx, "call_hook_latched", "HOOK-UNMASKED", true, false);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     attachFinalResultsLocked(&ctx);
     ctx.tool_call_records_mutex.unlock(io_mod.getIo());
