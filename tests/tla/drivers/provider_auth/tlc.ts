@@ -9,7 +9,7 @@ import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
 
 const tlaDir = join(TLA_ROOT, "sdk");
 
-export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed"] as const;
+export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoForeignToken", "ScopedAuth", "KeyNeverRefreshed", "NoOrphanWait"] as const;
 export type Property = (typeof PROPERTIES)[number];
 export type Verdict = "HOLDS" | "VIOLATED" | "TOOL_ERROR";
 
@@ -30,6 +30,16 @@ export interface Setup {
   recheck?: boolean;
   /** The host's refreshLock: refreshes take turns across memories. */
   lock?: boolean;
+  /** The host may keep or return an older token and reject token 1. */
+  staleHost?: boolean;
+  /** Planted bug: Best follows only one hop in desc. */
+  singleHop?: boolean;
+  /** Planted bug: Save records only sup -> next, omitting cur -> next. */
+  dropCurEdge?: boolean;
+  /** Scenario: Grok userinfo may fail transiently after rotation. */
+  verifyFail?: boolean;
+  /** Planted bug: transient verifyFail drops the rotated refresh token. */
+  dropRotatedRt?: boolean;
 }
 
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -60,6 +70,11 @@ export function constantDefinitions(setup: Setup): string {
     `MCSharedMemory == ${bool(setup.sharedMemory ?? false)}`,
     `MCRecheck == ${bool(setup.recheck ?? false)}`,
     `MCLock == ${bool(setup.lock ?? false)}`,
+    `MCStaleHost == ${bool(setup.staleHost ?? false)}`,
+    `MCSingleHop == ${bool(setup.singleHop ?? false)}`,
+    `MCDropCurEdge == ${bool(setup.dropCurEdge ?? false)}`,
+    `MCVerifyFail == ${bool(setup.verifyFail ?? false)}`,
+    `MCDropRotatedRt == ${bool(setup.dropRotatedRt ?? false)}`,
   ].join("\n");
 }
 
@@ -68,6 +83,8 @@ export const constantOverrides = [
   "UrlOf <- MCUrlOf", "Expiring <- MCExpiring", "Rejecting <- MCRejecting", "ForeignRefresh <- MCForeignRefresh",
   "CheckAccount <- MCCheckAccount", "ScopeAll <- MCScopeAll", "NoSingleFlight <- MCNoSingleFlight",
   "SharedMemory <- MCSharedMemory", "Recheck <- MCRecheck", "Lock <- MCLock",
+  "StaleHost <- MCStaleHost", "SingleHop <- MCSingleHop", "DropCurEdge <- MCDropCurEdge",
+  "VerifyFail <- MCVerifyFail", "DropRotatedRt <- MCDropRotatedRt",
 ].map((line) => `  ${line}`).join("\n");
 
 export interface TlcRun { exitCode: number; log: string; dir: string; command: string[] }

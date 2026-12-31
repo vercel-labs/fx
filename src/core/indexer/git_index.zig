@@ -148,9 +148,9 @@ fn parse(arena: Allocator, data: []const u8, hash: HashFormat) Allocator.Error!O
         };
         previous = path;
         if (path.len == 0) return .{ .unavailable = "index_empty_path" };
-        // Unmerged paths carry stages 1 to 3 in sequence; keep the first.
-        if (stage != 0 and kept > 0 and std.mem.eql(u8, entries[kept - 1].path, path)) continue;
-        entries[kept] = .{ .path = path, .gitlink = mode & mode_type_mask == mode_gitlink };
+        // Unmerged paths carry stages 1 to 3 in sequence; keep the first, preserving gitlink across stages.
+        if (stage != 0 and kept > 0 and std.mem.eql(u8, entries[kept - 1].path, path)) kept -= 1 else entries[kept] = .{ .path = path, .gitlink = false };
+        entries[kept].gitlink = entries[kept].gitlink or mode & mode_type_mask == mode_gitlink;
         kept += 1;
     }
 
@@ -325,4 +325,21 @@ test "index reader rejects truncated, hostile and unsupported indexes" {
     const suffix = std.mem.find(u8, bad_prefix, "b/c.txt").?;
     bad_prefix[suffix - 1] = 0x7f;
     try std.testing.expectEqualStrings("index_prefix", (try parse(arena, bad_prefix, .sha1)).unavailable);
+}
+
+test "index reader preserves gitlink when any unmerged stage is mode 160000" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]TestEntry{
+        .{ .path = "f_to_g", .mode = 0o100644, .stage = 1 },
+        .{ .path = "f_to_g", .mode = 0o160000, .stage = 2 },
+        .{ .path = "f_to_g", .mode = 0o100644, .stage = 3 },
+        .{ .path = "g_to_f", .mode = 0o160000, .stage = 1 },
+        .{ .path = "g_to_f", .mode = 0o100644, .stage = 2 },
+        .{ .path = "plain_c", .mode = 0o100644, .stage = 1 },
+        .{ .path = "plain_c", .mode = 0o100755, .stage = 2 },
+    };
+    const data = try buildForTest(arena, 2, .sha1, &entries, "");
+    try expectPaths(try parse(arena, data, .sha1), &.{ "f_to_g", "g_to_f", "plain_c" }, &.{ "f_to_g", "g_to_f" });
 }

@@ -49,6 +49,8 @@ test {
     _ = @import("core/agent/worker_runtime.zig");
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
+    _ = @import("core/auth/oauth_transport.zig");
+    _ = @import("core/execution/child_env_fuzz_test.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");
@@ -225,4 +227,5 @@ test {
     _ = @import("core/execution/managed_execution.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/input/gesture_state.zig");
+    _ = @import("core/workspace/pathing.zig");
 }
