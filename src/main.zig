@@ -6510,11 +6510,12 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
 /// fx before it reads or writes anything there.
 fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     const value = io_mod.getenvFromRaw(raw_env, "FX_HOME") orelse return;
-    profile_paths.useFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
+    selectFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
         try writeStderrFast(switch (err) {
             error.FxHomeNotAbsolute => "fx: FX_HOME must be an absolute path\n",
             error.FxHomeIsRoot => "fx: FX_HOME can't be the root folder\n",
-            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder; fx keeps its folder private\n",
+            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n",
+            error.FxHomeUnresolvable => "fx: can't find the folder in FX_HOME; check the path\n",
         });
         exitFast(1);
     };
@@ -6525,6 +6526,56 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     // fx creates its own folder on first use, but opens the folder that holds
     // it directly, so that one has to exist.
     if (profile_paths.fxHomeParent()) |parent| createFolderPathRaw(parent);
+}
+
+noinline fn selectFxHome(value: []const u8, home: ?[]const u8) profile_paths.FxHomeError!void {
+    if (value.len == 0) return;
+    if (!std.Io.Dir.path.isAbsolute(value) or std.mem.findScalar(u8, value, 0) != null) return error.FxHomeNotAbsolute;
+    var bufs: [3][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const norm_val = profile_paths.normalizeAbsolutePosix(value, &bufs[0]) orelse return error.FxHomeUnresolvable;
+    if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
+    const real_home: ?[]const u8 = if (home) |h| (if (std.Io.Dir.path.isAbsolute(h) and std.mem.findScalar(u8, h, 0) == null) realPathPrefix(h, &bufs[1]) orelse return error.FxHomeUnresolvable else null) else null;
+    for ([_][]const u8{ value, norm_val }) |candidate| {
+        const real_val = realPathPrefix(candidate, &bufs[2]) orelse return error.FxHomeUnresolvable;
+        if (std.mem.eql(u8, real_val, "/")) return error.FxHomeIsRoot;
+        if (real_home) |rh| if (profile_paths.isSameOrAncestor(real_val, rh)) return error.FxHomeIsHome;
+    }
+    try profile_paths.useFxHome(value, home);
+}
+
+/// Resolves the deepest existing prefix of absolute POSIX `path` with libc
+/// `realpath` (and `F_GETPATH` on macOS to collapse firmlinks and stored form),
+/// appends the remaining tail, and normalizes lexically into `out`.
+/// Fails closed on errors other than `NOENT`/`NOTDIR` or paths that do not fit
+/// with a trailing NUL. Runs before fx's I/O is set up.
+noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
+    const max_path = std.Io.Dir.max_path_bytes;
+    var c_buf: [max_path]u8 = undefined;
+    var join_buf: [max_path * 2]u8 = undefined;
+    var end = path.len;
+    while (true) {
+        const trimmed = std.mem.trimEnd(u8, path[0..end], "/");
+        const prefix = if (trimmed.len == 0) "/" else trimmed;
+        if (prefix.len >= max_path) return null;
+        @memcpy(c_buf[0..prefix.len], prefix);
+        c_buf[prefix.len] = 0;
+        if (std.c.realpath(c_buf[0..prefix.len :0].ptr, join_buf[0..max_path])) |ptr| {
+            if (comptime builtin.target.os.tag == .macos) {
+                const fd = std.c.open(ptr, .{ .EVTONLY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+                if (fd < 0) return null;
+                defer _ = std.c.close(fd);
+                if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&join_buf)) == -1) return null;
+            }
+            const rlen = std.mem.findScalar(u8, join_buf[0..max_path], 0) orelse return null;
+            const tail = path[end..];
+            if (rlen + tail.len > join_buf.len) return null;
+            @memcpy(join_buf[rlen..][0..tail.len], tail);
+            return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
+        }
+        const err = std.posix.errno(-1);
+        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR)) return null;
+        end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
+    }
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or
@@ -6592,6 +6643,183 @@ test "FX_HOME creates missing parent folders without replacing existing files" {
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "nested/profiles/keep", .data = "x" });
     createFolderPathRaw(parent);
     try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
+}
+
+test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors" {
+    defer profile_paths.resetFxHomeForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "root/home/sub");
+    try tmp.dir.createDirPath(io, "root/other/deep");
+    try tmp.dir.createDirPath(io, "outside");
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const root = try std.Io.Dir.path.join(alloc, &.{ base, "root" });
+    defer alloc.free(root);
+    const home = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home);
+    const home_sub = try std.Io.Dir.path.join(alloc, &.{ home, "sub" });
+    defer alloc.free(home_sub);
+    const other_deep = try std.Io.Dir.path.join(alloc, &.{ root, "other", "deep" });
+    defer alloc.free(other_deep);
+
+    try tmp.dir.symLink(io, home, "root/link-home", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "root/link-root", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "/", "root/link-fs", .{ .is_directory = true });
+    try tmp.dir.symLink(io, other_deep, "root/link-other", .{ .is_directory = true });
+    try tmp.dir.symLink(io, home_sub, "outside/link-home-sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "outside/link-root-out", .{ .is_directory = true });
+
+    const home_cases = [_][]const u8{
+        "root/link-home",
+        "root/link-home/.",
+        "root/link-home/missing/..",
+        "root/link-root",
+        "root/link-root/home",
+        "root/link-other/..",
+        "outside/link-home-sub/..",
+    };
+    for (home_cases) |rel| {
+        const path = try std.Io.Dir.path.join(alloc, &.{ base, rel });
+        defer alloc.free(path);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(path, home));
+    }
+
+    const link_fs = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-fs" });
+    defer alloc.free(link_fs);
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, home));
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, null));
+
+    const link_root_out = try std.Io.Dir.path.join(alloc, &.{ base, "outside/link-root-out" });
+    defer alloc.free(link_root_out);
+    const linked_home = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "home" });
+    defer alloc.free(linked_home);
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, linked_home));
+
+    // Symlinked unrelated directory or symlinked parent + new child stays allowed, keeping lexical spelling.
+    const allowed_other = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-other" });
+    defer alloc.free(allowed_other);
+    try selectFxHome(allowed_other, home);
+    try std.testing.expectEqualStrings("link-other", profile_paths.rootName());
+
+    const allowed_child = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "new-profile" });
+    defer alloc.free(allowed_child);
+    try selectFxHome(allowed_child, home);
+    try std.testing.expectEqualStrings(link_root_out, profile_paths.rootParent(home));
+    try std.testing.expectEqualStrings("new-profile", profile_paths.rootName());
+
+    // realPathPrefix resolves symlinked parent and collapses missing tail.
+    var out: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const probe = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-home/missing/.." });
+    defer alloc.free(probe);
+    try std.testing.expectEqualStrings(home, realPathPrefix(probe, &out).?);
+
+    // Failed selectFxHome does not clear an earlier accepted FX_HOME or activate a rejected one.
+    profile_paths.resetFxHomeForTest();
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, home));
+    try std.testing.expect(!profile_paths.fxHomeActive());
+
+    // Symlink loops fail closed instead of walking up to a parent directory.
+    try tmp.dir.symLink(io, "loop", "loop", .{});
+    const loop_path = try std.Io.Dir.path.join(alloc, &.{ base, "loop" });
+    defer alloc.free(loop_path);
+    try std.testing.expect(realPathPrefix(loop_path, &out) == null);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(loop_path, home));
+
+    // Regular files and paths beneath them still resolve so namesNonFolderRaw reports them.
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = "" });
+    const plain_path = try std.Io.Dir.path.join(alloc, &.{ base, "plain" });
+    defer alloc.free(plain_path);
+    const plain_sub = try std.Io.Dir.path.join(alloc, &.{ plain_path, "fx" });
+    defer alloc.free(plain_sub);
+    try selectFxHome(plain_path, home);
+    try selectFxHome(plain_sub, home);
+    profile_paths.resetFxHomeForTest();
+
+    // Unsearchable parent directories (EACCES) fail closed.
+    if (std.c.geteuid() != 0) {
+        try tmp.dir.createDirPath(io, "locked/sub");
+        var locked_dir = try tmp.dir.openDir(io, "locked", .{ .iterate = true });
+        defer {
+            locked_dir.setPermissions(io, .fromMode(0o755)) catch {};
+            locked_dir.close(io);
+        }
+        try locked_dir.setPermissions(io, .fromMode(0o000));
+        const locked_sub = try std.Io.Dir.path.join(alloc, &.{ base, "locked/sub" });
+        defer alloc.free(locked_sub);
+        try std.testing.expect(realPathPrefix(locked_sub, &out) == null);
+        try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(locked_sub, home));
+    }
+
+    // Exact PATH_MAX paths (both literal and through a short symlink) fail closed.
+    const max_path = std.Io.Dir.max_path_bytes;
+    const target_cur_len = max_path - 2;
+    var cur_buf: std.ArrayList(u8) = .empty;
+    defer cur_buf.deinit(alloc);
+    try cur_buf.appendSlice(alloc, base);
+    var walk = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer walk.close(io);
+    const d_chunk: [64]u8 = @splat('d');
+    while (cur_buf.items.len < target_cur_len) {
+        const rem = target_cur_len - cur_buf.items.len;
+        const seg_len: usize = if (rem <= 65) rem - 1 else if (rem == 66) 63 else 64;
+        const seg = d_chunk[0..seg_len];
+        try walk.createDir(io, seg, .fromMode(0o755));
+        const next_dir = try walk.openDir(io, seg, .{ .iterate = true });
+        walk.close(io);
+        walk = next_dir;
+        try cur_buf.append(alloc, '/');
+        try cur_buf.appendSlice(alloc, seg);
+    }
+    try std.testing.expectEqual(target_cur_len, cur_buf.items.len);
+    try walk.createDir(io, "h", .fromMode(0o755));
+    defer walk.deleteDir(io, "h") catch {};
+    const cur_h = try std.Io.Dir.path.join(alloc, &.{ cur_buf.items, "h" });
+    defer alloc.free(cur_h);
+    const cur_upper = try std.Io.Dir.path.join(alloc, &.{ cur_buf.items, "H" });
+    defer alloc.free(cur_upper);
+    try std.testing.expectEqual(max_path, cur_h.len);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(cur_upper, cur_h));
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(cur_upper, home));
+
+    try tmp.dir.symLink(io, cur_buf.items, "short-deep", .{ .is_directory = true });
+    const short_h = try std.Io.Dir.path.join(alloc, &.{ base, "short-deep", "h" });
+    defer alloc.free(short_h);
+    const short_upper = try std.Io.Dir.path.join(alloc, &.{ base, "short-deep", "H" });
+    defer alloc.free(short_upper);
+    try std.testing.expect(realPathPrefix(short_h, &out) == null);
+    try std.testing.expect(realPathPrefix(short_upper, &out) == null);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, short_h));
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, home));
+
+    if (comptime builtin.target.os.tag == .macos) {
+        const data_home = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", home });
+        defer alloc.free(data_home);
+        const data_home_dot = try std.mem.concat(alloc, u8, &.{ data_home, "/." });
+        defer alloc.free(data_home_dot);
+        const data_home_missing = try std.mem.concat(alloc, u8, &.{ data_home, "/missing/.." });
+        defer alloc.free(data_home_missing);
+        const data_root = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", root });
+        defer alloc.free(data_root);
+        try tmp.dir.symLink(io, data_root, "outside/fl", .{ .is_directory = true });
+        const fl_home = try std.Io.Dir.path.join(alloc, &.{ base, "outside/fl/home" });
+        defer alloc.free(fl_home);
+
+        try std.testing.expectEqualStrings(home, realPathPrefix(data_home, &out).?);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_dot, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_missing, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_root, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, data_home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(fl_home, home));
+
+        const data_ok = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", base, "/outside/ok" });
+        defer alloc.free(data_ok);
+        try selectFxHome(data_ok, home);
+        try std.testing.expectEqualStrings("ok", profile_paths.rootName());
+    }
 }
 
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
