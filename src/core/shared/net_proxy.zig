@@ -252,6 +252,15 @@ pub fn proxies() Proxies {
     return .{ .http = if (s.http.set) &s.http.proxy else null };
 }
 
+/// Whether `open` sends `uri` through a configured proxy.
+pub fn uses(uri: std.Uri) bool {
+    const protocol = Protocol.fromUri(uri) orelse return false;
+    var host_buf: [HostName.max_len]u8 = undefined;
+    const host = (HostName.fromUri(uri, &host_buf) catch return false).bytes;
+    const s = current();
+    return (if (protocol == .tls) s.https.set else s.http.set) and !bypasses(noProxy(s), host);
+}
+
 /// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
 /// beyond the number itself, such as a sign or a separator, is not.
 fn allDigits(text: []const u8) bool {
@@ -1310,4 +1319,26 @@ test "net_proxy.open rejects CRLF and control bytes in authorization and extra h
         .headers = .{ .authorization = .{ .override = "Bearer tok-123" } },
         .extra_headers = &.{.{ .name = "x-note", .value = "a b\tc \xc3\xa9" }},
     }));
+}
+
+test "net_proxy.uses matches configured http and https proxies and honors NO_PROXY and loopback" {
+    defer settings = .{};
+    FakeEnv.pairs = &.{
+        .{ "HTTP_PROXY", "http://127.0.0.1:8080" },
+        .{ "HTTPS_PROXY", "http://127.0.0.1:8443" },
+        .{ "NO_PROXY", "direct.example, .corp.example" },
+    };
+    loadFrom(&settings, FakeEnv.get);
+    settings.loaded = true;
+    try std.testing.expect(uses(try std.Uri.parse("http://auth.example/token")));
+    try std.testing.expect(uses(try std.Uri.parse("https://auth.example/token")));
+    try std.testing.expect(!uses(try std.Uri.parse("https://direct.example/token")));
+    try std.testing.expect(!uses(try std.Uri.parse("https://api.corp.example/token")));
+    try std.testing.expect(!uses(try std.Uri.parse("http://127.0.0.1:9/mcp")));
+    try std.testing.expect(!uses(try std.Uri.parse("http://localhost:9/mcp")));
+    try std.testing.expect(!uses(try std.Uri.parse("http://[::1]:9/mcp")));
+    FakeEnv.pairs = &.{.{ "HTTP_PROXY", "http://127.0.0.1:8080" }};
+    loadFrom(&settings, FakeEnv.get);
+    try std.testing.expect(uses(try std.Uri.parse("http://auth.example/token")));
+    try std.testing.expect(!uses(try std.Uri.parse("https://auth.example/token")));
 }

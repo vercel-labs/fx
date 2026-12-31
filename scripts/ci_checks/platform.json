@@ -505,29 +505,6 @@
       ],
       "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
     },
-    "pgso-stale": {
-      "covers": [
-        "src/core/shared/pgso_inflate.zig"
-      ],
-      "own": [
-        "scripts/__init__.py",
-        "scripts/child_process.py",
-        "scripts/clean_git.py",
-        "scripts/pgso/",
-        "scripts/release_dry_run.py",
-        "scripts/smoke-binary.sh",
-        "scripts/split_opt/",
-        "scripts/zig_imports.py",
-        "scripts/zig_verbose.py"
-      ],
-      "labels": [
-        "ci:pgso-stale"
-      ],
-      "jobs": [
-        "pgso-stale-linux-arm64"
-      ],
-      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
-    },
     "split-opt-ir": {
       "covers": [
         "src/core/shared/pgso_inflate.zig"
@@ -1186,6 +1163,19 @@
         "zig-test": "effort_update_refusal"
       },
       "why": "Fuzz target effort_update_refusal covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:error_text_light_redaction": {
+      "covers": [
+        "src/gateway/chat_completions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/error_text_light_redaction/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "error_text_light_redaction"
+      },
+      "why": "Fuzz target error_text_light_redaction covering src/gateway/chat_completions_protocol.zig."
     },
     "fuzz:fast_talker": {
       "covers": [
@@ -2422,6 +2412,19 @@
         "zig-test": "oauth_signin_url_validation"
       },
       "why": "Fuzz target oauth_signin_url_validation covering src/core/auth/oauth.zig."
+    },
+    "fuzz:oauth_terminal_error_classification": {
+      "covers": [
+        "src/core/auth/oauth_transport.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_terminal_error_classification/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_terminal_error_classification"
+      },
+      "why": "Fuzz target oauth_terminal_error_classification covering src/core/auth/oauth_transport.zig."
     },
     "fuzz:old_login_swap_digest": {
       "covers": [

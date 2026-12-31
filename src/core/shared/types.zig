@@ -1990,6 +1990,7 @@ pub const target_changed_tool_result_output = "Not executed: the target of this 
 pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
 pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
 pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
+pub const stale_concurrent_read_tool_result_output = "File changed while an earlier call in this step was running; call read_file again.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -2238,6 +2239,7 @@ pub const RequestEstimate = struct {
     /// later request that only adds images. Null when an fx from before it
     /// saved the estimate, or the request had too many images to order.
     image_order: ?ImageOrderDigest = null,
+    opaque_bytes: ?u64 = null,
 
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
@@ -2252,6 +2254,7 @@ pub const RequestEstimate = struct {
             image_identity: ?[32]u8 = null,
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
+            opaque_bytes: ?u64 = null,
         };
         const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;

@@ -133,9 +133,18 @@ const Stage = enum { idle, probe, resource_metadata, server_metadata, registrati
 const DiscoveryRefusal = union(enum) {
     insecure,
     internal,
+    /// The request was not made at all: the host is an internal address
+    /// (`refused_media` holds what the client said).
+    internal_addr,
     not_json,
     redirect: discovery.RedirectRefusal,
 };
+
+/// Whether discovery's refusal is `tag`.
+fn refusedAs(r: ?DiscoveryRefusal, tag: std.meta.Tag(DiscoveryRefusal)) bool {
+    const v = r orelse return false;
+    return std.meta.activeTag(v) == tag;
+}
 
 /// What a refresh needs, from the sign-in that brought the tokens.
 const Credential = struct {
@@ -206,6 +215,7 @@ pub const Auth = struct {
     pending_code: ?[]const u8 = null,
     flow_key: u64 = 0,
     refresh_key: u64 = 0,
+    refresh_probing: bool = false,
     /// A refresh waits for the host's answer (`refresh_via_host`).
     refresh_due: bool = false,
     /// The refresh refusal that ended the login, until a sign-in, a restored
@@ -361,6 +371,7 @@ pub const Auth = struct {
         if (a.refresh_key != 0 and !a.gate.refreshing) {
             a.client.cancel(a.refresh_key);
             a.refresh_key = 0;
+            a.refresh_probing = false;
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
         }
     }
@@ -434,6 +445,7 @@ pub const Auth = struct {
 
     fn refreshEnded(a: *Auth, how: core.Refreshed) Error!void {
         a.refresh_key = 0;
+        a.refresh_probing = false;
         if (how == .refused) {
             a.dropTokens();
             try a.actions.append(a.gpa, .save);
@@ -455,6 +467,7 @@ pub const Auth = struct {
             // it, goes back wiped now, none of it kept to be written over.
             _ = a.flow_arena.reset(.free_all);
             a.token_error = null;
+            a.discovery_refusal = null;
             a.redirect_uri = try a.flow_arena.allocator().dupe(u8, redirect_uri);
             // With no challenge seen, one request without a token asks the
             // server where its metadata is and what scope it wants, so the
@@ -644,15 +657,15 @@ pub const Auth = struct {
                     .response => if (f.show_error) .response else .mismatch,
                     inline else => |s| @field(Failure, @tagName(s)),
                 };
-                const refusal = if (why == .discovery) a.discovery_refusal else null;
+                const refusal: ?DiscoveryRefusal = if (why == .discovery) a.discovery_refusal else if ((why == .registration or why == .redemption) and refusedAs(a.discovery_refusal, .internal_addr)) .{ .internal_addr = {} } else null;
                 try a.actions.append(a.gpa, .{ .sign_in_failed = .{
                     .why = if (refusal) |r| switch (r) {
                         .insecure => .insecure_endpoint,
-                        .internal => .internal_endpoint,
+                        .internal, .internal_addr => .internal_endpoint,
                         .not_json => .metadata_not_json,
                         .redirect => .metadata_redirect,
                     } else why,
-                    .message = if (f.show_error) a.response_error else if (f.stage == .redemption) a.token_error else if (refusal) |r| switch (r) {
+                    .message = if (refusedAs(refusal, .internal_addr)) a.refused_media else if (f.show_error) a.response_error else if (f.stage == .redemption) a.token_error else if (refusal) |r| switch (r) {
                         .not_json => a.refused_media,
                         .redirect => a.refused_redirect,
                         else => null,
@@ -797,6 +810,10 @@ pub const Auth = struct {
             try a.metadataMoved(a.stage, location);
             return true;
         }
+        if (status == 0) if (a.client.refusedError(key)) |msg| {
+            a.refused_media = try fa.dupe(u8, msg);
+            a.discovery_refusal = .{ .internal_addr = {} };
+        };
         // A token answer is read from a scratch copy that goes back wiped as
         // this returns: `keepCredential` keeps its own copies of the tokens.
         var scratch: std.heap.ArenaAllocator = .init(a.client.wipingAllocator());
@@ -833,6 +850,7 @@ pub const Auth = struct {
             .resource_metadata => {
                 if (status == 200) if (discovery.parseResourceMetadata(fa, body, a.server_url)) |prm| {
                     a.prm = prm;
+                    a.discovery_refusal = null;
                     a.candidates = try discovery.serverMetadataUrls(fa, prm.issuer);
                     a.candidate = 0;
                     try a.fetchCandidate(.server_metadata);
@@ -844,6 +862,7 @@ pub const Auth = struct {
                 const prm = a.prm.?;
                 if (status == 200) if (discovery.parseServerMetadata(fa, body, prm.issuer, a.server_url)) |meta| {
                     a.meta = meta;
+                    a.discovery_refusal = null;
                     a.stage = .idle;
                     const issuer = try a.internIssuer(prm.issuer);
                     const defaults = if (a.options.scopes) |s|
@@ -926,7 +945,11 @@ pub const Auth = struct {
     }
 
     fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
+        const key = a.refresh_key;
         a.refresh_key = 0;
+        const probing = a.refresh_probing;
+        a.refresh_probing = false;
+        if (probing) return if (a.client.serverPeer() == .private) a.sendRefresh() else a.refreshEnded(.failed);
         // The answer's tokens are read into a scratch arena that goes back
         // wiped as this returns: `storeTokens` keeps its own copies, so none
         // piles up in the sign-in's arena with each refresh.
@@ -942,8 +965,13 @@ pub const Auth = struct {
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (status == 0 and a.client.refusedError(key) != null and a.client.serverPeer() == .unknown) {
+            a.refresh_probing = true;
+            a.refresh_key = a.newKey();
+            return a.client.fetch(a.refresh_key, .post, a.server_url, probe_body, "application/json", &.{.{ .name = "accept", .value = "application/json, text/event-stream" }}) catch a.refreshEnded(.failed);
+        }
         // Status 0 is no answer: a timeout or a lost connection.
-        if (status == 0) a.refresh_unanswered = true;
+        if (status == 0 and a.client.refusedError(key) == null) a.refresh_unanswered = true;
         // An answer naming a refusal refuses the refresh token for good, and
         // the sign-in it asks for says why.
         const refusal = oauth.refreshRefusal(status, body);
@@ -2198,4 +2226,213 @@ test "discovery refuses a metadata redirect to another origin, naming it and why
     // candidates it had, and its words kept the first refusal.
     try testing.expectEqual(@as(usize, 4), asked.seen());
     try testing.expectEqualStrings("/.well-known/openid-configuration/plugin/mcp", asked.at(2));
+}
+
+const FakeAuthIo = struct {
+    var base: std.Io = undefined;
+    var vtable: std.Io.VTable = undefined;
+    var calls: std.atomic.Value(u32) = .init(0);
+    var auth_calls: std.atomic.Value(u32) = .init(0);
+    var auth_ip: []const u8 = "10.0.0.5";
+    var mcp_ip: ?[]const u8 = null;
+    var mcp_target: ?std.Io.net.IpAddress = null;
+
+    fn init(auth: []const u8, mcp: ?[]const u8, target: ?std.Io.net.IpAddress) std.Io {
+        base = std.testing.io;
+        vtable = base.vtable.*;
+        vtable.netLookup = lookup;
+        vtable.netConnectIp = connect;
+        auth_ip = auth;
+        mcp_ip = mcp;
+        mcp_target = target;
+        calls.store(0, .release);
+        auth_calls.store(0, .release);
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn prepareTls(hc: *std.http.Client, _: std.Uri) anyerror!void {
+        hc.now = .zero;
+    }
+
+    fn serveOnce401(server: *std.Io.net.Server) void {
+        const stream = server.accept(std.testing.io) catch return;
+        defer stream.close(std.testing.io);
+        var in: [1024]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        while ((r.interface.takeDelimiterInclusive('\n') catch return).len > 2) {}
+        var out: [256]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        w.interface.writeAll("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch return;
+        w.interface.flush() catch return;
+    }
+
+    fn lookup(_: ?*anyopaque, host: std.Io.net.HostName, queue: *std.Io.Queue(std.Io.net.HostName.LookupResult), options: std.Io.net.HostName.LookupOptions) std.Io.net.HostName.LookupError!void {
+        defer queue.close(base);
+        const text = if (std.mem.eql(u8, host.bytes, "auth.example"))
+            auth_ip
+        else if (std.mem.eql(u8, host.bytes, "mcp.example"))
+            mcp_ip orelse return error.UnknownHostName
+        else
+            host.bytes;
+        const addr = std.Io.net.IpAddress.parse(text, options.port) catch return error.UnknownHostName;
+        queue.putOne(base, .{ .address = addr }) catch return;
+    }
+
+    fn connect(u: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+        _ = calls.fetchAdd(1, .acq_rel);
+        const parsed_auth = std.Io.net.IpAddress.parse(auth_ip, address.getPort()) catch null;
+        if (parsed_auth) |pa| if (pa.eql(address)) {
+            _ = auth_calls.fetchAdd(1, .acq_rel);
+        };
+        if (mcp_ip) |ip| if (mcp_target) |target| {
+            const pm = std.Io.net.IpAddress.parse(ip, address.getPort()) catch return error.ConnectionRefused;
+            if (pm.eql(address)) {
+                var t = target;
+                return base.vtable.netConnectIp(u, &t, options);
+            }
+        };
+        return error.ConnectionRefused;
+    }
+};
+
+test "sign-in surfaces the refused address when discovery or redemption resolves to a private address" {
+    const testing = std.testing;
+    const io = FakeAuthIo.init("10.0.0.5", null, null);
+    var client: http.Client = undefined;
+    try client.init(io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .prepare_tls = FakeAuthIo.prepareTls });
+    defer client.deinit();
+    // Discovery refusal carries the refused address on `.internal_endpoint`.
+    {
+        var a: Auth = .init(io, testing.allocator, &client, "https://93.184.216.34/mcp", .{}, null);
+        defer a.deinit();
+        a.flow.phase = .discovering;
+        a.stage = .server_metadata;
+        a.prm = .{ .resource = "https://93.184.216.34/mcp", .issuer = "https://auth.example", .scopes = null };
+        a.flow_key = a.newKey();
+        try client.fetch(a.flow_key, .get, "https://auth.example/.well-known/oauth-authorization-server", null, "", &.{});
+        const got = (try client.next(5_000)).fetched;
+        try testing.expect(try a.fetched(got.key, got.status, got.media, got.challenge, null, got.body));
+        try testing.expectEqual(@as(usize, 1), a.actions.items.len);
+        const failed = a.actions.items[0].sign_in_failed;
+        try testing.expectEqual(Failure.internal_endpoint, failed.why);
+        try testing.expectEqualStrings("refused private address 10.0.0.5:443", failed.message.?);
+    }
+    // Redemption refusal also reports `.internal_endpoint` with the refused address.
+    {
+        var a: Auth = .init(io, testing.allocator, &client, "https://93.184.216.34/mcp", .{}, null);
+        defer a.deinit();
+        a.flow.phase = .redeeming;
+        a.stage = .token;
+        a.flow_key = a.newKey();
+        try client.fetch(a.flow_key, .post, "https://auth.example/token", "grant_type=authorization_code", "application/x-www-form-urlencoded", &.{});
+        const got = (try client.next(5_000)).fetched;
+        try testing.expect(try a.fetched(got.key, got.status, got.media, got.challenge, null, got.body));
+        try testing.expectEqual(@as(usize, 1), a.actions.items.len);
+        const failed = a.actions.items[0].sign_in_failed;
+        try testing.expectEqual(Failure.internal_endpoint, failed.why);
+        try testing.expectEqualStrings("refused private address 10.0.0.5:443", failed.message.?);
+    }
+    try testing.expectEqual(@as(u32, 0), FakeAuthIo.calls.load(.acquire));
+}
+
+test "saved v0.0.21 credential stays intact when refresh resolves to a private address" {
+    const testing = std.testing;
+    const io = FakeAuthIo.init("10.0.0.5", null, null);
+    var client: http.Client = undefined;
+    try client.init(io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .prepare_tls = FakeAuthIo.prepareTls });
+    defer client.deinit();
+    var a: Auth = .init(io, testing.allocator, &client, "https://93.184.216.34/mcp", .{}, null);
+    defer a.deinit();
+    const saved =
+        "{\"access\":\"at-0021\",\"refresh\":\"rt-0021\",\"expires_at_ms\":0,\"skew_ms\":30000," ++
+        "\"token_endpoint\":\"https://auth.example/token\",\"revocation_endpoint\":null," ++
+        "\"resource\":\"https://93.184.216.34/mcp\",\"client_id\":\"c1\",\"client_secret\":\"cs1\"," ++
+        "\"method\":\"client_secret_basic\",\"scope\":[\"read\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(saved));
+    try a.beforeSend(1);
+    try testing.expect(a.refresh_key != 0);
+    const got = (try client.next(5_000)).fetched;
+    try testing.expectEqual(@as(u16, 0), got.status);
+    try testing.expectEqualStrings("refused private address 10.0.0.5:443", got.refused.?);
+    try testing.expect(try a.fetched(got.key, got.status, got.media, got.challenge, null, got.body));
+    try testing.expectEqual(@as(u64, 0), a.refresh_key);
+    try testing.expect(!a.refresh_probing);
+    try testing.expect(!a.refresh_unanswered);
+    for (a.actions.items) |action| {
+        try testing.expect(action != .save);
+        try testing.expect(action != .needs_sign_in);
+    }
+    try testing.expectEqualStrings("at-0021", a.access.?);
+    try testing.expectEqualStrings("rt-0021", a.refresh_token.?);
+    try testing.expectEqualStrings("https://auth.example/token", a.cred.?.token_endpoint);
+    try testing.expectEqual(@as(u32, 0), FakeAuthIo.calls.load(.acquire));
+}
+
+test "saved v0.0.21 credential on a private hostname MCP server probes and refreshes without signing out" {
+    const testing = std.testing;
+    var listen_addr: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try listen_addr.listen(testing.io, .{ .reuse_address = true });
+    defer server.deinit(testing.io);
+    var serving = try testing.io.concurrent(FakeAuthIo.serveOnce401, .{&server});
+    defer serving.cancel(testing.io);
+    const io = FakeAuthIo.init("10.0.0.2", "10.0.0.1", server.socket.address);
+    var client: http.Client = undefined;
+    try client.init(io, testing.allocator, .{ .url = "http://mcp.example/mcp", .prepare_tls = FakeAuthIo.prepareTls });
+    defer client.deinit();
+    var a: Auth = .init(io, testing.allocator, &client, "http://mcp.example/mcp", .{}, null);
+    defer a.deinit();
+    const saved =
+        "{\"access\":\"at-0021\",\"refresh\":\"rt-0021\",\"expires_at_ms\":0,\"skew_ms\":30000," ++
+        "\"token_endpoint\":\"https://auth.example/token\",\"revocation_endpoint\":null," ++
+        "\"resource\":\"http://mcp.example/mcp\",\"client_id\":\"c1\",\"client_secret\":\"cs1\"," ++
+        "\"method\":\"client_secret_basic\",\"scope\":[\"read\"],\"step_up\":[]}";
+    try testing.expect(try a.restore(saved));
+    try a.beforeSend(1);
+    // First refresh is refused because mcp.example is still `.unknown`.
+    const first = (try client.next(5_000)).fetched;
+    try testing.expectEqualStrings("refused private address 10.0.0.2:443", first.refused.?);
+    try testing.expectEqual(@as(u32, 0), FakeAuthIo.auth_calls.load(.acquire));
+    try testing.expect(try a.fetched(first.key, first.status, first.media, first.challenge, null, first.body));
+    try testing.expect(a.refresh_probing and a.refresh_key != 0);
+    // Probe contacts mcp.example; getpeername classifies it as `.private` and retries refresh.
+    const probe = (try client.next(5_000)).fetched;
+    try testing.expectEqual(@as(u16, 401), probe.status);
+    try testing.expectEqual(http.PeerKind.private, client.serverPeer());
+    try testing.expect(try a.fetched(probe.key, probe.status, probe.media, probe.challenge, null, probe.body));
+    try testing.expect(!a.refresh_probing and a.refresh_key != 0);
+    const retry = (try client.next(5_000)).fetched;
+    try testing.expectEqual(@as(?[]const u8, null), retry.refused);
+    try testing.expectEqual(@as(u32, 1), FakeAuthIo.auth_calls.load(.acquire));
+    // Delivering the token endpoint's 200 refreshes the credential without signing out.
+    try testing.expect(try a.fetched(retry.key, 200, "application/json", null, null, "{\"access_token\":\"at-new\",\"token_type\":\"Bearer\",\"refresh_token\":\"rt-new\",\"expires_in\":3600}"));
+    try testing.expectEqualStrings("at-new", a.access.?);
+    try testing.expectEqualStrings("rt-new", a.refresh_token.?);
+    for (a.actions.items) |action| try testing.expect(action != .needs_sign_in);
+}
+
+test "stale resource metadata refusal does not leak into a later server metadata failure" {
+    const testing = std.testing;
+    var client: http.Client = undefined;
+    try client.init(testing.io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .max_in_flight = 0 });
+    defer client.deinit();
+    var a: Auth = .init(testing.io, testing.allocator, &client, "https://93.184.216.34/mcp", .{}, null);
+    defer a.deinit();
+    a.flow.phase = .discovering;
+    a.stage = .resource_metadata;
+    a.discovery_refusal = .{ .internal_addr = {} };
+    a.refused_media = "refused private address 10.0.0.5:443";
+    a.flow_key = a.newKey();
+    try testing.expect(try a.fetched(a.flow_key, 200, "application/json", null, null, "{\"resource\":\"https://93.184.216.34/mcp\",\"authorization_servers\":[\"https://auth.example\"]}"));
+    try testing.expectEqual(@as(@TypeOf(a.discovery_refusal), null), a.discovery_refusal);
+    // Cancel the auto-started AS-metadata fetch and report 404 across remaining candidates.
+    while (a.flow_key != 0) {
+        const k = a.flow_key;
+        client.cancel(k);
+        a.candidates = &.{};
+        try testing.expect(try a.fetched(k, 404, "text/plain", null, null, "not found"));
+    }
+    try testing.expectEqual(@as(usize, 1), a.actions.items.len);
+    const failed = a.actions.items[0].sign_in_failed;
+    try testing.expectEqual(Failure.discovery, failed.why);
+    try testing.expectEqual(@as(?[]const u8, null), failed.message);
 }

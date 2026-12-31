@@ -163,6 +163,7 @@ function createRuntime(options) {
   const stdin = new ByteQueue();
   const streams = new Map();
   const httpRequests = new Set();
+  const pollTimers = new Set();
   const steering = [];
   // A journal takes an input id once per turn (journal.zig input_accepted).
   const steeringIds = new Set();
@@ -294,7 +295,7 @@ function createRuntime(options) {
     for (let index = 0; index < count; index++) {
       const base = subscriptions + index * 48;
       const type = view.getUint8(base + 8);
-      if (type === 1 && stdin.chunks.length) {
+      if (type === 1 && (stdin.chunks.length || stdin.closed)) {
         bytes(events, 32).fill(0);
         bytes(events, 8).set(bytes(base, 8));
         view.setUint8(events + 10, 1);
@@ -307,7 +308,15 @@ function createRuntime(options) {
       const base = subscriptions + index * 48;
       if (view.getUint8(base + 8) === 0) timeout = Number(view.getBigUint64(base + 24, true) / 1000000n);
     }
-    return stdin.wait(timeout === null ? undefined : timeout).then(() => {
+    let timer;
+    const wait = stdin.closed && timeout !== null
+      ? new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.min(timeout, 2 ** 31 - 1));
+        aborted ? timer.unref?.() : pollTimers.add(timer);
+      })
+      : stdin.wait(timeout === null ? undefined : Math.min(timeout, 2 ** 31 - 1));
+    return wait.then(() => {
+      pollTimers.delete(timer);
       bytes(events, 32).fill(0);
       bytes(events, 8).set(bytes(subscriptions, 8));
       writeU32(nevents, 1);
@@ -359,14 +368,28 @@ function createRuntime(options) {
       readsSinceTaskYield: 0,
     };
     streams.set(handle, state);
-    state.responseSettled = Promise.resolve().then(() => options.fetch(text(urlPtr, urlLen), {
-      method: text(methodPtr, methodLen),
-      headers: headersFromJson(headersPtr, headersLen),
-      body: bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined,
+    let url;
+    let method;
+    let headers;
+    let body;
+    try {
+      url = text(urlPtr, urlLen);
+      method = text(methodPtr, methodLen);
+      headers = headersFromJson(headersPtr, headersLen);
+      body = bodyLen ? bytes(bodyPtr, bodyLen).slice() : undefined;
+    } catch (error) {
+      state.responseError = error;
+      state.responseSettled = Promise.resolve();
+      return handle;
+    }
+    state.responseSettled = Promise.resolve().then(() => aborted || controller.signal.aborted ? null : options.fetch(url, {
+      method,
+      headers,
+      body,
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
-      if (controller.signal.aborted) return void cancelResponseBody(response);
+      if (aborted || controller.signal.aborted) return void (response && cancelResponseBody(response));
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -465,9 +488,13 @@ function createRuntime(options) {
     if (aborted) return -1;
     const controller = new AbortController();
     httpRequests.add(controller);
+    let reader = null;
     let onAbort;
     const cancelled = new Promise((resolve) => {
-      onAbort = () => resolve(-1);
+      onAbort = () => {
+        void cancelReader(reader);
+        resolve(-1);
+      };
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const request = (async () => {
@@ -487,12 +514,25 @@ function createRuntime(options) {
         new DataView(memory().buffer).setUint16(statusOut, 0, true);
         return 0;
       }
-      const body = new Uint8Array(await response.arrayBuffer());
+      const body = response.body?.getReader ? null : new Uint8Array(await response.arrayBuffer());
+      let total = body?.length ?? 0;
+      if (!body) {
+        reader = response.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || controller.signal.aborted) break;
+          if (!value?.length) continue;
+          total += value.length;
+          if (total > responseCap) break;
+          bytes(responsePtr + total - value.length, value.length).set(value);
+        }
+        if (total > responseCap) void cancelReader(reader);
+      }
       if (controller.signal.aborted) return -1;
       new DataView(memory().buffer).setUint16(statusOut, response.status, true);
-      if (body.length > responseCap) return -2;
-      bytes(responsePtr, body.length).set(body);
-      return body.length;
+      if (total > responseCap) return -2;
+      if (body) bytes(responsePtr, total).set(body);
+      return total;
     })().catch(() => -1);
     return Promise.race([request, cancelled]).finally(() => {
       controller.signal.removeEventListener("abort", onAbort);
@@ -502,7 +542,6 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
-    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
     if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
@@ -593,10 +632,13 @@ function createRuntime(options) {
     return id;
   }
 
+  // Defers a host callback by one microtask and skips it if `abort()` ran meanwhile.
+  const runOpen = (fn) => Promise.resolve().then(() => (aborted ? Promise.reject(runOpen) : fn()));
+
   // Resolves once the agent's journal holds every event the core sent.
   function journalFlush() {
     if (aborted || typeof options.journalFlush !== "function") return -1;
-    return Promise.resolve().then(() => options.journalFlush()).then(() => 0, () => -1);
+    return runOpen(() => options.journalFlush()).then(() => 0, () => -1);
   }
 
   let pendingHostToolResult = null;
@@ -624,7 +666,8 @@ function createRuntime(options) {
 
   function openUrl(urlPtr, urlLen) {
     if (aborted || typeof options.openUrl !== "function") return 0;
-    return Promise.resolve().then(() => options.openUrl(text(urlPtr, urlLen))).then((accepted) =>
+    const url = text(urlPtr, urlLen);
+    return runOpen(() => options.openUrl(url)).then((accepted) =>
       accepted === false ? 0 : 1).catch(() => 0);
   }
 
@@ -636,12 +679,12 @@ function createRuntime(options) {
     }
     if (typeof clipboard?.writeText !== "function") return Promise.resolve(0);
     const value = text(valuePtr, valueLen);
-    return Promise.resolve().then(() => clipboard.writeText(value)).then((accepted) => {
+    return runOpen(() => clipboard.writeText(value)).then((accepted) => {
       if (accepted === false) return 0;
       options.emit?.("clipboard.copy", { length: value.length });
       return 1;
     }).catch((error) => {
-      options.emit?.("clipboard.copy_error", { error });
+      if (error !== runOpen) options.emit?.("clipboard.copy_error", { error });
       return 0;
     });
   }
@@ -665,7 +708,7 @@ function createRuntime(options) {
     if (aborted || !options.oauthSessionStore?.commit) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     const value = bytes(valuePtr, valueLen).slice();
-    return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
+    return runOpen(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
       if (typeof result?.revision !== "string") return -1;
       const revision = encoder.encode(result.revision);
       if (revision.length > revisionCap) return -1;
@@ -678,7 +721,7 @@ function createRuntime(options) {
   function oauthSessionRemove(expectedPtr, expectedLen) {
     if (aborted || !options.oauthSessionStore?.remove) return -1;
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
-    return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
+    return runOpen(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
       result === false || result === "missing" ? 1 : 0
     ).catch((error) => error?.code === "FX_OAUTH_SESSION_REVISION_CONFLICT" ? -2 : -1);
   }
@@ -707,11 +750,11 @@ function createRuntime(options) {
     if (!options.configStore?.set) return 0;
     const configId = text(idPtr, idLen);
     const value = text(valuePtr, valueLen);
-    return Promise.resolve().then(() => options.configStore.set(configId, value)).then(() => {
+    return runOpen(() => options.configStore.set(configId, value)).then(() => {
       options.emit?.("config.changed", { configId, value, source: "terminal" });
       return 0;
     }).catch((error) => {
-      options.emit?.("config.persist_error", { configId, error });
+      if (error !== runOpen) options.emit?.("config.persist_error", { configId, error });
       return -1;
     });
   }
@@ -738,13 +781,13 @@ function createRuntime(options) {
     if (aborted || !options.promptHistoryStore?.append) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
     const value = text(valuePtr, valueLen);
-    return Promise.resolve().then(() => options.promptHistoryStore.append(workspaceRoot, value, Number(timestampMs))).then((result) => {
+    return runOpen(() => options.promptHistoryStore.append(workspaceRoot, value, Number(timestampMs))).then((result) => {
       options.emit?.("history.append", { workspaceRoot });
       if (result === "duplicate") return 1;
       if (result === "record_too_large") return 2;
       return 0;
     }).catch((error) => {
-      options.emit?.("history.append_error", { workspaceRoot, error });
+      if (error !== runOpen) options.emit?.("history.append_error", { workspaceRoot, error });
       return -1;
     });
   }
@@ -752,11 +795,11 @@ function createRuntime(options) {
   function promptHistoryClear(workspacePtr, workspaceLen) {
     if (aborted || !options.promptHistoryStore?.clear) return -1;
     const workspaceRoot = text(workspacePtr, workspaceLen);
-    return Promise.resolve().then(() => options.promptHistoryStore.clear(workspaceRoot)).then(() => {
+    return runOpen(() => options.promptHistoryStore.clear(workspaceRoot)).then(() => {
       options.emit?.("history.clear", { workspaceRoot });
       return 0;
     }).catch((error) => {
-      options.emit?.("history.clear_error", { workspaceRoot, error });
+      if (error !== runOpen) options.emit?.("history.clear_error", { workspaceRoot, error });
       return -1;
     });
   }
@@ -779,7 +822,8 @@ function createRuntime(options) {
     if (aborted || !options.sessionStore) return -1;
     const id = text(idPtr, idLen);
     const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
-    return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
+    const value = bytes(valuePtr, valueLen).slice();
+    return runOpen(() => options.sessionStore.commit(id, value, expectedRevision)).then((result) => {
       const revision = encoder.encode(result.revision);
       if (revision.length > revisionCap) return -1;
       bytes(revisionPtr, revision.length).set(revision);
@@ -800,7 +844,8 @@ function createRuntime(options) {
 
   function sessionRemove(idPtr, idLen) {
     if (aborted || !options.sessionStore) return -1;
-    return Promise.resolve().then(() => options.sessionStore.remove(text(idPtr, idLen))).then(() => 0).catch(() => -1);
+    const id = text(idPtr, idLen);
+    return runOpen(() => options.sessionStore.remove(id)).then(() => 0).catch(() => -1);
   }
 
   function workspaceInfo(outPtr, outCap) {
@@ -944,7 +989,7 @@ function createRuntime(options) {
     };
     workspaceOperations.add(state);
     const timer = setTimeout(() => state.abort(-5), timeoutMs);
-    const execution = Promise.resolve().then(() => start(controller.signal)).then((value) => {
+    const execution = Promise.resolve().then(() => (state.status !== null ? state.status : start(controller.signal))).then((value) => {
       if (state.status !== null) return state.status;
       return finish(value);
     }).catch((error) => {
@@ -1079,9 +1124,10 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
-    openSteering() {
+    openSteering(keep) {
       if (aborted || stdin.closed || exitCode !== null) return;
       clearSteering();
+      if (!keep) steeringIds.clear();
       steeringOpen = true;
     },
     steer: queueSteering,
@@ -1108,6 +1154,8 @@ function createRuntime(options) {
       // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
       closeSteering();
       stdin.close();
+      pollTimers.forEach((timer) => timer.unref?.());
+      pollTimers.clear();
       abortHostEffects();
       markExited(130);
     },
@@ -1116,7 +1164,10 @@ function createRuntime(options) {
     get exitCode() { return exitCode; },
     get error() { return outputError; },
     setLineHandler(handler) {
-      coreOutput = new CoreOutput(handler);
+      coreOutput = new CoreOutput((value, size) => {
+        value?.result?.openInputIds?.forEach?.((id) => steeringIds.add(id));
+        return handler(value, size);
+      });
       options.stdout = (chunk) => coreOutput.write(chunk);
     },
     finishOutput() { coreOutput?.finish(); },

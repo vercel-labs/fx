@@ -61,6 +61,16 @@ core.config.
 !core.config.config_runtime.loadMergedSettingsFromPathsFor
 !core.config.config_runtime.writeDiagnosticLine
 !core.config.config_runtime.Settings.deinit
+# Tier D (Phase 7): cold shortcuts parsing, config diagnostics, project MCP trust load, and teardown
+!core.config.config_runtime.parseShortcutsSetting
+!core.config.config_runtime.configuredProviderMessage
+!core.config.config_runtime.refusedProviderSetting
+!core.config.config_runtime.unknownProviderMessage
+!core.config.config_runtime.loadProjectMcpChoicesFromHome
+!core.config.config_runtime.DetailedSettings.deinit
+!core.config.config_runtime.Paths.deinit
+!core.config.startup_state.StartupState.deinit
+!core.config.startup_state.StartupStatus.deinit
 # Tier A: only runBeforeInteractive stays hot under app_entry_runtime
 !core.app.app_entry_runtime.
 exact:core.app.app_entry_runtime.runBeforeInteractive
@@ -144,7 +154,6 @@ ui.event_loop.
 ui.approval_screen.
 ui.footer.approval_ui.
 ui.footer.interaction_state.
-ui.footer.resume_menu
 # Keep remaining ui.render_engine.transcript_blocks. and core projection entrypoints hot.
 ui.transcript.
 # Tier A: cold full-transcript worker, resume projection, runtime maintenance, and replay/resize painter
@@ -173,6 +182,15 @@ exact:ui.transcript.tool_group_projection.buildProjection
 !ui.transcript.store.commitAuthoritativeRecordedMutationStateKeepingSource
 !ui.transcript.store.cloneMutationStateCompacting
 !ui.transcript.runtime.TranscriptRuntime.freezeAssistantTail
+# Tier D (Phase 7): cold full-transcript scroll/archive, /clear, job-control resume, turn summary, snapshot clone, theme retint, and test controls
+!ui.transcript.runtime.TranscriptRuntime.scrollFullTranscript
+!ui.transcript.runtime.TranscriptRuntime.clearTranscript
+!ui.transcript.runtime.TranscriptRuntime.captureResumeCommittedHistory
+!ui.transcript.runtime.TranscriptRuntime.keepTranscriptArchiveForNewestPage
+!ui.transcript.runtime.TranscriptRuntime.appendTurnSummaryEntry
+!ui.transcript.store.cloneEntryForSnapshot
+!ui.transcript.store.retintEntriesForTheme
+!ui.transcript.history_fill_test_controls.
 ui.terminal.
 !ui.terminal.theme_monitor.
 !ui.terminal.clipboard_protocol.
@@ -200,6 +218,23 @@ core.output.diff.
 core.permissions.approval_prompt.
 core.shared.link_rows.
 core.shared.theme.
+# Tier D (Phase 7): cold theme parsing, slot assignment, diagnostics, and source tracking (keep resolve/current/sgrHasParam/closingFor hot)
+!core.shared.theme.apply
+!core.shared.theme.parse
+!core.shared.theme.note
+!core.shared.theme.tokenColorMatch
+!core.shared.theme.writeColorParam
+!core.shared.theme.slotEscape
+!core.shared.theme.lastColorValueStarts
+!core.shared.theme.scopeAlternativesScore
+!core.shared.theme.namedTheme
+!core.shared.theme.blendOver
+!core.shared.theme.isPlainClose
+!core.shared.theme.Issue.
+!core.shared.theme.Report.
+!core.shared.theme.restoreSource
+!core.shared.theme.currentSource
+!core.shared.theme.setSource
 core.agent.presentation.inline_render.
 
 # Shared text / matching / compression / streaming / crypto hot loops
@@ -226,6 +261,15 @@ core.shared.text_utils.
 !core.shared.text_utils.openQuoteAt
 !core.shared.text_utils.readShellWord
 !core.shared.text_utils.SegmentReader.
+# Tier D (Phase 7): cold PEM/curl credential masking and sorted JSON helper (unused by approval_review; keep jwtEnd/isPureShellVariableReference hot)
+!core.shared.text_utils.matchesCurlUser
+!core.shared.text_utils.matchesPemPrivateKey
+!core.shared.text_utils.skipPemBreak
+!core.shared.text_utils.pemPrivateKeyLabel
+!core.shared.text_utils.findPemPrivateKeyTag
+!core.shared.text_utils.skipShellSpace
+!core.shared.text_utils.Segment.decode
+!core.shared.text_utils.writeSortedJson
 core.shared.fuzzy_match.
 # Tier B: cold zstd decompression
 !core.shared.zstd_decompress.

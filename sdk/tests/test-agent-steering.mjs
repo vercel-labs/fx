@@ -102,6 +102,16 @@ try {
   for await (const event of turn) {
     events.push(event);
     if (!steered && event.type === "text_delta" && event.delta === "before") {
+      // Invalid steers return rejected promises instead of throwing synchronously.
+      for (const [args, pattern] of [
+        [["x".repeat(70_000)], RangeError],
+        [["hi", "bad id"], /steer id must be/],
+        [[[{ type: "text", text: "" }]], /steering text cannot be empty/],
+      ]) {
+        const pending = turn.steer(...args);
+        assert.ok(pending instanceof Promise, "turn.steer() must return a Promise on invalid input");
+        await assert.rejects(pending, pattern);
+      }
       steered = await turn.steer([
         { type: "text", text: "focus on" },
         { type: "text", text: "tests" },

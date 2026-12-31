@@ -10,7 +10,6 @@ import pathlib
 import random
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -39,7 +38,8 @@ REPO_ROOT = WORKFLOWS.parent.parent
 DRY_RUN_PATH = WORKFLOWS / "release-dry-run.yml"
 RELEASE_BUILD_PATH = WORKFLOWS / "_release-build.yml"
 RELEASE_PATH = WORKFLOWS / "release.yml"
-PGSO_WORKFLOWS = ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml")
+# Deleted workflows that release.yml must not call.
+REMOVED_PGSO_WORKFLOWS = ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml", "pgso-macos-arm64.yml")
 PICKED = "${{ needs.select.outputs.sha }}"
 CHECKOUT = "uses: actions/checkout@"
 PICK_STEP = "      - name: Pick main's newest green commit\n"
@@ -365,7 +365,7 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(has_line(rel_build, "enforce_artifact: true", "      "))
         self.assertTrue(has_line(rel_build, "verify_intel_macos: false", "      "))
         self.assertIn("FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}", rel_build)
-        for name in PGSO_WORKFLOWS:
+        for name in REMOVED_PGSO_WORKFLOWS:
             with self.subTest(name):
                 self.assertNotIn(f"uses: ./.github/workflows/{name}", rel_text)
 
@@ -427,11 +427,12 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertTrue(has_line(setup, "uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2"))
         self.assertTrue(has_line(setup, 'version: "0.17.1"'))
         self.assertTrue(has_line(setup, "use-cache: false"))
-        self.assertTrue(
-            has_line(workflow_step(ours, "      - name: Build\n"), "zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos")
-        )
+        build = workflow_step(ours, "      - name: Build\n")
+        self.assertTrue(has_line(build, "TARGET: x86_64-macos"))
+        self.assertIn("python3 -B -m scripts.split_opt_build", build)
+        self.assertTrue(has_line(build, '--update-channel "$CHANNEL"'))
         self.assertTrue(has_line(ours, "timeout-minutes: 120", "    "))
-        self.assertTrue(has_line(ours, "runs-on: ubuntu-24.04", "    "))
+        self.assertTrue(has_line(ours, "runs-on: macos-15", "    "))
         self.assertNotIn("environment:", ours)
         self.assertNotIn("sign-and-notarize", ours)
 
@@ -439,7 +440,7 @@ class ReleaseParityTests(unittest.TestCase):
         workflow = release_build()
         build = workflow_job(workflow, "build-macos-x86_64")
         smoke = workflow_job(workflow, "smoke-macos-x86_64")
-        self.assertTrue(has_line(build, "runs-on: ubuntu-24.04", "    "))
+        self.assertTrue(has_line(build, "runs-on: macos-15", "    "))
         self.assertTrue(has_line(smoke, "runs-on: macos-15-intel", "    "))
         self.assertTrue(has_line(smoke, "needs: build-macos-x86_64", "    "))
         self.assertIn('run: test "$(uname -m)" = x86_64', smoke)
@@ -486,46 +487,6 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertIn("python3 -m scripts.release_dry_run report", body)
 
 
-BENCH_PATH = WORKFLOWS / "nightly.yml"
-
-
-@unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
-class BenchControlTests(unittest.TestCase):
-    """nightly.yml's PGSO comparison takes a main control from the PGSO workflow,
-    Release, or the dry run, which is now the PGSO workflows' nightly run."""
-
-    def accepts(self, lane: str, run: dict[str, object]) -> bool:
-        step = workflow_step(BENCH_PATH.read_text(encoding="utf-8"), "      - name: Resolve immutable qualified artifacts\n")
-        program = re.search(r"jq -e --arg repo \"\$GITHUB_REPOSITORY\" --arg lane \"\$lane\" '(.*?)'", step, re.S)
-        self.assertIsNotNone(program)
-        base = {
-            "status": "completed", "conclusion": "success", "head_branch": "main",
-            "repository": {"full_name": "vercel-labs/fx"}, "head_repository": {"full_name": "vercel-labs/fx"},
-        }
-        result = subprocess.run(
-            ["jq", "-e", "--arg", "repo", "vercel-labs/fx", "--arg", "lane", lane, program.group(1)],
-            input=json.dumps({**base, **run}), capture_output=True, text=True, timeout=30,
-        )
-        return result.returncode == 0
-
-    def test_a_nightly_dry_run_on_main_is_a_control(self) -> None:
-        for event in ("schedule", "workflow_dispatch"):
-            with self.subTest(event):
-                self.assertTrue(self.accepts("control", {"path": ".github/workflows/release-dry-run.yml", "event": event}))
-
-    def test_a_dry_run_is_never_a_candidate_or_a_control_off_main(self) -> None:
-        dry = {"path": ".github/workflows/release-dry-run.yml", "event": "schedule"}
-        self.assertFalse(self.accepts("candidate", dry))
-        self.assertFalse(self.accepts("control", {**dry, "head_branch": "fazxes/x"}))
-        self.assertFalse(self.accepts("control", {**dry, "event": "push"}))
-        self.assertFalse(self.accepts("control", {**dry, "conclusion": "failure"}))
-
-    def test_the_other_sources_still_work(self) -> None:
-        self.assertTrue(self.accepts("candidate", {"path": ".github/workflows/pgso-macos-arm64.yml", "event": "workflow_dispatch"}))
-        self.assertTrue(self.accepts("control", {"path": ".github/workflows/release.yml", "event": "push"}))
-        self.assertFalse(self.accepts("candidate", {"path": ".github/workflows/release.yml", "event": "push"}))
-
-
 class GreenCommitTests(unittest.TestCase):
     def test_every_build_job_waits_for_the_pick_and_builds_its_commit(self) -> None:
         jobs = workflow_jobs(dry_run())
@@ -551,30 +512,13 @@ class GreenCommitTests(unittest.TestCase):
                 self.assertEqual(1, body.count(CHECKOUT))
                 self.assertIn("          ref: ${{ inputs.ref }}\n", body)
 
-    def test_every_pgso_checkout_takes_the_callers_commit(self) -> None:
-        for name in PGSO_WORKFLOWS:
-            with self.subTest(name):
-                workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
-                call = top_level_triggers(workflow)["workflow_call"]
-                self.assertRegex(call, r'      ref:\n        description: .*\n        type: string\n        default: ""\n')
-                self.assertEqual(workflow.count(CHECKOUT), workflow.count("          ref: ${{ inputs.ref }}\n"))
-                self.assertEqual(workflow.count(CHECKOUT), workflow.count(f"{CHECKOUT}11d5960a326750d5838078e36cf38b85af677262 # v4\n        with:\n          ref: ${{{{ inputs.ref }}}}\n"))
-                # Each job checks out the caller's commit, the measure job that
-                # times the candidate against its control included.
-                jobs = workflow_jobs(workflow)
-                self.assertIn("measure", jobs)
-                for job, body in jobs.items():
-                    with self.subTest(name, job=job):
-                        self.assertEqual(1, body.count(CHECKOUT))
-                        self.assertIn("          ref: ${{ inputs.ref }}\n", body)
-
     def test_release_builds_its_own_commit(self) -> None:
         rel_text = release()
         self.assertNotIn("ref: ${{ needs.select", rel_text)
         build = workflow_job(rel_text, "build")
         self.assertTrue(has_line(build, "uses: ./.github/workflows/_release-build.yml", "    "))
         self.assertTrue(has_line(build, "ref: ${{ github.sha }}", "      "))
-        for name in PGSO_WORKFLOWS:
+        for name in REMOVED_PGSO_WORKFLOWS:
             with self.subTest(name):
                 self.assertNotIn(f"uses: ./.github/workflows/{name}", rel_text)
 
@@ -729,7 +673,7 @@ class ReleaseArtifactIsolationTests(unittest.TestCase):
             )
             py_bin.chmod(0o755)
             env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
-                   "RELEASE_VERSION": "v1.2.3", "INTEL_SHA256": "a" * 64, "GITHUB_SHA": "b" * 40, "PGSO_MODE": "full", "PY_LOG": str(log)}
+                   "RELEASE_VERSION": "v1.2.3", "INTEL_SHA256": "a" * 64, "GITHUB_SHA": "b" * 40, "PY_LOG": str(log)}
             res = self._run(self.steps["Guard release archives before publishing"]["run"], checkout, env)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             call = json.loads(log.read_text(encoding="utf-8"))

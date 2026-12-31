@@ -1646,14 +1646,19 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
     return false;
 }
 
-const TrustSnapshot = struct { entries: [][]u8 = &.{}, summary: []const u8 = "Trusted this folder. fx starts the approved servers in its .mcp.json now." };
+pub const TrustSnapshot = struct { entries: [][]u8 = &.{}, summary: []const u8 = "Trusted this folder. fx starts the approved servers in its .mcp.json now.", has_servers: bool = false, stamp: u64 = 0 };
 
-/// Reads `.mcp.json` once into `arena` and returns the non-rejected `name@16hex` entries and a 1-line summary.
-noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSnapshot {
-    const ws = workspace_config.load(arena, workspace_root, .workspace, .{}) catch |err| switch (err) {
+/// The stamp of the workspace's `.mcp.json` as it is now (`builtins/mcp.zig` `projectOnDisk`).
+pub const projectStamp = builtin_mcp.projectOnDisk;
+
+/// Reads `.mcp.json` once into `arena` and returns the non-rejected `name\t16hex` entries, a 1-line summary, and its stamp.
+pub noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSnapshot {
+    var stamp: ?u64 = null;
+    const ws = workspace_config.loadStamped(arena, workspace_root, .workspace, .{}, &stamp, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{},
+        else => return .{ .stamp = stamp.? },
     };
+    const has_servers = ws.configs.items.len > 0;
     const choices = if (config_runtime.loadProjectMcpChoices(arena, workspace_root)) |loaded| loaded.choices else |err| if (err == error.OutOfMemory) return error.OutOfMemory else project_config.ProjectMcpChoices{};
     var entries: std.ArrayList([]u8) = .empty;
     var out: std.ArrayList(u8) = .empty;
@@ -1667,9 +1672,9 @@ noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSna
             try out.appendSlice(arena, name.bytes);
         }
     }
-    if (entries.items.len == 0) return .{};
+    if (entries.items.len == 0) return .{ .has_servers = has_servers, .stamp = stamp.? };
     if (entries.items.len > 3) try out.appendSlice(arena, try fmt_rt.allocPrint(arena, " and {d} more", .{entries.items.len - 3}));
-    return .{ .entries = entries.items, .summary = out.items };
+    return .{ .entries = entries.items, .summary = out.items, .has_servers = has_servers, .stamp = stamp.? };
 }
 
 /// `/trust` for a folder whose hooks need no trust: trusts the servers of its .mcp.json in one step.
@@ -1685,12 +1690,17 @@ pub fn trustFolder(app: anytype) !void {
     try trustProjectServers(app);
 }
 
+/// Trusts every server captured in `snap` without re-reading `.mcp.json`, and says so.
+pub fn trustProjectSnapshot(app: anytype, workspace_root: []const u8, snap: TrustSnapshot) !void {
+    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, workspace_root, .{ .approve_all = snap.entries }), snap.summary);
+}
+
 /// Trusts every server in the folder's .mcp.json, and says so.
 pub fn trustProjectServers(app: anytype) !void {
     var arena: std.heap.ArenaAllocator = .init(app.alloc);
     defer mem_utils.deinit_arena_ref(&arena);
     const snap = try prepareTrust(arena.allocator(), app.workspace_root);
-    try trustFolderWithAttempt(app, config_runtime.attemptProjectMcpMutation(app.alloc, app.workspace_root, .{ .approve_all = snap.entries }), snap.summary);
+    try trustProjectSnapshot(app, app.workspace_root, snap);
 }
 
 pub fn writeTrustRefusal(app: anytype, refusal: TrustRefusal) !void {

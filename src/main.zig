@@ -522,7 +522,7 @@ const App = struct {
     }
 
     pub fn promptPolicy(_: *const Self, agent: *const agents.Agent) prompt_policy.Policy {
-        var policy = builtin_context.prompt_policy;
+        var policy = builtin_context.promptPolicy();
         if (agent.profile.system_prompt) |system_prompt| policy.system_prompt = system_prompt;
         return policy;
     }
@@ -1049,7 +1049,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -2804,12 +2804,11 @@ const App = struct {
         if (debug_trace.isScopeEnabled("prompt")) {
             debug_trace.logf(
                 "prompt",
-                "enqueue bytes={d} stream_active={s} queued_before={d} preview=\"{s}\"",
+                "enqueue bytes={d} stream_active={s} queued_before={d}",
                 .{
                     prompt.len,
                     if (agent.stream.active) "true" else "false",
                     agent.worker.queuedPromptCount(),
-                    debug_trace.preview(prompt, 120),
                 },
             );
         }
@@ -5667,7 +5666,7 @@ const App = struct {
     /// Applies profile `name` to instance `agent`.
     pub fn applyInstanceProfile(self: *App, agent: *agents.Agent, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
             try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
@@ -5677,7 +5676,7 @@ const App = struct {
     /// `--profile` would have: its tools, prompt, and permission mode.
     pub fn applyFirstInstanceProfile(self: *App, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.applyLaunchMode(self);
         }
     }
@@ -6511,11 +6510,12 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
 /// fx before it reads or writes anything there.
 fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     const value = io_mod.getenvFromRaw(raw_env, "FX_HOME") orelse return;
-    profile_paths.useFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
+    selectFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
         try writeStderrFast(switch (err) {
             error.FxHomeNotAbsolute => "fx: FX_HOME must be an absolute path\n",
             error.FxHomeIsRoot => "fx: FX_HOME can't be the root folder\n",
-            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder; fx keeps its folder private\n",
+            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n",
+            error.FxHomeUnresolvable => "fx: can't find the folder in FX_HOME; check the path\n",
         });
         exitFast(1);
     };
@@ -6526,6 +6526,56 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     // fx creates its own folder on first use, but opens the folder that holds
     // it directly, so that one has to exist.
     if (profile_paths.fxHomeParent()) |parent| createFolderPathRaw(parent);
+}
+
+noinline fn selectFxHome(value: []const u8, home: ?[]const u8) profile_paths.FxHomeError!void {
+    if (value.len == 0) return;
+    if (!std.Io.Dir.path.isAbsolute(value) or std.mem.findScalar(u8, value, 0) != null) return error.FxHomeNotAbsolute;
+    var bufs: [3][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const norm_val = profile_paths.normalizeAbsolutePosix(value, &bufs[0]) orelse return error.FxHomeUnresolvable;
+    if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
+    const real_home: ?[]const u8 = if (home) |h| (if (std.Io.Dir.path.isAbsolute(h) and std.mem.findScalar(u8, h, 0) == null) realPathPrefix(h, &bufs[1]) orelse return error.FxHomeUnresolvable else null) else null;
+    for ([_][]const u8{ value, norm_val }) |candidate| {
+        const real_val = realPathPrefix(candidate, &bufs[2]) orelse return error.FxHomeUnresolvable;
+        if (std.mem.eql(u8, real_val, "/")) return error.FxHomeIsRoot;
+        if (real_home) |rh| if (profile_paths.isSameOrAncestor(real_val, rh)) return error.FxHomeIsHome;
+    }
+    try profile_paths.useFxHome(value, home);
+}
+
+/// Resolves the deepest existing prefix of absolute POSIX `path` with libc
+/// `realpath` (and `F_GETPATH` on macOS to collapse firmlinks and stored form),
+/// appends the remaining tail, and normalizes lexically into `out`.
+/// Fails closed on errors other than `NOENT`/`NOTDIR` or paths that do not fit
+/// with a trailing NUL. Runs before fx's I/O is set up.
+noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
+    const max_path = std.Io.Dir.max_path_bytes;
+    var c_buf: [max_path]u8 = undefined;
+    var join_buf: [max_path * 2]u8 = undefined;
+    var end = path.len;
+    while (true) {
+        const trimmed = std.mem.trimEnd(u8, path[0..end], "/");
+        const prefix = if (trimmed.len == 0) "/" else trimmed;
+        if (prefix.len >= max_path) return null;
+        @memcpy(c_buf[0..prefix.len], prefix);
+        c_buf[prefix.len] = 0;
+        if (std.c.realpath(c_buf[0..prefix.len :0].ptr, join_buf[0..max_path])) |ptr| {
+            if (comptime builtin.target.os.tag == .macos) {
+                const fd = std.c.open(ptr, .{ .EVTONLY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+                if (fd < 0) return null;
+                defer _ = std.c.close(fd);
+                if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&join_buf)) == -1) return null;
+            }
+            const rlen = std.mem.findScalar(u8, join_buf[0..max_path], 0) orelse return null;
+            const tail = path[end..];
+            if (rlen + tail.len > join_buf.len) return null;
+            @memcpy(join_buf[rlen..][0..tail.len], tail);
+            return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
+        }
+        const err = std.posix.errno(-1);
+        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR)) return null;
+        end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
+    }
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or
@@ -6595,6 +6645,183 @@ test "FX_HOME creates missing parent folders without replacing existing files" {
     try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
 }
 
+test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors" {
+    defer profile_paths.resetFxHomeForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "root/home/sub");
+    try tmp.dir.createDirPath(io, "root/other/deep");
+    try tmp.dir.createDirPath(io, "outside");
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const root = try std.Io.Dir.path.join(alloc, &.{ base, "root" });
+    defer alloc.free(root);
+    const home = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home);
+    const home_sub = try std.Io.Dir.path.join(alloc, &.{ home, "sub" });
+    defer alloc.free(home_sub);
+    const other_deep = try std.Io.Dir.path.join(alloc, &.{ root, "other", "deep" });
+    defer alloc.free(other_deep);
+
+    try tmp.dir.symLink(io, home, "root/link-home", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "root/link-root", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "/", "root/link-fs", .{ .is_directory = true });
+    try tmp.dir.symLink(io, other_deep, "root/link-other", .{ .is_directory = true });
+    try tmp.dir.symLink(io, home_sub, "outside/link-home-sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "outside/link-root-out", .{ .is_directory = true });
+
+    const home_cases = [_][]const u8{
+        "root/link-home",
+        "root/link-home/.",
+        "root/link-home/missing/..",
+        "root/link-root",
+        "root/link-root/home",
+        "root/link-other/..",
+        "outside/link-home-sub/..",
+    };
+    for (home_cases) |rel| {
+        const path = try std.Io.Dir.path.join(alloc, &.{ base, rel });
+        defer alloc.free(path);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(path, home));
+    }
+
+    const link_fs = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-fs" });
+    defer alloc.free(link_fs);
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, home));
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, null));
+
+    const link_root_out = try std.Io.Dir.path.join(alloc, &.{ base, "outside/link-root-out" });
+    defer alloc.free(link_root_out);
+    const linked_home = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "home" });
+    defer alloc.free(linked_home);
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, linked_home));
+
+    // Symlinked unrelated directory or symlinked parent + new child stays allowed, keeping lexical spelling.
+    const allowed_other = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-other" });
+    defer alloc.free(allowed_other);
+    try selectFxHome(allowed_other, home);
+    try std.testing.expectEqualStrings("link-other", profile_paths.rootName());
+
+    const allowed_child = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "new-profile" });
+    defer alloc.free(allowed_child);
+    try selectFxHome(allowed_child, home);
+    try std.testing.expectEqualStrings(link_root_out, profile_paths.rootParent(home));
+    try std.testing.expectEqualStrings("new-profile", profile_paths.rootName());
+
+    // realPathPrefix resolves symlinked parent and collapses missing tail.
+    var out: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const probe = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-home/missing/.." });
+    defer alloc.free(probe);
+    try std.testing.expectEqualStrings(home, realPathPrefix(probe, &out).?);
+
+    // Failed selectFxHome does not clear an earlier accepted FX_HOME or activate a rejected one.
+    profile_paths.resetFxHomeForTest();
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, home));
+    try std.testing.expect(!profile_paths.fxHomeActive());
+
+    // Symlink loops fail closed instead of walking up to a parent directory.
+    try tmp.dir.symLink(io, "loop", "loop", .{});
+    const loop_path = try std.Io.Dir.path.join(alloc, &.{ base, "loop" });
+    defer alloc.free(loop_path);
+    try std.testing.expect(realPathPrefix(loop_path, &out) == null);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(loop_path, home));
+
+    // Regular files and paths beneath them still resolve so namesNonFolderRaw reports them.
+    try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = "" });
+    const plain_path = try std.Io.Dir.path.join(alloc, &.{ base, "plain" });
+    defer alloc.free(plain_path);
+    const plain_sub = try std.Io.Dir.path.join(alloc, &.{ plain_path, "fx" });
+    defer alloc.free(plain_sub);
+    try selectFxHome(plain_path, home);
+    try selectFxHome(plain_sub, home);
+    profile_paths.resetFxHomeForTest();
+
+    // Unsearchable parent directories (EACCES) fail closed.
+    if (std.c.geteuid() != 0) {
+        try tmp.dir.createDirPath(io, "locked/sub");
+        var locked_dir = try tmp.dir.openDir(io, "locked", .{ .iterate = true });
+        defer {
+            locked_dir.setPermissions(io, .fromMode(0o755)) catch {};
+            locked_dir.close(io);
+        }
+        try locked_dir.setPermissions(io, .fromMode(0o000));
+        const locked_sub = try std.Io.Dir.path.join(alloc, &.{ base, "locked/sub" });
+        defer alloc.free(locked_sub);
+        try std.testing.expect(realPathPrefix(locked_sub, &out) == null);
+        try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(locked_sub, home));
+    }
+
+    // Exact PATH_MAX paths (both literal and through a short symlink) fail closed.
+    const max_path = std.Io.Dir.max_path_bytes;
+    const target_cur_len = max_path - 2;
+    var cur_buf: std.ArrayList(u8) = .empty;
+    defer cur_buf.deinit(alloc);
+    try cur_buf.appendSlice(alloc, base);
+    var walk = try tmp.dir.openDir(io, ".", .{ .iterate = true });
+    defer walk.close(io);
+    const d_chunk: [64]u8 = @splat('d');
+    while (cur_buf.items.len < target_cur_len) {
+        const rem = target_cur_len - cur_buf.items.len;
+        const seg_len: usize = if (rem <= 65) rem - 1 else if (rem == 66) 63 else 64;
+        const seg = d_chunk[0..seg_len];
+        try walk.createDir(io, seg, .fromMode(0o755));
+        const next_dir = try walk.openDir(io, seg, .{ .iterate = true });
+        walk.close(io);
+        walk = next_dir;
+        try cur_buf.append(alloc, '/');
+        try cur_buf.appendSlice(alloc, seg);
+    }
+    try std.testing.expectEqual(target_cur_len, cur_buf.items.len);
+    try walk.createDir(io, "h", .fromMode(0o755));
+    defer walk.deleteDir(io, "h") catch {};
+    const cur_h = try std.Io.Dir.path.join(alloc, &.{ cur_buf.items, "h" });
+    defer alloc.free(cur_h);
+    const cur_upper = try std.Io.Dir.path.join(alloc, &.{ cur_buf.items, "H" });
+    defer alloc.free(cur_upper);
+    try std.testing.expectEqual(max_path, cur_h.len);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(cur_upper, cur_h));
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(cur_upper, home));
+
+    try tmp.dir.symLink(io, cur_buf.items, "short-deep", .{ .is_directory = true });
+    const short_h = try std.Io.Dir.path.join(alloc, &.{ base, "short-deep", "h" });
+    defer alloc.free(short_h);
+    const short_upper = try std.Io.Dir.path.join(alloc, &.{ base, "short-deep", "H" });
+    defer alloc.free(short_upper);
+    try std.testing.expect(realPathPrefix(short_h, &out) == null);
+    try std.testing.expect(realPathPrefix(short_upper, &out) == null);
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, short_h));
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, home));
+
+    if (comptime builtin.target.os.tag == .macos) {
+        const data_home = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", home });
+        defer alloc.free(data_home);
+        const data_home_dot = try std.mem.concat(alloc, u8, &.{ data_home, "/." });
+        defer alloc.free(data_home_dot);
+        const data_home_missing = try std.mem.concat(alloc, u8, &.{ data_home, "/missing/.." });
+        defer alloc.free(data_home_missing);
+        const data_root = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", root });
+        defer alloc.free(data_root);
+        try tmp.dir.symLink(io, data_root, "outside/fl", .{ .is_directory = true });
+        const fl_home = try std.Io.Dir.path.join(alloc, &.{ base, "outside/fl/home" });
+        defer alloc.free(fl_home);
+
+        try std.testing.expectEqualStrings(home, realPathPrefix(data_home, &out).?);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_dot, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_missing, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_root, home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, data_home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(fl_home, home));
+
+        const data_ok = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", base, "/outside/ok" });
+        defer alloc.free(data_ok);
+        try selectFxHome(data_ok, home);
+        try std.testing.expectEqualStrings("ok", profile_paths.rootName());
+    }
+}
+
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const columns = topLevelHelpColumns(raw_env);
     const style = topLevelHelpStyle(raw_env);
@@ -6638,12 +6865,13 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
         try writeStderrFast("fx: FX_AUTH_MODE must be local or host-managed\n");
         exitFast(1);
     };
-    const cfg = if (cli_args.len == 0)
+    var cfg = if (cli_args.len == 0)
         emptyEntryConfig(auth_mode)
     else if (needsFullEntryConfig(cli_args))
         fullEntryConfig(auth_mode)
     else
         localEntryConfig(auth_mode);
+    if (needsLocalToolSet(cli_args)) cfg.tool_set = builtinToolSet();
 
     var early_threaded: ?std.Io.Threaded = null;
     defer if (early_threaded) |*threaded| threaded.deinit();
@@ -6825,6 +7053,11 @@ fn needsFullEntryConfig(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "issue");
 }
 
+fn needsLocalToolSet(args: []const [:0]const u8) bool {
+    const command = cli_surface.commandAfterGlobalLaunchArgs(args) orelse return false;
+    return std.mem.eql(u8, command, "permissions") or std.mem.eql(u8, command, "mcp") or std.mem.eql(u8, command, "doctor");
+}
+
 fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
     if (cli_surface.plainCommandHelp(builtin_commands.top_level_registry, args) != null) return false;
     if (needsFullEntryConfig(args)) return true;
@@ -6982,6 +7215,17 @@ test "full entry config commands also use early threaded io" {
         @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "acp"),
     }));
+}
+
+test "only local commands that inspect tools request the built-in tool set" {
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "permissions")}));
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "mcp")}));
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "doctor")}));
+    try std.testing.expect(needsLocalToolSet(&.{ "--profile", "p", "doctor" }));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "--version")}));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "status")}));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "sessions")}));
+    try std.testing.expect(!needsLocalToolSet(&.{}));
 }
 
 test "plain command help does not request early threaded io" {
@@ -8337,7 +8581,7 @@ test "native app preserves the built-in tool set without workspace metadata" {
     try std.testing.expectEqual(builtin_tools.advertisement_set.order.len, advertised.order.len);
 }
 
-fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
+noinline fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     return .{
         .version = version,
         .revision = build_options.git_commit,
@@ -8355,7 +8599,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .process_provider = shell_process_provider.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,
-        .prompt_policy = builtin_context.prompt_policy,
+        .prompt_policy = builtin_context.promptPolicy(),
         .skill_root_policy = builtin_skills.root_policy,
         .ignored_list_entries = &ignored_list_entries,
         .max_list_entries = max_list_entries,
@@ -8404,7 +8648,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .max_history_turns = 0,
         .context_registry = default_context_registry,
         .mode_registry = builtin_modes.registry,
-        .tool_set = builtin_tools.advertisement_set,
+        .tool_set = tool_set_contract.empty,
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
@@ -8413,7 +8657,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     };
 }
 
-fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
+noinline fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     return .{
         .version = version,
         .revision = build_options.git_commit,
@@ -8449,6 +8693,10 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
+}
+
+noinline fn builtinToolSet() tool_set_contract.ToolSet {
+    return builtin_tools.advertisement_set;
 }
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
@@ -19678,6 +19926,184 @@ test "while a scrollback handoff is pending, a control dir that cannot be opened
     app.control.next_poll_ms = 0;
     Control.tick(&app);
     try std.testing.expect(app.control.dirs != null);
+}
+
+test "refused control inbox files preserve a prior ack" {
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    const envelope = struct {
+        fn seal(alloc: Allocator, key: *const [32]u8, label: []const u8, session_id: []const u8, payload: []const u8) ![]u8 {
+            var mac: [HmacSha256.mac_length]u8 = undefined;
+            var hmac = HmacSha256.init(key);
+            hmac.update(label);
+            hmac.update("\x00");
+            hmac.update(session_id);
+            hmac.update("\x00");
+            hmac.update(payload);
+            hmac.final(&mac);
+            const hex = std.fmt.bytesToHex(mac, .lower);
+            var buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try w.writeAll("{\"payload\":");
+            try text_utils.writeJsonCompact(payload, &w);
+            try w.writeAll(",\"mac\":\"");
+            try w.writeAll(&hex);
+            try w.writeAll("\"}\n");
+            return alloc.dupe(u8, w.buffered());
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    const key1: [32]u8 = @splat(0x11);
+    const key2: [32]u8 = @splat(0x22);
+    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+    const Control = App.ControlAppRuntime;
+
+    var session_opt: ?*@import("core/session/session_adapter.zig").Session = try testExitSession(alloc, &store, home, false);
+    defer if (session_opt) |s| s.close();
+
+    var session_id_owned: []u8 = undefined;
+    var prior_ack_owned: []u8 = undefined;
+    {
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.main_agent.question_prompt.deinit(alloc);
+        app.main_agent.session_persistence.v2 = session_opt;
+        defer {
+            session_opt = app.main_agent.session_persistence.v2;
+            app.main_agent.session_persistence.v2 = null;
+        }
+        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+        app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+        app.control.key = key1;
+        defer app.control.deinit(alloc);
+
+        Control.tick(&app);
+        const dirs = app.control.dirs orelse return error.TestExpectedControlDirs;
+        const sid = app.control.session_id orelse return error.TestExpectedControlSession;
+        session_id_owned = try alloc.dupe(u8, sid);
+        errdefer alloc.free(session_id_owned);
+
+        const signed_seen = try envelope.seal(alloc, &key1, "fx-control-command-v1", sid, "{\"id\":\"cmd-seen\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+        defer alloc.free(signed_seen);
+        const expected_seen_ack = try envelope.seal(alloc, &key1, "fx-control-ack-v1", sid, "{\"id\":\"cmd-seen\",\"op\":\"send_prompt\",\"status\":\"busy\",\"reason\":\"prompt_open\"}\n");
+        defer alloc.free(expected_seen_ack);
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = signed_seen });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const first_ack = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(first_ack);
+        try std.testing.expectEqualStrings(expected_seen_ack, first_ack);
+
+        // Unsigned, mismatched-id, and symlink inbox files leave the prior ack intact.
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = "not a signed command" });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        try std.testing.expectError(error.FileNotFound, dirs.inbox.access(io, "cmd-seen.json", .{}));
+        try dirs.rejected.access(io, "cmd-seen.json", .{});
+        const after_unsigned = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_unsigned);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_unsigned);
+
+        const mismatched = try envelope.seal(alloc, &key1, "fx-control-command-v1", sid, "{\"id\":\"cmd-other\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+        defer alloc.free(mismatched);
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = mismatched });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const after_mismatch = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_mismatch);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_mismatch);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "outside" });
+        const outside = try std.Io.Dir.path.join(alloc, &.{ home, "outside.json" });
+        defer alloc.free(outside);
+        try dirs.inbox.symLink(io, outside, "cmd-seen.json", .{});
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const after_symlink = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_symlink);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_symlink);
+
+        // Once seen in this process, removing the ack file still prevents minting a replacement rejected ack.
+        try dirs.acks.deleteFile(io, "cmd-seen.json");
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = "not a signed command" });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        try std.testing.expectError(error.FileNotFound, dirs.acks.access(io, "cmd-seen.json", .{}));
+
+        prior_ack_owned = try envelope.seal(alloc, &key1, "fx-control-ack-v1", sid, "{\"id\":\"cmd-prior\",\"op\":\"send_prompt\",\"status\":\"applied\",\"reason\":null}\n");
+        errdefer alloc.free(prior_ack_owned);
+        try dirs.acks.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = prior_ack_owned, .flags = .{ .permissions = .fromMode(0o600) } });
+    }
+    defer alloc.free(session_id_owned);
+    defer alloc.free(prior_ack_owned);
+
+    // Reload with empty seen set and a fresh key: an existing ack file still stands.
+    var app2 = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app2);
+    defer app2.main_agent.question_prompt.deinit(alloc);
+    app2.main_agent.session_persistence.v2 = session_opt;
+    defer {
+        session_opt = app2.main_agent.session_persistence.v2;
+        app2.main_agent.session_persistence.v2 = null;
+    }
+    try app2.main_agent.question_prompt.syncFrom(alloc, &entries);
+    app2.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+    app2.control.key = key2;
+    defer app2.control.deinit(alloc);
+    Control.tick(&app2);
+    const dirs2 = app2.control.dirs orelse return error.TestExpectedControlDirs;
+
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    try std.testing.expectError(error.FileNotFound, dirs2.inbox.access(io, "cmd-prior.json", .{}));
+    const after_reload_unsigned = try dirs2.acks.readFileAlloc(io, "cmd-prior.json", alloc, .limited(64 * 1024));
+    defer alloc.free(after_reload_unsigned);
+    try std.testing.expectEqualStrings(prior_ack_owned, after_reload_unsigned);
+
+    const old_key_cmd = try envelope.seal(alloc, &key1, "fx-control-command-v1", session_id_owned, "{\"id\":\"cmd-prior\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+    defer alloc.free(old_key_cmd);
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = old_key_cmd });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const after_reload_old_key = try dirs2.acks.readFileAlloc(io, "cmd-prior.json", alloc, .limited(64 * 1024));
+    defer alloc.free(after_reload_old_key);
+    try std.testing.expectEqualStrings(prior_ack_owned, after_reload_old_key);
+
+    // A fresh refused id with no prior ack still receives a signed rejected ack.
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-fresh.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    try dirs2.rejected.access(io, "cmd-fresh.json", .{});
+    const fresh_ack = try dirs2.acks.readFileAlloc(io, "cmd-fresh.json", alloc, .limited(64 * 1024));
+    defer alloc.free(fresh_ack);
+    const expected_fresh_ack = try envelope.seal(alloc, &key2, "fx-control-ack-v1", session_id_owned, "{\"id\":\"cmd-fresh\",\"op\":\"unknown\",\"status\":\"rejected\",\"reason\":\"bad_signature\"}\n");
+    defer alloc.free(expected_fresh_ack);
+    try std.testing.expectEqualStrings(expected_fresh_ack, fresh_ack);
+
+    // A later valid signed command with the same id still writes its real ack.
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-later.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const later_cmd = try envelope.seal(alloc, &key2, "fx-control-command-v1", session_id_owned, "{\"id\":\"cmd-later\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+    defer alloc.free(later_cmd);
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-later.json", .data = later_cmd });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const later_ack = try dirs2.acks.readFileAlloc(io, "cmd-later.json", alloc, .limited(64 * 1024));
+    defer alloc.free(later_ack);
+    const expected_later_ack = try envelope.seal(alloc, &key2, "fx-control-ack-v1", session_id_owned, "{\"id\":\"cmd-later\",\"op\":\"send_prompt\",\"status\":\"busy\",\"reason\":\"prompt_open\"}\n");
+    defer alloc.free(expected_later_ack);
+    try std.testing.expectEqualStrings(expected_later_ack, later_ack);
 }
 
 /// A scrollback handoff that still has rows to write, for tests.

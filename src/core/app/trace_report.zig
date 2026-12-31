@@ -7813,6 +7813,70 @@ test "trace tool payloads mask a secret that a line break splits" {
     try std.testing.expect(std.mem.find(u8, preview, " end") != null);
 }
 
+test "trace export masks newline-split standalone tokens inside curl user values" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const sk = "sk-proj-" ++ text_utils.repeat("aB1c", 8);
+    const vck = "vck_" ++ text_utils.repeat("xY2z", 8);
+    const ghp = "ghp_" ++ text_utils.repeat("mN3p", 9);
+    const pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"echo hi\\ncurl -u user:" ++ sk ++ "\\nSPLITESC2 ok\"}",
+        .model_output = "curl -u " ++ sk ++ "\nSPLITREAL1 ok",
+        .outcome = .command_failed,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"echo hi\\ncurl --user=" ++ vck ++ "\\nSPLITVCK3 ok\"}",
+        .model_output = "curl -u alice:secret\nKEEPSAFE4",
+        .outcome = .command_failed,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"curl -u '-----BEGIN PRIVATE KEY-----\\n" ++ pem_body ++ "\\n-----END PRIVATE KEY-----'\\nKEEPPEM5\"}",
+        .model_output = "ok",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+
+    var user_msg = ("curl -u " ++ sk ++ "\nSPLITTR1 ok").*;
+    var dq_msg = "curl -u \"API_KEY=foo bar\nSPLITTR4\" ok".*;
+    var dq_pw_msg = "curl -u \"password=foo bar\nSPLITTR5\" ok".*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &user_msg } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "curl -u user:" ++ ghp ++ "\nSPLITTR2 ok" } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "curl -u \"" ++ sk ++ "\nSPLITTR3\" ok" } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "curl -u alice:secret\nKEEPTR4" } },
+        .{ .user_turn = .{ .id = 5, .turn = .{ .text = &dq_msg } } },
+        .{ .raw_bytes = .{ .id = 6, .bytes = "curl -u \"API_KEY=foo\"bar\nKEEPTR5" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "curl -u \"API_KEY=foo bar\"\nKEEPTR6" } },
+        .{ .user_turn = .{ .id = 8, .turn = .{ .text = &dq_pw_msg } } },
+    };
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+
+    const written = w.out.written();
+    for ([_][]const u8{ "SPLITREAL1", "SPLITESC2", "SPLITVCK3", "SPLITTR1", "SPLITTR2", "SPLITTR3", "SPLITTR4", "SPLITTR5", pem_body }) |hidden| {
+        try expectNotIn(written, hidden);
+    }
+    try std.testing.expect(secrets.seen.contains("API_KEY=foo barSPLITTR4"));
+    try std.testing.expect(secrets.seen.contains("password=foo barSPLITTR5"));
+    try std.testing.expect(!secrets.seen.contains("API_KEY=foo\"barKEEPTR5"));
+    for ([_][]const u8{ "KEEPSAFE4", "KEEPPEM5", "KEEPTR4", "KEEPTR6" }) |kept| {
+        try std.testing.expect(std.mem.find(u8, written, kept) != null);
+    }
+}
+
 test "trace tool payloads cut at the ring's bound keep whole characters" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();

@@ -16,7 +16,6 @@ const PgsoArtifact = enum {
     grep,
     ui_activity,
     approval_review,
-    unit_tests,
 };
 
 const NapiSurface = enum {
@@ -210,19 +209,6 @@ pub fn build(b: *std.Build) void {
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
     addStagedLabs(b, exe.root_module, target, optimize);
-    // The unit tests for the Linux PGSO step that relinks them from
-    // transformed code. It builds them position independent: a test there
-    // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
-    // a library extern in a static executable that is not. `install-test`
-    // does not install fx, so the build links only the tests. Run it from the
-    // repository root after `zig build` with the same prefix.
-    const pgso_tests = b.addTest(.{
-        .root_module = exe.root_module,
-        .filters = test_filters,
-    });
-    pgso_tests.pie = true;
-    const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
-    b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
 
     // The session manager's own tests, as fx compiles it (no hooks).
     const session_manager_tests = b.addTest(.{ .root_module = session_manager });
@@ -530,30 +516,17 @@ pub fn build(b: *std.Build) void {
             .grep => grep_bench,
             .ui_activity => ui_activity_bench,
             .approval_review => approval_review_bench,
-            .unit_tests => pgso_tests,
         };
-        // Zig 0.17.1 writes `-femit-llvm-bc` after LLVM's passes, so PGSO
+        // Zig 0.17.1 writes `-femit-llvm-bc` after LLVM's passes, so split-opt
         // reruns the printed compile with `--verbose-llvm-bc`. Build a no-emit
         // twin here so `zig build pgso-ir --verbose` prints the compile
         // command and updates its cache manifest without running LLVM -O2.
-        const no_emit = switch (artifact) {
-            .unit_tests => b.addTest(.{
-                .name = selected.name,
-                .root_module = selected.root_module,
-                .filters = test_filters,
-            }),
-            else => b.addExecutable(.{
-                .name = selected.name,
-                .root_module = selected.root_module,
-            }),
-        };
+        const no_emit = b.addExecutable(.{
+            .name = selected.name,
+            .root_module = selected.root_module,
+        });
         no_emit.pie = selected.pie;
         pgso_ir_step.dependOn(&no_emit.step);
-        // The tests launch the fx installed under this build's prefix.
-        if (artifact == .unit_tests) {
-            no_emit.step.dependOn(b.getInstallStep());
-            pgso_ir_step.dependOn(b.getInstallStep());
-        }
     } else {
         const missing_artifact = b.addFail(
             "pgso-ir requires -Dpgso-artifact",
