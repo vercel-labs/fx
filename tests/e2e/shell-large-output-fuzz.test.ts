@@ -106,6 +106,22 @@ function unescape(text: string): Buffer {
   return Buffer.concat(parts);
 }
 
+/// Where the model's view of `output` cuts, for a header of `header` bytes: both
+/// sides get the same room, and stop at a line break within 512 bytes of the cut.
+function cutsOf(output: Buffer, header: number): { head: number; tail: number } {
+  const room = Math.floor((SHOWN - header - "\n... 18446744073709551615 bytes omitted ...\n".length) / 2);
+  const inside = (at: number) => (output[at]! & 0xc0) === 0x80;
+  let head = room;
+  let tail = output.length - room;
+  while (inside(head)) head -= 1;
+  while (inside(tail)) tail += 1;
+  const lineEnd = output.subarray(head - 512, head).lastIndexOf("\n");
+  const lineStart = output.subarray(tail, tail + 512).indexOf("\n");
+  if (lineEnd >= 0) head += lineEnd - 512;
+  if (lineStart >= 0) tail += lineStart + 1;
+  return { head, tail: output.length - tail };
+}
+
 const sorted = (bytes: Buffer) => Buffer.from(bytes).sort();
 const isText = (bytes: Buffer) => !bytes.includes(0) && Buffer.from(bytes.toString("utf8")).equals(bytes);
 
@@ -211,19 +227,20 @@ async function runCase(c: ReturnType<typeof makeCase>) {
       return "whole";
     }
     expect(bytes, "a large result").toBeLessThanOrEqual(SHOWN);
-    expect(bytes, "a large result uses its room").toBeGreaterThan(3.9 * 1024);
+    expect(bytes, "a large result uses its room").toBeGreaterThanOrEqual(SHOWN - 2 * 512 - 64);
     expect(handle).toMatch(/^fx-command-replay-[0-9a-f]{12}-[0-9a-f]{16}$/);
     expect(parsed.output_truncated).toBe(true);
     expect(parsed.output_terminal_safe).toBe(full.output_terminal_safe);
     expect(Number(/^(\d+) bytes of output: only its beginning and its end are below, /.exec(parsed.notice ?? "")?.[1]), "bytes in the notice").toBe(total);
+    const cuts = cutsOf(body, raw.indexOf("\noutput:\n") + "\noutput:\n".length);
     // Again, one of the markers must fit exactly.
     const fits = [...parsed.output_delta.matchAll(/\n\.\.\. (\d+) bytes omitted \.\.\.(?=\n)/g)].some((mark) => {
       const head = Buffer.from(parsed.output_delta.slice(0, mark.index));
       const tail = Buffer.from(parsed.output_delta.slice(mark.index + mark[0].length + 1));
-      return head.length > 1_000 && tail.length > 1_000 && head.length + Number(mark[1]) + tail.length === total &&
+      return head.length === cuts.head && tail.length === cuts.tail && head.length + Number(mark[1]) + tail.length === total &&
         body.subarray(0, head.length).equals(head) && body.subarray(body.length - tail.length).equals(tail);
     });
-    expect(fits, `beginning + omitted + end = ${total}:\n${parsed.output_delta.slice(0, 300)}`).toBe(true);
+    expect(fits, `beginning ${cuts.head} + omitted + end ${cuts.tail} = ${total}:\n${parsed.output_delta.slice(0, 300)}`).toBe(true);
     return "cut";
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

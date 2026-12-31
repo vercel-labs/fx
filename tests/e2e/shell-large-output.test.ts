@@ -104,11 +104,27 @@ function numberedLines(bytes: number, tag = "row"): string {
   return `${text.slice(0, bytes - 1)}\n`;
 }
 
+/// Where the model's view of `output` cuts, for a header of `header` bytes: both
+/// sides get the same room, and stop at a line break within 512 bytes of the cut.
+function cutsOf(output: Buffer, header: number): { head: number; tail: number } {
+  const room = Math.floor((SHOWN - header - "\n... 18446744073709551615 bytes omitted ...\n".length) / 2);
+  const inside = (at: number) => (output[at]! & 0xc0) === 0x80;
+  let head = room;
+  let tail = output.length - room;
+  while (inside(head)) head -= 1;
+  while (inside(tail)) tail += 1;
+  const lineEnd = output.subarray(head - 512, head).lastIndexOf("\n");
+  const lineStart = output.subarray(tail, tail + 512).indexOf("\n");
+  if (lineEnd >= 0) head += lineEnd - 512;
+  if (lineStart >= 0) tail += lineStart + 1;
+  return { head, tail: output.length - tail };
+}
+
 /// Checks the whole shape of a large result, and gives its parts.
 function expectCut(raw: string, output: string | Buffer) {
   const all = Buffer.from(output);
   expect(Buffer.byteLength(raw), `size of the result: ${raw.slice(0, 200)}`).toBeLessThanOrEqual(SHOWN);
-  expect(Buffer.byteLength(raw), "the result uses its room").toBeGreaterThan(3.9 * 1024);
+  expect(Buffer.byteLength(raw), "the result uses its room").toBeGreaterThanOrEqual(SHOWN - 2 * 512 - 64);
   const at = raw.indexOf("\noutput:\n");
   const lines = raw.slice(0, at).split("\n");
   const header = lines[0]!;
@@ -126,8 +142,7 @@ function expectCut(raw: string, output: string | Buffer) {
     const omitted = Number(mark[1]);
     if (head.length + omitted + tail.length !== all.length) continue;
     if (!all.subarray(0, head.length).equals(head) || !all.subarray(all.length - tail.length).equals(tail)) continue;
-    expect(head.length, "bytes of the beginning").toBeGreaterThan(1_000);
-    expect(tail.length, "bytes of the end").toBeGreaterThan(1_000);
+    expect({ head: head.length, tail: tail.length }, "where the cuts are").toEqual(cutsOf(all, at + "\noutput:\n".length));
     return { header, handle, head, tail, omitted };
   }
   throw new Error(`no marker fits an output of ${all.length} bytes:\n${body}`);
@@ -146,7 +161,11 @@ describe("large shell output", () => {
     await ask(f, [
       () => sseCalls([run("big", "cat big.txt"), run("edge", "cat edge.txt")]),
       (body) => {
-        expect(expectCut(result(body, "big"), big).header).toMatch(/^state=completed exit_code=0 duration_ms=\d+ truncated handle=\S+$/);
+        const { header, head, tail } = expectCut(result(body, "big"), big);
+        expect(header).toMatch(/^state=completed exit_code=0 duration_ms=\d+ truncated handle=\S+$/);
+        // Short lines stay whole on both sides of the cut.
+        const lines = new Set(big.split("\n"));
+        for (const line of [...head.toString().split("\n"), ...tail.toString().split("\n")]) expect(lines.has(line), line).toBe(true);
         expectCut(result(body, "edge"), edge);
         return done(body);
       },
@@ -568,8 +587,9 @@ describe("large shell output", () => {
     await ask(plain, [
       () => sseCalls([run("out", "cat out.txt")]),
       (sent) => {
-        const at = parseShellResult(result(sent, "out")).output_delta.indexOf("\n... ");
-        if (at >= 0) side = at;
+        const raw = result(sent, "out");
+        // One endless word: nothing moves the cut to a line break.
+        if (raw.includes("bytes omitted")) side = cutsOf(Buffer.alloc(size, "z"), raw.indexOf("\noutput:\n") + "\noutput:\n".length).head;
         return done(sent);
       },
     ]);
