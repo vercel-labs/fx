@@ -185,7 +185,7 @@ fn profileOnDisk(alloc: Allocator, home: []const u8) u64 {
     return config_stamp.file(read);
 }
 
-fn projectOnDisk(alloc: Allocator, workspace_root: []const u8) u64 {
+pub fn projectOnDisk(alloc: Allocator, workspace_root: []const u8) u64 {
     const read = workspace_config.readFile(alloc, workspace_root);
     defer if (read) |text| if (text) |bytes| alloc.free(bytes) else {} else |err| keepCancel(err);
     return config_stamp.file(read);

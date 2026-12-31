@@ -206,6 +206,15 @@ pub const Journal = struct {
         return inputs;
     }
 
+    /// Keeps copies of `inputs` in `alloc` on the pending resume so an
+    /// in-process resume places them and a cancel withdraws them.
+    pub fn keepPendingInputs(self: *Journal, alloc: Allocator, inputs: []const journal.PendingInput) Allocator.Error!void {
+        if (self.pending_resume == null or inputs.len == 0) return;
+        const owned = try dupePendingInputs(alloc, inputs);
+        self.dropPendingInputs(alloc);
+        self.pending_inputs = owned;
+    }
+
     fn dropPendingInputs(self: *Journal, alloc: Allocator) void {
         journal.freePendingInputs(alloc, self.pending_inputs);
         self.pending_inputs = &.{};
@@ -255,6 +264,8 @@ pub const Journal = struct {
         self.dropPendingResume(session_alloc);
         self.pending_resume = owned;
         self.pending_resume_yielded = true;
+        // A yield leaves the same turn open; keep its crash count for the next resume.
+        self.pending_resume_crashes = self.open_crashes;
         self.quiesce.stop_at_ms = null;
     }
 
@@ -651,6 +662,9 @@ pub const Opened = struct {
     /// What the snapshot recorded about the agent that saved it, owned by the
     /// `alloc` passed to `open` (`Meta.free`); empty without one.
     checkpoint_meta: checkpoint_codec.Meta = .{},
+    /// Input ids already accepted in the open turn, owned by the `alloc`
+    /// passed to `open` (`types.freeRuntimeContext`); empty without one.
+    open_input_ids: [][]u8 = &.{},
 };
 
 fn dupePendingInputs(alloc: Allocator, inputs: []const journal.PendingInput) Allocator.Error![]journal.PendingInput {
@@ -938,6 +952,7 @@ pub fn open(
     state.pending_resume_yielded = folded.yielded;
     state.pending_resume_crashes = folded.open_crashes;
     state.pending_inputs = try dupePendingInputs(session_alloc, folded.pending_inputs);
+    defer folded.open_input_ids = &.{};
     return .{ state, .{
         .turns = folded.history.len,
         .resumable = true,
@@ -946,6 +961,7 @@ pub fn open(
         .yielded = folded.yielded,
         .cancelled = folded.open_cancelled,
         .checkpoint_meta = saved_meta,
+        .open_input_ids = folded.open_input_ids,
     } };
 }
 
@@ -1062,6 +1078,7 @@ pub fn rerunCalls(
     const step = &steps[step_index];
     var reran: usize = 0;
     for (step.tool_calls, step.tool_results) |call, *result| {
+        if (result.status != .failure or result.provider_native or result.tool_images.len > 0 or !std.mem.eql(u8, result.output, continuation.unfinished_call_output)) continue;
         if (!runner.rerun(call)) continue;
         const outcome = (try runner.run(alloc, call)) orelse {
             debug_trace.logf("session", "event=libfx_resume_rerun_stopped call={s} reran={d} kept=may_have_partly_run", .{ call.id, reran });
@@ -1407,6 +1424,78 @@ test "a journal open gives the pending resume the crash count its events fold to
     try std.testing.expectEqual(@as(u8, 0), state.pending_resume_crashes);
 }
 
+test "a journal keepYielded preserves the open turn crash count on yield" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    var events: std.Io.Writer.Allocating = .init(alloc);
+    defer events.deinit();
+    try events.writer.writeByte('[');
+    var cursor: journal.Cursor = .{};
+    cursor = try cursor.write(&events.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+    try events.writer.writeByte(',');
+    _ = try cursor.write(&events.writer, .{ .turn_resumed = 2 });
+    try events.writer.writeByte(']');
+
+    var runtime = session_runtime.SessionRuntime.init(10);
+    defer runtime.deinit(alloc);
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer images.deinit();
+    var state, const opened = try open(alloc, alloc, capture.wire(), &runtime, events.written(), null, false, &images, false, .{});
+    defer state.deinit(alloc);
+    try std.testing.expect(opened.resumable);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+
+    try state.keepYielded(alloc, progress);
+    try std.testing.expect(state.pending_resume_yielded);
+    try std.testing.expectEqual(@as(u8, 2), state.open_crashes);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+
+    state.dropPendingResume(alloc);
+    try std.testing.expectEqual(@as(u8, 0), state.pending_resume_crashes);
+    try state.keepYielded(alloc, progress);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+}
+
+test "a journal keepYielded preserves crash counts across repeated yields" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    var counts: [256]u8 = undefined;
+    for (&counts, 0..) |*slot, i| slot.* = @intCast(i);
+    var prng = std.Random.DefaultPrng.init(0x7969_656c_6401);
+    const random = prng.random();
+    random.shuffle(u8, &counts);
+
+    var session: Journal = .{ .wire = capture.wire() };
+    defer session.deinit(alloc);
+    for (counts) |crashes| {
+        capture.frames.clearRetainingCapacity();
+        const progress_mark = try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
+        if (progress_mark) |mark| try std.testing.expect(mark == .journal);
+        const resumed_mark = try session.noteResumed(alloc, "session", crashes);
+        try std.testing.expect(resumed_mark == .journal);
+        const yields = random.intRangeAtMost(usize, 1, 5);
+        for (0..yields) |_| {
+            if (random.boolean()) session.dropPendingResume(alloc);
+            try session.keepYielded(alloc, progress);
+            try std.testing.expect(session.pending_resume_yielded);
+            try std.testing.expectEqual(crashes, session.open_crashes);
+            try std.testing.expectEqual(crashes, session.pending_resume_crashes);
+        }
+        try session.clearProgress(alloc, "session");
+        try std.testing.expectEqual(@as(u8, 0), session.open_crashes);
+    }
+}
+
 test "a journal noteResumed appends a barrier turn_resumed event with its count" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
@@ -1636,6 +1725,38 @@ test "a resume cancelled during a rerun keeps that call and the later ones answe
     try std.testing.expectEqual(@as(usize, 0), try rerunCalls(alloc, &answered, 5, TestRerunner{ .ids = &ids, .ran = &ran }, null));
 }
 
+test "rerunCalls skips calls that already have a recorded tool result" {
+    const alloc = std.testing.allocator;
+    var calls = [_]types.ToolCall{
+        .{ .id = "done", .name = "read", .arguments_json = "{}" },
+        .{ .id = "failed", .name = "read", .arguments_json = "{}" },
+        .{ .id = "imaged", .name = "read", .arguments_json = "{}" },
+        .{ .id = "open", .name = "read", .arguments_json = "{}" },
+    };
+    var answered = try testAnswered(alloc, &calls);
+    defer answered.deinit(alloc);
+    const results = answered.execution.tool_steps[0].tool_results;
+    alloc.free(results[0].output);
+    results[0].output = try alloc.dupe(u8, "ok");
+    results[0].status = .success;
+    alloc.free(results[1].output);
+    results[1].output = try alloc.dupe(u8, "boom");
+    results[2].tool_images = try alloc.alloc(types.ToolImage, 1);
+    results[2].tool_images[0] = .{
+        .mime_type = try alloc.dupe(u8, "image/png"),
+        .data = try alloc.dupe(u8, "x"),
+    };
+
+    var ran: std.ArrayList([]const u8) = .empty;
+    defer ran.deinit(alloc);
+    const ids = [_][]const u8{ "done", "failed", "imaged", "open" };
+    const reran = try rerunCalls(alloc, &answered, 0, TestRerunner{ .ids = &ids, .ran = &ran }, null);
+    try std.testing.expectEqual(@as(usize, 1), reran);
+    try std.testing.expectEqualStrings("open", ran.items[0]);
+    try std.testing.expectEqualStrings("ok", results[0].output);
+    try std.testing.expectEqualStrings("boom", results[1].output);
+}
+
 /// An inline image of `size` bytes for the window tests, every field owned by
 /// `alloc`; `types.freeImageAttachment` frees it.
 fn windowTestImage(alloc: Allocator, id: usize, size: usize) !types.ImageAttachment {
@@ -1826,4 +1947,28 @@ test "an open needs only the named images its window keeps, and every image of t
     try keepNeededImages(alloc, &resolver, history[0..2], .{ .text = @constCast("now"), .images = images[2..4] }, null, &.{}, .{ .max_images = 1 });
     try std.testing.expectEqual(@as(usize, 3), resolver.missing.count());
     try std.testing.expect(!resolver.missing.contains(names[0]));
+}
+
+test "keepPendingInputs retains steers on a yielded resume and ignores empty or non-pending state" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var session: Journal = .{ .wire = capture.wire() };
+    defer session.deinit(alloc);
+    const sample = [_]journal.PendingInput{.{ .id = @constCast("steer-1"), .text = @constCast("carry me") }};
+    try session.keepPendingInputs(alloc, &sample);
+    try std.testing.expectEqual(@as(usize, 0), session.pending_inputs.len);
+
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+    try session.keepYielded(alloc, progress);
+    session.progress_open = true;
+    try session.keepPendingInputs(alloc, &sample);
+    try std.testing.expect(!session.yieldedQuiet());
+    const taken = session.takePendingInputs();
+    defer journal.freePendingInputs(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 1), taken.len);
+    try std.testing.expectEqualStrings("steer-1", taken[0].id);
+    try std.testing.expectEqualStrings("carry me", taken[0].text);
+    try std.testing.expect(session.yieldedQuiet());
 }
