@@ -1962,6 +1962,16 @@ function joinable(input) {
   return text.length > 0 && encoder.encode(text).byteLength <= maxJoinableSteerBytes;
 }
 
+function promptText(input) {
+  if (typeof input === "string") return input;
+  if (!Array.isArray(input)) return undefined;
+  const texts = [];
+  for (const block of input) {
+    if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+  }
+  return texts.length > 0 ? texts.join("\n") : undefined;
+}
+
 // Whether `message` reuses the id of the session's other kind of input: one
 // id names one input, prompt or steer.
 function idInUse(state, message) {
@@ -2698,7 +2708,8 @@ class SessionWorker {
             await fenced({ k: "stopped", messageId });
             return unusable(error);
           }
-          ui.push({ type: "turn_start", messageId, sessionId: this.sessionId, ...(typeof next.input === "string" ? { input: next.input } : {}) });
+          const input = promptText(next.input);
+          ui.push({ type: "turn_start", messageId, sessionId: this.sessionId, ...(input === undefined ? {} : { input }) });
           fresh = true;
         }
         turnNow = turn;
