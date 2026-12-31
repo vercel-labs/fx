@@ -2133,6 +2133,31 @@ fn projected_read_tool_result_arguments(
     return try out.toOwnedSlice();
 }
 
+test "a request shortens large shell output that is saved, and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const large = "state=completed exit_code=0\noutput:\n" ++ text_utils.repeat("a line\n", 3000);
+    const saved: types.ToolResultMemory = .{ .command_output_replay = .{ .available = .{ .handle = "fx-command-replay-65aea1a29a74-" ++ text_utils.repeat("6cbef48eb5ceac5f", 4) ++ ".bin", .framed_bytes = 1 } } };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = large },
+        .{ .role = .tool, .tool_name = "read_file", .content = large, .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "shell", .content = large },
+        .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = .{ .command_output_replay = .unavailable } },
+        .{ .role = .tool, .tool_name = "shell", .content = "state=completed exit_code=0\noutput:\nok\n", .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = saved },
+    };
+    try std.testing.expectEqual(messages[0..5].ptr, (try projectLargeShellOutput(arena, messages[0..5])).ptr);
+    const sent = try projectLargeShellOutput(arena, &messages);
+    for (messages[0..5], sent[0..5]) |message, same| try std.testing.expectEqual(message.content.?.ptr, same.content.?.ptr);
+    const view = sent[5].content.?;
+    try std.testing.expect(view.len <= 4 * 1024);
+    try std.testing.expect(std.mem.find(u8, view, " truncated handle=fx-command-replay-65aea1a29a74-6cbef48eb5ceac5f\nnotice: 21000 bytes of output: ") != null);
+    // The conversation keeps the whole result, and the next request reads the same.
+    try std.testing.expectEqualStrings(large, messages[5].content.?);
+    try std.testing.expectEqualStrings(view, (try projectLargeShellOutput(arena, &messages))[5].content.?);
+}
+
 test "read_tool_result history replays a call nested past the stringify depth as it was sent" {
     const alloc = std.testing.allocator;
     const limit = json_depth.stringify_max_depth;

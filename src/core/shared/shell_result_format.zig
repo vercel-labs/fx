@@ -667,3 +667,95 @@ test "shell_result_legacy_json: toLegacyJson and writeAllowlistDigest decode or 
         }) ++ @import("fuzz_corpus").shell_result_legacy_json.*),
     });
 }
+
+test "largeOutputView gives the model a header, a note, and both ends of large output" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const handle = "fx-command-replay-65aea1a29a74-6cbef48eb5ceac5f";
+    const body = "HEAD\n" ++ text_utils.repeat("a line\n", 3000) ++ "TAIL\n";
+    const total = std.fmt.comptimePrint("{d}", .{body.len});
+
+    // The flags keep their order, whatever the header had, and the other notices stay.
+    for ([_][2][]const u8{
+        .{ "state=completed exit_code=0 duration_ms=5", "state=completed exit_code=0 duration_ms=5 truncated handle=" ++ handle },
+        .{ "state=completed exit_code=1 escaped handle=fx-command-replay-1.bin", "state=completed exit_code=1 truncated escaped handle=" ++ handle },
+        .{ "state=stopped exit_code=1 incomplete handle=fx-command-replay-1.bin error=OutputIncomplete", "state=stopped exit_code=1 truncated incomplete handle=" ++ handle ++ " error=OutputIncomplete" },
+        .{ "state=lost exit_code=1\nnotice: first", "state=lost exit_code=1 truncated handle=" ++ handle ++ "\nnotice: first" },
+    }) |case| {
+        const text = try std.mem.concat(arena, u8, &.{ case[0], "\noutput:\n", body });
+        const view = (try largeOutputView(arena, text, handle)).?;
+        try testing.expect(view.len > large_shown_bytes - 64 and view.len <= large_shown_bytes);
+        const want = if (std.mem.endsWith(u8, case[1], "notice: first"))
+            "state=lost exit_code=1 truncated handle=" ++ handle ++ "\nnotice: first"
+        else
+            case[1];
+        try testing.expect(std.mem.startsWith(u8, view, want));
+        try testing.expect(std.mem.startsWith(u8, view[want.len..], "\nnotice: " ++ total ++ large_output_note ++ "\noutput:\nHEAD\n"));
+        try testing.expect(std.mem.endsWith(u8, view, "a line\nTAIL\n"));
+        try testing.expect(parse(view).?.truncated);
+    }
+
+    // The model reads these as they are: small, running, without output, or not a shell result.
+    const small = "state=completed exit_code=0\noutput:\n" ++ body[0 .. large_result_bytes - 36];
+    try testing.expectEqual(large_result_bytes, small.len);
+    try testing.expectEqual(null, try largeOutputView(arena, small, handle));
+    try testing.expect(try largeOutputView(arena, small ++ "x", handle) != null);
+    for ([_][]const u8{ "state=running session_id=shell-1 backend=captured persistence=process\noutput:\n" ++ body, "state=completed exit_code=0", body, "" }) |same| {
+        try testing.expectEqual(null, try largeOutputView(arena, same, handle));
+    }
+}
+
+test "largeOutputView counts what the result already left out" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const half = text_utils.repeat("a line\n", 1000);
+    const marker = "\n... 282755 bytes omitted; use read_tool_result with handle for exact output ...\n";
+    const text = "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin\noutput:\n" ++ half ++ marker ++ half;
+    const view = (try largeOutputView(arena, text, "h")).?;
+    const total = 2 * half.len + 282755;
+    try testing.expect(std.mem.find(u8, view, try arena.print("\nnotice: {d}{s}\n", .{ total, large_output_note })) != null);
+    const shown = parse(view).?.body;
+    const end = std.mem.find(u8, shown, " bytes omitted ...\n").?;
+    const start = std.mem.findLast(u8, shown[0..end], "\n... ").?;
+    const omitted = try std.fmt.parseInt(usize, shown[start + 5 .. end], 10);
+    try testing.expectEqual(total, start + omitted + (shown.len - end - " bytes omitted ...\n".len));
+}
+
+test "largeOutputView fuzz: valid text, within its limit, and every byte counted" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x7709_0016);
+    const rand = prng.random();
+    const pieces = [_][]const u8{ "a", " ", "\n", "\u{e9}", "\u{2603}", "\u{1f600}", "\\x00", "\noutput:\n", "\nnotice: 1 bytes\n", "\n... 5 bytes omitted ...\n", "state=running", "\r\n", "\t" };
+    for (0..200) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "state=completed exit_code=3\noutput:\n");
+        const header = text.items.len;
+        const size = rand.intRangeAtMost(usize, large_result_bytes - 200, large_result_bytes + 6000);
+        while (text.items.len < size) try text.appendSlice(arena, pieces[rand.uintLessThan(usize, pieces.len)]);
+        const body = text.items[header..];
+        const view = try largeOutputView(arena, text.items, "h") orelse {
+            try testing.expect(text.items.len <= large_result_bytes);
+            continue;
+        };
+        try testing.expect(text.items.len > large_result_bytes and view.len <= large_shown_bytes and view.len > large_shown_bytes - 64);
+        try testing.expect(std.unicode.utf8ValidateSlice(view));
+        const result = parse(view).?;
+        try testing.expectEqual(3, result.exit_code.?);
+        try testing.expectEqualStrings("completed", result.state);
+        // Both parts are the real ends of the output, and the number says all of the rest.
+        const first = std.mem.findDiff(u8, body, result.body).?;
+        var last: usize = 0;
+        while (body[body.len - 1 - last] == result.body[result.body.len - 1 - last]) last += 1;
+        const room = (large_shown_bytes - (view.len - result.body.len)) / 2;
+        try testing.expect(first + 40 > room and last + 40 > room);
+        try testing.expect(std.mem.find(u8, result.prose, try arena.print("{d}{s}", .{ body.len, large_output_note })) != null);
+    }
+}
