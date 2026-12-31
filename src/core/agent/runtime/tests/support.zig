@@ -501,7 +501,7 @@ pub const FakeGateway = struct {
             return err;
         }
         for (completion.streamed_tool_starts) |call| {
-            request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name, .provider_executed = call.provenance == .provider_executed } });
+            request.events.emit(.{ .tool_started = .{ .id = call.id, .name = call.name, .provider_executed = if (call.provenance == .provider_executed) true else null } });
         }
         for (completion.streamed_provider_results) |call| request.events.emit(.{ .provider_tool_result = call });
         for (completion.chunks_after_tool_starts) |chunk| request.events.emit(.{ .content_delta = chunk });

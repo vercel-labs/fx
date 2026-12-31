@@ -19475,3 +19475,112 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "local web_search with providerExecuted false stays pending before finish and settles when cut off",
+  async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-ws-local-")));
+    const home = join(dir, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    const tracePath = join(dir, "trace.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+
+    const hold: HoldState = { started: false, cancelled: false };
+    let phase: "held" | "done1" | "cut" | "done2" = "held";
+    const host = startDynamicFakeGateway((body) => {
+      if (phase === "held" && body.includes("RUN_TWO_LOCAL_SEARCHES")) {
+        phase = "done1";
+        return heldGatewayResponse(
+          hold,
+          [
+            { type: "tool-input-start", id: "local_ws_a", toolName: "web_search", providerExecuted: false },
+            { type: "tool-input-delta", id: "local_ws_a", delta: '{"query":"alpha"}' },
+            { type: "tool-input-end", id: "local_ws_a" },
+            { type: "tool-call", toolCallId: "local_ws_a", toolName: "web_search", input: { query: "alpha" }, providerExecuted: false },
+            { type: "tool-input-start", id: "local_ws_b", toolName: "web_search", providerExecuted: false },
+            { type: "tool-input-delta", id: "local_ws_b", delta: '{"query":"beta"}' },
+            { type: "tool-input-end", id: "local_ws_b" },
+            { type: "tool-call", toolCallId: "local_ws_b", toolName: "web_search", input: { query: "beta" }, providerExecuted: false },
+          ],
+          [{ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }],
+        );
+      }
+      if (phase === "cut" && body.includes("RUN_CUT_LOCAL_SEARCH")) {
+        phase = "done2";
+        return fakeGatewaySse([
+          { type: "text-delta", id: "cut_pre", delta: "Checking:" },
+          { type: "tool-input-start", id: "local_ws_cut", toolName: "web_search", providerExecuted: false },
+          { type: "tool-input-delta", id: "local_ws_cut", delta: '{"query":"gamma"' },
+          { type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } },
+        ]);
+      }
+      return fakeGatewayFinalText(phase === "done1" ? "LOCAL_WS_PENDING_DONE" : "LOCAL_WS_CUT_DONE");
+    });
+
+    const countInTrace = (needle: string): number => {
+      if (!existsSync(tracePath)) return 0;
+      return readFileSync(tracePath, "utf8").split(needle).length - 1;
+    };
+
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: workspace,
+        width: 120,
+        height: 34,
+        isolated: true,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fake-local-ws-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_PERMISSION_MODE: "yolo",
+          FX_GATEWAY_BASE_URL: host.baseUrl,
+          FX_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${host.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_MODEL: MODEL,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "agent,gateway,sse,stream,tool",
+        },
+      });
+      await tui.waitForStableComposer(TIMEOUT);
+
+      await tui.sendText("RUN_TWO_LOCAL_SEARCHES");
+      await waitForCondition(() => hold.started && countInTrace("event type=tool-call") >= 2, "two local web_search tool-calls");
+      const heldPane = await tui.waitForSteadyPane(
+        (pane) => pane.includes("alpha") && pane.includes("beta"),
+        TIMEOUT,
+      );
+      expect(heldPane, `trace=${tracePath}\npane:\n${heldPane}`).toContain("● Preparing 2 tool calls");
+      expect(heldPane, `trace=${tracePath}\npane:\n${heldPane}`).not.toContain("Searching the web");
+
+      hold.release?.();
+      await tui.waitForReplyAndTurnEnd("LOCAL_WS_PENDING_DONE", TIMEOUT);
+
+      phase = "cut";
+      await tui.sendText("RUN_CUT_LOCAL_SEARCH");
+      await tui.waitForReplyAndTurnEnd("LOCAL_WS_CUT_DONE", TIMEOUT);
+      const scrollback = await tui.captureFullScrollback();
+      expect(scrollback, `trace=${tracePath}\nscrollback:\n${scrollback}`).toContain("● Cut off at the output limit before gamma ran");
+
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      hold.release?.();
+      if (tui) await tui.kill();
+      host.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);

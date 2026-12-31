@@ -752,7 +752,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
     _ = noteStreamToolStartForSteering(stream_ctx, tool_name, provider_executed);
-    const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+    const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name, provider_executed);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(
         stream_ctx.hooks.tool_registry,
         tool_name,
@@ -772,7 +772,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
             .{ .step_id = stream_ctx.step_id, .ordinal = ordinal }
         else
             null;
-        stream_ctx.provisional_statuses.publishWithOrder(
+        stream_ctx.provisional_statuses.publishWithProvenance(
             stream_ctx.hooks,
             stream_ctx.alloc,
             stream_ctx.turn_id,
@@ -784,6 +784,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
             arguments_json,
             step_order,
             stream_ctx.saw_blocking_tool_start,
+            provider_executed,
         ) catch |err| {
             debug_trace.logf("agent", "dropped provisional tool status publish: {t}", .{err});
         };
@@ -791,7 +792,7 @@ pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, too
 }
 
 pub fn recordStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) void {
-    _ = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
+    _ = recordStreamToolStartOrdinal(ctx, tool_id, tool_name, null);
 }
 
 pub fn noteProviderToolStart(stream_ctx: *StreamChunkContext, tool_name: []const u8) void {
@@ -802,11 +803,11 @@ pub fn noteProviderToolStart(stream_ctx: *StreamChunkContext, tool_name: []const
     }
 }
 
-fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8) u32 {
+fn recordStreamToolStartOrdinal(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, provider_executed: ?bool) u32 {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.saw_tool_start = true;
     const ordinal = stream_ctx.tool_starts.recordOrdinal(tool_id, tool_name);
-    if (runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(
+    if (provider_executed != false and runtime_tool_presentation.streamStartMayHaveExecutedAtProvider(
         stream_ctx.hooks.tool_registry,
         tool_name,
     )) {
@@ -4414,6 +4415,154 @@ test "streamToolStartIsInterruptible predicate matrix and monotone steering latc
         try std.testing.expect(ctx.saw_blocking_tool_start);
         try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
         try std.testing.expect(rec.phases.items[0].blocks_steering);
+    }
+}
+
+test "onStreamToolStartWithProvenance honors wire provider_executed false" {
+    const alloc = std.testing.allocator;
+    const tools = test_tools ++ .{test_builtin_tools.web_search};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const Recorder = struct {
+        inner: StreamCapture = .{},
+        provisional_provider: std.ArrayList(bool) = .empty,
+        terminal_ids: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.inner.deinit(a);
+            self.provisional_provider.deinit(a);
+            for (self.terminal_ids.items) |id| a.free(id);
+            self.terminal_ids.deinit(a);
+        }
+
+        fn pushLifecycle(raw: *anyopaque, event: types.ToolLifecycleEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .provisional => |p| try self.provisional_provider.append(std.testing.allocator, p.provider_executed),
+                .terminal => |t| try self.terminal_ids.append(std.testing.allocator, try std.testing.allocator.dupe(u8, t.id.call_id)),
+                else => {},
+            }
+        }
+
+        fn makeHooks(self: *@This(), reg: tool_dispatch.Registry) AgentRuntimeDeps {
+            var h = self.inner.hooks();
+            h.ctx = self;
+            h.tool_registry = reg;
+            h.push_tool_lifecycle = pushLifecycle;
+            return h;
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Explicit false on web_search skips noteProviderToolStart, emits provider_executed=false
+    // across input progress and subsequent updates, and settles on unmatched recovery.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ws_local", "web_search", null, null, false);
+        try std.testing.expect(ctx.saw_tool_start);
+        try std.testing.expect(!ctx.saw_provider_tool_start);
+        try std.testing.expectEqualSlices(bool, &.{false}, rec.provisional_provider.items);
+
+        onStreamToolInputProgress(&ctx, "ws_local", "{\"query\":\"alpha\"");
+        onStreamToolStartWithProvenance(&ctx, "ws_local", "web_search", "alpha", "{\"query\":\"alpha\"}", false);
+        onStreamToolStartWithProvenance(&ctx, "ws_local", "web_search", "alpha", "{\"query\":\"alpha\"}", true);
+        for (rec.provisional_provider.items) |flag| try std.testing.expect(!flag);
+
+        try ctx.provisional_statuses.finishUnmatchedRecoveryStarts(&h, alloc, arena, 1, &.{});
+        try std.testing.expectEqual(@as(usize, 1), rec.terminal_ids.items.len);
+        try std.testing.expectEqualStrings("ws_local", rec.terminal_ids.items[0]);
+    }
+
+    // Explicit false on provider search alias exa_search stays local and settles on cut.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 2, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ex_local", "exa_search", null, null, false);
+        try std.testing.expect(!ctx.saw_provider_tool_start);
+        try std.testing.expectEqualSlices(bool, &.{false}, rec.provisional_provider.items);
+
+        try ctx.provisional_statuses.finishCutStarts(&h, alloc, arena, 2, &.{});
+        try std.testing.expectEqual(@as(usize, 1), rec.terminal_ids.items.len);
+        try std.testing.expectEqualStrings("ex_local", rec.terminal_ids.items[0]);
+    }
+
+    // Omitted (null) and true on web_search preserve provider_executed=true and noteProviderToolStart.
+    for ([_]?bool{ null, true }) |flag| {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 3, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ws_prov", "web_search", null, null, flag);
+        try std.testing.expect(ctx.saw_provider_tool_start);
+        try std.testing.expectEqualSlices(bool, &.{true}, rec.provisional_provider.items);
+
+        try ctx.provisional_statuses.finishUnmatchedRecoveryStarts(&h, alloc, arena, 3, &.{});
+        try std.testing.expectEqual(@as(usize, 0), rec.terminal_ids.items.len);
+    }
+
+    // Starting null then receiving false with identical label and null arguments re-publishes false
+    // without swallowing the transition, then deduplicates repeated false updates.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 4, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ws_flip", "web_search", null, null, null);
+        onStreamToolStartWithProvenance(&ctx, "ws_flip", "web_search", null, null, false);
+        onStreamToolStartWithProvenance(&ctx, "ws_flip", "web_search", null, null, false);
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, rec.provisional_provider.items);
+
+        onStreamToolStartWithProvenance(&ctx, "ws_flip", "web_search", "beta", "{\"query\":\"beta\"}", true);
+        try std.testing.expectEqualSlices(bool, &.{ true, false, false }, rec.provisional_provider.items);
+
+        try ctx.provisional_statuses.finishUnmatchedRecoveryStarts(&h, alloc, arena, 4, &.{});
+        try std.testing.expectEqual(@as(usize, 1), rec.terminal_ids.items.len);
+    }
+
+    // Already-local tool (read_file) going null -> false does not emit a spurious duplicate.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 5, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "rf_1", "read_file", null, null, null);
+        onStreamToolStartWithProvenance(&ctx, "rf_1", "read_file", null, null, false);
+        try std.testing.expectEqualSlices(bool, &.{false}, rec.provisional_provider.items);
+    }
+
+    // recordStreamToolStartOrdinal gates noteProviderToolStart on provider_executed != false.
+    for ([_]struct { flag: ?bool, expected: bool }{
+        .{ .flag = false, .expected = false },
+        .{ .flag = null, .expected = true },
+        .{ .flag = true, .expected = true },
+    }) |case| {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 6, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        _ = recordStreamToolStartOrdinal(&ctx, "ord_1", "web_search", case.flag);
+        try std.testing.expect(ctx.saw_tool_start);
+        try std.testing.expectEqual(case.expected, ctx.saw_provider_tool_start);
     }
 }
 
