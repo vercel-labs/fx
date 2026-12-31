@@ -1706,23 +1706,37 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (stopped()) return null;
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
-    const stored = new Map();
+    const uniqueData = [];
+    const seenData = new Set();
     for (const image of normalized.images) {
-      if (image.data === undefined || stored.has(image.data)) continue;
+      if (image.data !== undefined && !seenData.has(image.data)) {
+        seenData.add(image.data);
+        uniqueData.push(image.data);
+      }
+    }
+    const stored = new Map();
+    const inFlight = new Map();
+    await Promise.allSettled(uniqueData.map(async (data) => {
+      if (stopped()) return;
       let bytes;
       // Data that is not base64 is the core's to refuse.
-      try { bytes = base64ToBytes(image.data); } catch { continue; }
+      try { bytes = base64ToBytes(data); } catch { return; }
       const name = await imageName(bytes);
-      if (stopped()) return null;
+      if (stopped()) return;
       try {
-        await imageStorage.put(name, bytes);
-        stored.set(image.data, name);
+        let pending = inFlight.get(name);
+        if (!pending) {
+          pending = Promise.resolve().then(() => imageStorage.put(name, bytes));
+          inFlight.set(name, pending);
+        }
+        await pending;
+        stored.set(data, name);
       } catch {
         // Not stored: the result keeps the image, and the records hold it
         // inline.
       }
-      if (stopped()) return null;
-    }
+    }));
+    if (stopped()) return null;
     if (!stored.size) return normalized;
     // Stored images carry their names, so the core names them too.
     const { typed } = normalized;
@@ -1868,19 +1882,21 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // name an image the store does not hold. Returns the blocks with their
   // names, or null when the prompt stopped meanwhile.
   async function storePromptImages(blocks, stopped) {
-    const named = [];
-    for (const block of blocks) {
-      if (block.type !== "image" || block.bytes === undefined) {
-        named.push(block);
-        continue;
-      }
+    const inFlight = new Map();
+    const named = await Promise.all(blocks.map(async (block) => {
+      if (block.type !== "image" || block.bytes === undefined) return block;
       const name = await imageName(block.bytes);
       if (stopped()) return null;
-      await imageStorage.put(name, block.bytes);
+      let pending = inFlight.get(name);
+      if (!pending) {
+        pending = Promise.resolve().then(() => imageStorage.put(name, block.bytes));
+        inFlight.set(name, pending);
+      }
+      await pending;
       if (stopped()) return null;
-      named.push({ ...block, stored: name });
-    }
-    return named;
+      return { ...block, stored: name };
+    }));
+    return stopped() || named.some((block) => block === null) ? null : named;
   }
   const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false, cancelledResume = false) => {
     // A journaled turn given a time to stop at yields before its first model
@@ -2043,6 +2059,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // the attachment table holds. A store that lacks one fails the open:
       // the history without it is not the one saved.
       const stageImages = async (names) => {
+        const unique = [...new Set(names.map(String))];
         let batch = [];
         let batchBytes = 0;
         const flush = async () => {
@@ -2053,13 +2070,20 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           batchBytes = 0;
           await request("libfx/journal_images", { sessionId, images }).catch(openFailed);
         };
-        for (const name of new Set(names.map(String))) {
-          const stored = imageStore ? await imageStorage.get(name) : undefined;
-          if (stored === undefined || stored === null) throw imageMissingError(name);
-          const bytes = persistenceBytes(stored, "an image the image store returns");
-          if (batch.length === maxPendingAttachments || batchBytes + bytes.byteLength > maxPendingAttachmentBytes) await flush();
-          batch.push({ name, bytes });
-          batchBytes += bytes.byteLength;
+        // Fetch unique images concurrently in bounded waves of
+        // maxPendingAttachments, then attach and flush in deterministic order.
+        for (let offset = 0; offset < unique.length; offset += maxPendingAttachments) {
+          const wave = unique.slice(offset, offset + maxPendingAttachments);
+          const loaded = await Promise.all(wave.map(async (name) => {
+            const stored = imageStore ? await imageStorage.get(name) : undefined;
+            if (stored === undefined || stored === null) throw imageMissingError(name);
+            return { name, bytes: persistenceBytes(stored, "an image the image store returns") };
+          }));
+          for (const item of loaded) {
+            if (batch.length === maxPendingAttachments || batchBytes + item.bytes.byteLength > maxPendingAttachmentBytes) await flush();
+            batch.push(item);
+            batchBytes += item.bytes.byteLength;
+          }
         }
         await flush();
       };

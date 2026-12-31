@@ -9673,6 +9673,72 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("fresh image prompt preserves log.fresh(), skips getInfo, uploads concurrently, and deduplicates identical images", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-img-par-"));
+    dirs.push(dir);
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const imgA = { type: "image", mimeType: "image/png", data: Buffer.from("img-a").toString("base64") };
+    const imgB = { type: "image", mimeType: "image/png", data: Buffer.from("img-b").toString("base64") };
+    let listsBeforeInput = 0;
+    let infoCalls = 0;
+    let writes = 0;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let sawInput = false;
+    let releaseWrites;
+    const writeGate = new Promise((resolve) => { releaseWrites = resolve; });
+    const durability = {
+      ...base,
+      world: async () => {
+        const w = await base.world();
+        const list = w.events.list.bind(w.events);
+        const create = w.events.create.bind(w.events);
+        const getInfo = w.streams.getInfo.bind(w.streams);
+        const write = w.streams.write.bind(w.streams);
+        return Object.assign(Object.create(w), {
+          events: Object.assign(Object.create(w.events), {
+            list(...args) {
+              if (!sawInput) listsBeforeInput += 1;
+              return list(...args);
+            },
+            create(runId, data, params) {
+              if (data?.eventType === "step_created") sawInput = true;
+              return create(runId, data, params);
+            },
+          }),
+          streams: Object.assign(Object.create(w.streams), {
+            getInfo(...args) {
+              infoCalls += 1;
+              return getInfo(...args);
+            },
+            async write(runId, name, chunk) {
+              if (!sawInput) {
+                writes += 1;
+                inFlight += 1;
+                if (inFlight > maxInFlight) maxInFlight = inFlight;
+                if (writes === 2) releaseWrites();
+                await writeGate;
+                inFlight -= 1;
+              }
+              return write(runId, name, chunk);
+            },
+          }),
+        });
+      },
+    };
+    const agent = createAgent({ durability });
+    const turn = agent.session().prompt([imgA, imgB, imgA], { messageId: "img1" });
+    await turn.accepted;
+    assert.equal(listsBeforeInput, 0, "fresh image prompt skips log.read() before input");
+    assert.equal(infoCalls, 0, "fresh image prompt skips getInfo probes");
+    assert.equal(writes, 2, "duplicate imgA is written only once");
+    assert.equal(maxInFlight, 2, "distinct images upload concurrently");
+    await turn.result;
+    await agent.close();
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
