@@ -4286,3 +4286,193 @@ describe("workflow git snapshot context isolation", () => {
     TIMEOUT * 2,
   );
 });
+
+describe("gitdir and commondir symlink resolution", () => {
+  function initGitMetaDir(dir: string, branch: string, excludedFile: string) {
+    mkdirSync(join(dir, "objects"), { recursive: true });
+    mkdirSync(join(dir, "refs"), { recursive: true });
+    mkdirSync(join(dir, "info"), { recursive: true });
+    writeFileSync(join(dir, "HEAD"), `ref: refs/heads/${branch}\n`);
+    writeFileSync(join(dir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n");
+    writeFileSync(join(dir, "info", "exclude"), `${excludedFile}\n`);
+  }
+
+  function layoutEnv(home: string, gateway: Gateway, tracePath: string): Record<string, string> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-layout-key",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: MODEL,
+      FX_PERMISSION_MODE: "auto",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "indexer,core",
+      NO_COLOR: "1",
+    };
+  }
+
+  test(
+    "glob_files follows disk targets for symlinked gitdir and commondir with parent segments",
+    async () => {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-layout-")));
+      const home = join(base, "home");
+      mkdirSync(home, { recursive: true });
+      fixtures.push({ base, home, workspace: base, log: join(base, "unused.log") });
+
+      mkdirSync(join(base, "a", "b"), { recursive: true });
+      initGitMetaDir(join(base, "a", "real_git"), "target-gd", "real-excluded.txt");
+      initGitMetaDir(join(base, "a", "real_common"), "target-cm", "real-excluded.txt");
+
+      const cases: Array<{ name: string; setup: () => string }> = [
+        {
+          name: "relative-gitdir",
+          setup: () => {
+            const ws = join(base, "ws-rel-gd");
+            mkdirSync(ws, { recursive: true });
+            initGitMetaDir(join(ws, "real_git"), "lexical-gd", "lexical-excluded.txt");
+            symlinkSync(join(base, "a", "b"), join(ws, "link"));
+            writeFileSync(join(ws, ".git"), "gitdir: link/../real_git\n");
+            return ws;
+          },
+        },
+        {
+          name: "absolute-gitdir",
+          setup: () => {
+            const ws = join(base, "ws-abs-gd");
+            mkdirSync(ws, { recursive: true });
+            initGitMetaDir(join(ws, "real_git"), "lexical-gd", "lexical-excluded.txt");
+            symlinkSync(join(base, "a", "b"), join(ws, "link"));
+            writeFileSync(join(ws, ".git"), `gitdir: ${ws}/link/../real_git\n`);
+            return ws;
+          },
+        },
+        {
+          name: "relative-commondir",
+          setup: () => {
+            const ws = join(base, "ws-rel-cm");
+            const wtGit = join(base, "wt-git");
+            mkdirSync(ws, { recursive: true });
+            mkdirSync(wtGit, { recursive: true });
+            initGitMetaDir(join(wtGit, "real_common"), "lexical-cm", "lexical-excluded.txt");
+            symlinkSync(join(base, "a", "b"), join(wtGit, "clink"));
+            writeFileSync(join(wtGit, "HEAD"), "ref: refs/heads/wt-main\n");
+            writeFileSync(join(wtGit, "commondir"), "clink/../real_common\n");
+            writeFileSync(join(ws, ".git"), "gitdir: ../wt-git\n");
+            return ws;
+          },
+        },
+      ];
+
+      const responses = cases.flatMap((_, idx) => [
+        fakeGatewayToolCall(`glob-${idx}`, "glob_files", { pattern: "*.txt" }),
+        fakeGatewayFinalText("done"),
+      ]);
+      const gateway = startFakeGateway(responses, { classifierResponses: [] });
+      gateways.push(gateway);
+
+      for (const [idx, c] of cases.entries()) {
+        const ws = c.setup();
+        writeFileSync(join(ws, "kept.txt"), "keep\n");
+        writeFileSync(join(ws, "real-excluded.txt"), "hide\n");
+        writeFileSync(join(ws, "lexical-excluded.txt"), "show\n");
+        const tracePath = join(base, `trace-${c.name}.log`);
+        const reqBefore = gateway.requests.length;
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "List txt files."], {
+          cwd: ws,
+          env: layoutEnv(home, gateway, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `case=${c.name} trace=${tracePath} stderr=${res.stderr}`;
+        expect(res.code, diag).toBe(0);
+        const out = toolResult(gateway.requests[reqBefore + 1]!.body, `glob-${idx}`);
+        expect(out, diag).toContain("kept.txt");
+        expect(out, diag).toContain("lexical-excluded.txt");
+        expect(out, diag).not.toContain("real-excluded.txt");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "glob_files matches disk resolution across 20 seeded symlink gitdir and commondir layouts",
+    async () => {
+      const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-layout-fuzz-")));
+      const home = join(base, "home");
+      mkdirSync(home, { recursive: true });
+      fixtures.push({ base, home, workspace: base, log: join(base, "unused.log") });
+
+      mkdirSync(join(base, "deep", "x", "y"), { recursive: true });
+      mkdirSync(join(base, "alt", "p", "q"), { recursive: true });
+      initGitMetaDir(join(base, "gd"), "main", "lexical-excluded.txt");
+      initGitMetaDir(join(base, "deep", "x", "cm"), "main", "deep-excluded.txt");
+      initGitMetaDir(join(base, "alt", "p", "cm"), "main", "alt-excluded.txt");
+      const deepGd = join(base, "deep", "gd");
+      const altGd = join(base, "alt", "gd");
+      initGitMetaDir(deepGd, "main", "deep-excluded.txt");
+      initGitMetaDir(altGd, "main", "alt-excluded.txt");
+      initGitMetaDir(join(deepGd, "cm"), "main", "lexical-excluded.txt");
+      initGitMetaDir(join(altGd, "cm"), "main", "lexical-excluded.txt");
+      symlinkSync(join(base, "deep", "x", "y"), join(deepGd, "c_deep"));
+      symlinkSync(join(base, "alt", "p", "q"), join(deepGd, "c_alt"));
+      symlinkSync(join(base, "deep", "x", "y"), join(altGd, "c_deep"));
+      symlinkSync(join(base, "alt", "p", "q"), join(altGd, "c_alt"));
+
+      const trials = 20;
+      const responses = Array.from({ length: trials }, (_, i) => [
+        fakeGatewayToolCall(`fg-${i}`, "glob_files", { pattern: "*.txt" }),
+        fakeGatewayFinalText("ok"),
+      ]).flat();
+      const gateway = startFakeGateway(responses, { classifierResponses: [] });
+      gateways.push(gateway);
+
+      let state = 0x20261229 >>> 0;
+      const next = (n: number) => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state % n;
+      };
+
+      for (let i = 0; i < trials; i += 1) {
+        const ws = join(base, `t-${i}`);
+        mkdirSync(join(ws, "nest"), { recursive: true });
+        symlinkSync(join(base, "deep", "x", "y"), join(ws, "to_deep"));
+        symlinkSync(join(base, "alt", "p", "q"), join(ws, "to_alt"));
+        writeFileSync(join(ws, "kept.txt"), "k\n");
+        writeFileSync(join(ws, "deep-excluded.txt"), "d\n");
+        writeFileSync(join(ws, "alt-excluded.txt"), "a\n");
+        writeFileSync(join(ws, "lexical-excluded.txt"), "l\n");
+
+        const pickGd = next(3);
+        const gdRel = pickGd === 0 ? "to_deep/../../gd" : pickGd === 1 ? "to_alt/../../gd" : "nest/../to_deep/../../gd";
+        const targetGd = pickGd === 1 ? altGd : deepGd;
+        const absGd = next(2) === 1;
+        writeFileSync(join(ws, ".git"), `gitdir: ${absGd ? `${ws}/${gdRel}` : gdRel}\n`);
+
+        const pickCm = next(2);
+        const cmRel = pickCm === 0 ? "c_deep/../cm" : "c_alt/../cm";
+        const absCm = next(2) === 1;
+        writeFileSync(join(targetGd, "commondir"), `${absCm ? `${targetGd}/${cmRel}` : cmRel}\n`);
+
+        const wantExcluded = pickCm === 0 ? "deep-excluded.txt" : "alt-excluded.txt";
+        const wantShown = pickCm === 0 ? "alt-excluded.txt" : "deep-excluded.txt";
+        const tracePath = join(base, `trace-${i}.log`);
+        const reqBefore = gateway.requests.length;
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "List files."], {
+          cwd: ws,
+          env: layoutEnv(home, gateway, tracePath),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `trial=${i} gd=${gdRel} cm=${cmRel} trace=${tracePath} stderr=${res.stderr}`;
+        expect(res.code, diag).toBe(0);
+        const out = toolResult(gateway.requests[reqBefore + 1]!.body, `fg-${i}`);
+        expect(out, diag).toContain("kept.txt");
+        expect(out, diag).toContain("lexical-excluded.txt");
+        expect(out, diag).toContain(wantShown);
+        expect(out, diag).not.toContain(wantExcluded);
+      }
+    },
+    TIMEOUT * 2,
+  );
+});

@@ -231,7 +231,7 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
         }
     }
     var ready: Ready = .{ .executable = executable, .filter_names = &.{}, .git_dir = filters.git_dir };
-    if (!try sameRepository(arena, ready, cwd, filters.git_dir, checks)) return refuse(.repository_mismatch, cwd);
+    if (!try sameRepository(arena, ready, cwd, filters.git_dir, filters.common_dir, checks)) return refuse(.repository_mismatch, cwd);
     // Ask git itself for both hook names (all scopes) and repository filter
     // names (`local` and `worktree` scopes) for every repository so fx and git
     // never disagree on config parsing (including raw null bytes), while global
@@ -451,21 +451,23 @@ fn leadingNumber(text: []const u8) ?u32 {
 /// git directory used as the workspace, and fx's discovery does not, so
 /// without this check git could run with config fx never read. `rev-parse`
 /// reads config but runs none of the programs above.
-fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]const u8, checks: CheckRunner) CheckError!bool {
+fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected_git: ?[]const u8, expected_common: ?[]const u8, checks: CheckRunner) CheckError!bool {
+    if (!try sameRevParseDir(arena, ready, cwd, "--absolute-git-dir", expected_git, checks)) return false;
+    if (expected_git == null) return expected_common == null;
+    return sameRevParseDir(arena, ready, cwd, "--git-common-dir", expected_common orelse expected_git, checks);
+}
+
+fn sameRevParseDir(arena: Allocator, ready: Ready, cwd: []const u8, flag: []const u8, expected: ?[]const u8, checks: CheckRunner) CheckError!bool {
     var argv: std.ArrayList([]const u8) = .empty;
     try appendCommand(arena, &argv, ready, .rev_parse);
-    try argv.append(arena, "--absolute-git-dir");
+    try argv.append(arena, flag);
     const output = try checks.runOk(arena, argv.items, cwd, max_probe_output);
     const expected_dir = expected orelse return output == null;
     const reported = std.mem.trimEnd(u8, output orelse return false, "\r\n");
-    const expected_real = io_mod.realpathAlloc(arena, expected_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    const reported_real = io_mod.realpathAlloc(arena, reported) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
+    if (reported.len == 0) return false;
+    const reported_path = if (std.Io.Dir.path.isAbsolute(reported)) reported else try std.Io.Dir.path.join(arena, &.{ cwd, reported });
+    const expected_real = try realpathOrNull(arena, expected_dir) orelse return false;
+    const reported_real = try realpathOrNull(arena, reported_path) orelse return false;
     return std.mem.eql(u8, expected_real, reported_real);
 }
 
@@ -889,16 +891,6 @@ fn isIncludePathKey(key: []const u8) bool {
         key.len >= "includeif.".len + ".path".len;
 }
 
-/// Concatenates `dir` and `rel` without lexically collapsing `..`, so symlinks
-/// in `dir` (such as a repository's own `.git` symlink) resolve before `..`,
-/// matching POSIX and git.
-fn joinWithoutCollapsing(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Error![]const u8 {
-    if (dir.len > 0 and isPathSep(dir[dir.len - 1])) {
-        return fmt_rt.allocPrint(arena, "{s}{s}", .{ dir, rel });
-    }
-    return fmt_rt.allocPrint(arena, "{s}{c}{s}", .{ dir, std.Io.Dir.path.sep, rel });
-}
-
 /// Resolves an `include.path` or `includeIf.*.path` value per git-config rules:
 /// `~/` expands against `home` (failing closed when unset, empty, or relative),
 /// other `~...` forms fail closed, absolute paths stay unchanged, and relative
@@ -911,11 +903,11 @@ fn resolveIncludePath(arena: Allocator, value: []const u8, declaring_file: []con
         if (home_dir.len == 0 or !std.Io.Dir.path.isAbsolute(home_dir)) return null;
         const suffix = value["~/".len..];
         if (suffix.len == 0) return null;
-        return try joinWithoutCollapsing(arena, home_dir, suffix);
+        return try std.Io.Dir.path.join(arena, &.{ home_dir, suffix });
     }
     if (std.Io.Dir.path.isAbsolute(value)) return value;
     const dir = std.Io.Dir.path.dirname(declaring_file) orelse return null;
-    return try joinWithoutCollapsing(arena, dir, value);
+    return try std.Io.Dir.path.join(arena, &.{ dir, value });
 }
 
 const IncludeQueueItem = struct {
@@ -1818,8 +1810,8 @@ fn repositoryFactsWith(arena: Allocator, ready: Ready, cwd: []const u8, limits: 
     const work_tree = lines.next() orelse return unexpected;
     const git_dir = lines.next() orelse return unexpected;
     const common_raw = lines.next() orelse return unexpected;
-    if (lines.next() != null or !std.Io.Dir.path.isAbsolute(work_tree) or !std.Io.Dir.path.isAbsolute(git_dir)) return unexpected;
-    const common_dir = if (std.Io.Dir.path.isAbsolute(common_raw)) common_raw else try std.Io.Dir.path.resolve(arena, &.{ cwd, common_raw });
+    if (lines.next() != null or !std.Io.Dir.path.isAbsolute(work_tree) or !std.Io.Dir.path.isAbsolute(git_dir) or common_raw.len == 0) return unexpected;
+    const common_dir = if (std.Io.Dir.path.isAbsolute(common_raw)) common_raw else try std.Io.Dir.path.join(arena, &.{ cwd, common_raw });
     const object_format: ObjectFormat = if (std.mem.eql(u8, format_output, "sha1"))
         .sha1
     else if (std.mem.eql(u8, format_output, "sha256"))
@@ -4734,20 +4726,31 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("home/h.inc"), try repo.path("home/h-sym.inc"), .{});
     const tilde_cases = [_]struct { value: []const u8, home: ?[]const u8, ok: bool }{
         .{ .value = "~/h.inc", .home = repo.home, .ok = true },
+        .{ .value = "~//h.inc", .home = repo.home, .ok = true },
         .{ .value = "~/missing.inc", .home = repo.home, .ok = true },
         .{ .value = "~/h.fifo", .home = repo.home, .ok = false },
+        .{ .value = "~//h.fifo", .home = repo.home, .ok = false },
+        .{ .value = "~///h.fifo", .home = repo.home, .ok = false },
         .{ .value = "~/h-sym.inc", .home = repo.home, .ok = false },
+        .{ .value = "~//h-sym.inc", .home = repo.home, .ok = false },
         .{ .value = "~/h.inc", .home = null, .ok = false },
         .{ .value = "~/h.inc", .home = "", .ok = false },
         .{ .value = "~/h.inc", .home = "relative-home", .ok = false },
         .{ .value = "~user/h.inc", .home = repo.home, .ok = false },
         .{ .value = "~", .home = repo.home, .ok = false },
         .{ .value = "~/", .home = repo.home, .ok = false },
+        .{ .value = "~//", .home = repo.home, .ok = false },
     };
     for (tilde_cases) |tc| {
         try writeCfg(arena, base_cfg, cfg_path, try arena.print("\n# n\x00\n[include]\n\tpath = {s}\n", .{tc.value}));
         try std.testing.expectEqual(tc.ok, try validateIncludeGraph(arena, repo.git, dirs, tc.home, boundedChecks(&init_limits)));
     }
+    try std.testing.expectEqualStrings(try repo.path("home/h.inc"), (try resolveIncludePath(arena, "~//h.inc", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h.fifo"), (try resolveIncludePath(arena, "~//h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h-sym.inc"), (try resolveIncludePath(arena, "~//h-sym.inc", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try arena.print("{s}//h.fifo", .{repo.home}), (try resolveIncludePath(arena, "~///h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try arena.print("{s}/link/../h.fifo", .{repo.home}), (try resolveIncludePath(arena, "~//link/../h.fifo", cfg_path, repo.home)).?);
+    try std.testing.expectEqualStrings(try repo.path("home/h.inc"), (try resolveIncludePath(arena, "~//h.inc", cfg_path, try arena.print("{s}/", .{repo.home}))).?);
 
     // Exit codes and malformed `--get-regexp -z` replies fail closed.
     try writeCfg(arena, base_cfg, cfg_path, "");
@@ -4825,4 +4828,127 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     const past: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(arena, repo.repo, .{ .deadline = past })).refused);
     try std.testing.expect(default_prepare_timeout_ms > 0);
+}
+
+test "safe git matches git rev-parse across randomized symlink gitdir and commondir paths" {
+    const seed: u64 = 0x2026_1229;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const cwd = std.Io.Dir.cwd();
+
+    const dirs = [_][]const u8{
+        "deep/x/y",          "alt/p/q",            "ws/nest",
+        "gd/objects",        "gd/refs",            "deep/gd/objects",
+        "deep/gd/refs",      "deep/x/cm/objects",  "deep/x/cm/refs",
+        "alt/gd/objects",    "alt/gd/refs",        "alt/p/cm/objects",
+        "alt/p/cm/refs",     "deep/gd/cm/objects", "deep/gd/cm/refs",
+        "alt/gd/cm/objects", "alt/gd/cm/refs",
+    };
+    for (dirs) |d| try cwd.createDirPath(std.testing.io, try repo.path(d));
+    try repo.write("deep/gd/HEAD", "ref: refs/heads/main\n");
+    try repo.write("alt/gd/HEAD", "ref: refs/heads/main\n");
+    try repo.write("gd/HEAD", "ref: refs/heads/main\n");
+    const cfg = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
+    try repo.write("deep/x/cm/config", cfg);
+    try repo.write("alt/p/cm/config", cfg);
+    try repo.write("deep/gd/cm/config", cfg);
+    try repo.write("alt/gd/cm/config", cfg);
+
+    const deep_xy = try repo.path("deep/x/y");
+    const alt_pq = try repo.path("alt/p/q");
+    try cwd.symLink(std.testing.io, deep_xy, try repo.path("ws/to_deep"), .{ .is_directory = true });
+    try cwd.symLink(std.testing.io, alt_pq, try repo.path("ws/to_alt"), .{ .is_directory = true });
+    try cwd.symLink(std.testing.io, deep_xy, try repo.path("deep/gd/c_deep"), .{ .is_directory = true });
+    try cwd.symLink(std.testing.io, alt_pq, try repo.path("deep/gd/c_alt"), .{ .is_directory = true });
+    try cwd.symLink(std.testing.io, deep_xy, try repo.path("alt/gd/c_deep"), .{ .is_directory = true });
+    try cwd.symLink(std.testing.io, alt_pq, try repo.path("alt/gd/c_alt"), .{ .is_directory = true });
+
+    const ws = try repo.path("ws");
+    const gd_opts = [_][]const u8{ "to_deep/../../gd", "to_alt/../../gd", "nest/../to_deep/../../gd" };
+    const cm_opts = [_][]const u8{ "c_deep/../cm", "c_alt/../cm" };
+    const gd_targets = [_][]const u8{ "deep/gd", "alt/gd", "deep/gd" };
+    for (0..200) |_| {
+        const gi = rng.uintLessThan(usize, gd_opts.len);
+        const ci = rng.uintLessThan(usize, cm_opts.len);
+        const gd_line = if (rng.boolean())
+            try arena.print("gitdir: {s}/{s}\n", .{ ws, gd_opts[gi] })
+        else
+            try arena.print("gitdir: {s}\n", .{gd_opts[gi]});
+        try repo.write("ws/.git", gd_line);
+        const target_gd = try repo.path(gd_targets[gi]);
+        const cm_line = if (rng.boolean())
+            try arena.print("{s}/{s}\n", .{ target_gd, cm_opts[ci] })
+        else
+            try arena.print("{s}\n", .{cm_opts[ci]});
+        try repo.write(try arena.print("{s}/commondir", .{gd_targets[gi]}), cm_line);
+
+        const want_gd = try io_mod.realpathAlloc(arena, try repo.plainOutput(ws, &.{ "rev-parse", "--absolute-git-dir" }));
+        const raw_cm = try repo.plainOutput(ws, &.{ "rev-parse", "--git-common-dir" });
+        const joined_cm = if (std.Io.Dir.path.isAbsolute(raw_cm)) raw_cm else try arena.print("{s}/{s}", .{ ws, raw_cm });
+        const want_cm = try io_mod.realpathAlloc(arena, joined_cm);
+        const filters = try indexer.repoFilters(arena, ws);
+        try std.testing.expectEqualStrings(want_gd, try io_mod.realpathAlloc(arena, filters.git_dir.?));
+        try std.testing.expectEqualStrings(want_cm, try io_mod.realpathAlloc(arena, filters.common_dir.?));
+    }
+}
+
+test "sameRepository verifies both git-dir and git-common-dir including relative symlink paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const cwd = std.Io.Dir.cwd();
+
+    try cwd.createDirPath(std.testing.io, try repo.path("a/b"));
+    try cwd.createDirPath(std.testing.io, try repo.path("a/real_common"));
+    try cwd.createDirPath(std.testing.io, try repo.path("wt/real_common"));
+    try cwd.createDirPath(std.testing.io, try repo.path("wt_git"));
+    try cwd.symLink(std.testing.io, try repo.path("a/b"), try repo.path("wt/clink"), .{ .is_directory = true });
+
+    const wt = try repo.path("wt");
+    const wt_git = try repo.path("wt_git");
+    const real_common = try repo.path("a/real_common");
+    const lexical_common = try repo.path("wt/real_common");
+    const ready: Ready = .{ .executable = repo.git, .filter_names = &.{} };
+
+    const PairRunner = struct {
+        git_out: ?[]const u8,
+        common_out: ?[]const u8,
+        fn run(ctx: ?*const anyopaque, _: Allocator, argv: []const []const u8, _: []const u8, _: usize) CheckError!CheckOutput {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            const flag = argv[argv.len - 1];
+            const out = if (std.mem.eql(u8, flag, "--absolute-git-dir"))
+                self.git_out
+            else if (std.mem.eql(u8, flag, "--git-common-dir"))
+                self.common_out
+            else
+                return .failed;
+            return if (out) |s| .{ .exited = .{ .code = 0, .stdout = s } } else .{ .exited = .{ .code = 128, .stdout = "" } };
+        }
+    };
+
+    const matching: PairRunner = .{
+        .git_out = try arena.print("{s}\n", .{wt_git}),
+        .common_out = "clink/../real_common\n",
+    };
+    const match_runner: CheckRunner = .{ .context = &matching, .run = PairRunner.run };
+    try std.testing.expect(try sameRepository(arena, ready, wt, wt_git, real_common, match_runner));
+    try std.testing.expect(!try sameRepository(arena, ready, wt, wt_git, lexical_common, match_runner));
+
+    const empty_common: PairRunner = .{ .git_out = try arena.print("{s}\n", .{wt_git}), .common_out = "\n" };
+    try std.testing.expect(!try sameRepository(arena, ready, wt, wt_git, real_common, .{ .context = &empty_common, .run = PairRunner.run }));
+
+    const no_repo: PairRunner = .{ .git_out = null, .common_out = null };
+    const no_repo_runner: CheckRunner = .{ .context = &no_repo, .run = PairRunner.run };
+    try std.testing.expect(try sameRepository(arena, ready, wt, null, null, no_repo_runner));
+    try std.testing.expect(!try sameRepository(arena, ready, wt, null, real_common, no_repo_runner));
+    try std.testing.expect(!try sameRepository(arena, ready, wt, wt_git, real_common, no_repo_runner));
 }
