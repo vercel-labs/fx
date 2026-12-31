@@ -370,8 +370,8 @@ pub fn calibrateProviderRequest(
 }
 
 fn scaleClamped(v: usize, c: RequestTokenCalibration) usize {
-    const n, const d = .{ c.exact_input_tokens, c.request.text_tokens };
-    return if (n == 0 or d == 0) v else if (@as(u128, n) * 2 < d) multiplyDivideCeilSaturating(v, 1, 2) else if (n > @as(u128, d) * 2) multiplyDivideCeilSaturating(v, 2, 1) else multiplyDivideCeilSaturating(v, n, d);
+    const n: u128, const d: u128 = .{ c.exact_input_tokens, c.request.text_tokens };
+    return if (n == 0 or d == 0) v else std.math.cast(usize, if (n * 2 < d) (@as(u128, v) + 1) / 2 else if (n > d * 2) @as(u128, v) * 2 else (@as(u128, v) * n + d - 1) / d) orelse std.math.maxInt(usize);
 }
 
 fn multiplyDivideCeilSaturating(
@@ -2325,6 +2325,14 @@ test "opaque reasoning: calibrateProviderRequest scales non-image delta by clamp
     try std.testing.expectEqual(max_u, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = 1, .estimated_input_tokens = 1 }, .exact_input_tokens = max_u }));
     try std.testing.expectEqual(max_u / 2 + 1, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = max_u, .estimated_input_tokens = max_u }, .exact_input_tokens = 1 }));
     try std.testing.expectEqual(max_u, scaleClamped(max_u, .{ .request = .{ .serialized_bytes = max_u, .text_tokens = max_u, .estimated_input_tokens = max_u }, .exact_input_tokens = max_u }));
+    try std.testing.expectEqual(max_u - 1, calibrateProviderRequest(
+        .{ .serialized_bytes = max_u, .text_tokens = max_u - 1, .estimated_input_tokens = max_u - 1, .opaque_bytes = 0 },
+        .{ .request = .{ .serialized_bytes = max_u, .text_tokens = max_u, .estimated_input_tokens = max_u, .opaque_bytes = 0 }, .exact_input_tokens = max_u, .ratio_only = true },
+    ).estimated_input_tokens);
+    try std.testing.expectEqual(@as(usize, 50_000), calibrateProviderRequest(
+        .{ .serialized_bytes = 200_000, .text_tokens = 50_000, .estimated_input_tokens = 50_000, .opaque_bytes = 0 },
+        .{ .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = 0 }, .exact_input_tokens = 100_000, .ratio_only = true },
+    ).estimated_input_tokens);
 
     // Image calibration stays strictly 1:1 even with opaque bytes.
     const img_id: [32]u8 = @splat(0x42);

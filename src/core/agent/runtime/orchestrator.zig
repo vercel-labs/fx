@@ -17424,7 +17424,7 @@ fn processQueuedPromptLoop(
                         compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={s}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
                         return error.ContextCapacityExceeded;
                     }
-                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if (request_cost.estimated_input_tokens > tokens) {
+                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if ((if (applicable_calibration != null and applicable_calibration.?.ratio_only) measured_request_cost else request_cost).estimated_input_tokens > tokens) {
                         compactor.traceFailure(step_ctx, .no_compactable_context, "estimated_tokens={d} usable_tokens={d}", .{ request_cost.estimated_input_tokens, tokens });
                         return error.ContextCapacityExceeded;
                     };

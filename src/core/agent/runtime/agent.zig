@@ -485,7 +485,7 @@ pub const Agent = struct {
     /// conversation comes back to a provider and model it left. One for
     /// another route says nothing about this one, so it goes. Walks `history`
     /// oldest to newest: a turn request to `route` that reported its input
-    /// tokens sets it, and a compaction clears it, as the request loop does
+    /// tokens sets it, and a compaction narrows it to ratio-only, as the request loop does
     /// when it installs one. A request made before that compaction sets
     /// nothing, even in a turn the compaction kept or in the turn it ran in.
     pub fn restoreRequestTokenCalibration(

@@ -3061,7 +3061,7 @@ test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 o
   }
 }, 120_000);
 
-type OpaqueKind = "anthropic_sig" | "openai_cipher" | "google_sig" | "google_sig_4676";
+type OpaqueKind = "anthropic_sig" | "anthropic_redacted" | "openai_cipher" | "google_sig" | "google_sig_4676";
 
 function scaleClampedJs(v: number, n: number, d: number): number {
   if (v === 0) return 0;
@@ -3119,9 +3119,11 @@ function makeRatioSse(opts: {
     const providerMetadata =
       opts.kind === "anthropic_sig"
         ? { anthropic: { signature: opts.payload } }
-        : opts.kind === "openai_cipher"
-          ? { openai: { reasoningEncryptedContent: opts.payload } }
-          : { google: { thoughtSignature: opts.payload } };
+        : opts.kind === "anthropic_redacted"
+          ? { anthropic: { redactedData: opts.payload } }
+          : opts.kind === "openai_cipher"
+            ? { openai: { reasoningEncryptedContent: opts.payload } }
+            : { google: { thoughtSignature: opts.payload } };
     events.push({ type: "reasoning-end", id: `rr_${opts.id}`, providerMetadata });
   }
   const usage = opts.inputTokens === undefined ? undefined : { inputTokens: { total: opts.inputTokens }, outputTokens: { total: 20 } };
@@ -3491,3 +3493,88 @@ test("opaque reasoning: outside fixed-seed fuzz clamps ratio and prices thinking
     else console.error(`ratio-fuzz evidence retained: ${root}`);
   }
 }, 180_000);
+
+test("opaque reasoning: post-compaction ratio_only does not false-abort with no_compactable_context", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-ratio-ncc-"));
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd, { recursive: true, mode: 0o700 });
+
+  const modelSig = "anthropic/ncc-sig-test";
+  const modelRed = "anthropic/ncc-redacted-test";
+  let handler: (raw: string) => Response = () => makeRatioSse({ id: "idle", text: "IDLE" });
+  const gateway = startDynamicFakeGateway(
+    (raw: string) => (isSummaryRequest(raw) ? finalTextWithoutUsage("Turn 1\nIn between: compacted earlier turn.") : handler(raw)),
+    {
+      models: [
+        { id: modelSig, type: "language", tags: ["tool-use", "reasoning"], context_window: 58_000, max_tokens: 8_000 },
+        { id: modelRed, type: "language", tags: ["tool-use", "reasoning"], context_window: 58_000, max_tokens: 8_000 },
+      ],
+    },
+  );
+
+  const runScenario = async (label: string, model: string, kind: "anthropic_sig" | "anthropic_redacted", payloadLen: number) => {
+    const home = join(root, `home-${label}`);
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+    const payload = `${label.toUpperCase()}_` + "R".repeat(payloadLen - label.length - 1);
+    const sentBodies: string[] = [];
+    let call = 0;
+    handler = (raw) => {
+      call += 1;
+      sentBodies.push(raw);
+      const m = measureRatioBodyOutside(raw);
+      const exact = Math.ceil(2.0 * (m.visibleTokens + m.pricedSigTokens));
+      if (call === 1) return makeRatioSse({ id: `${label}_1`, kind, payload, text: `T1_${label}`, inputTokens: exact });
+      if (call === 2) return makeRatioSse({ id: `${label}_2`, ...(kind === "anthropic_sig" ? { kind, payload: "S2_" + "S".repeat(597) } : {}), text: `T2_${label}`, inputTokens: exact });
+      return makeRatioSse({ id: `${label}_3`, text: `T3_${label}_DONE`, inputTokens: Math.min(exact, 49_000) });
+    };
+
+    const t1 = await runOpaqueAsk({
+      root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl,
+      tracePath: join(root, `trace-${label}-1.log`), args: [], label: `${label}-1`,
+      stdinPrompt: `Turn 1 ${label}. ` + makeTokenAlignedFile(`${label}1`, 16_000),
+    });
+    expect(t1.code, `${label}-1 err=${t1.errText}`).toBe(0);
+
+    const t2 = await runOpaqueAsk({
+      root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl,
+      tracePath: join(root, `trace-${label}-2.log`), args: ["--resume", t1.json.session_id], label: `${label}-2`,
+      stdinPrompt: `Turn 2 ${label}. ` + makeTokenAlignedFile(`${label}2`, 40_000),
+    });
+    expect(t2.code, `${label}-2 err=${t2.errText}`).toBe(0);
+
+    const trace3 = join(root, `trace-${label}-3.log`);
+    const t3 = await runOpaqueAsk({
+      root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl,
+      tracePath: trace3, args: ["--resume", t1.json.session_id], label: `${label}-3`,
+      stdinPrompt: `Turn 3 ${label}. ` + makeTokenAlignedFile(`${label}3`, 48_000),
+    });
+    const rawTrace = readFileSync(trace3, "utf8");
+    expect(rawTrace, `${label}-3 must install compaction trace=${trace3}\n${rawTrace}`).toContain("event=installed");
+    expect(rawTrace, `${label}-3 false no_compactable_context trace=${trace3}\n${rawTrace}`).not.toContain("no_compactable_context");
+    expect(t3.code, `${label}-3 exited non-zero trace=${trace3} err=${t3.errText}\n${rawTrace}`).toBe(0);
+    expect(t3.json.final_output ?? t3.json.output, `${label}-3`).toBe(`T3_${label}_DONE`);
+    const d3 = parseDecisionTraces(trace3);
+    const cmpIdx = d3.findIndex((x) => x.decision === "compact");
+    expect(cmpIdx, `${label}-3 missing compact decision`).toBeGreaterThanOrEqual(0);
+    const afterCmp = d3[cmpIdx + 1]!;
+    expect(afterCmp.decision, afterCmp.raw).toBe("no_op");
+    expect(afterCmp.prior_input_tokens, afterCmp.raw).toBeNull();
+    expect(afterCmp.text_tokens, `${label}-3 rebuilt text_tokens should fit usable 50k: ${afterCmp.raw}`).toBeLessThan(50_000);
+    expect(afterCmp.estimated_tokens, `${label}-3 rebuilt scaled estimate should exceed usable 50k (proving guard exercised): ${afterCmp.raw}`).toBeGreaterThan(50_000);
+    if (kind === "anthropic_redacted") {
+      expect(sentBodies.at(-1), `${label}-3 should have dropped redactedData after compaction`).not.toContain(`${label.toUpperCase()}_`);
+    }
+  };
+
+  let passed = false;
+  try {
+    await runScenario("sig", modelSig, "anthropic_sig", 600);
+    await runScenario("red", modelRed, "anthropic_redacted", 68 * 1024);
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`ratio-ncc evidence retained: ${root}`);
+  }
+}, 120_000);
