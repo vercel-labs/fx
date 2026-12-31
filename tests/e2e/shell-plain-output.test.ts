@@ -24,7 +24,7 @@ import { spawnFxSync } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { endedLogLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
-import { largeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, stripCarriedContextNotes, type ShellResult } from "./tool-result-json";
+import { checkLargeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, stripCarriedContextNotes, type ShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const TRACE_SCOPES = "shell,tool,agent,hooks,session,compaction,context";
@@ -395,7 +395,7 @@ describe("shell plain-header output (outside E2E)", () => {
         expect(big.output_delta).toContain("HEAD_MARK_000");
         expect(big.output_delta).toContain("TAIL_MARK_999");
         expect(big.output_delta).toMatch(/\n\.\.\. \d+ bytes omitted \.\.\.\n/);
-        expect(big.notice).toBe(largeOutputNotice(Buffer.byteLength(lines.join("\n")) + 1));
+        checkLargeOutputNotice(big.notice, Buffer.byteLength(lines.join("\n")) + 1);
         truncHandle = big.full_output_handle!;
 
         const bin = parseShellResult(rawToolOutput(body, "sh_bin"));

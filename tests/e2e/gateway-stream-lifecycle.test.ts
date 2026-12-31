@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { largeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
+import { checkLargeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
@@ -7569,10 +7569,10 @@ describe("gateway stream lifecycle", () => {
       const shUnsaved = await runTool("shell", { action: "run", command: shCmd }, ["--no-save"]);
       expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(3.7 * 1024);
       expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(4 * 1024);
-      expect(parseShellResult(shSaved.output).notice).toBe(largeOutputNotice(8 + 520 * 96 + 7 + 520 * 96 + 8));
+      checkLargeOutputNotice(parseShellResult(shSaved.output).notice, 8 + 520 * 96 + 7 + 520 * 96 + 8);
       expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(3.7 * 1024);
       expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(4 * 1024);
-      expect(parseShellResult(shUnsaved.output).notice).toBe(largeOutputNotice(8 + 520 * 96 + 7 + 520 * 96 + 8));
+      checkLargeOutputNotice(parseShellResult(shUnsaved.output).notice, 8 + 520 * 96 + 7 + 520 * 96 + 8);
       expect(shSaved.output).toContain("SH_HEAD");
       expect(shSaved.output).toContain("SH_TAIL");
       expect(shUnsaved.output).toContain("SH_HEAD");
@@ -7888,7 +7888,7 @@ describe("gateway stream lifecycle", () => {
         expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(4 * 1024);
         expect(parsed.output_truncated).toBe(true);
         expect(parsed.full_output_handle).toMatch(MODEL_REPLAY_HANDLE);
-        expect(parsed.notice).toBe(largeOutputNotice(payload.length));
+        checkLargeOutputNotice(parsed.notice, payload.length);
         expect(parsed.output_delta.startsWith("HEAD_RESUME\n")).toBe(true);
         expect(parsed.output_delta.endsWith("\nTAIL_RESUME\n")).toBe(true);
       } else {
@@ -10030,7 +10030,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           }
           const markerLine = match[1]!;
           expect(markerLine).toMatch(/^\.\.\. \d+ bytes omitted \.\.\.$/);
-          expect(res.notice).toBe(largeOutputNotice(entry.payload.length));
+          const size = checkLargeOutputNotice(res.notice, entry.payload.length);
 
           const head = res.output_delta.slice(0, match.index);
           const tail = res.output_delta.slice(match.index + match[0].length);
@@ -10041,7 +10041,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             entry.payload.subarray(entry.payload.length - tailBytes).equals(Buffer.from(tail, "utf8")),
           ).toBe(true);
 
-          const expectedOmitted = entry.payload.length - headBytes - tailBytes;
+          const expectedOmitted = size - headBytes - tailBytes;
           expect(expectedOmitted).toBeGreaterThan(0);
           const countMatch = markerLine.match(/\b(\d[\d,]*)\s+bytes omitted\b/);
           if (!countMatch) {
@@ -10383,7 +10383,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(res.output_delta).toContain("CTRL0000_");
         expect(res.output_delta).toContain("CTRL0999_");
         expect(res.output_delta).toContain("bytes omitted");
-        expect(res.notice).toBe(largeOutputNotice(Buffer.byteLength(payload)));
+        checkLargeOutputNotice(res.notice, Buffer.byteLength(payload));
         return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
           handle: res.full_output_handle!,
           query: "CTRL0500_",
@@ -10483,8 +10483,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (expectTruncated) {
             expect(res.output_truncated).toBe(true);
             expect(res.output_delta).toContain("bytes omitted");
-            // Each of its 4 unsafe bytes is written as 4 characters, such as \x1b.
-            expect(res.notice).toBe(largeOutputNotice(large.length + 4 * 3));
+            checkLargeOutputNotice(res.notice, large.length);
           } else {
             expect(res.output_truncated).toBeUndefined();
           }

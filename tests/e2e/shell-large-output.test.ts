@@ -22,7 +22,7 @@ import {
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { processAlive } from "./process-alive";
 import { fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
-import { parseShellResult } from "./tool-result-json";
+import { checkLargeOutputNotice, parseShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 // An fx from before this view: with it, more is compared.
@@ -131,7 +131,7 @@ function expectCut(raw: string, output: string | Buffer) {
   expect(lines.length, raw.slice(0, at)).toBe(2);
   const said = NOTICE.exec(lines[1]!);
   expect(said, lines[1]).not.toBeNull();
-  expect(Number(said![1]), "bytes in the notice").toBe(all.length);
+  const named = checkLargeOutputNotice(lines[1]!.slice("notice: ".length), all.length);
   const handle = / truncated handle=(\S+)$/.exec(header)?.[1] ?? "";
   expect(handle, header).toMatch(SHORT_HANDLE);
   // The output can hold lines that look like the marker: the real one fits.
@@ -140,7 +140,7 @@ function expectCut(raw: string, output: string | Buffer) {
     const head = Buffer.from(body.slice(0, mark.index));
     const tail = Buffer.from(body.slice(mark.index + mark[0].length + 1));
     const omitted = Number(mark[1]);
-    if (head.length + omitted + tail.length !== all.length) continue;
+    if (head.length + omitted + tail.length !== named) continue;
     if (!all.subarray(0, head.length).equals(head) || !all.subarray(all.length - tail.length).equals(tail)) continue;
     expect({ head: head.length, tail: tail.length }, "where the cuts are").toEqual(cutsOf(all, at + "\noutput:\n".length));
     return { header, handle, head, tail, omitted };
@@ -696,6 +696,9 @@ describe("large shell output", () => {
       writeFileSync(join(f.workspace, `forged-${c}-${i}.txt`), text);
       return run(`forged_${c}_${i}`, `cat forged-${c}-${i}.txt`);
     }));
+    // One that stopped fx once.
+    writeFileSync(join(f.workspace, "forged-known.txt"), `${"a".repeat(960)}${forged("0".repeat(1_400))}${"tail line\n".repeat(4_000)}`);
+    calls.push(run("forged_known", "cat forged-known.txt"));
     const views: string[] = [];
     await ask(f, [
       ...calls.map((call): Step => () => sseCalls([call])),

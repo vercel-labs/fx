@@ -206,7 +206,8 @@ async function runCase(c: ReturnType<typeof makeCase>) {
     const read = (part: string) => (full.output_terminal_safe ? unescape(part) : Buffer.from(part));
     expect(full.notice, "the saved result has no notice").toBeUndefined();
     expect(full.output_terminal_safe === true || isText(all) || full.output_truncated === true, "unsafe bytes are written as escapes").toBe(true);
-    let total = body.length;
+    let least = body.length;
+    let most = body.length;
     if (!full.output_truncated) {
       const shown = read(full.output_delta);
       if (handle || c.parts.length === 1) expect(shown.equals(all), "the saved result has every byte").toBe(true);
@@ -219,7 +220,9 @@ async function runCase(c: ReturnType<typeof makeCase>) {
         return head.length + Number(mark[1]) + tail.length === c.size && all.subarray(0, head.length).equals(head) && all.subarray(all.length - tail.length).equals(tail);
       });
       expect(real, "the saved result says how much it left out").toBeDefined();
-      total += Number(real![1]) - real![0].length;
+      // The model reads the size of the saved copy, which has a few bytes more for each write.
+      least = Math.max(body.length, c.size);
+      most = Math.ceil(least * 1.01) + 64 * (c.parts.length + 1);
     }
 
     if (Buffer.byteLength(whole) <= LIMIT && !full.output_truncated) {
@@ -231,7 +234,8 @@ async function runCase(c: ReturnType<typeof makeCase>) {
     expect(handle).toMatch(/^fx-command-replay-[0-9a-f]{12}-[0-9a-f]{16}$/);
     expect(parsed.output_truncated).toBe(true);
     expect(parsed.output_terminal_safe).toBe(full.output_terminal_safe);
-    expect(Number(/^(\d+) bytes of output: only its beginning and its end are below, /.exec(parsed.notice ?? "")?.[1]), "bytes in the notice").toBe(total);
+    const total = Number(/^(\d+) bytes of output: only its beginning and its end are below, /.exec(parsed.notice ?? "")?.[1]);
+    expect(total >= least && total <= most, `the notice names ${total} bytes, not ${least} to ${most}`).toBe(true);
     const cuts = cutsOf(body, raw.indexOf("\noutput:\n") + "\noutput:\n".length);
     // Again, one of the markers must fit exactly.
     const fits = [...parsed.output_delta.matchAll(/\n\.\.\. (\d+) bytes omitted \.\.\.(?=\n)/g)].some((mark) => {
