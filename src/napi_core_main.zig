@@ -225,18 +225,20 @@ const OutputQueue = struct {
     wake: std.Io.Condition = .init,
     bytes: std.ArrayList(u8) = .empty,
     offset: usize = 0,
+    frames: std.ArrayList(struct { rem: usize, seq: u64 }) = .empty,
+    frame_head: usize = 0,
     mid_frame: bool = false,
     ready: ?*ReadyNotifier = null,
     closed: bool = false,
     failed: bool = false,
 
-    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize) !void {
+    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
         self.write_mutex.lockUncancelable(io);
         defer self.write_mutex.unlock(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.writeLocked(alloc, data, limit) catch |err| {
+        self.writeLocked(alloc, data, limit, seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.failed = true;
                 self.wake.broadcast(io);
@@ -246,7 +248,7 @@ const OutputQueue = struct {
         };
     }
 
-    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize) !void {
+    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
         if (data.len > max_output_message_bytes) return error.OutputMessageTooLarge;
         var written: usize = 0;
@@ -269,6 +271,7 @@ const OutputQueue = struct {
                 const capacity = @min(limit, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
                 try self.bytes.ensureTotalCapacityPrecise(alloc, capacity);
             }
+            if (written == 0) try self.frames.append(alloc, .{ .rem = data.len, .seq = seq.fetchAdd(1, .acq_rel) + 1 });
             self.bytes.appendSliceAssumeCapacity(data[written..][0..len]);
             written += len;
             if (queued == 0) self.ready.?.notify();
@@ -288,7 +291,14 @@ const OutputQueue = struct {
             self.bytes.clearRetainingCapacity();
             self.offset = 0;
         }
-        self.mid_frame = destination[len - 1] != '\n';
+        var left = len;
+        while (left > 0 and left >= self.frames.items[self.frame_head].rem) : (self.frame_head += 1) left -= self.frames.items[self.frame_head].rem;
+        if (left > 0) self.frames.items[self.frame_head].rem -= left;
+        self.mid_frame = left > 0;
+        if (self.frame_head == self.frames.items.len or (self.frame_head >= 1024 and self.frame_head * 2 >= self.frames.items.len)) {
+            self.frames.replaceRangeAssumeCapacity(0, self.frame_head, &.{});
+            self.frame_head = 0;
+        }
         self.wake.broadcast(io);
         return len;
     }
@@ -302,6 +312,7 @@ const OutputQueue = struct {
     }
 
     fn deinit(self: *OutputQueue, alloc: Allocator) void {
+        self.frames.deinit(alloc);
         self.bytes.deinit(alloc);
     }
 };
@@ -725,7 +736,7 @@ const Runtime = struct {
     control: OutputQueue = .{},
     thread: std.Thread,
     reader_thread: std.Thread.Id = undefined,
-    reader_replay_pending: bool = false,
+    next_output_seq: std.atomic.Value(u64) = .init(0),
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(u8) = .init(0),
 
@@ -737,21 +748,15 @@ const Runtime = struct {
     fn writeOutput(context: ?*anyopaque, bytes: []const u8) !void {
         const self: *Runtime = @ptrCast(@alignCast(context.?));
         const p = "{\"jsonrpc\":\"2.0\",";
-        const on_reader = std.Thread.getCurrentId() == self.reader_thread;
-        var ctrl = on_reader;
-        if (ctrl and std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) self.reader_replay_pending = true;
-        if (ctrl and self.reader_replay_pending and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) ctrl = false;
+        var ctrl = std.Thread.getCurrentId() == self.reader_thread;
         inline for (.{ "libfx/journal_append", "libfx/hook", "$/cancel_request" }) |m| ctrl = ctrl or std.mem.startsWith(u8, bytes, p ++ "\"method\":\"" ++ m ++ "\",");
-        if (!ctrl and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) {
-            const tail = std.mem.trimStart(u8, bytes[p.len + 5 ..], "0123456789");
-            ctrl = tail.ptr != bytes.ptr + p.len + 5 and std.mem.startsWith(u8, tail, ",\"method\":\"libfx/journal_flush\",");
-        }
-        const limit = max_output_bytes + if (!ctrl and !on_reader and bytes.len <= max_output_outcome_bytes and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) blk: {
-            var parsed = jsonrpc.parseMessage(self.alloc, std.mem.trimEnd(u8, bytes, "\n")) catch break :blk @as(usize, 0);
-            defer jsonrpc.freeMessage(self.alloc, &parsed);
-            break :blk if (parsed.isResponse()) max_output_outcome_bytes else @as(usize, 0);
-        } else 0;
-        (if (ctrl and !std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) &self.control else &self.output).write(self.alloc, bytes, limit) catch |err| {
+        var limit: usize = max_output_bytes;
+        if (!ctrl and bytes.len <= max_output_outcome_bytes and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) if (jsonrpc.parseMessage(self.alloc, std.mem.trimEnd(u8, bytes, "\n")) catch null) |parsed| {
+            var m = parsed;
+            defer jsonrpc.freeMessage(self.alloc, &m);
+            if (std.mem.eql(u8, m.method, "libfx/journal_flush")) ctrl = true else if (m.isResponse()) limit += max_output_outcome_bytes;
+        };
+        (if (ctrl and !std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) &self.control else &self.output).write(self.alloc, bytes, limit, &self.next_output_seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.exit_code.store(1, .seq_cst);
                 self.input.close();
@@ -797,7 +802,7 @@ const Runtime = struct {
             providers.configured_context = context;
         }
         var writer = jsonrpc.Writer.initCallback(self, Runtime.writeOutput);
-        writer.reader_ordered = &self.reader_replay_pending;
+        writer.serialized = false;
         acp_server.runWithTransport(
             self.alloc,
             .{
@@ -855,12 +860,15 @@ const Runtime = struct {
         defer self.control.mutex.unlock(io);
         if (self.control.failed) return error.OutputFailed;
         const ctrl = self.control.bytes.items.len - self.control.offset;
-        if (control_only or self.control.mid_frame or (ctrl > 0 and !self.output.mid_frame)) return .{ &self.control, @min(ctrl, max_drain_bytes) };
+        if (control_only or self.control.mid_frame) return .{ &self.control, @min(ctrl, max_drain_bytes, if (self.control.mid_frame) self.control.frames.items[self.control.frame_head].rem else max_drain_bytes) };
         self.output.mutex.lockUncancelable(io);
         defer self.output.mutex.unlock(io);
         if (self.output.failed) return error.OutputFailed;
-        const avail = self.output.bytes.items[self.output.offset..][0..@min(self.output.bytes.items.len - self.output.offset, max_drain_bytes)];
-        return .{ &self.output, if (ctrl > 0 and avail.len > 0) (std.mem.findScalar(u8, avail, '\n') orelse avail.len - 1) + 1 else avail.len };
+        const out = self.output.bytes.items.len - self.output.offset;
+        if (self.output.mid_frame or ctrl == 0) return .{ &self.output, @min(out, max_drain_bytes, if (self.output.mid_frame) self.output.frames.items[self.output.frame_head].rem else max_drain_bytes) };
+        if (out == 0) return .{ &self.control, @min(ctrl, max_drain_bytes) };
+        const pick = if (self.control.frames.items[self.control.frame_head].seq < self.output.frames.items[self.output.frame_head].seq) &self.control else &self.output;
+        return .{ pick, @min(pick.bytes.items.len - pick.offset, max_drain_bytes, pick.frames.items[pick.frame_head].rem) };
     }
 
     fn abortHostEffects(self: *Runtime) void {

@@ -37,20 +37,12 @@ pub const Writer = struct {
     };
 
     mutex: std.Io.Mutex = .init,
-    /// When non-null on native hosts, the callback serializes itself and this
-    /// flag is cleared per incoming line so reader updates precede their reply.
-    reader_ordered: if (host_target.is_wasm) void else ?*bool = if (host_target.is_wasm) {} else null,
+    serialized: if (host_target.is_wasm) void else bool = if (host_target.is_wasm) {} else true,
     stdout: std.Io.File,
     callback: ?Callback = null,
 
     pub fn init() Writer {
         return .{ .stdout = std.Io.File.stdout() };
-    }
-
-    pub fn clearReaderOrdered(self: *Writer) void {
-        if (comptime !host_target.is_wasm) if (self.reader_ordered) |flag| {
-            flag.* = false;
-        };
     }
 
     pub fn initCallback(context: ?*anyopaque, write_fn: WriteFn) Writer {
@@ -101,7 +93,7 @@ pub const Writer = struct {
         const slice = try out.toOwnedSlice();
         defer alloc.free(slice);
 
-        if (comptime !host_target.is_wasm) if (self.reader_ordered != null) if (self.callback) |callback| return callback.write_fn(callback.context, slice);
+        if (comptime !host_target.is_wasm) if (!self.serialized) if (self.callback) |callback| return callback.write_fn(callback.context, slice);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
