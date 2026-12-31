@@ -22812,14 +22812,14 @@ test "historicalSessionIdFromOutput unwraps preview without fallthrough and writ
     // Plain-header inside <tool_result_preview> unwraps and reads leading session_id.
     const wrapped_plain =
         "<tool_result_preview handle=\"h1\" stored_bytes=\"99\">\n" ++
-        "state=running session_id=shell-55 backend=tty persistence=session\n\nbody" ++
+        "state=running session_id=shell-55 backend=tty persistence=session\noutput:\nbody" ++
         "\n</tool_result_preview>\n<tool_result_handle>h1</tool_result_handle>";
     try std.testing.expectEqualStrings("shell-55", R.historicalSessionIdFromOutput(alloc, wrapped_plain, &buf).?);
 
     // Plain-header without leading session_id does NOT fall through to JSON scan in body.
     const wrapped_no_id =
         "<tool_result_preview handle=\"h2\" stored_bytes=\"99\">\n" ++
-        "state=completed exit_code=0\n\n{\"session_id\":\"shell-999\"}" ++
+        "state=completed exit_code=0\noutput:\n{\"session_id\":\"shell-999\"}" ++
         "\n</tool_result_preview>\n<tool_result_handle>h2</tool_result_handle>";
     try std.testing.expect(R.historicalSessionIdFromOutput(alloc, wrapped_no_id, &buf) == null);
 
@@ -22850,7 +22850,7 @@ test "historicalSessionIdFromOutput unwraps preview without fallthrough and writ
     // Execution replay for tool_name="shell" ignores <stdout> tag in plain output (no writeSavedCommandOutput).
     var app = try TestApp.init(alloc, "/workspace");
     defer app.deinit();
-    const shell_out = "state=completed exit_code=0\n\n<stdout>\nSHOULD_NOT_PARSE_TAG\n</stdout>\n";
+    const shell_out = "state=completed exit_code=0\noutput:\n<stdout>\nSHOULD_NOT_PARSE_TAG\n</stdout>\n";
     var calls = [_]types.ToolCall{.{
         .id = "call_shell_tag",
         .name = "shell",

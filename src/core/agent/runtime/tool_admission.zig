@@ -1121,9 +1121,9 @@ fn fuzzIdenticalFailureEscalationObserve(_: void, smith: *std.testing.Smith) !vo
 test "shell plain-header failure escalation ignores volatile jitter and matches legacy JSON digest" {
     const alloc = std.testing.allocator;
     const sh: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
-    const plain_a = "state=completed session_id=shell-1 backend=captured persistence=session exit_code=1 duration_ms=10 handle=fx-command-replay-a.bin\n\nboom\n";
-    const plain_b = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=1 duration_ms=9999 running_ms=5 quiet_ms=2 accepted_bytes=4 truncated escaped handle=fx-command-replay-b.bin\nquiet_notice: quiet\nsteering_notice: steer\nnotice: ignore\n\nboom\n";
-    const plain_diff = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=2 duration_ms=9999\n\nboom\n";
+    const plain_a = "state=completed session_id=shell-1 backend=captured persistence=session exit_code=1 duration_ms=10 handle=fx-command-replay-a.bin\noutput:\nboom\n";
+    const plain_b = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=1 duration_ms=9999 running_ms=5 quiet_ms=2 accepted_bytes=4 truncated escaped handle=fx-command-replay-b.bin\nquiet_notice: quiet\nsteering_notice: steer\nnotice: ignore\noutput:\nboom\n";
+    const plain_diff = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=2 duration_ms=9999\noutput:\nboom\n";
     const legacy = "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":42,\"session_id\":\"shell-old\",\"output_delta\":\"boom\\n\"}";
 
     var state: IdenticalFailureEscalationState = .{};
@@ -1139,7 +1139,7 @@ test "shell plain-header failure escalation ignores volatile jitter and matches 
     try std.testing.expectEqualSlices(u8, &d_legacy, &d_plain_b);
 
     // Exact digest match with all 8 semantic fields populated.
-    const plain_all = "state=stopped exit_code=-1 signal=9 indeterminate duration_ms=7 incomplete error=TimeoutExpired\nretry_guidance: retry later\n\nerr body";
+    const plain_all = "state=stopped exit_code=-1 signal=9 indeterminate duration_ms=7 incomplete error=TimeoutExpired\nretry_guidance: retry later\noutput:\nerr body";
     const legacy_all = "{\"error\":\"TimeoutExpired\",\"exit_code\":-1,\"output_delta\":\"err body\",\"output_incomplete\":true,\"retry_guidance\":\"retry later\",\"signal\":9,\"state\":\"stopped\",\"termination_indeterminate\":true,\"duration_ms\":999}";
     const d_all_plain = try failureErrorDigest(alloc, "shell", plain_all);
     const d_all_legacy = try failureErrorDigest(alloc, "shell", legacy_all);

@@ -5644,7 +5644,7 @@ test "detectStaleShellHandles handles mixed legacy JSON and plain headers and ig
     defer alive.deinit(alloc);
 
     const out1 = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
-    const out2 = "state=completed exit_code=0\n\nsession_id=shell-999 {\"session_id\":\"shell-999\"}";
+    const out2 = "state=completed exit_code=0\noutput:\nsession_id=shell-999 {\"session_id\":\"shell-999\"}";
     const out3 = "state=running session_id=shell-2 backend=tty persistence=session";
 
     // Alive legacy JSON shell-1 + spoofed stdout on completed plain shell -> false.

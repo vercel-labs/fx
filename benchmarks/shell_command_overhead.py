@@ -110,7 +110,9 @@ def check_bridge_coverage(coverage, calls):
 def _parse_plain_shell_result(value):
     if not value.startswith("state="):
         return None
-    head, sep, body = value.partition("\n\n")
+    head, sep, body = value.partition("\noutput:\n")
+    if head.endswith("\n") or (sep and not body):
+        return None
     line1 = head.split("\n", 1)[0]
     parsed = {"output_delta": body if sep else ""}
     for token in line1.split(" "):

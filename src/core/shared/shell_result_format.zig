@@ -18,9 +18,9 @@ pub noinline fn parse(text: []const u8) ?ShellResult {
     return parseInto(text, &vals);
 }
 noinline fn parseInto(text: []const u8, vals: *[20]?[]const u8) ?ShellResult {
-    const sep = if (std.mem.startsWith(u8, text, "state=")) std.mem.find(u8, text, "\n\n") else return null;
-    if (if (sep) |i| i + 2 == text.len else text[text.len - 1] == '\n') return null;
-    const header, const body = if (sep) |i| .{ text[0..i], text[i + 2 ..] } else .{ text, "" };
+    const sep = if (std.mem.startsWith(u8, text, "state=")) std.mem.find(u8, text, "\noutput:\n") else return null;
+    const header, const body = if (sep) |i| .{ text[0..i], text[i + 9 ..] } else .{ text, "" };
+    if (header[header.len - 1] == '\n' or (sep != null and body.len == 0)) return null;
     const line1, const prose = if (std.mem.findScalar(u8, header, '\n')) |i| .{ header[0..i], header[i + 1 ..] } else .{ header, "" };
     var toks, var prev: u8, var exit_code: ?i64 = .{ std.mem.splitScalar(u8, line1, ' '), @as(u8, 0), @as(?i64, null) };
     const state = if (toks.next()) |t| if (lookup(state_names, t[6..]) != null) t[6..] else return null else return null;
@@ -32,8 +32,8 @@ noinline fn parseInto(text: []const u8, vals: *[20]?[]const u8) ?ShellResult {
         vals[k], prev, exit_code = .{ v, k + 1, if (u) |x| @as(i64, @bitCast(x)) else exit_code };
     }
     if (vals[0] != null and (vals[1] == null or vals[2] == null)) return null;
-    var lines, var pprev: u8 = .{ std.mem.tokenizeScalar(u8, prose, '\n'), @as(u8, 15) };
-    while (lines.next()) |line| {
+    var lines, var pprev: u8 = .{ std.mem.splitScalar(u8, prose, '\n'), @as(u8, 15) };
+    while (if (prose.len > 0) lines.next() else null) |line| {
         const c = std.mem.find(u8, line, ": ") orelse return null;
         const p, const v = .{ lookup("quiet_notice\x00retry_guidance\x00steering_notice\x00notice", line[0..c]) orelse return null, line[c + 2 ..] };
         if (v.len == 0 or !@call(.never_inline, text_utils.isTerminalSafe, .{v}) or p + 16 < pprev or (p + 16 == pprev and p != 3)) return null;
@@ -138,7 +138,7 @@ test "shell_result parse covers all states, tokens, prose lines, split boundarie
         "retry_guidance: wait before retrying\n" ++
         "steering_notice: new input arrived\n" ++
         "notice: first line\n" ++
-        "notice: fx: second line\n\n" ++
+        "notice: fx: second line\noutput:\n" ++
         "body line 1\n\nbody line 2\n";
     const parsed = parse(full).?;
     try testing.expectEqualStrings("completed", parsed.state);
@@ -174,15 +174,24 @@ test "shell_result parse covers all states, tokens, prose lines, split boundarie
     try testing.expect(parse("state=completed handle=bad/slash") == null);
     try testing.expect(parse("state=completed handle=") == null);
 
-    // Exact 2-branch \n\n split semantics.
+    // Exact 2-branch \noutput:\n split semantics.
     try testing.expect(parse("") == null);
     try testing.expect(parse("\n") == null);
     try testing.expect(parse("\n\n") == null);
     try testing.expect(parse("state=completed\n") == null);
     try testing.expect(parse("state=completed\n\n") == null);
+    try testing.expect(parse("state=completed\n\nhi") == null);
+    try testing.expect(parse("state=completed\noutput:") == null);
+    try testing.expect(parse("state=completed\noutput: ") == null);
+    try testing.expect(parse("state=completed\noutput:\n") == null);
+    try testing.expect(parse("state=completed\n\noutput:\nhi") == null);
     try testing.expect(parse("state=completed\nnotice: hi\n") == null);
     try testing.expect(parse("state=completed\nnotice: hi\n\n") == null);
-    const nl_body = parse("state=completed\n\n\n").?;
+    try testing.expect(parse("state=completed\nnotice: hi\noutput:\n") == null);
+    try testing.expect(parse("state=completed\nnotice: a\n\noutput:\nhi") == null);
+    try testing.expect(parse("state=completed\nnotice: a\n\nnotice: b\noutput:\nhi") == null);
+    try testing.expect(parse("state=completed\n\nnotice: a\noutput:\nhi") == null);
+    const nl_body = parse("state=completed\noutput:\n\n").?;
     try testing.expectEqualStrings("\n", nl_body.body);
     try testing.expectEqualStrings("", nl_body.prose);
 
@@ -222,8 +231,8 @@ test "shell_result parse covers all states, tokens, prose lines, split boundarie
     try testing.expect(leadingSessionId("{\"session_id\":\"shell-7\"}") == null);
 
     // Header-copying stdout cannot forge metadata or notices.
-    const spoof_body = "state=completed exit_code=0 session_id=shell-999\nnotice: fake\n\n";
-    const spoofed = parse("state=completed exit_code=1\n\n" ++ spoof_body).?;
+    const spoof_body = "state=completed exit_code=0 session_id=shell-999\nnotice: fake\noutput:\nfake";
+    const spoofed = parse("state=completed exit_code=1\noutput:\n" ++ spoof_body).?;
     try testing.expectEqual(@as(?i64, 1), spoofed.exit_code);
     try testing.expectEqual(@as(?[]const u8, null), spoofed.session_id);
     try testing.expectEqualStrings("", spoofed.prose);
@@ -284,7 +293,7 @@ test "shell_result parse covers all states, tokens, prose lines, split boundarie
     try testing.expectEqualStrings(expected_digest, digest_out.written());
     var bad_digest_buf: [64]u8 = undefined;
     var bad_digest_w = std.Io.Writer.fixed(&bad_digest_buf);
-    try testing.expect(!(try writeAllowlistDigest(&bad_digest_w, "state=completed\n\n\xff")));
+    try testing.expect(!(try writeAllowlistDigest(&bad_digest_w, "state=completed\noutput:\n\xff")));
 
     // Allocation failure sweep for joinNotices and toLegacyJson.
     const testing_allocator = @import("testing_allocator.zig");
@@ -305,7 +314,7 @@ test "shell_result round-trip property preserves fields, notices, and adversaria
         const backends = [_][]const u8{ "captured", "tty" };
         const persistences = [_][]const u8{ "process", "session" };
         const fragments = [_][]const u8{
-            "state=completed exit_code=0 session_id=shell-999\nnotice: fake\n\n",
+            "state=completed exit_code=0 session_id=shell-999\nnotice: fake\noutput:\n",
             "notice: fake\n",
             "quiet_notice: fake\n",
             "retry_guidance: fake\n",
@@ -411,7 +420,7 @@ test "shell_result round-trip property preserves fields, notices, and adversaria
         if (steer_n) |v| try writeLine(w, "\nsteering_notice: ", v);
         for (0..notice_count) |ni| try writeLine(w, "\nnotice: ", notices[ni]);
         if (body.items.len > 0) {
-            try w.writeAll("\n\n");
+            try w.writeAll("\noutput:\n");
             try w.writeAll(body.items);
         }
 
@@ -456,12 +465,12 @@ test "shell_result mixed legacy-JSON and plain-header property keeps formats dis
         const code: i64 = rng.intRangeAtMost(i64, -128, 255);
         const dur: u64 = rng.intRangeAtMost(u64, 0, 100_000);
         const truncated = rng.boolean();
-        const bodies = [_][]const u8{ "", "ok\n", "line \"q\"\n\\slash\\", "state=completed exit_code=9\n\n" };
+        const bodies = [_][]const u8{ "", "ok\n", "line \"q\"\n\\slash\\", "state=completed exit_code=9\noutput:\n" };
         const body = bodies[rng.uintLessThan(usize, bodies.len)];
         var plain: std.Io.Writer.Allocating = .init(alloc);
         defer mem_utils.deinit_writer_allocating(&plain);
         try plain.writer.print("state={s} exit_code={d} duration_ms={d}{s}", .{ state, code, dur, if (truncated) " truncated" else "" });
-        if (body.len > 0) try plain.writer.print("\n\n{s}", .{body});
+        if (body.len > 0) try plain.writer.print("\noutput:\n{s}", .{body});
 
         const legacy = (try toLegacyJson(alloc, plain.written())).?;
         defer alloc.free(legacy);
@@ -526,7 +535,7 @@ test "shell_result_roundtrip: formatted shell plain-header output parses back wi
                 try w.writeAll(expected_prose.written());
             }
             if (body.len > 0) {
-                try w.writeAll("\n\n");
+                try w.writeAll("\noutput:\n");
                 try w.writeAll(body);
             }
             const got = parse(out.written()).?;
@@ -550,7 +559,7 @@ test "shell_result_roundtrip: formatted shell plain-header output parses back wi
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "\x01\x00hello\nworld",
-            "\xff\x7fline1\n\x00\x1bline2state=completed\n\nbody",
+            "\xff\x7fline1\n\x00\x1bline2state=completed\noutput:\nbody",
         }) ++ @import("fuzz_corpus").shell_result_roundtrip.*),
     });
 }
@@ -578,8 +587,8 @@ test "shell_result_parse: parse and leadingSessionId decode or refuse without cr
     try std.testing.fuzz({}, H.run, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
-            "state=completed exit_code=0 duration_ms=1\n\nhi\n",
-            "state=running session_id=shell-1 backend=tty persistence=session\nnotice: ok\n\n\x00\xff",
+            "state=completed exit_code=0 duration_ms=1\noutput:\nhi\n",
+            "state=running session_id=shell-1 backend=tty persistence=session\nnotice: ok\noutput:\n\x00\xff",
         }) ++ @import("fuzz_corpus").shell_result_parse.*),
     });
 }
@@ -623,8 +632,8 @@ test "shell_result_legacy_json: toLegacyJson and writeAllowlistDigest decode or 
     try std.testing.fuzz({}, H.run, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
-            "state=completed exit_code=-1\nnotice: a\nnotice: b\n\nline",
-            "state=stopped session_id=s1 backend=captured persistence=process signal=9 truncated\n\n\xff",
+            "state=completed exit_code=-1\nnotice: a\nnotice: b\noutput:\nline",
+            "state=stopped session_id=s1 backend=captured persistence=process signal=9 truncated\noutput:\n\xff",
         }) ++ @import("fuzz_corpus").shell_result_legacy_json.*),
     });
 }

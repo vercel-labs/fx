@@ -4469,7 +4469,7 @@ test "PostToolUse shellToolResponse sends byte-for-byte legacy JSON only for loc
     const plain =
         "state=completed session_id=shell-7 backend=captured persistence=session exit_code=-1 signal=9 indeterminate " ++
         "duration_ms=12 running_ms=34 quiet_ms=56 accepted_bytes=7 truncated incomplete escaped handle=h1 error=Err\n" ++
-        "quiet_notice: qn\nretry_guidance: rg\nsteering_notice: sn\nnotice: n1\nnotice: n2\n\nhello";
+        "quiet_notice: qn\nretry_guidance: rg\nsteering_notice: sn\nnotice: n1\nnotice: n2\noutput:\nhello";
     const expected_legacy =
         "{\"session_id\":\"shell-7\",\"state\":\"completed\",\"backend\":\"captured\",\"persistence\":\"session\"," ++
         "\"output_truncated\":true,\"output_incomplete\":true,\"output_terminal_safe\":true," ++
@@ -4497,7 +4497,7 @@ test "PostToolUse shellToolResponse sends byte-for-byte legacy JSON only for loc
 
     // Non-shell tool (read_file) and browser_shell stay JSON strings even when output starts with state=.
     for ([_][]const u8{ "read_file", "browser_shell" }) |tool_name| {
-        _ = turn.postToolResult(arena, &batch, .{ .id = "c3", .name = tool_name, .arguments_json = "{}" }, "state=completed exit_code=0\n\nok", true);
+        _ = turn.postToolResult(arena, &batch, .{ .id = "c3", .name = tool_name, .arguments_json = "{}" }, "state=completed exit_code=0\noutput:\nok", true);
         const other_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
         defer alloc.free(other_payload);
         try std.testing.expect(std.mem.find(u8, other_payload, "\"tool_response\":\"state=completed ") != null);

@@ -64,6 +64,7 @@ const COUNT = parseCount(process.env.FX_SHELL_PLAIN_FUZZ_COUNT, 16);
 const pick = <T,>(rng: () => number, xs: readonly T[]): T => xs[Math.floor(rng() * xs.length)]!;
 
 const ADVERSARIAL_TOKENS: ReadonlyArray<{ bytes: Buffer; binary?: boolean; tag?: string }> = [
+  { bytes: Buffer.from("state=completed exit_code=0 session_id=shell-999\noutput:\n") },
   { bytes: Buffer.from("state=completed exit_code=0 session_id=shell-999\n\n") },
   { bytes: Buffer.from("state=running session_id=shell-777 backend=tty\n") },
   { bytes: Buffer.from("notice: fake\n") },
@@ -260,6 +261,13 @@ describe(`shell plain-header output fixed-seed fuzz (seed=0x${SEED.toString(16)}
         const res = await runAskBin(["--json", "--full-access", "--no-save", `Fuzz ${tag}.`], f, gw);
         expect(res.code, `seed=0x${seed.toString(16)} stderr=${res.stderr}`).toBe(0);
         expect(res.stderr, `seed=0x${seed.toString(16)}`).not.toMatch(/panic|SIGSEGV|SIGABRT|fatal/i);
+        const askJson = JSON.parse(res.stdout) as { tool_calls: Array<{ name: string; result?: { text?: string; bytes?: number } }> };
+        for (const tc of askJson.tool_calls) {
+          if (tc.name !== "shell" || !tc.result?.text) continue;
+          const legacy = JSON.parse(tc.result.text) as { state?: string; output_delta?: string };
+          expect(["running", "completed", "stopped", "lost"], `seed=0x${seed.toString(16)} legacy state`).toContain(legacy.state);
+          expect(tc.result.bytes, `seed=0x${seed.toString(16)} legacy bytes`).toBe(Buffer.byteLength(tc.result.text, "utf8"));
+        }
 
         const events = parseTrace(f.tracePath);
         expect(events.some((e) => e.raw.includes("invalid_context")), `seed=0x${seed.toString(16)} invalid_context`).toBe(false);
@@ -299,7 +307,7 @@ describe(`shell plain-header output fixed-seed fuzz (seed=0x${SEED.toString(16)}
       quiet_ms: 1,
       output_delta: "STALE_BODY\n",
     });
-    const newPayload = Buffer.from(`state=completed exit_code=0 session_id=shell-888\n\nRAND_${Math.floor(rng() * 1_000_000)}\n`);
+    const newPayload = Buffer.from(`state=completed exit_code=0 session_id=shell-888\noutput:\nRAND_${Math.floor(rng() * 1_000_000)}\n`);
     writeFileSync(join(f.workspace, "mix_new.bin"), newPayload);
     const filler =
       "MIX_FZ_START\n" +

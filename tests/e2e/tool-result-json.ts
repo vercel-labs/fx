@@ -245,21 +245,21 @@ export function parseShellResult(output: unknown): ShellResult {
     throw new Error(`Expected plain-header shell result starting with "state=", got: ${JSON.stringify(text.slice(0, 120))}`);
   }
 
-  const sep = text.indexOf("\n\n");
+  const sep = text.indexOf("\noutput:\n");
   let head: string;
   let body: string;
   if (sep >= 0) {
     head = text.slice(0, sep);
-    body = text.slice(sep + 2);
+    body = text.slice(sep + 9);
     if (body.length === 0) {
-      throw new Error(`Plain-header shell result has trailing blank-line separator with empty body: ${JSON.stringify(text.slice(0, 120))}`);
+      throw new Error(`Plain-header shell result has trailing output: separator with empty body: ${JSON.stringify(text.slice(0, 120))}`);
     }
   } else {
     head = text;
     body = "";
-    if (head.endsWith("\n")) {
-      throw new Error(`Plain-header shell result with empty body has trailing newline: ${JSON.stringify(text.slice(0, 120))}`);
-    }
+  }
+  if (head.endsWith("\n")) {
+    throw new Error(`Plain-header shell result header has trailing newline or blank line before output: ${JSON.stringify(text.slice(0, 120))}`);
   }
 
   const lines = head.split("\n");

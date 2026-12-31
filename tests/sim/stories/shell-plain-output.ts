@@ -29,16 +29,16 @@ export default [
         detail.code === 0
           ? (JSON.parse(detail.out).history?.[0]?.execution?.tool_steps?.[0]?.tool_results?.[0]?.output as string | undefined) ?? ""
           : "";
-      const sep = output.indexOf("\n\n");
+      const sep = output.indexOf("\noutput:\n");
       const header = sep >= 0 ? output.slice(0, sep) : output;
-      const body = sep >= 0 ? output.slice(sep + 2) : "";
+      const body = sep >= 0 ? output.slice(sep + 9) : "";
 
       check.result(
         "persisted tool result starts with plain header state=completed exit_code=0 duration_ms= (not JSON)",
         output.startsWith("state=completed exit_code=0 duration_ms=") && !output.startsWith("{") && !header.includes("{"),
       );
       check.result(
-        "persisted tool result contains raw literal newline, quote, and backslash after \\n\\n",
+        "persisted tool result contains raw literal newline, quote, and backslash after \\noutput:\\n",
         sep >= 0 && body === expectedBody && body.includes("\n") && body.includes('"') && body.includes("\\"),
       );
 

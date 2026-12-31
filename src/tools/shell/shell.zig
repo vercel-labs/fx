@@ -3569,7 +3569,7 @@ fn formatSnapshotRaw(
     for ([_][]const u8{ " handle=", " error=" }, [_]?[]const u8{ if (!output_exact) snapshot.output_file else null, snapshot.error_name }) |k, ms| if (ms) |s| if (sr.isToken(s)) try writeKv(w, k, s);
     for ([_][2]?[]const u8{ .{ "\nquiet_notice: ", notice }, .{ "\nretry_guidance: ", retry_guidance }, .{ "\nsteering_notice: ", if (extras.steering) steering_notice else null } }) |p| if (p[1]) |s| try sr.writeLine(w, p[0].?, s);
     for (extras.notices) |maybe| if (maybe) |s| try sr.writeLine(w, "\nnotice: ", s);
-    if (output_delta.len > 0) try writeKv(w, "\n\n", output_delta);
+    if (output_delta.len > 0) try writeKv(w, "\noutput:\n", output_delta);
     return try out.toOwnedSlice();
 }
 
@@ -5997,7 +5997,7 @@ test "a finished terminal run still names its backend" {
     }, .{}, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        "state=completed backend=tty exit_code=7\n\n/dev/ttys001\n",
+        "state=completed backend=tty exit_code=7\noutput:\n/dev/ttys001\n",
         body,
     );
 }
@@ -6015,7 +6015,7 @@ test "a command still running names its session with the backend and persistence
     }, .{}, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        "state=running session_id=shell-live backend=captured persistence=process\n\npartial\n",
+        "state=running session_id=shell-live backend=captured persistence=process\noutput:\npartial\n",
         body,
     );
 }
@@ -6490,7 +6490,7 @@ test "shell snapshot exact 64 KiB boundary and 70 KiB without replay handle" {
     // Exact 64 KiB serialized JSON stays inline; 64 KiB + 1 drops to 16 KiB with handle or 64 KiB without.
     const empty_body = try formatSnapshotRaw(alloc, testReplaySnapshot(completed, "", false, false, test_replay_handle), .{}, "", false, false);
     defer alloc.free(empty_body);
-    const exact_payload_len = 64 * 1024 - empty_body.len - "\n\n".len;
+    const exact_payload_len = 64 * 1024 - empty_body.len - "\noutput:\n".len;
     const exact_buf = try alloc.alloc(u8, exact_payload_len + 1);
     defer alloc.free(exact_buf);
     @memset(exact_buf, 'a');
@@ -6784,7 +6784,7 @@ test "a complete printable shell result leaves out its replay handle" {
     ), .{}, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
     try std.testing.expectEqualStrings(
-        "state=completed exit_code=0\n\nhi\n\x1b[1mbold\x1b[0m\n",
+        "state=completed exit_code=0\noutput:\nhi\n\x1b[1mbold\x1b[0m\n",
         body,
     );
 }
@@ -9075,7 +9075,7 @@ test "a reason line is the notice of a shell result, once" {
     const line = "fx: ran on local because of your rule for echo*";
     const body = (try formatSnapshotWithLimitTracked(alloc, testReplaySnapshot(.{ .completed = .{ .exit_code = 0 } }, "hi\n", false, false, null), .{ .notices = &.{line} }, tool_result_limits.default_max_tool_result_bytes)).body;
     defer alloc.free(body);
-    try std.testing.expectEqualStrings("state=completed exit_code=0\nnotice: " ++ line ++ "\n\nhi\n", body);
+    try std.testing.expectEqualStrings("state=completed exit_code=0\nnotice: " ++ line ++ "\noutput:\nhi\n", body);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\nnotice: "));
 }
 
@@ -10295,7 +10295,7 @@ test "shell publishSnapshotMetadata truncated reflects escape-expansion cut with
     defer p.deinit(alloc);
     const res = try finishPreparedWith(.{ .allocator = alloc }, &runtime, &p, .run, null);
     defer res.deinit(alloc);
-    const plain_delta = (try managed_execution.modelOutputDelta(alloc, "state=completed exit_code=0\n\nhi")).?;
+    const plain_delta = (try managed_execution.modelOutputDelta(alloc, "state=completed exit_code=0\noutput:\nhi")).?;
     defer alloc.free(plain_delta);
     try std.testing.expectEqualStrings("hi", plain_delta);
     const json_delta = (try managed_execution.modelOutputDelta(alloc, "{\"state\":\"completed\",\"output_delta\":\"old\"}")).?;

@@ -324,8 +324,8 @@ describe("parseToolResultJson", () => {
   test("parseShellResult and tryParseShellResult handle plain-header snapshots and reject JSON", () => {
     const withNotes =
       "state=completed exit_code=0 duration_ms=12 truncated handle=fx-command-replay-1.bin\n" +
-      "notice: line one\nnotice: line two\n\n" +
-      "state=completed exit_code=99\n\nbody\n\n" +
+      "notice: line one\nnotice: line two\noutput:\n" +
+      "state=completed exit_code=99\noutput:\nbody\n\n" +
       "<fx-context-update>date_utc: 2026-12-29</fx-context-update>";
     expect(parseShellResult({ type: "text", value: withNotes })).toEqual({
       state: "completed",
@@ -334,7 +334,7 @@ describe("parseToolResultJson", () => {
       output_truncated: true,
       full_output_handle: "fx-command-replay-1.bin",
       notice: "line one\nline two",
-      output_delta: "state=completed exit_code=99\n\nbody",
+      output_delta: "state=completed exit_code=99\noutput:\nbody",
     });
     expect(parseShellResult("state=completed exit_code=0 duration_ms=1")).toEqual({
       state: "completed",
@@ -344,6 +344,11 @@ describe("parseToolResultJson", () => {
     });
     expect(tryParseShellResult('{"state":"completed","exit_code":0}')).toBeNull();
     expect(tryParseShellResult("state=completed\n\n")).toBeNull();
+    expect(tryParseShellResult("state=completed\n\noutput:\nhi")).toBeNull();
+    expect(tryParseShellResult("state=completed\nnotice: a\n\noutput:\nhi")).toBeNull();
+    expect(tryParseShellResult("state=completed\nnotice: a\n\nnotice: b\noutput:\nhi")).toBeNull();
+    expect(tryParseShellResult("state=completed\noutput:")).toBeNull();
+    expect(tryParseShellResult("state=completed\noutput:\n")).toBeNull();
     expect(tryParseShellResult("exit_code=0 state=completed")).toBeNull();
   });
 });

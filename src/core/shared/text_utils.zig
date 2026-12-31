@@ -11469,7 +11469,7 @@ test "assignmentValueSpan handles multiline quoted values, trailing backslash, b
     try std.testing.expectEqualStrings("abc", cr[cr_span.prefix_end .. cr_span.prefix_end + cr_span.value_len]);
 
     // SegmentReader treats state=... plain shell results as non-JSON even when body holds JSON.
-    const reader = SegmentReader.init("state=completed exit_code=0\n\n{\"API_KEY\":\"secret\"}");
+    const reader = SegmentReader.init("state=completed exit_code=0\noutput:\n{\"API_KEY\":\"secret\"}");
     try std.testing.expect(!reader.json);
 }
 
