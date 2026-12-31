@@ -40,6 +40,7 @@ const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 const collections = @import("../../shared/collections.zig");
+const artifact_digest = @import("../../session/artifact_digest.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -3080,6 +3081,23 @@ test "subagent history projection cleans every partial allocation failure" {
         check_subagent_history_projection_allocation_failures,
         .{},
     );
+}
+
+/// Large shell output as the model reads it (`shell_result.largeOutputView`), in this request only.
+fn projectLargeShellOutput(arena: Allocator, source: []const ChatMessage) Allocator.Error![]const ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    for (source, 0..) |message, index| {
+        if (message.role != .tool or !std.mem.eql(u8, message.tool_name orelse "", "shell")) continue;
+        const memory = message.tool_result_memory orelse continue;
+        const replay = switch (memory.command_output_replay orelse continue) {
+            .available => |descriptor| artifact_digest.shortHandle(descriptor.handle),
+            .unavailable => continue,
+        };
+        const view = try text_utils.shell_result.largeOutputView(arena, message.content orelse continue, replay) orelse continue;
+        if (projected == null) projected = try arena.dupe(ChatMessage, source);
+        projected.?[index].content = view;
+    }
+    return projected orelse source;
 }
 
 fn project_read_tool_result_request_messages(
@@ -9980,7 +9998,7 @@ fn projectAttemptMessages(
     const result_request_messages = try image_attachments.withholdDroppedImages(attempt_arena, try project_read_tool_result_request_messages(
         attempt_arena,
         request_unwrap,
-        subagent_request_messages,
+        try projectLargeShellOutput(attempt_arena, subagent_request_messages),
     ));
     // Synthesize `Saved images:` before materialization, projection, and
     // eviction notices so live and resumed requests match without duplicating handles.

@@ -54,6 +54,15 @@ pub fn blobHash(handle: []const u8) ?[]const u8 {
     return encoded;
 }
 
+/// A command's saved output as the model reads and repeats it: no suffix, and
+/// 16 of the 64 hash digits, since a model drops digits of a longer one.
+/// Any other handle, and one that is short already, comes back the same.
+pub noinline fn shortHandle(handle: []const u8) []const u8 {
+    if (!std.mem.startsWith(u8, handle, "fx-command-replay-")) return handle;
+    const stem = if (std.mem.endsWith(u8, handle, ".bin")) handle[0 .. handle.len - ".bin".len] else handle;
+    return if (blobHash(stem) != null) stem[0 .. stem.len - (blob_hex_bytes - digest_hex_bytes)] else stem;
+}
+
 pub fn hasContentDigest(
     handle: []const u8,
     suffix: []const u8,
@@ -138,5 +147,24 @@ test "a v2 handle names its blob by the whole digest and authenticates it" {
     // Anything else names no blob.
     for ([_][]const u8{ "result-x.txt", "nodash", "result-" ++ text_utils.repeat("A", 64) ++ ".txt", "result-" ++ text_utils.repeat("a", 63) ++ ".txt" }) |other| {
         try std.testing.expectEqual(@as(?[]const u8, null), blobHash(other));
+    }
+}
+
+test "shortHandle shortens only a replay handle, once, and keeps runs with the same output apart" {
+    const hash = "6cbef48eb5ceac5f" ++ text_utils.repeat("0", 48);
+    const short = "fx-command-replay-65aea1a29a74-6cbef48eb5ceac5f";
+    for ([_][]const u8{
+        "fx-command-replay-65aea1a29a74-" ++ hash ++ ".bin",
+        "fx-command-replay-65aea1a29a74-" ++ hash,
+        short ++ ".bin",
+        short,
+    }) |handle| {
+        try std.testing.expectEqualStrings(short, shortHandle(handle));
+    }
+    try std.testing.expect(!std.mem.eql(u8, short, shortHandle("fx-command-replay-0123456789ab-" ++ hash ++ ".bin")));
+    // One digit less or more is not the whole hash, so nothing is cut from it.
+    try std.testing.expectEqualStrings("fx-command-replay-65aea1a29a74-" ++ hash[1..], shortHandle("fx-command-replay-65aea1a29a74-" ++ hash[1..] ++ ".bin"));
+    for ([_][]const u8{ "", "T12", "result-" ++ hash ++ ".txt", "image-result-" ++ hash, "fetch-" ++ hash ++ ".bin" }) |other| {
+        try std.testing.expectEqualStrings(other, shortHandle(other));
     }
 }

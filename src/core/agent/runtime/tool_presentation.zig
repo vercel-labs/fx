@@ -19,6 +19,7 @@ const tooling_presentation = @import("../../tooling/tool_presentation.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const mcp_tool_result = @import("../../mcp/tool_result.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
+const artifact_digest = @import("../../session/artifact_digest.zig");
 const result_store = @import("../../session/result_store.zig");
 const diff = @import("../../output/diff.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -1397,7 +1398,7 @@ pub const ReplayedSavedOutputSources = struct {
         defer alloc.free(label);
         for (handles) |maybe_handle| {
             const handle = maybe_handle orelse continue;
-            const owned_handle = try alloc.dupe(u8, handle);
+            const owned_handle = try alloc.dupe(u8, artifact_digest.shortHandle(handle));
             errdefer alloc.free(owned_handle);
             const owned_label = try alloc.dupe(u8, label);
             errdefer alloc.free(owned_label);
@@ -1413,13 +1414,13 @@ pub const ReplayedSavedOutputSources = struct {
     /// The name of the call that saved `handle`, borrowed from the map, for
     /// `readToolResultDisplayTarget`.
     pub fn find(self: *const ReplayedSavedOutputSources, _: Allocator, handle: []const u8) error{}!?[]const u8 {
-        return self.map.get(handle);
+        return self.map.get(artifact_digest.shortHandle(handle));
     }
 };
 
 fn holdsHandle(handles: [3]?[]const u8, handle: []const u8) bool {
     for (handles) |candidate| {
-        if (std.mem.eql(u8, candidate orelse continue, handle)) return true;
+        if (std.mem.eql(u8, artifact_digest.shortHandle(candidate orelse continue), artifact_digest.shortHandle(handle))) return true;
     }
     return false;
 }

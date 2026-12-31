@@ -3,6 +3,11 @@ const display_width = @import("display_width.zig");
 const mem_utils = @import("mem_utils.zig");
 const text_utils = @import("text_utils.zig");
 const state_names = "running\x00completed\x00stopped\x00lost";
+/// A finished command's result over this size is large: the model reads `large_shown_bytes` of it and can read the rest.
+const large_result_bytes = 16 * 1024;
+const large_shown_bytes = 4 * 1024;
+/// What the model reads above large output, after its byte count.
+pub const large_output_note = " bytes of output: only its beginning and its end are below, and all of it is saved. Read more with read_tool_result and the handle above: query for the lines with a text you know, start_byte and byte_count (up to 65536) for a part. When the answer depends on all lines (a total, an order, the largest), read all of it, or run the command again with a filter if that is safe.";
 const ShellResult = struct { state: []const u8, session_id: ?[]const u8 = null, exit_code: ?i64 = null, truncated: bool = false, prose: []const u8, body: []const u8 };
 pub noinline fn isToken(v: []const u8) bool {
     for (v) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
@@ -48,6 +53,30 @@ noinline fn parseStrictInt(v: []const u8, kind: u2) ?u64 {
     var n: u64 = 0;
     for (s) |c| n = if (c >= '0' and c <= '9') std.math.add(u64, std.math.mul(u64, n, 10) catch return null, c - '0') catch return null else return null;
     return if (n > (if (kind == 0) @as(u64, std.math.maxInt(u32)) else if (kind == 1) std.math.maxInt(u64) else @as(u64, std.math.maxInt(i64)) + @intFromBool(neg))) null else if (neg) 0 -% n else n;
+}
+/// What the model reads of `text`, a shell result, when it is large: its header with `handle`, a note, and the
+/// beginning and the end of its output. Null when the model reads `text` itself. Made for each request and never
+/// saved or shown, so people, scripts, hooks and older versions keep the whole result.
+pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const result = if (text.len > large_result_bytes) parse(text) orelse return null else return null;
+    if (result.body.len == 0 or std.mem.eql(u8, result.state, "running")) return null;
+    const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse return null];
+    var total = result.body.len;
+    // The result itself left out the middle of very large output, and its marker says how much.
+    if (result.truncated) if (std.mem.findLast(u8, result.body, " bytes omitted; use read_tool_result with handle for exact output ...\n")) |end| {
+        const start = if (std.mem.findLast(u8, result.body[0..end], "\n... ")) |at| at + 5 else end;
+        total += std.fmt.parseInt(usize, result.body[start..end], 10) catch 0;
+    };
+    // The header keeps its order: the flags, the handle, then an error.
+    var flags = line.len;
+    for ([_][]const u8{ " truncated", " incomplete", " escaped", " handle=", " error=" }) |name| flags = @min(flags, std.mem.find(u8, line, name) orelse flags);
+    const kept = [_][]const u8{ if (std.mem.find(u8, line, " incomplete") != null) " incomplete" else "", if (std.mem.find(u8, line, " escaped") != null) " escaped" else "" };
+    const failed = if (std.mem.find(u8, line, " error=")) |at| line[at..] else "";
+    const head = try arena.print("{s} truncated{s}{s} handle={s}{s}{s}{s}\nnotice: {d}{s}\noutput:\n", .{ line[0..flags], kept[0], kept[1], handle, failed, if (result.prose.len > 0) "\n" else "", result.prose, total, large_output_note });
+    const room = (large_shown_bytes -| (head.len + "\n... 18446744073709551615 bytes omitted ...\n".len)) / 2;
+    const first = text_utils.utf8PrefixByBytes(result.body, room);
+    const last = result.body[text_utils.utf8ForwardBoundary(result.body, result.body.len - room)..];
+    return try arena.print("{s}{s}\n... {d} bytes omitted ...\n{s}", .{ head, first, total - first.len - last.len, last });
 }
 pub noinline fn leadingSessionId(text: []const u8) ?[]const u8 {
     const sp = if (std.mem.startsWith(u8, text, "state=")) std.mem.findScalar(u8, text, ' ') orelse return null else return null;
