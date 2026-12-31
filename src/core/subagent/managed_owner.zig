@@ -130,6 +130,7 @@ const Slot = struct {
     /// no new reference, so none outlives the worker.
     route_closed: std.atomic.Value(bool) = .init(false),
     waiters: usize = 0,
+    joining: bool = false,
     route_changed: std.Io.Condition = .init,
     thread: ?std.Thread = null,
     completion: union(enum) { running, published: Observation, unpublished } = .running,
@@ -353,7 +354,6 @@ pub const Owner = struct {
     /// (`tests/tla/subagent/SteerQueue.tla` ClosedHoldsNothing).
     pub fn forgetFeedback(self: *Owner, child_id: []const u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
         var index: usize = 0;
         var forgotten: usize = 0;
         while (index < self.feedback.items.len) {
@@ -365,6 +365,8 @@ pub const Owner = struct {
             } else index += 1;
         }
         if (forgotten > 0) debug_trace.eventf("subagent", "feedback_forgotten", .{}, "child_id={s} count={d}", .{ child_id, forgotten });
+        self.mutex.unlock(io_mod.getIo());
+        self.reapFinished();
     }
 
     /// The count of start changes, for a waiter to read before it looks at
@@ -592,6 +594,7 @@ pub const Owner = struct {
         // A single-threaded build, such as the WebAssembly terminal, has no
         // slot threads, and its subagent tool is off, so no child is started.
         if (comptime builtin.single_threaded) return error.ThreadSpawnFailed;
+        self.reapFinished();
         start_attempt: while (true) {
             const finished = blk: {
                 self.mutex.lockUncancelable(io_mod.getIo());
@@ -1021,15 +1024,12 @@ pub const Owner = struct {
             return;
         };
         debug_trace.eventf("subagent", "steering_child_join_started", .{}, "child_id={s}", .{child_id});
-        if (slot.thread) |thread| {
-            thread.join();
-        }
+        joinSlot(self, slot);
         self.mutex.lockUncancelable(io_mod.getIo());
-        slot.thread = null;
         slot.waiters -= 1;
         self.waiters_changed.broadcast(io_mod.getIo());
         const unpublished = slot.completion == .unpublished;
-        const reaped = self.takeCompletedSlotLocked(slot);
+        const reaped = self.takeCompletedSlotLocked(slot) != null;
         self.mutex.unlock(io_mod.getIo());
         if (reaped) destroySlot(self, slot);
         if (unpublished) debugFailure(child_id, "cancel_join", error.StateUnavailable);
@@ -1077,14 +1077,23 @@ pub const Owner = struct {
         self.* = undefined;
     }
 
-    fn takeCompletedSlotLocked(self: *Owner, slot: *Slot) bool {
+    fn takeCompletedSlotLocked(self: *Owner, slot: ?*Slot) ?*Slot {
+        if (self.closed) return null;
         for (self.slots.items, 0..) |candidate, candidate_index| {
-            if (candidate == slot and candidate.completion != .running and candidate.waiters == 0) {
-                _ = self.slots.swapRemove(candidate_index);
-                return true;
+            if ((slot == null or candidate == slot.?) and candidate.completion != .running and candidate.waiters == 0) {
+                return self.slots.swapRemove(candidate_index);
             }
         }
-        return false;
+        return null;
+    }
+
+    fn reapFinished(self: *Owner) void {
+        while (true) {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            const slot = self.takeCompletedSlotLocked(null);
+            self.mutex.unlock(io_mod.getIo());
+            destroySlot(self, slot orelse return);
+        }
     }
 
     fn observe(self: *Owner, child_id: []const u8) WaitError!Observation {
@@ -1156,16 +1165,23 @@ pub const Owner = struct {
     }
 };
 
-/// Joins the slot's thread, once.
+/// Joins the slot's thread, once; concurrent callers wait until it finishes.
 fn joinSlot(owner: *Owner, slot: *Slot) void {
-    const thread = slot.thread orelse return;
+    const io = io_mod.getIo();
+    owner.mutex.lockUncancelable(io);
+    while (slot.joining) owner.waiters_changed.waitUncancelable(io, &owner.mutex);
+    const thread = slot.thread orelse return owner.mutex.unlock(io);
+    slot.thread = null;
+    slot.joining = true;
+    owner.mutex.unlock(io);
     const known = input_loop_guard.beginKnownWait(.subagent_slots_join, &.{.thread_join});
     input_loop_guard.noteBlockingWork(.thread_join);
     thread.join();
     known.end();
-    owner.mutex.lockUncancelable(io_mod.getIo());
-    slot.thread = null;
-    owner.mutex.unlock(io_mod.getIo());
+    owner.mutex.lockUncancelable(io);
+    slot.joining = false;
+    owner.waiters_changed.broadcast(io);
+    owner.mutex.unlock(io);
 }
 
 /// Frees the slot. The caller has taken it out of `owner.slots`, or no slot
@@ -3548,4 +3564,274 @@ test "phaseTransition is a no-op when child is already in the target phase" {
         try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
         try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
     }
+}
+
+test "starting distinct sequential slots and forgetting feedback reaps completed slots" {
+    _ = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const state_store = parent.stateStore();
+    const count = 8;
+    {
+        var registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        for (0..count) |index| {
+            var child_buf: [16]u8 = undefined;
+            var work_buf: [16]u8 = undefined;
+            const child_id = try std.mem.print(&child_buf, "child-{d}", .{index});
+            const work_id = try std.mem.print(&work_buf, "work-{d}", .{index});
+            try registry.appendOneOff(alloc, child_id, .{
+                .id = @constCast(work_id),
+                .message = @constCast("hi"),
+                .created_at_ms = @intCast(index + 1),
+            });
+        }
+        try state_store.save(alloc, registry);
+    }
+    var approvals = approval_registry.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    var cache: authority.ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver: authority.Resolver = .{ .children = &parent.children, .host = undefined, .profiles = &cache };
+    const Runner = struct {
+        fn run(_: ?*anyopaque, _: *execution.TurnContext, _: domain.QueuedMessage, _: domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+            return .completed;
+        }
+    };
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = state_store,
+        .services = .{ .capture_fn = ContinueSlotTest.capture, .run_fn = Runner.run },
+        .authority_resolver = &resolver,
+        .approvals = &approvals,
+    };
+    defer owner.deinit();
+
+    for (0..count) |index| {
+        var child_buf: [16]u8 = undefined;
+        const child_id = try std.mem.print(&child_buf, "child-{d}", .{index});
+        try owner.start(child_id, 0);
+        try waitForSlotEnd(&owner, child_id);
+        owner.mutex.lockUncancelable(io_mod.getIo());
+        const listed = owner.slots.items.len;
+        owner.mutex.unlock(io_mod.getIo());
+        try std.testing.expect(listed <= 1);
+    }
+
+    owner.forgetFeedback("child-7");
+    owner.mutex.lockUncancelable(io_mod.getIo());
+    const remaining = owner.slots.items.len;
+    owner.mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(usize, 0), remaining);
+}
+
+test "forgetFeedback inside on_end reaps prior completed slots without joining the active slot" {
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const state_store = parent.stateStore();
+    {
+        var registry = try child_state.Registry.init(alloc, parent.parent.id());
+        defer registry.deinit(alloc);
+        for ([_][]const u8{ "first", "second" }, [_][]const u8{ "work-0", "work-1" }, 1..) |child_id, work_id, ts| {
+            try registry.appendOneOff(alloc, child_id, .{
+                .id = @constCast(work_id),
+                .message = @constCast("hi"),
+                .created_at_ms = @intCast(ts),
+            });
+        }
+        try state_store.save(alloc, registry);
+    }
+    var approvals = approval_registry.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    var cache: authority.ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver: authority.Resolver = .{ .children = &parent.children, .host = undefined, .profiles = &cache };
+    const Fixture = struct {
+        owner: *Owner,
+        release_first: std.Io.Event = .unset,
+        release_second: std.Io.Event = .unset,
+        second_started: std.Io.Event = .unset,
+        hook_ran: bool = false,
+        listed_in_hook: usize = 0,
+        kept_second: bool = false,
+
+        fn run(raw: ?*anyopaque, turn: *execution.TurnContext, _: domain.QueuedMessage, _: domain.AdmissionSnapshot, _: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (std.mem.eql(u8, turn.child_id.?, "first")) {
+                self.release_first.waitUncancelable(io_mod.getIo());
+            } else {
+                self.second_started.set(io_mod.getIo());
+                self.release_second.waitUncancelable(io_mod.getIo());
+            }
+            return .completed;
+        }
+
+        fn ended(raw: *anyopaque, end: WorkEnd) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, end.child_id, "second")) {
+                self.owner.forgetFeedback(end.child_id);
+                self.owner.mutex.lockUncancelable(io_mod.getIo());
+                self.listed_in_hook = self.owner.slots.items.len;
+                self.kept_second = self.listed_in_hook == 1 and std.mem.eql(u8, self.owner.slots.items[0].child_id, "second");
+                self.owner.mutex.unlock(io_mod.getIo());
+                self.hook_ran = true;
+            }
+            self.owner.markEnding(end.child_id);
+            return false;
+        }
+    };
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = state_store,
+        .services = undefined,
+        .authority_resolver = &resolver,
+        .approvals = &approvals,
+    };
+    var fixture = Fixture{ .owner = &owner };
+    defer {
+        fixture.release_first.set(io);
+        fixture.release_second.set(io);
+        owner.deinit();
+    }
+    owner.services = .{ .context = &fixture, .capture_fn = ContinueSlotTest.capture, .run_fn = Fixture.run };
+    owner.on_end = .{ .context = &fixture, .end_fn = Fixture.ended };
+
+    try owner.start("first", 0);
+    try owner.start("second", 0);
+    fixture.second_started.waitTimeout(io, test_wait_limit) catch return waitRanOut(error.SlotNeverEnded, "second slot entered run");
+    fixture.release_first.set(io);
+    try waitForSlotEnd(&owner, "first");
+
+    fixture.release_second.set(io);
+    try waitForSlotEnd(&owner, "second");
+    try std.testing.expect(fixture.hook_ran);
+    try std.testing.expectEqual(@as(usize, 1), fixture.listed_in_hook);
+    try std.testing.expect(fixture.kept_second);
+
+    owner.forgetFeedback("second");
+    owner.mutex.lockUncancelable(io);
+    const remaining = owner.slots.items.len;
+    owner.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), remaining);
+}
+
+test "concurrent stopAndJoin callers wait for the slot thread to exit and join it once" {
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    const Fixture = struct {
+        owner: *Owner,
+        slot: *Slot,
+        release: std.Io.Event = .unset,
+        exited: std.atomic.Value(bool) = .init(false),
+        done: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
+        saw_exited: [2]std.atomic.Value(bool) = .{ .init(false), .init(false) },
+
+        fn childMain(self: *@This()) void {
+            self.release.waitUncancelable(io_mod.getIo());
+            self.exited.store(true, .release);
+            self.owner.mutex.lockUncancelable(io_mod.getIo());
+            self.slot.completion = .unpublished;
+            self.owner.waiters_changed.broadcast(io_mod.getIo());
+            self.owner.mutex.unlock(io_mod.getIo());
+        }
+
+        fn joinMain(self: *@This(), index: usize) void {
+            self.owner.stopAndJoin("child", .cancelled);
+            self.saw_exited[index].store(self.exited.load(.acquire), .release);
+            self.done[index].store(true, .release);
+        }
+    };
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+
+    for (0..8) |_| {
+        const slot = try alloc.create(Slot);
+        slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child") };
+        try owner.slots.append(alloc, slot);
+        var fixture = Fixture{ .owner = &owner, .slot = slot };
+        slot.thread = try std.Thread.spawn(.{}, Fixture.childMain, .{&fixture});
+        const j1 = try std.Thread.spawn(.{}, Fixture.joinMain, .{ &fixture, 0 });
+        const j2 = try std.Thread.spawn(.{}, Fixture.joinMain, .{ &fixture, 1 });
+        var joined = false;
+        defer if (!joined) {
+            fixture.release.set(io);
+            j1.join();
+            j2.join();
+        };
+
+        const deadline = test_wait_limit.toDeadline(io);
+        owner.mutex.lockUncancelable(io);
+        while (slot.waiters < 2 and !fixture.done[0].load(.acquire) and !fixture.done[1].load(.acquire)) {
+            owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch {
+                owner.mutex.unlock(io);
+                return waitRanOut(error.SlotNeverEnded, "both stopAndJoin callers registered as waiters");
+            };
+        }
+        owner.mutex.unlock(io);
+
+        try std.testing.expect(!fixture.done[0].load(.acquire));
+        try std.testing.expect(!fixture.done[1].load(.acquire));
+        fixture.release.set(io);
+        j1.join();
+        j2.join();
+        joined = true;
+        try std.testing.expect(fixture.saw_exited[0].load(.acquire));
+        try std.testing.expect(fixture.saw_exited[1].load(.acquire));
+        owner.mutex.lockUncancelable(io);
+        const remaining = owner.slots.items.len;
+        owner.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), remaining);
+    }
+}
+
+test "completed slot with an active waiter or on a closed owner is not reaped" {
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    defer owner.deinit();
+
+    const waited = try alloc.create(Slot);
+    waited.* = .{
+        .owner = &owner,
+        .child_id = try alloc.dupe(u8, "waited"),
+        .waiters = 1,
+        .completion = .{ .published = .{ .phase = .finished, .outcome = .completed } },
+    };
+    try owner.slots.append(alloc, waited);
+    var clear_waiter = true;
+    defer if (clear_waiter) {
+        waited.waiters = 0;
+        owner.closed = false;
+    };
+
+    owner.forgetFeedback("other");
+    {
+        owner.mutex.lockUncancelable(io);
+        defer owner.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), owner.slots.items.len);
+        waited.waiters = 0;
+        owner.closed = true;
+    }
+
+    owner.forgetFeedback("other");
+    {
+        owner.mutex.lockUncancelable(io);
+        defer owner.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), owner.slots.items.len);
+        owner.closed = false;
+    }
+    clear_waiter = false;
+
+    owner.forgetFeedback("other");
+    owner.mutex.lockUncancelable(io);
+    const remaining = owner.slots.items.len;
+    owner.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), remaining);
 }
