@@ -10,6 +10,7 @@ const elicitation = @import("../core/mcp/elicitation.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
+const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -35,6 +36,7 @@ const ParseError = Allocator.Error || error{
     InvalidTransport,
     MissingServerId,
     InvalidServerId,
+    InvalidProfileMcpServers,
 };
 
 const max_server_id_bytes: usize = 256;
@@ -219,7 +221,74 @@ pub fn parseErrorMessage(err: ParseError) []const u8 {
         error.InvalidTransport => "Unsupported MCP server transport",
         error.MissingServerId => "Each ACP MCP server requires serverId",
         error.InvalidServerId => "MCP server serverId must be a non-empty string of at most 256 bytes",
+        error.InvalidProfileMcpServers => "_meta.fx.profileMcpServers must be true, false, or an array of non-empty MCP server names",
     };
+}
+
+/// Which servers of the user's profile (`~/.fx/mcp.json`) a session also runs, from `_meta.fx.profileMcpServers`.
+pub const ProfileSelection = union(enum) {
+    /// `false`, `[]`, or no value.
+    none,
+    /// `true`.
+    all,
+    /// Only the servers with these exact names. Never empty; each name and the slice are owned, in `alloc`.
+    names: []const []const u8,
+
+    pub fn deinit(self: *ProfileSelection, alloc: Allocator) void {
+        switch (self.*) {
+            .none, .all => {},
+            .names => |names| {
+                for (names) |name| alloc.free(name);
+                alloc.free(names);
+            },
+        }
+        self.* = undefined;
+    }
+
+    /// Whether the session runs the profile server named `name`.
+    pub fn selects(self: ProfileSelection, name: []const u8) bool {
+        return switch (self) {
+            .none => false,
+            .all => true,
+            .names => |names| for (names) |wanted| {
+                if (std.mem.eql(u8, wanted, name)) break true;
+            } else false,
+        };
+    }
+};
+
+/// Parses `_meta.fx.profileMcpServers` from `session/new`, `session/load`, or `session/resume` params: a boolean, or
+/// an array of the names of the profile servers to run, where `[]` runs none. Any other value is refused. The caller
+/// frees the result with `deinit`.
+pub fn parseProfileSelection(alloc: Allocator, params_raw: ?[]const u8) ParseError!ProfileSelection {
+    const params = params_raw orelse return .none;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidParams,
+    };
+    defer mem_utils.deinitParsed(parsed);
+    if (parsed.value != .object) return error.InvalidParams;
+    const value = acp_types.fxMetaField(parsed.value.object, "profileMcpServers") orelse return .none;
+    const items = switch (value) {
+        .bool => |all| return if (all) .all else .none,
+        .array => |array| array.items,
+        else => return error.InvalidProfileMcpServers,
+    };
+    for (items) |item| {
+        if (item != .string or item.string.len == 0) return error.InvalidProfileMcpServers;
+    }
+    if (items.len == 0) return .none;
+    const names = try alloc.alloc([]const u8, items.len);
+    var owned: usize = 0;
+    errdefer {
+        for (names[0..owned]) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (items, names) |item, *name| {
+        name.* = try alloc.dupe(u8, item.string);
+        owned += 1;
+    }
+    return .{ .names = names };
 }
 
 // Keep fallible config construction behind caller-owned storage so error
@@ -620,6 +689,59 @@ test "ACP MCP parser rejects invalid remote transports" {
     );
 }
 
+test "profileMcpServers selects all of the profile's servers, none of them, or the ones it names" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { json: ?[]const u8, slack: bool, notion: bool, github: bool }{
+        .{ .json = null, .slack = false, .notion = false, .github = false },
+        .{ .json = "{}", .slack = false, .notion = false, .github = false },
+        .{ .json = "{\"_meta\":{\"fx\":{}}}", .slack = false, .notion = false, .github = false },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":false}}}", .slack = false, .notion = false, .github = false },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":true}}}", .slack = true, .notion = true, .github = true },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[]}}}", .slack = false, .notion = false, .github = false },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Slack\",\"Notion\"]}}}", .slack = true, .notion = true, .github = false },
+        // Names match exactly, and a name the profile lacks selects nothing.
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"slack\",\"Notion\",\"Missing\",\"Notion\"]}}}", .slack = false, .notion = true, .github = false },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Git\",\"GitHubs\",\"Slack\"]}}}", .slack = true, .notion = false, .github = false },
+        // `*` is a name like any other, not a pattern: `true` is the form for every server.
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"*\"]}}}", .slack = false, .notion = false, .github = false },
+    };
+    for (cases) |case| {
+        var selection = try parseProfileSelection(alloc, case.json);
+        defer selection.deinit(alloc);
+        try std.testing.expectEqual(case.slack, selection.selects("Slack"));
+        try std.testing.expectEqual(case.notion, selection.selects("Notion"));
+        try std.testing.expectEqual(case.github, selection.selects("GitHub"));
+    }
+    var empty = try parseProfileSelection(alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":[]}}}");
+    defer empty.deinit(alloc);
+    try std.testing.expect(empty == .none);
+}
+
+test "profileMcpServers refuses a value that is not a boolean or an array of non-empty names" {
+    const cases = [_]struct { json: []const u8, expected: ParseError }{
+        .{ .json = "[]", .expected = error.InvalidParams },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":null}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":\"Slack\"}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":1}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":{\"Slack\":true}}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Slack\",1]}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Slack\",\"\"]}}}", .expected = error.InvalidProfileMcpServers },
+        .{ .json = "{\"_meta\":{\"fx\":{\"profileMcpServers\":[[\"Slack\"]]}}}", .expected = error.InvalidProfileMcpServers },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.expected, parseProfileSelection(std.testing.allocator, case.json));
+    }
+}
+
+test "profileMcpServers frees the names it copied when it runs out of memory" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(alloc: Allocator) !void {
+            var selection = try parseProfileSelection(alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Slack\",\"Notion\"]}}}");
+            selection.deinit(alloc);
+        }
+    }.run, .{});
+}
+
 /// The most bytes of an input that `fuzzParse` reads. A saved input past it
 /// reads as empty.
 const acp_mcp_servers_buffer_bytes = 4096;
@@ -633,6 +755,10 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) !void {
     } else |_| {}
     if (parseResume(std.testing.allocator, buffer[0..len])) |configs| {
         var owned = configs;
+        owned.deinit(std.testing.allocator);
+    } else |_| {}
+    if (parseProfileSelection(std.testing.allocator, buffer[0..len])) |selection| {
+        var owned = selection;
         owned.deinit(std.testing.allocator);
     } else |_| {}
 }
@@ -780,6 +906,7 @@ test "ACP MCP parser handles fuzzed request bytes" {
             "{\"mcpServers\":[]}",
             "{\"mcpServers\":[{\"name\":\"fixture\",\"command\":\"/bin/echo\",\"args\":[],\"env\":[]}]}",
             "{\"mcpServers\":[{\"type\":\"http\",\"name\":\"fixture\",\"url\":\"http://localhost:4321/mcp\",\"headers\":[]}]}",
+            "{\"mcpServers\":[],\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Slack\",\"Notion\"]}}}",
         }) ++ @import("fuzz_corpus").acp_mcp_servers.*),
     });
 }

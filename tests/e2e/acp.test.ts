@@ -14509,7 +14509,12 @@ describe("acp: model-independent", () => {
   const profileTurn = async (
     label: string,
     profile: Record<string, unknown>,
-    options: { mcpServers?: (root: ReturnType<typeof createIsolatedRoot>) => unknown[]; env?: Record<string, string>; project?: Record<string, unknown> } = {},
+    options: {
+      mcpServers?: (root: ReturnType<typeof createIsolatedRoot>) => unknown[];
+      env?: Record<string, string>;
+      project?: Record<string, unknown>;
+      profileMcpServers?: boolean | string[];
+    } = {},
   ) => {
     const root = createIsolatedRoot(`fx-acp-profile-${label}-`);
     const traceLog = join(root.root, "trace.log");
@@ -14533,7 +14538,7 @@ describe("acp: model-independent", () => {
       const created = await acp.request("session/new", {
         cwd: root.workspace,
         mcpServers: options.mcpServers?.(root) ?? [],
-        _meta: { fx: { profileMcpServers: true } },
+        _meta: { fx: { profileMcpServers: options.profileMcpServers ?? true } },
       }, 2) as any;
       expect(created.error).toBeUndefined();
       await acp.readLine();
@@ -14624,6 +14629,132 @@ describe("acp: model-independent", () => {
       expect(hidden.notes).toHaveLength(1);
       expect(hidden.notes[0]).toStartWith("~/.fx/mcp.json server 'shadow'");
       expect(hidden.notes[0]).toContain("FX_ACP_PROFILE_NOT_SET");
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a session that names profile servers in profileMcpServers runs only those, with no note about the others",
+    async () => {
+      const profile = {
+        bad: { type: "http", url: "http://example.com/mcp" },
+        good: goodServer({ FX_MCP_RESULT_TEXT: "GOOD_PROFILE_RESULT" }),
+        other: goodServer({}),
+        shadow: goodServer({}),
+      };
+      // An approved project server whose name an unnamed profile server has: it runs, as in a session with no profile.
+      const project = { shadow: goodServer({}) };
+      const named = await profileTurn("named", profile, { profileMcpServers: ["good", "missing"], project });
+      expect(named.listed).toContain("- good");
+      expect(named.listed).not.toContain("- other");
+      expect(named.listed).not.toContain("- bad");
+      expect(named.listed).toContain("- shadow");
+      expect(named.result).toContain("GOOD_PROFILE_RESULT");
+      expect(named.notes).toEqual([]);
+      expect(named.stderr).toBe("");
+      // An empty list runs none of them.
+      const none = await profileTurn("named-none", profile, { profileMcpServers: [] });
+      expect(none.listed).not.toContain("- good");
+      expect(none.listed).not.toContain("- other");
+      expect(none.result).not.toContain("GOOD_PROFILE_RESULT");
+      expect(none.notes).toEqual([]);
+      expect(none.stderr).toBe("");
+    },
+    LIVE_TIMEOUT,
+  );
+
+  for (const method of ["session/load", "session/resume"] as const) {
+    test(
+      `${method} runs only the profile servers that profileMcpServers names`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-profile-restore-");
+        writeFileSync(
+          join(root.home, ".fx", "mcp.json"),
+          JSON.stringify({ mcpServers: { good: goodServer({ FX_MCP_RESULT_TEXT: "GOOD_PROFILE_RESULT" }), other: goodServer({}) } }),
+        );
+        const gateway = startFakeGateway([
+          finalText("saved"),
+          fakeGatewayToolCall("call", "toolbox", { run: "mcp_good_echo", arguments: { text: "hi" } }),
+          finalText("restored turn done"),
+        ]);
+        let acp: AcpClient | undefined;
+        try {
+          // A chat saved by a session with no profile server.
+          const saver = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          let sessionId: string;
+          try {
+            await saver.request("initialize", { protocolVersion: 1 }, 1);
+            const created = await saver.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+            expect(created.error).toBeUndefined();
+            sessionId = created.result.sessionId as string;
+            await saver.readLine();
+            expect((await runPrompt(saver, "Save this chat.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+          } finally {
+            await saver.close();
+          }
+          acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await acp.request("initialize", { protocolVersion: 1 }, 1);
+          const restored = await acp.request(method, {
+            sessionId,
+            cwd: root.workspace,
+            mcpServers: [],
+            _meta: { fx: { profileMcpServers: ["good"] } },
+          }, 2) as any;
+          expect(restored.error).toBeUndefined();
+          const prompt = await runPrompt(acp, "Use the good echo tool.", TIMEOUT);
+          expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+          const asked = gateway.requests.findIndex((request) => request.body.includes("Use the good echo tool."));
+          const listed = acpGatewayRequest(gateway.requests[asked]!.body).prompt.map((message) => acpContentText(message.content)).join("\n");
+          expect(listed).toContain("- good");
+          expect(listed).not.toContain("- other");
+          expect(acpToolResultText(gateway.requests[asked + 1]!.body, "call")).toContain("GOOD_PROFILE_RESULT");
+          expect(acp.stderr).toBe("");
+        } finally {
+          await acp?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
+  test(
+    "session/new, session/load, and session/resume refuse a profileMcpServers that is not a boolean or a list of server names",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-profile-invalid-");
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: { good: goodServer({}) } }));
+      const gateway = startFakeGateway([]);
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        let id = 2;
+        for (const value of [null, "good", 1, { good: true }, ["good", 1], ["good", ""]]) {
+          for (const method of ["session/new", "session/load", "session/resume"] as const) {
+            const params = {
+              ...(method === "session/new" ? {} : { sessionId: "no-such-session" }),
+              cwd: root.workspace,
+              mcpServers: [],
+              _meta: { fx: { profileMcpServers: value } },
+            };
+            const refused = await acp.request(method, params, id++) as any;
+            expect({ method, value, error: refused.error }).toEqual({
+              method,
+              value,
+              error: {
+                code: -32602,
+                message: "_meta.fx.profileMcpServers must be true, false, or an array of non-empty MCP server names",
+              },
+            });
+          }
+        }
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     },
     LIVE_TIMEOUT,
   );
