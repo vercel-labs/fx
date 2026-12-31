@@ -1447,35 +1447,15 @@ function createWorldBackend(world, durability) {
       });
       const createRun = async () => {
         let made = false;
-        const deploymentId = typeof world.getDeploymentId === "function" ? await world.getDeploymentId() : "libfx";
-        const runCreated = {
-          eventType: "run_created",
-          ...spec,
-          eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}"), executionContext: { queueNamespace } },
-        };
-        const runStarted = { eventType: "run_started", ...spec };
-        if (typeof world.events?.createBatch === "function") {
-          const response = await world.events.createBatch(runId, [{ event: runCreated }, { event: runStarted }]);
-          const results = response?.results;
-          if (!Array.isArray(results) || results.length !== 2) throw new Error("the World returned an unexpected batch result when creating the run");
-          const [createdItem, startedItem] = results;
-          if (createdItem?.error !== undefined) {
-            if (!/exist|conflict|409|already/i.test(String(createdItem.message ?? createdItem.error ?? "")) && createdItem.status !== 409) throw batchError(createdItem);
-          } else {
-            const slot = slotWritten(createdItem);
-            made = slot === firstEventSlot;
-            passOver(slot);
-          }
-          if (startedItem?.error !== undefined) {
-            if (!/exist|conflict|409|already|started|status/i.test(String(startedItem.message ?? startedItem.error ?? "")) && startedItem.status !== 409) throw batchError(startedItem);
-          } else {
-            passOver(slotWritten(startedItem));
-          }
-          created.add(runId);
-          return made;
-        }
+        // run_created and run_started stay on single-event create(): workflow-server's
+        // BATCH_EVENT_TYPES rejects lifecycle creation events with HTTP 400.
         try {
-          const slot = slotWritten(await world.events.create(runId, runCreated));
+          const deploymentId = typeof world.getDeploymentId === "function" ? await world.getDeploymentId() : "libfx";
+          const slot = slotWritten(await world.events.create(runId, {
+            eventType: "run_created",
+            ...spec,
+            eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}"), executionContext: { queueNamespace } },
+          }));
           made = slot === firstEventSlot;
           passOver(slot);
         } catch (error) {
@@ -1483,7 +1463,7 @@ function createWorldBackend(world, durability) {
           if (!/exist|conflict|409|already/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }
         try {
-          passOver(slotWritten(await world.events.create(runId, runStarted, { skipPreload: true })));
+          passOver(slotWritten(await world.events.create(runId, { eventType: "run_started", ...spec }, { skipPreload: true })));
         } catch (error) {
           if (!/exist|conflict|409|already|started|status/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }

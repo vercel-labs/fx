@@ -9674,12 +9674,13 @@ test("agent.close() unlistens before draining active work and refuses late deliv
 });
 
 if (durabilityKind === "queue") {
-  test("createRun passes skipPreload on run_started without createBatch, and batches run creation and unfenced seed+input when createBatch exists", async () => {
+  test("createRun passes skipPreload on run_started without batching lifecycle events, and appendBatch batches unfenced seed+input", async () => {
     const dir = await mkdtemp(join(tmpdir(), "libfx-batch-"));
     dirs.push(dir);
     const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
     const startParams = [];
-    const fallback = {
+    const batches = [];
+    const durability = {
       ...base,
       world: async () => {
         const w = await base.world();
@@ -9690,30 +9691,13 @@ if (durabilityKind === "queue") {
               if (data?.eventType === "run_started") startParams.push(params);
               return create(runId, data, params);
             },
-          }),
-        });
-      },
-    };
-    const a1 = createAgent({ durability: fallback });
-    await a1.session().prompt("hi").result;
-    await a1.close();
-    assert.deepEqual(startParams, [{ skipPreload: true }], "fallback run_started sets skipPreload: true");
-
-    const dir2 = await mkdtemp(join(tmpdir(), "libfx-batch-2-"));
-    dirs.push(dir2);
-    const { durability: base2 } = await queueWorldAt(dir2, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
-    const batches = [];
-    const batched = {
-      ...base2,
-      world: async () => {
-        const w = await base2.world();
-        const create = w.events.create.bind(w.events);
-        return Object.assign(Object.create(w), {
-          events: Object.assign(Object.create(w.events), {
             async createBatch(runId, items) {
               batches.push(items.map(({ event }) => event.eventType));
               const results = [];
               for (const { event } of items) {
+                if (event.eventType === "run_created" || event.eventType === "run_started") {
+                  throw new Error(`Unsupported eventType '${event.eventType}'`);
+                }
                 try {
                   const res = await create(runId, event);
                   results.push({ status: 200, event: res.event });
@@ -9727,13 +9711,18 @@ if (durabilityKind === "queue") {
         });
       },
     };
-    const a2 = createAgent({ durability: batched });
-    const s2 = a2.session();
-    const t2 = s2.prompt("batched");
-    await t2.accepted;
-    assert.deepEqual(batches[0], ["run_created", "run_started"], "createRun coalesces run_created and run_started into one createBatch");
-    await t2.result;
-    await a2.close();
+    const createSeeded = createDurableAgentFactory({
+      harness: () => ({ ...scriptedHarness()(), seed: Buffer.from("[]").toString("base64") }),
+      defaultDurability: async () => durability,
+      name: "createSeededBatchAgent",
+    });
+    const agent = createSeeded({ durability });
+    const turn = agent.session().prompt("batched");
+    await turn.accepted;
+    assert.deepEqual(startParams, [{ skipPreload: true }], "run_started passes skipPreload: true even when createBatch exists");
+    assert.deepEqual(batches, [["step_created", "step_created"]], "seed + input coalesce into one createBatch while lifecycle events stay single-POST");
+    await turn.result;
+    await agent.close();
   });
 }
 
