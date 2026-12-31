@@ -5205,9 +5205,8 @@ fn worktreeStateFromSmallIndex(arena: Allocator, workspace_root: []const u8, ind
         if (!isSafeIndexPath(path)) return .unknown;
 
         switch (try indexEntryMatchesWorktree(arena, workspace_root, index[entry_start..], path)) {
-            .clean => {},
+            .clean, .unknown => {},
             .dirty => return .dirty,
-            .unknown => return .unknown,
         }
 
         const entry_len = (path_end - entry_start) + 1;
@@ -5245,8 +5244,8 @@ fn indexEntryMatchesWorktree(arena: Allocator, workspace_root: []const u8, entry
     const mtime_nsec = @mod(stat.mtime.nanoseconds, std.time.ns_per_s);
     if (mtime_sec < 0 or mtime_sec > std.math.maxInt(u32)) return .unknown;
 
-    if (index_mtime_sec != @as(u32, @intCast(mtime_sec))) return .dirty;
-    if (index_mtime_nsec != @as(u32, @intCast(mtime_nsec))) return .dirty;
+    if (index_mtime_sec != @as(u32, @intCast(mtime_sec))) return .unknown;
+    if (index_mtime_nsec != @as(u32, @intCast(mtime_nsec))) return .unknown;
     return .clean;
 }
 
@@ -6366,7 +6365,7 @@ test "git worktree reports dirty for obvious metadata and tracked-file changes" 
         try writeTestFile(tmp.dir, "tracked/.git/HEAD", "ref: refs/heads/main\n");
         try writeTestFile(tmp.dir, "tracked/tracked.txt", "tracked\n");
         try writeSinglePathGitIndex(tmp.dir, "tracked/.git/index", "tracked/tracked.txt", "tracked.txt");
-        try writeTestFile(tmp.dir, "tracked/tracked.txt", "changed\n");
+        try writeTestFile(tmp.dir, "tracked/tracked.txt", "changed content\n");
         const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "tracked");
         defer alloc.free(workspace);
         const info = try collectGitInfo(arena_state.allocator(), workspace);
@@ -6402,6 +6401,306 @@ test "git worktree falls back to unknown for missing invalid locked and oversize
         try std.testing.expect(std.mem.find(u8, fragment, "git_branch: ") != null);
         try std.testing.expect(std.mem.find(u8, fragment, "git_worktree: unknown") != null);
     }
+}
+
+test "git worktree treats mtime-only drift as unknown and keeps scanning for later dirty entries" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const EntrySpec = struct {
+        path: []const u8,
+        mtime_sec: u32,
+        mtime_nsec: u32,
+        mode: u32 = 0o100644,
+        size: u32,
+        stage: u2 = 0,
+    };
+    const writeIndex = struct {
+        fn run(dir: std.Io.Dir, index_path: []const u8, entries: []const EntrySpec) !void {
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(std.testing.allocator);
+            try bytes.appendSlice(std.testing.allocator, "DIRC");
+            try appendBeU32(&bytes, std.testing.allocator, 2);
+            try appendBeU32(&bytes, std.testing.allocator, @intCast(entries.len));
+            for (entries) |e| {
+                const start = bytes.items.len;
+                try appendBeU32(&bytes, std.testing.allocator, e.mtime_sec);
+                try appendBeU32(&bytes, std.testing.allocator, e.mtime_nsec);
+                try appendBeU32(&bytes, std.testing.allocator, e.mtime_sec);
+                try appendBeU32(&bytes, std.testing.allocator, e.mtime_nsec);
+                try appendBeU32(&bytes, std.testing.allocator, 0);
+                try appendBeU32(&bytes, std.testing.allocator, 0);
+                try appendBeU32(&bytes, std.testing.allocator, e.mode);
+                try appendBeU32(&bytes, std.testing.allocator, 0);
+                try appendBeU32(&bytes, std.testing.allocator, 0);
+                try appendBeU32(&bytes, std.testing.allocator, e.size);
+                try appendZeroes(&bytes, std.testing.allocator, 20);
+                const flags: u16 = (@as(u16, e.stage) << 12) | @as(u16, @intCast(e.path.len));
+                try appendBeU16(&bytes, std.testing.allocator, flags);
+                try bytes.appendSlice(std.testing.allocator, e.path);
+                try bytes.append(std.testing.allocator, 0);
+                while ((bytes.items.len - start) % 8 != 0) try bytes.append(std.testing.allocator, 0);
+            }
+            try appendZeroes(&bytes, std.testing.allocator, 20);
+            try writeTestFile(dir, index_path, bytes.items);
+        }
+    }.run;
+
+    // Mtime-only drift and same-size rewrite stay unknown; seconds-only and
+    // nanoseconds-only index mismatches each return .unknown from entry matching.
+    try writeTestFile(tmp.dir, "mtime/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "mtime/tracked.txt", "tracked\n");
+    try writeSinglePathGitIndex(tmp.dir, "mtime/.git/index", "mtime/tracked.txt", "tracked.txt");
+    try tmp.dir.setTimestamps(io, "mtime/tracked.txt", .{
+        .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, 1_577_836_800) * std.time.ns_per_s } },
+    });
+    const mtime_ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "mtime");
+    defer alloc.free(mtime_ws);
+    try std.testing.expectEqual(GitWorktreeState.unknown, (try collectGitInfo(arena_state.allocator(), mtime_ws)).worktree);
+
+    try writeTestFile(tmp.dir, "mtime/tracked.txt", "changed\n");
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.unknown, (try collectGitInfo(arena_state.allocator(), mtime_ws)).worktree);
+
+    const st = try tmp.dir.statFile(io, "mtime/tracked.txt", .{ .follow_symlinks = false });
+    const sec = try u32TimePart(st.mtime.nanoseconds, std.time.ns_per_s);
+    const nsec = try u32TimePart(st.mtime.nanoseconds, 1);
+    var entry: [62]u8 = @splat(0);
+    std.mem.writeInt(u32, entry[8..12], sec, .big);
+    std.mem.writeInt(u32, entry[12..16], nsec, .big);
+    std.mem.writeInt(u32, entry[24..28], 0o100644, .big);
+    std.mem.writeInt(u32, entry[36..40], @intCast(st.size), .big);
+    try std.testing.expectEqual(IndexEntryMatch.clean, try indexEntryMatchesWorktree(arena_state.allocator(), mtime_ws, &entry, "tracked.txt"));
+    std.mem.writeInt(u32, entry[8..12], sec ^ 1, .big);
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena_state.allocator(), mtime_ws, &entry, "tracked.txt"));
+    std.mem.writeInt(u32, entry[8..12], sec, .big);
+    std.mem.writeInt(u32, entry[12..16], nsec ^ 1, .big);
+    try std.testing.expectEqual(IndexEntryMatch.unknown, try indexEntryMatchesWorktree(arena_state.allocator(), mtime_ws, &entry, "tracked.txt"));
+
+    // Deleted tracked file reports dirty.
+    try writeTestFile(tmp.dir, "deleted/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "deleted/tracked.txt", "tracked\n");
+    try writeSinglePathGitIndex(tmp.dir, "deleted/.git/index", "deleted/tracked.txt", "tracked.txt");
+    try tmp.dir.deleteFile(io, "deleted/tracked.txt");
+    const deleted_ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "deleted");
+    defer alloc.free(deleted_ws);
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.dirty, (try collectGitInfo(arena_state.allocator(), deleted_ws)).worktree);
+
+    // Entry 0 mtime-only drift must not mask a later size-changed, staged, or missing entry.
+    try writeTestFile(tmp.dir, "scan/.git/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "scan/a.txt", "alpha\n");
+    try writeTestFile(tmp.dir, "scan/b.txt", "bravo-longer\n");
+    const a_st = try tmp.dir.statFile(io, "scan/a.txt", .{ .follow_symlinks = false });
+    const b_st = try tmp.dir.statFile(io, "scan/b.txt", .{ .follow_symlinks = false });
+    const a_sec = try u32TimePart(a_st.mtime.nanoseconds, std.time.ns_per_s);
+    const a_nsec = try u32TimePart(a_st.mtime.nanoseconds, 1);
+    const b_sec = try u32TimePart(b_st.mtime.nanoseconds, std.time.ns_per_s);
+    const b_nsec = try u32TimePart(b_st.mtime.nanoseconds, 1);
+    const scan_ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "scan");
+    defer alloc.free(scan_ws);
+
+    try writeIndex(tmp.dir, "scan/.git/index", &.{
+        .{ .path = "a.txt", .mtime_sec = a_sec ^ 1, .mtime_nsec = a_nsec, .size = @intCast(a_st.size) },
+        .{ .path = "b.txt", .mtime_sec = b_sec, .mtime_nsec = b_nsec, .size = 6 },
+    });
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.dirty, (try collectGitInfo(arena_state.allocator(), scan_ws)).worktree);
+
+    try writeIndex(tmp.dir, "scan/.git/index", &.{
+        .{ .path = "a.txt", .mtime_sec = a_sec ^ 1, .mtime_nsec = a_nsec, .size = @intCast(a_st.size) },
+        .{ .path = "b.txt", .mtime_sec = b_sec, .mtime_nsec = b_nsec, .size = @intCast(b_st.size) },
+    });
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.unknown, (try collectGitInfo(arena_state.allocator(), scan_ws)).worktree);
+
+    try writeIndex(tmp.dir, "scan/.git/index", &.{
+        .{ .path = "a.txt", .mtime_sec = a_sec ^ 1, .mtime_nsec = a_nsec, .size = @intCast(a_st.size) },
+        .{ .path = "b.txt", .mtime_sec = b_sec, .mtime_nsec = b_nsec, .size = @intCast(b_st.size), .stage = 1 },
+    });
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.dirty, (try collectGitInfo(arena_state.allocator(), scan_ws)).worktree);
+
+    try writeIndex(tmp.dir, "scan/.git/index", &.{
+        .{ .path = "a.txt", .mtime_sec = a_sec ^ 1, .mtime_nsec = a_nsec, .size = @intCast(a_st.size) },
+        .{ .path = "b.txt", .mtime_sec = b_sec, .mtime_nsec = b_nsec, .size = @intCast(b_st.size) },
+    });
+    try tmp.dir.deleteFile(io, "scan/b.txt");
+    _ = arena_state.reset(.retain_capacity);
+    try std.testing.expectEqual(GitWorktreeState.dirty, (try collectGitInfo(arena_state.allocator(), scan_ws)).worktree);
+}
+
+test "git worktree index matching treats mtime-only drift as unknown and keeps scanning for dirty entries on fuzzed metadata" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f0", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "f5", .data = "hello" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "f8", .data = "tracked\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blk", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const FileMeta = struct { sec: u32, nsec: u32, size: u32 };
+    const statMeta = struct {
+        fn get(dir: std.Io.Dir, io_ctx: std.Io, sub: []const u8) !FileMeta {
+            const st = try dir.statFile(io_ctx, sub, .{ .follow_symlinks = false });
+            return .{
+                .sec = try u32TimePart(st.mtime.nanoseconds, std.time.ns_per_s),
+                .nsec = try u32TimePart(st.mtime.nanoseconds, 1),
+                .size = @intCast(st.size),
+            };
+        }
+    }.get;
+
+    const Ctx = struct {
+        root: []const u8,
+        files: [3]FileMeta,
+    };
+    const ctx: Ctx = .{
+        .root = root,
+        .files = .{
+            try statMeta(tmp.dir, io, "f0"),
+            try statMeta(tmp.dir, io, "f5"),
+            try statMeta(tmp.dir, io, "f8"),
+        },
+    };
+
+    const Fuzz = struct {
+        fn check(c: Ctx, input: []const u8) !void {
+            const count = @min(input.len / 16, 4);
+            if (count == 0) return;
+
+            var stack_buf: [4096]u8 = undefined;
+            var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+            var overflow = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer overflow.deinit();
+            const arena = if (c.root.len <= 256) fba.allocator() else overflow.allocator();
+
+            var index_buf: [12 + 4 * 80 + 20]u8 = @splat(0);
+            @memcpy(index_buf[0..4], "DIRC");
+            std.mem.writeInt(u32, index_buf[4..8], 2, .big);
+            std.mem.writeInt(u32, index_buf[8..12], @intCast(count), .big);
+
+            const paths = [_][]const u8{ "f0", "f5", "f8", "dir", "missing", "blk/x" };
+            const modes = [_]u32{ 0o100644, 0o100755, 0o120000, 0o160000, 0o040000, 0 };
+
+            var offset: usize = 12;
+            var expected_dirty = false;
+            for (0..count) |i| {
+                const rec = input[i * 16 ..][0..16];
+                const target_idx = rec[0] % paths.len;
+                const path = paths[target_idx];
+                const mode = modes[rec[1] % modes.len];
+                const size_mode = rec[2] & 0x3;
+                const mtime_mode = (rec[2] >> 2) & 0x3;
+                const stage: u2 = @truncate(rec[3] & 0x3);
+                const raw_sec = std.mem.readInt(u32, rec[4..8], .little);
+                const raw_nsec = std.mem.readInt(u32, rec[8..12], .little);
+                const raw_size = std.mem.readInt(u32, rec[12..16], .little);
+
+                const is_reg_file = target_idx < 3;
+                const meta = if (is_reg_file) c.files[target_idx] else FileMeta{ .sec = 0, .nsec = 0, .size = 0 };
+                const index_size: u32 = switch (size_mode) {
+                    0 => meta.size,
+                    1 => meta.size +% 1,
+                    2 => meta.size -% 1,
+                    else => raw_size,
+                };
+                const index_sec: u32 = switch (mtime_mode) {
+                    0 => meta.sec,
+                    1 => meta.sec ^ 1,
+                    2 => meta.sec,
+                    else => raw_sec,
+                };
+                const index_nsec: u32 = switch (mtime_mode) {
+                    0 => meta.nsec,
+                    1 => meta.nsec,
+                    2 => meta.nsec ^ 1,
+                    else => raw_nsec,
+                };
+
+                const entry = index_buf[offset..][0..62];
+                std.mem.writeInt(u32, entry[0..4], index_sec, .big);
+                std.mem.writeInt(u32, entry[4..8], index_nsec, .big);
+                std.mem.writeInt(u32, entry[8..12], index_sec, .big);
+                std.mem.writeInt(u32, entry[12..16], index_nsec, .big);
+                std.mem.writeInt(u32, entry[24..28], mode, .big);
+                std.mem.writeInt(u32, entry[36..40], index_size, .big);
+                const flags: u16 = (@as(u16, stage) << 12) | @as(u16, @intCast(path.len));
+                std.mem.writeInt(u16, entry[60..62], flags, .big);
+                @memcpy(index_buf[offset + 62 ..][0..path.len], path);
+                index_buf[offset + 62 + path.len] = 0;
+
+                const is_reg_mode = (mode & 0o170000) == 0o100000;
+                const expected_match: IndexEntryMatch = if (!is_reg_mode)
+                    .unknown
+                else switch (target_idx) {
+                    0, 1, 2 => if (index_size != meta.size)
+                        .dirty
+                    else if (index_sec != meta.sec or index_nsec != meta.nsec)
+                        .unknown
+                    else
+                        .clean,
+                    3, 4 => .dirty,
+                    else => .unknown,
+                };
+                const got_match = try indexEntryMatchesWorktree(arena, c.root, entry, path);
+                try std.testing.expectEqual(expected_match, got_match);
+                if (is_reg_mode and is_reg_file and index_size == meta.size) {
+                    try std.testing.expect(got_match != .dirty);
+                }
+                if (stage != 0 or expected_match == .dirty) expected_dirty = true;
+
+                offset += alignGitIndexEntryLen(62 + path.len + 1);
+            }
+
+            const started_ns = io_mod.nanoTimestamp();
+            const got_state = try worktreeStateFromSmallIndex(arena, c.root, index_buf[0 .. offset + 20], started_ns);
+            if (got_state == .dirty) try std.testing.expect(expected_dirty);
+            if (!gitReadExpired(started_ns)) {
+                try std.testing.expectEqual(if (expected_dirty) GitWorktreeState.dirty else GitWorktreeState.unknown, got_state);
+            }
+        }
+
+        fn run(c: Ctx, smith: *std.testing.Smith) anyerror!void {
+            var buf: [64]u8 = undefined;
+            const len = smith.slice(&buf);
+            try check(c, buf[0..len]);
+        }
+    };
+
+    var prng: std.Random.DefaultPrng = .init(0x5e71c4a9);
+    const random = prng.random();
+    var rand_buf: [64]u8 = undefined;
+    for (0..512) |_| {
+        const n_entries = 1 + random.uintAtMost(usize, 3);
+        const slice = rand_buf[0 .. n_entries * 16];
+        random.bytes(slice);
+        try Fuzz.check(ctx, slice);
+    }
+
+    const z12 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    try std.testing.fuzz(ctx, Fuzz.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01\x00\x04\x00" ++ z12,
+            "\x01\x00\x08\x00" ++ z12,
+            "\x00\x00\x04\x00" ++ z12 ++ "\x01\x00\x01\x00" ++ z12,
+            "\x00\x00\x04\x00" ++ z12 ++ "\x01\x00\x00\x01" ++ z12,
+        }) ++ @import("fuzz_corpus").git_worktree_index_entry_match.*),
+    });
+}
+
+test "every saved input of the git_worktree_index_entry_match fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").git_worktree_index_entry_match, 64);
 }
 
 fn appendStatic(input: StaticContextInput, arena: Allocator, messages: *std.ArrayList(ChatMessage)) !void {

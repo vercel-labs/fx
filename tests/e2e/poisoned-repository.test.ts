@@ -2881,6 +2881,244 @@ describe("turn context .git/HEAD validation", () => {
   );
 });
 
+describe("turn context git_worktree mtime and index checks", () => {
+  const WORKTREE_MODEL = "openai/gpt-5.5";
+
+  function makeRepoWorkspace(tag: string) {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), `fx-git-wt-${tag}-`)));
+    const home = join(base, "home");
+    const fxHome = join(home, ".fx");
+    const workspace = join(base, "workspace");
+    const trace = join(base, "trace.log");
+    fixtures.push({ base, home, workspace, log: trace });
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    return { base, home, fxHome, workspace, trace };
+  }
+
+  function makeGitEnv(home: string) {
+    return {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: home,
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      LC_ALL: "C",
+    };
+  }
+
+  function initCommittedRepo(ws: ReturnType<typeof makeRepoWorkspace>, files: Record<string, string>) {
+    const gitEnv = makeGitEnv(ws.home);
+    execFileSync("git", ["init", "-q", "-b", "main", ws.workspace], { env: gitEnv });
+    for (const [name, content] of Object.entries(files)) {
+      writeFileSync(join(ws.workspace, name), content);
+    }
+    execFileSync("git", ["-C", ws.workspace, "add", "."], { env: gitEnv });
+    execFileSync("git", ["-C", ws.workspace, "commit", "-q", "--no-gpg-sign", "-m", "init"], { env: gitEnv });
+    return gitEnv;
+  }
+
+  function startWorktreeGateway() {
+    const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"), {
+      models: [{ id: WORKTREE_MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateways.push(gateway as unknown as Gateway);
+    return gateway;
+  }
+
+  function extractPromptTexts(requestBody: string, role?: string): string[] {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: unknown }>;
+    };
+    return (parsed.prompt ?? [])
+      .filter((m) => role === undefined || m.role === role)
+      .map((m) =>
+        typeof m.content === "string"
+          ? m.content
+          : Array.isArray(m.content)
+            ? m.content
+                .map((part) =>
+                  part && typeof part === "object" && "text" in part && typeof part.text === "string"
+                    ? part.text
+                    : "",
+                )
+                .join("")
+            : "",
+      );
+  }
+
+  function extractGitWorktree(requestBody: string): string | null {
+    const turnContext = extractPromptTexts(requestBody, "system").find((text) => text.includes("<fx-turn-context>")) ?? "";
+    const match = turnContext.match(/^git_worktree: (.*)$/m);
+    return match ? match[1]! : null;
+  }
+
+  async function askWorktree(
+    gateway: ReturnType<typeof startWorktreeGateway>,
+    ws: ReturnType<typeof makeRepoWorkspace>,
+    opts: { save?: boolean; resume?: string } = {},
+  ) {
+    const before = gateway.requests.length;
+    const args = ["ask", "--json", "--auto"];
+    if (opts.resume) {
+      args.push("--resume", opts.resume);
+    } else if (!opts.save) {
+      args.push("--no-save");
+    }
+    args.push("ok");
+    const result = await runFx(args, {
+      cwd: ws.workspace,
+      env: {
+        HOME: ws.home,
+        FX_HOME: ws.fxHome,
+        FX_TRACE_LOG: ws.trace,
+        AI_GATEWAY_API_KEY: "fake-git-worktree-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+        FX_MODEL: WORKTREE_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+      },
+      timeoutMs: 20_000,
+    });
+    const body = gateway.requests[before]?.body ?? "";
+    return { result, body };
+  }
+
+  test(
+    "treats mtime-only drift as unknown without spurious context update after git status, and still reports later dirty entries",
+    async () => {
+      const gateway = startWorktreeGateway();
+
+      // Clean repo with one touched file: never dirty, and refreshing the index via git status
+      // must not emit a spurious <fx-context-update> on resume.
+      const cleanWs = makeRepoWorkspace("mtime-clean");
+      const cleanGitEnv = initCommittedRepo(cleanWs, { "a.txt": "hello\n" });
+      const oldEpochSec = 1577836800; // 2020-01-01T00:00:00Z
+      utimesSync(join(cleanWs.workspace, "a.txt"), oldEpochSec, oldEpochSec);
+
+      const first = await askWorktree(gateway, cleanWs, { save: true });
+      const firstDiag = `trace=${cleanWs.trace} stderr=${first.result.stderr}`;
+      expect(first.result.code, firstDiag).toBe(0);
+      expect(extractGitWorktree(first.body), firstDiag).toBe("unknown");
+
+      const status = execFileSync("git", ["-C", cleanWs.workspace, "status", "--porcelain"], {
+        env: cleanGitEnv,
+        encoding: "utf8",
+      });
+      expect(status, firstDiag).toBe("");
+
+      const sessionId = (JSON.parse(first.result.stdout) as { session_id: string }).session_id;
+      const resumed = await askWorktree(gateway, cleanWs, { resume: sessionId });
+      const resumedDiag = `trace=${cleanWs.trace} stderr=${resumed.result.stderr}`;
+      expect(resumed.result.code, resumedDiag).toBe(0);
+      const latestUser = extractPromptTexts(resumed.body, "user").at(-1) ?? "";
+      expect(latestUser, resumedDiag).not.toContain("<fx-context-update>");
+
+      // Earlier mtime-only entry (a.txt) must not mask a later size-changed or deleted entry (b.txt).
+      const scanWs = makeRepoWorkspace("mtime-then-dirty");
+      const scanGitEnv = initCommittedRepo(scanWs, { "a.txt": "alpha\n", "b.txt": "bravo\n" });
+      utimesSync(join(scanWs.workspace, "a.txt"), oldEpochSec, oldEpochSec);
+
+      const onlyTouched = await askWorktree(gateway, scanWs);
+      const scanDiag = `trace=${scanWs.trace} stderr=${onlyTouched.result.stderr}`;
+      expect(onlyTouched.result.code, scanDiag).toBe(0);
+      expect(extractGitWorktree(onlyTouched.body), scanDiag).toBe("unknown");
+
+      writeFileSync(join(scanWs.workspace, "b.txt"), "bravo-changed\n");
+      const sizeChanged = await askWorktree(gateway, scanWs);
+      expect(sizeChanged.result.code, `trace=${scanWs.trace} stderr=${sizeChanged.result.stderr}`).toBe(0);
+      expect(extractGitWorktree(sizeChanged.body), `trace=${scanWs.trace}`).toBe("dirty");
+
+      execFileSync("git", ["-C", scanWs.workspace, "checkout", "--", "b.txt"], { env: scanGitEnv });
+      utimesSync(join(scanWs.workspace, "a.txt"), oldEpochSec, oldEpochSec);
+      rmSync(join(scanWs.workspace, "b.txt"));
+      const deleted = await askWorktree(gateway, scanWs);
+      expect(deleted.result.code, `trace=${scanWs.trace} stderr=${deleted.result.stderr}`).toBe(0);
+      expect(extractGitWorktree(deleted.body), `trace=${scanWs.trace}`).toBe("dirty");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "matches the dirty oracle across 20 fixed-seed randomized repositories",
+    async () => {
+      const SEED = 0x5e71c4a9;
+      let state = SEED >>> 0;
+      const nextU32 = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const randInt = (lo: number, hi: number) => lo + (nextU32() % (hi - lo + 1));
+
+      type Action = "untouched" | "mtime" | "size" | "delete";
+      const buckets: Record<"untouched" | "mtimeOnly" | "sizeOnly" | "deleteOnly" | "mtimeAndDirty", number> = {
+        untouched: 0,
+        mtimeOnly: 0,
+        sizeOnly: 0,
+        deleteOnly: 0,
+        mtimeAndDirty: 0,
+      };
+      const gateway = startWorktreeGateway();
+
+      for (let i = 0; i < 20; i += 1) {
+        const ws = makeRepoWorkspace(`fuzz-${i}`);
+        const count = randInt(1, 4);
+        const initial: Record<string, string> = {};
+        const names: string[] = [];
+        for (let k = 0; k < count; k += 1) {
+          const name = `f${k}.txt`;
+          names.push(name);
+          initial[name] = `v-${i}-${k}\n`;
+        }
+        initCommittedRepo(ws, initial);
+
+        const actions: Action[] = [];
+        for (let k = 0; k < count; k += 1) {
+          const roll = nextU32() % 4;
+          const action: Action = roll === 0 ? "untouched" : roll === 1 ? "mtime" : roll === 2 ? "size" : "delete";
+          actions.push(action);
+          const filePath = join(ws.workspace, names[k]!);
+          if (action === "mtime") {
+            const ts = 1577836800 + i * 120 + k * 7;
+            utimesSync(filePath, ts, ts);
+          } else if (action === "size") {
+            writeFileSync(filePath, `${initial[names[k]!]}extra-${k}\n`);
+          } else if (action === "delete") {
+            rmSync(filePath);
+          }
+        }
+
+        const hasMtime = actions.includes("mtime");
+        const hasSize = actions.includes("size");
+        const hasDelete = actions.includes("delete");
+        const hasDirty = hasSize || hasDelete;
+        if (!hasMtime && !hasDirty) buckets.untouched += 1;
+        else if (hasMtime && !hasDirty) buckets.mtimeOnly += 1;
+        else if (!hasMtime && hasSize && !hasDelete) buckets.sizeOnly += 1;
+        else if (!hasMtime && !hasSize && hasDelete) buckets.deleteOnly += 1;
+        else if (hasMtime && hasDirty) buckets.mtimeAndDirty += 1;
+
+        const expected = hasDirty ? "dirty" : "unknown";
+        const { result, body } = await askWorktree(gateway, ws);
+        const diag = `seed=0x${SEED.toString(16)} trial=${i} actions=${actions.join(",")} trace=${ws.trace} stderr=${result.stderr}`;
+        expect(result.code, diag).toBe(0);
+        expect(extractGitWorktree(body), diag).toBe(expected);
+      }
+
+      expect(buckets.mtimeOnly, `seed=0x${SEED.toString(16)} missed mtimeOnly`).toBeGreaterThan(0);
+      expect(buckets.mtimeAndDirty, `seed=0x${SEED.toString(16)} missed mtimeAndDirty`).toBeGreaterThan(0);
+    },
+    TIMEOUT * 2,
+  );
+});
+
 describe("workflow git snapshot context isolation", () => {
   const SNAPSHOT_OPEN = "<untrusted-git-snapshot>\n";
   const SNAPSHOT_CLOSE =
