@@ -402,7 +402,7 @@ describe("shell plain-header output (outside E2E)", () => {
         expect(bin.state).toBe("completed");
         expect(bin.exit_code).toBe(0);
         expect(bin.output_terminal_safe).toBe(true);
-        expect(bin.full_output_handle).toMatch(MODEL_REPLAY_HANDLE);
+        expect(bin.full_output_handle).toMatch(/^fx-command-replay-.*\.bin$/);
         expect(bin.output_delta).not.toContain("\x00");
         expect(bin.output_delta).not.toContain("\ufffd");
         expect(bin.output_delta.toLowerCase()).toContain("\\x00");

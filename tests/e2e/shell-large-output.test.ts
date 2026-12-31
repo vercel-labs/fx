@@ -78,9 +78,9 @@ function script(steps: Step[]) {
 
 const done: Step = () => fakeGatewayFinalText("ALL_DONE");
 
-async function ask(f: Fixture, steps: Step[], args: string[] = ["--json"], bin = BIN) {
+async function ask(f: Fixture, steps: Step[], args: string[] = ["--json"], bin = BIN, before: string[] = []) {
   const model = script(steps);
-  const res = await runFx(["ask", ...args, "--full-access", "Do it."], {
+  const res = await runFx([...before, "ask", ...args, "--full-access", "Do it."], {
     bin,
     cwd: f.workspace,
     timeoutMs: TIMEOUT,
@@ -236,6 +236,19 @@ describe("large shell output", () => {
         return done(body);
       },
     ], ["--json", "--resume", session]);
+  }, TIMEOUT);
+
+  test("a shell call through the toolbox gets the short view too, and its handle reads the middle", async () => {
+    const f = makeFixture("toolbox");
+    const lines = numberedLines(40_000).split("\n");
+    lines[400] = "MIDDLE_LINE the one that was left out";
+    const text = lines.join("\n");
+    writeFileSync(join(f.workspace, "big.txt"), text);
+    await ask(f, [
+      () => sseCalls([{ id: "big", name: "toolbox", input: { run: "shell", arguments: run("", "cat big.txt").input } }]),
+      (body) => sseCalls([read("more", expectCut(result(body, "big"), text).handle, { query: "MIDDLE_LINE" })]),
+      (body) => { expect(result(body, "more")).toContain(lines[400]!); return done(body); },
+    ], ["--json"], BIN, ["--tool-placement", "shell=on_demand"]);
   }, TIMEOUT);
 
   test("a search says how many lines match, and does not when it stopped at 50", async () => {
