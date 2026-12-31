@@ -551,6 +551,7 @@ async function runNative() {
 
   await run("createFxEngine turn.cancel succeeds under unread output backpressure and saturated 8 MiB input", async () => {
     let coreHandle = null;
+    let holdControl = false;
     const pressure = deferred();
     const wrappedAddon = new Proxy(addon, {
       get(target, prop) {
@@ -561,6 +562,9 @@ async function runNative() {
             coreHandle = value.apply(target, args);
             return coreHandle;
           };
+        }
+        if (prop === "drainCoreControl") {
+          return (...args) => (holdControl ? Buffer.alloc(0) : value.apply(target, args));
         }
         return value.bind(target);
       },
@@ -605,16 +609,19 @@ async function runNative() {
       const turn = agent.prompt("stream");
       turn.result.catch(() => {});
       await withTimeout(pressure.promise, 6000, "output.backpressure");
-      // With drainOutput paused, park the native reader on OutputQueue and fill InputQueue to 8 MiB.
-      await parkAndSaturateInput(addon, coreHandle, [paddedResponse(97001, 4 * 1024 * 1024)], 15000, 0);
+      // With drainOutput paused, also pause control-lane draining so OUTPUT_FILL_BURST parks the reader thread.
+      holdControl = true;
+      await parkAndSaturateInput(addon, coreHandle, [paddedResponse(97001, 4 * 1024 * 1024)], 15000);
       assert.throws(() => addon.writeCore(coreHandle, paddedResponse(97002, 128)), isBackpressure);
       // turn.cancel() must resume output and queue session/cancel without throwing LIBFX_NATIVE_BACKPRESSURE.
+      holdControl = false;
       assert.doesNotThrow(() => turn.cancel());
       const result = await withTimeout(turn.result, 12_000, "engine cancelled turn");
       assert.equal(result.stopReason, "cancelled");
       await withTimeout(agent.close(), 8000, "engine close");
       succeeded = true;
     } finally {
+      holdControl = false;
       if (!succeeded && coreHandle) {
         try { addon.abortCoreFetch(coreHandle); } catch {}
         try { addon.closeCore(coreHandle); } catch {}

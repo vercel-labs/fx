@@ -47,6 +47,7 @@ const max_input_bytes = 8 * 1024 * 1024;
 // worst-case JSON-escaped 64 KiB steer plus trailing cancel/yield frames).
 const max_control_input_bytes = 512 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;
+const max_output_outcome_bytes = 512 * 1024;
 const max_output_message_bytes = 64 * 1024 * 1024;
 const max_fetch_request_bytes = 8 * 1024 * 1024;
 /// The largest request body a provider sends over the fetch bridge: its
@@ -219,19 +220,25 @@ const InputQueue = struct {
 };
 
 const OutputQueue = struct {
+    write_mutex: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     bytes: std.ArrayList(u8) = .empty,
     offset: usize = 0,
+    frames: std.ArrayList(struct { rem: usize, seq: u64 }) = .empty,
+    frame_head: usize = 0,
+    mid_frame: bool = false,
     ready: ?*ReadyNotifier = null,
     closed: bool = false,
     failed: bool = false,
 
-    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
+    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.writeLocked(alloc, data) catch |err| {
+        self.writeLocked(alloc, data, limit, seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.failed = true;
                 self.wake.broadcast(io);
@@ -241,7 +248,7 @@ const OutputQueue = struct {
         };
     }
 
-    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
+    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
         if (data.len > max_output_message_bytes) return error.OutputMessageTooLarge;
         var written: usize = 0;
@@ -249,7 +256,7 @@ const OutputQueue = struct {
             if (self.failed) return error.OutputFailed;
             if (self.closed) return error.OutputClosed;
             const queued = self.bytes.items.len - self.offset;
-            if (queued == max_output_bytes) {
+            if (queued >= limit) {
                 self.wake.waitUncancelable(io, &self.mutex);
                 continue;
             }
@@ -258,12 +265,13 @@ const OutputQueue = struct {
                 self.bytes.items.len = queued;
                 self.offset = 0;
             }
-            const len = @min(data.len - written, max_output_bytes - queued);
+            const len = @min(data.len - written, limit - queued);
             const needed = queued + len;
             if (needed > self.bytes.capacity) {
-                const capacity = @min(max_output_bytes, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
+                const capacity = @min(limit, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
                 try self.bytes.ensureTotalCapacityPrecise(alloc, capacity);
             }
+            if (written == 0) try self.frames.append(alloc, .{ .rem = data.len, .seq = seq.fetchAdd(1, .acq_rel) + 1 });
             self.bytes.appendSliceAssumeCapacity(data[written..][0..len]);
             written += len;
             if (queued == 0) self.ready.?.notify();
@@ -283,16 +291,16 @@ const OutputQueue = struct {
             self.bytes.clearRetainingCapacity();
             self.offset = 0;
         }
+        var left = len;
+        while (left > 0 and left >= self.frames.items[self.frame_head].rem) : (self.frame_head += 1) left -= self.frames.items[self.frame_head].rem;
+        if (left > 0) self.frames.items[self.frame_head].rem -= left;
+        self.mid_frame = left > 0;
+        if (self.frame_head == self.frames.items.len or (self.frame_head >= 1024 and self.frame_head * 2 >= self.frames.items.len)) {
+            self.frames.replaceRangeAssumeCapacity(0, self.frame_head, &.{});
+            self.frame_head = 0;
+        }
         self.wake.broadcast(io);
         return len;
-    }
-
-    fn available(self: *OutputQueue) !usize {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.failed) return error.OutputFailed;
-        return self.bytes.items.len - self.offset;
     }
 
     fn close(self: *OutputQueue) void {
@@ -304,6 +312,7 @@ const OutputQueue = struct {
     }
 
     fn deinit(self: *OutputQueue, alloc: Allocator) void {
+        self.frames.deinit(alloc);
         self.bytes.deinit(alloc);
     }
 };
@@ -724,7 +733,10 @@ const Runtime = struct {
     workspace_root: []u8,
     gateway_chat_url: []u8,
     ready: ReadyNotifier,
+    control: OutputQueue = .{},
     thread: std.Thread,
+    reader_thread: std.Thread.Id = undefined,
+    next_output_seq: std.atomic.Value(u64) = .init(0),
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(u8) = .init(0),
 
@@ -735,7 +747,16 @@ const Runtime = struct {
 
     fn writeOutput(context: ?*anyopaque, bytes: []const u8) !void {
         const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.output.write(self.alloc, bytes) catch |err| {
+        const p = "{\"jsonrpc\":\"2.0\",";
+        var ctrl = std.Thread.getCurrentId() == self.reader_thread;
+        inline for (.{ "libfx/journal_append", "libfx/hook", "$/cancel_request" }) |m| ctrl = ctrl or std.mem.startsWith(u8, bytes, p ++ "\"method\":\"" ++ m ++ "\",");
+        var limit: usize = max_output_bytes;
+        if (!ctrl and bytes.len <= max_output_outcome_bytes and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) if (jsonrpc.parseMessage(self.alloc, std.mem.trimEnd(u8, bytes, "\n")) catch null) |parsed| {
+            var m = parsed;
+            defer jsonrpc.freeMessage(self.alloc, &m);
+            if (std.mem.eql(u8, m.method, "libfx/journal_flush")) ctrl = true else if (m.isResponse()) limit += max_output_outcome_bytes;
+        };
+        (if (ctrl and !std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) &self.control else &self.output).write(self.alloc, bytes, limit, &self.next_output_seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.exit_code.store(1, .seq_cst);
                 self.input.close();
@@ -747,6 +768,7 @@ const Runtime = struct {
     }
 
     fn run(self: *Runtime) void {
+        self.reader_thread = std.Thread.getCurrentId();
         const provider = gateway_provider.Provider{
             .oauth_transport = oauth_transport.unavailable_provider,
             .chat_url = builtin_gateway.provider.chat_url,
@@ -779,6 +801,8 @@ const Runtime = struct {
             providers.configured_fn = configuredBridgeBundle;
             providers.configured_context = context;
         }
+        var writer = jsonrpc.Writer.initCallback(self, Runtime.writeOutput);
+        writer.serialized = false;
         acp_server.runWithTransport(
             self.alloc,
             .{
@@ -815,7 +839,7 @@ const Runtime = struct {
                 .host_fetch_abort = .{ .context = &self.fetch, .abort_fn = FetchBridge.abortForCore },
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
-            jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
+            writer,
         ) catch {
             self.exit_code.store(1, .seq_cst);
         };
@@ -825,8 +849,26 @@ const Runtime = struct {
     }
 
     fn closeInput(self: *Runtime) void {
+        self.control.close();
         self.output.close();
         self.input.close();
+    }
+
+    fn pickDrain(self: *Runtime, control_only: bool) !struct { *OutputQueue, usize } {
+        const io = io_mod.getIo();
+        self.control.mutex.lockUncancelable(io);
+        defer self.control.mutex.unlock(io);
+        if (self.control.failed) return error.OutputFailed;
+        const ctrl = self.control.bytes.items.len - self.control.offset;
+        if (control_only or self.control.mid_frame) return .{ &self.control, @min(ctrl, max_drain_bytes, if (self.control.mid_frame) self.control.frames.items[self.control.frame_head].rem else max_drain_bytes) };
+        self.output.mutex.lockUncancelable(io);
+        defer self.output.mutex.unlock(io);
+        if (self.output.failed) return error.OutputFailed;
+        const out = self.output.bytes.items.len - self.output.offset;
+        if (self.output.mid_frame or ctrl == 0) return .{ &self.output, @min(out, max_drain_bytes, if (self.output.mid_frame) self.output.frames.items[self.output.frame_head].rem else max_drain_bytes) };
+        if (out == 0) return .{ &self.control, @min(ctrl, max_drain_bytes) };
+        const pick = if (self.control.frames.items[self.control.frame_head].seq < self.output.frames.items[self.output.frame_head].seq) &self.control else &self.output;
+        return .{ pick, @min(pick.bytes.items.len - pick.offset, max_drain_bytes, pick.frames.items[pick.frame_head].rem) };
     }
 
     fn abortHostEffects(self: *Runtime) void {
@@ -841,6 +883,7 @@ const Runtime = struct {
         self.fetch.deinit();
         self.attachments.deinit();
         self.input.deinit(self.alloc);
+        self.control.deinit(self.alloc);
         self.output.deinit(self.alloc);
         if (self.credential) |value| secret.zeroAndFree(self.alloc, value);
         if (self.custom_context) |*context| context.deinit(self.alloc);
@@ -1166,6 +1209,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         .thread = undefined,
     };
     runtime.fetch.ready = &runtime.ready;
+    runtime.control.ready = &runtime.ready;
     runtime.output.ready = &runtime.ready;
     runtime.stream_context = host_stream_provider.initContext(builtin_gateway.buildAgentRequest, .{ .fixed = runtime.gateway_chat_url }, .{
         .context = &runtime.fetch,
@@ -1374,18 +1418,25 @@ fn closeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_va
 }
 
 fn drainCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, false);
+}
+
+fn drainCoreControl(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, true);
+}
+
+fn drainCoreImpl(env: c.napi_env, info: c.napi_callback_info, control_only: bool) c.napi_value {
     var argv: [1]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
     defer unlockRuntime(handle);
-    const available = runtime.output.available() catch
+    const queue, const len = runtime.pickDrain(control_only) catch
         return throw(env, "LIBFX_NATIVE_IO", "native output delivery failed");
-    const len = @min(available, max_drain_bytes);
     var value: c.napi_value = undefined;
     var data: ?*anyopaque = null;
     if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate output Buffer")) return null;
     if (len == 0) return value;
-    const written = runtime.output.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
+    const written = queue.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
     if (written != len) return throw(env, "LIBFX_NATIVE_IO", "native output changed while draining");
     return value;
 }
@@ -1669,6 +1720,7 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     if (!exportFunction(env, exports, "writeCore", writeCore)) return null;
     if (!exportFunction(env, exports, "closeCore", closeCore)) return null;
     if (!exportFunction(env, exports, "drainCore", drainCore)) return null;
+    if (!exportFunction(env, exports, "drainCoreControl", drainCoreControl)) return null;
     if (!exportFunction(env, exports, "writeCoreAttachment", writeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "takeCoreAttachment", takeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "discardCoreAttachments", discardCoreAttachments)) return null;

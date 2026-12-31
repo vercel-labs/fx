@@ -33939,3 +33939,39 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "back-to-back prompts sent immediately after each reply succeed without busy rejection",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-b2b-prompts-");
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startDynamicFakeGateway(() => finalText("OK"));
+    let acpClient: AcpClient | undefined;
+    try {
+      acpClient = await AcpClient.create({
+        cwd: root.workspace,
+        env: {
+          ...fakeGatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "acp",
+        },
+      });
+      // Best-effort single-CPU pinning to widen the worker-exit scheduling window.
+      try { execFileSync("taskset", ["-acp", "0", String(acpClient.processId)], { stdio: "ignore" }); } catch {}
+      await startAutoSession(acpClient);
+      for (let i = 0; i < 300; i++) {
+        const result = await runPrompt(acpClient, `turn-${i}`, TIMEOUT);
+        expect(result.promptResult.error, `turn ${i} rejected (trace: ${tracePath})`).toBeUndefined();
+        expect(result.promptResult.result.stopReason, `turn ${i} stopReason`).toBe("end_turn");
+      }
+      expect(acpClient.stderr).toBe("");
+    } finally {
+      await acpClient?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  Math.max(TIMEOUT, 60_000),
+);
