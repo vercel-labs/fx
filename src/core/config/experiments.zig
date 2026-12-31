@@ -152,3 +152,24 @@ test "stable builds compile every experiment to off" {
         try std.testing.expect(!onWith(experiment, false));
     }
 }
+
+test "a deeply nested unrelated field leaves remove_env_secrets enabled" {
+    const alloc = std.testing.allocator;
+    const json_depth = @import("../shared/json_depth.zig");
+    const text_utils = @import("../shared/text_utils.zig");
+    inline for (.{ json_depth.max_depth, 257 }) |brackets| {
+        const text = "{\"experimental\":{\"remove_env_secrets\":true},\"extra\":" ++
+            text_utils.repeat("[", brackets) ++ text_utils.repeat("]", brackets) ++ "}";
+        try expectFile(text, .remove_env_secrets, true);
+    }
+
+    const prefix = "{\"experimental\":{\"remove_env_secrets\":true},\"extra\":";
+    const brackets: usize = 30_000;
+    const huge = try alloc.alloc(u8, prefix.len + brackets * 2 + 1);
+    defer alloc.free(huge);
+    @memcpy(huge[0..prefix.len], prefix);
+    @memset(huge[prefix.len .. prefix.len + brackets], '[');
+    @memset(huge[prefix.len + brackets .. prefix.len + brackets * 2], ']');
+    huge[prefix.len + brackets * 2] = '}';
+    try expectFile(huge, .remove_env_secrets, true);
+}

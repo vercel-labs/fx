@@ -39,6 +39,7 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
+const collections = @import("../../shared/collections.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -7498,21 +7499,30 @@ fn persistTurnSoFar(
     });
 }
 
-/// Hands the model's tool calls to `append_turn_piece` before any of them
-/// runs (D28). Execution memory holds only finished exchanges, so the calls
-/// travel apart, in the form a finished step saves them, with the text of
+/// Hands the model's ready local tool calls to `append_turn_piece` before any
+/// of them runs (D28). Blocked and provider-executed calls never run locally,
+/// so they are omitted. Execution memory holds only finished exchanges, so the
+/// calls travel apart, in the form a finished step saves them, with the text of
 /// the message that issued them, the newest one (D51).
 fn appendRunningToolCalls(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
-    calls: []const types.ToolCall,
+    arena: Allocator,
+    prepared: []const PreparedToolCall,
 ) !void {
-    if (deps.append_turn_piece == null or calls.len == 0) return;
+    if (deps.append_turn_piece == null or prepared.len == 0) return;
     const issuing = current_turn_messages[current_turn_messages.len - 1];
-    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == calls.len);
-    try saveRunningCalls(deps, finalization, job, current_turn_messages, calls, issuing.content);
+    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == prepared.len);
+    const running = try arena.alloc(types.ToolCall, prepared.len);
+    defer arena.free(running);
+    var count: usize = 0;
+    for (prepared) |item| if (item == .ready and item.ready.argument_integrity == .valid and item.ready.executionProvenance() == .fx_local) {
+        running[count] = item.ready;
+        count += 1;
+    };
+    if (count > 0) try saveRunningCalls(deps, finalization, job, current_turn_messages, running[0..count], issuing.content);
 }
 
 fn saveRunningCalls(
@@ -8052,6 +8062,7 @@ test "running tool calls reach append_turn_piece before they run" {
         .{ .id = "run_1", .name = "shell", .arguments_json = "{\"command\":\"sleep 9\"}" },
         .{ .id = "run_2", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
     };
+    const prepared_running = [_]PreparedToolCall{ .{ .ready = running[0] }, .{ .ready = running[1] } };
     const messages = [_]ChatMessage{
         .{ .role = .assistant, .content = "Reading b first.", .tool_calls = &finished },
         .{ .role = .tool, .tool_call_id = "read_0", .tool_name = "read_file", .tool_result_status = .success, .content = "done" },
@@ -8059,12 +8070,12 @@ test "running tool calls reach append_turn_piece before they run" {
     };
 
     // Without the hook, as on v1, nothing is built or sent.
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running);
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running);
     try std.testing.expectEqual(@as(usize, 0), sink.appends);
 
     deps.ctx = &sink;
     deps.append_turn_piece = Sink.append;
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running);
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running);
     try std.testing.expectEqual(@as(usize, 1), sink.appends);
     // The finished step travels as execution memory, the running calls beside it.
     try std.testing.expectEqual(@as(usize, 1), sink.finished_steps);
@@ -8075,8 +8086,76 @@ test "running tool calls reach append_turn_piece before they run" {
     try std.testing.expectEqualStrings("Running both now.", sink.running_text.?);
 
     // A step with no calls sends nothing.
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &.{});
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &.{});
     try std.testing.expectEqual(@as(usize, 1), sink.appends);
+}
+
+test "appendRunningToolCalls skips blocked, provider-executed, invalid, and non-local calls" {
+    const support = @import("tests/support.zig");
+    const Sink = struct {
+        appends: usize = 0,
+        running: std.ArrayList([]u8) = .empty,
+
+        fn append(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.appends += 1;
+            for (progress.running_calls) |call| {
+                try self.running.append(std.testing.allocator, try std.testing.allocator.dupe(u8, call.id));
+            }
+        }
+    };
+    var sink: Sink = .{};
+    defer {
+        for (sink.running.items) |id| std.testing.allocator.free(id);
+        sink.running.deinit(std.testing.allocator);
+    }
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.ctx = &sink;
+    deps.append_turn_piece = Sink.append;
+    var fixture: support.PromptFixture = .{};
+    const job = fixture.job();
+    var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
+        hooks.RuntimeView.empty(),
+        std.testing.allocator,
+        fixture.workspace_root,
+    ));
+    defer finalization.deinit();
+
+    const blocked_malformed: ToolCall = .{ .id = "bad_json", .name = "lookup", .arguments_json = "{}", .argument_integrity = .malformed_json };
+    const blocked_hook: ToolCall = .{ .id = "hook_denied", .name = "lookup", .arguments_json = "{}" };
+    const provider_exec: ToolCall = .{ .id = "prov_1", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+    const ready_non_object: ToolCall = .{ .id = "bad_ready", .name = "lookup", .arguments_json = "{}", .argument_integrity = .non_object_json };
+    const ready_unknown_prov: ToolCall = .{ .id = "legacy_ready", .name = "lookup", .arguments_json = "{}", .provenance_known = false };
+    const ready_with_result: ToolCall = .{ .id = "prov_result_ready", .name = "lookup", .arguments_json = "{}", .provider_result = "{}" };
+    const ready_local: ToolCall = .{ .id = "hold_1", .name = "hold", .arguments_json = "{}" };
+
+    const only_skipped_calls = [_]ToolCall{ blocked_malformed, blocked_hook, provider_exec };
+    const only_skipped_prepared = [_]PreparedToolCall{
+        .{ .blocked = .{ .call = blocked_malformed, .model_output = null, .kind = .malformed_arguments } },
+        .{ .blocked = .{ .call = blocked_hook, .model_output = null, .kind = .lifecycle_block } },
+        .{ .provider_executed = provider_exec },
+    };
+    const skipped_msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &only_skipped_calls }};
+    try appendRunningToolCalls(&deps, &finalization, &job, &skipped_msgs, std.testing.allocator, &only_skipped_prepared);
+    try std.testing.expectEqual(@as(usize, 0), sink.appends);
+
+    const mixed_calls = [_]ToolCall{ blocked_malformed, blocked_hook, provider_exec, ready_non_object, ready_unknown_prov, ready_with_result, ready_local };
+    const mixed_prepared = [_]PreparedToolCall{
+        .{ .blocked = .{ .call = blocked_malformed, .model_output = null, .kind = .malformed_arguments } },
+        .{ .blocked = .{ .call = blocked_hook, .model_output = null, .kind = .lifecycle_block } },
+        .{ .provider_executed = provider_exec },
+        .{ .ready = ready_non_object },
+        .{ .ready = ready_unknown_prov },
+        .{ .ready = ready_with_result },
+        .{ .ready = ready_local },
+    };
+    const mixed_msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &mixed_calls }};
+    try appendRunningToolCalls(&deps, &finalization, &job, &mixed_msgs, std.testing.allocator, &mixed_prepared);
+    try std.testing.expectEqual(@as(usize, 1), sink.appends);
+    try std.testing.expectEqual(@as(usize, 1), sink.running.items.len);
+    try std.testing.expectEqualStrings("hold_1", sink.running.items[0]);
 }
 
 test "each write of a turn's pieces to a session log marks the turn saved" {
@@ -8093,6 +8172,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
     var fixture: support.PromptFixture = .{};
     const job = fixture.job();
     var running = [_]ToolCall{.{ .id = "run_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    const prepared_running = [_]PreparedToolCall{.{ .ready = running[0] }};
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = "Reading a.", .tool_calls = &running }};
     const Writer = enum { prompt_at_start, running_tool_calls };
 
@@ -8107,7 +8187,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             defer finalization.deinit();
             switch (writer) {
                 .prompt_at_start => persistPromptAtStart(&deps, &finalization, &job, &.{}),
-                .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running),
+                .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running),
             }
             // A host whose journal ends a failed turn itself (libfx) never counts the turn as saved.
             try std.testing.expectEqual(session_log_turns, finalization.turn_saved);
@@ -8131,7 +8211,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
         ));
         defer finalization.deinit();
         persistPromptAtStart(&deps, &finalization, &job, &.{});
-        try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, &running));
+        try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running));
         try std.testing.expect(!finalization.turn_saved);
     }
 }
@@ -10716,10 +10796,12 @@ fn refreshGatewayCredentialForJobPinned(
                         debug_trace.eventf("recovery", "root_model_pick_aborted", trace_ctx, "reason=gateway_team_changed", .{});
                         return error.IdentityChanged;
                     }
+                    refusal.* = .none;
                     try adoptJobCredential(alloc, job, job_arena, mode, proved, active_api_key, owned_api_key, trace_ctx);
                     return true;
                 },
                 .turn_bound => {
+                    refusal.* = .none;
                     debug_trace.eventf("recovery", "root_model_pick_kept_turn_token", trace_ctx, "reason=fx_login_account_unproved", .{});
                     return false;
                 },
@@ -13321,6 +13403,10 @@ fn processQueuedPromptInner(
 
     // A resumed turn's images must still be the ones its earlier run sent.
     if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+        // Host-referenced images without bytes, a file, or a digest have no snapshot to verify.
+        if (attachment.source_ref != null and attachment.inline_data == null and
+            attachment.snapshot_path == null and attachment.blob_path == null and
+            attachment.snapshot_sha256 == null) continue;
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,
@@ -15310,8 +15396,10 @@ const StepExitScope = struct {
     /// Set when steering joins the step and the loop runs it again: the
     /// host's step goes on, so it does not end here.
     step_continues: ?*const bool = null,
+    prior_api_key: ?[]u8 = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -15410,9 +15498,43 @@ const PendingCallScope = struct {
     saved_observer: @FieldType(runtime_tool_batch.StepBatchState, "observer") = null,
     observer_emitted: usize = 0,
     hook_replaced_bits: u64 = 0,
+    read_stamps: collections.List(ReadStamp) = .empty,
+    const ReadStamp = struct { call_index: usize, path: []const u8, stamp: pathing.FileStamp }; // `path` owned by `arena`
 
     fn slotCall(self: *const PendingCallScope, slot: *const PendingCallSlot) ToolCall {
         return self.effective_calls[slot.call_index];
+    }
+    noinline fn recordReadStamp(self: *PendingCallScope, scratch: Allocator, call_index: usize, call: ToolCall) Allocator.Error!void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        if ((self.deps.tool_registry.lookup(call.name) orelse return).executor_kind != .read_file) return;
+        const val = std.json.parseFromSliceLeaky(std.json.Value, scratch, call.arguments_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        const raw = if (val == .object) tool_args.requiredStringArg(val.object, "path") catch return else return;
+        const resolved = pathing.resolveWorkspaceOrExternalPath(scratch, self.config.workspace_root, raw) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else {};
+        const stamp = pathing.pathStampNoFollow(resolved) catch return;
+        try self.read_stamps.append(self.arena, .{ .call_index = call_index, .path = try self.arena.dupe(u8, resolved), .stamp = stamp });
+    }
+    noinline fn checkStaleReads(self: *PendingCallScope, limit: usize, match_path: ?[]const u8, match_id: ?file_mutation_contract.FileIdentity) void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        var i: usize = 0;
+        while (i < self.read_stamps.items.len) {
+            const s = self.read_stamps.items[i];
+            const hit = if (match_path) |p| std.mem.eql(u8, s.path, p) or (match_id != null and std.meta.eql(match_id.?, s.stamp.identity)) else s.call_index < limit;
+            if (!hit) i += 1 else if (self.read_stamps.swapRemove(i).call_index < self.effective_calls.len) if (pathing.stampChanged(s.stamp, pathing.pathStampNoFollow(s.path) catch null)) |reason| {
+                const call_id = self.effective_calls[s.call_index].id;
+                for (self.within_turn_suffix.items[self.step_results_base..]) |*msg| if (msg.role == .tool and std.mem.eql(u8, msg.tool_call_id orelse "", call_id) and msg.tool_result_status == .success) {
+                    msg.content = types.stale_concurrent_read_tool_result_output;
+                    msg.tool_result_status = .failure;
+                    msg.tool_result_memory = null;
+                    if (s.call_index < 64) self.hook_replaced_bits |= @as(u64, 1) << @intCast(s.call_index);
+                    debug_trace.eventf("tool", "stale_concurrent_read", self.step_ctx, "call_id={s} reason={t}", .{ call_id, reason });
+                    break;
+                };
+            };
+        }
+    }
+    noinline fn retireReadStampsForMutation(self: *PendingCallScope, target_path: []const u8, target_id: ?file_mutation_contract.FileIdentity) void {
+        if (comptime build_options.libfx or host_target.is_wasm) return;
+        self.checkStaleReads(0, target_path, target_id);
     }
 
     noinline fn push(self: *PendingCallScope, slot: *PendingCallSlot) void {
@@ -15426,6 +15548,7 @@ const PendingCallScope = struct {
     }
 
     noinline fn flushObserverEvents(self: *PendingCallScope) void {
+        if (self.read_stamps.items.len > 0) self.checkStaleReads(if (self.len > 0) self.slots[0].call_index else self.effective_calls.len, null, null);
         const saved = self.saved_observer orelse return;
         const limit = if (self.len > 0) self.slots[0].call_index else self.effective_calls.len;
         const slice = self.within_turn_suffix.items[self.step_results_base..];
@@ -15435,7 +15558,7 @@ const PendingCallScope = struct {
             const ci = self.callIndexOf(msg.tool_call_id orelse "");
             if (ci >= limit) break;
             if (ci < self.effective_calls.len) {
-                const replaced = if (ci < 64) (self.hook_replaced_bits & (@as(u64, 1) << @intCast(ci))) != 0 else false;
+                const replaced = if (ci < 64) (self.hook_replaced_bits & (@as(u64, 1) << @intCast(ci))) != 0 else (msg.tool_result_status == .failure and std.mem.eql(u8, msg.content orelse "", types.stale_concurrent_read_tool_result_output));
                 saved.emit(.{ .tool_result = .{ .call = self.effective_calls[ci], .output = msg.content orelse "", .status = msg.tool_result_status orelse .success, .hook_replaced = replaced } });
             }
         }
@@ -15654,7 +15777,10 @@ const PendingCallScope = struct {
     }
 
     noinline fn cancelAndPrepend(self: *PendingCallScope, later: []const ToolCall) ![]const ToolCall {
-        if (self.len == 0) return later;
+        if (self.len == 0) {
+            if (self.read_stamps.items.len > 0) self.checkStaleReads(self.effective_calls.len, null, null);
+            return later;
+        }
         if (self.config.cancel_flag.load(.seq_cst)) for (self.slots[0..self.len]) |slot| {
             if (slot.finished != null or slot.cancelled) continue;
             const res = self.execAwait(slot, .poll, slot.pending.change_seq, true) catch |err| {
@@ -15674,6 +15800,7 @@ const PendingCallScope = struct {
         }
         const aborted = self.slots[0..self.len];
         self.cancelAllAndJoin();
+        if (self.read_stamps.items.len > 0) self.checkStaleReads(self.effective_calls.len, null, null);
         for (aborted) |slot| {
             try self.within_turn_suffix.append(self.arena, try runtime_tool_batch.toolResultMessage(self.arena, self.slotCall(slot), session_runtime.aborted_tool_output, null, .failure));
             self.reorderLastToolResult(slot.call_index);
@@ -16625,11 +16752,13 @@ fn processQueuedPromptLoop(
             // failing on preflight when a login was retired or another account
             // signed in.
             const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
+            if (comptime cache_warming_built) if (preflight_refusal != .none) if (deps.cache_warmer) |warmer| warmer.disarm("request");
             switch (preflight_refusal) {
                 .none => {},
                 .google_no_active_account => return error.GoogleNoActiveAccount,
-                .credential_unavailable => if (!interactive_fx_login or credentials.fxLoginSignedOutSinceVerified()) return error.CredentialRefreshUnavailable,
+                .credential_unavailable => if (!interactive_fx_login or !credentials.fxLoginRetiredByRefresh(active_api_key)) return error.CredentialRefreshUnavailable,
                 .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
+                .old_fx_login_changed => sign_in_detail = if (interactive_fx_login) credentials.older_fx_changed_login_message else return error.OldFxLoginChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -17014,7 +17143,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     },
                 };
-                const wants_compaction = has_new_compactable_context and next_compaction == .compact;
+                const wants_compaction = preflight_refusal == .none and has_new_compactable_context and next_compaction == .compact;
                 if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
                 {
                     var prior_input_buf: [20]u8 = undefined;
@@ -17378,7 +17507,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, .changed) catch |progress_err| {
                 debug_trace.logf("agent", "token progress publication failed source=gateway_prepare err={t}", .{progress_err});
             };
-            if (job.provider == .gateway) {
+            if (job.provider == .gateway or ((comptime builtin.is_test or build_options.libfx_kernel) and deps.recovery_checkpoint != null)) {
                 try persistRecoveryCheckpoint(
                     deps,
                     finalization,
@@ -17560,7 +17689,7 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                const streamed = if (preflight_refusal == .authority_changed)
+                const streamed = if (preflight_refusal == .authority_changed or preflight_refusal == .old_fx_login_changed)
                     runtime_gateway_step.StreamResult{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } }
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
@@ -17894,7 +18023,7 @@ fn processQueuedPromptLoop(
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
-                    .authentication_rejected = preflight_refusal != .authority_changed and first_failure != null and first_failure.?.kind == .unauthorized,
+                    .authentication_rejected = preflight_refusal != .authority_changed and preflight_refusal != .old_fx_login_changed and first_failure != null and first_failure.?.kind == .unauthorized,
                     .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                     .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                         !stream_ctx.saw_tool_start and
@@ -17902,6 +18031,9 @@ fn processQueuedPromptLoop(
                     .already_replayed = auth_retry_used,
                 });
                 if (auth_replay == .refresh_and_replay) {
+                    // `auth_retry_used` allows at most one refresh replay per `send:` loop.
+                    if (!renews_on_replay and job.credential_source != .host_managed and active_api_key.len > 0)
+                        step_scope.prior_api_key = try std.heap.c_allocator.dupe(u8, active_api_key);
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -17922,6 +18054,7 @@ fn processQueuedPromptLoop(
                             },
                             .host_managed => {},
                         }
+                        model_request.prior_api_key = step_scope.prior_api_key;
                         stream_result.deinit(arena);
                         stream_result_set = false;
                         const gate = gateway_delivery.gate;
@@ -17945,6 +18078,8 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (step_scope.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
+            step_scope.prior_api_key = null;
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
@@ -18358,7 +18493,7 @@ fn processQueuedPromptLoop(
             // The resend reloads the saved login, and its own 401 rotates
             // it. Esc during the wait falls through to the cancel path
             // below. A host that cannot ask ends the turn as before.
-            if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and
+            if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and preflight_refusal != .old_fx_login_changed and
                 gatewayLogin(job.credential_source) and
                 request_recovery.canAskUser() and !config.cancel_flag.load(.seq_cst))
             {
@@ -19793,11 +19928,6 @@ fn processQueuedPromptLoop(
             // A reply cut at its output limit never ends the turn here: fx
             // asks the model to go on, or ends the turn above.
             const empty_final: []const u8 = if (reply_imitated) imitated_message_end else "Done.";
-            // A stalled reply keeps no stand-in text, so steering or a subagent's
-            // report that continues the turn below never saves "Done." for it
-            // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
-            // stops for another reason gives way to a subagent's report, with no
-            // Done.").
             const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
@@ -19806,7 +19936,19 @@ fn processQueuedPromptLoop(
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
-            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, history_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
+            // An empty reply keeps no stand-in text when steering or a
+            // subagent's report continues the turn below, so the model is never
+            // told it said "Done." (`tests/e2e/gateway-stream-lifecycle.test.ts`
+            // "an empty reply that stops for another reason gives way to a
+            // subagent's report, with no Done." and "an empty reply that stops
+            // normally gives way to a subagent's report, with no Done. in the
+            // history"; `src/core/agent/runtime/tests/finalization_flow.zig`
+            // "an empty stop reply continued by steering omits Done. and
+            // preserves replay"). Uses `has_content` to stay aligned with
+            // `history_replay`, which drops text parts when `!has_content` (and
+            // when `history_text` differs from `completion.content`).
+            const continued_text = if (has_content) history_text else "";
+            if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, continued_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
                 continue;
             }
@@ -19830,7 +19972,7 @@ fn processQueuedPromptLoop(
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
+                const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, continued_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
                     if (steering_kind == .child_only and has_content) {
                         try retainJoinedReply(arena, &joined_replies, stop_state, history_text);
@@ -20486,7 +20628,7 @@ fn processQueuedPromptLoop(
             else
                 provider_replay,
         );
-        try appendRunningToolCalls(deps, finalization, &job, within_turn_suffix.items, effective_tool_calls);
+        try appendRunningToolCalls(deps, finalization, &job, within_turn_suffix.items, arena, prepared_tool_calls);
         if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
@@ -21066,6 +21208,7 @@ fn processQueuedPromptLoop(
                     // Keep parallel attempt copies on a batch-scoped arena so
                     // large results (such as tool images) are released when the
                     // batch scope exits instead of lingering on the turn arena.
+                    if (parallel_group.kind == .read_only and pending_scope.len > 0) for (executable_calls.items) |c| try pending_scope.recordReadStamp(tool_call_arena, pending_scope.callIndexOf(c.id), c);
                     parallel_scope.parallel_run_arena = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
                     const parallel_run_alloc = parallel_scope.parallel_run_arena.?.allocator();
                     if (comptime host_target.is_wasm) {
@@ -22359,6 +22502,8 @@ fn processQueuedPromptLoop(
             }
 
             if (pending_scope.len > 0 and try pending_scope.syncForCall(call_allocator, execution_call, true, &steering_yielded, finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..])) return;
+            if (pending_scope.read_stamps.items.len > 0 and execution_authority == .file_mutation) pending_scope.retireReadStampsForMutation(execution_authority.file_mutation.policy_targets.canonical_target_path, if (execution_authority.file_mutation.policy_targets.items.len > 0) execution_authority.file_mutation.policy_targets.items[0].expected_identity else null);
+            if (pending_scope.len > 0) try pending_scope.recordReadStamp(tool_call_arena, tool_call_index, tool_call);
             debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
             recordToolActivity(deps, tool_call, .started, step_ctx);
@@ -23364,7 +23509,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     const msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &.{call} }};
 
     persistPromptAtStart(&test_deps, &guard, &job, &.{});
-    try appendRunningToolCalls(&test_deps, &guard, &job, &msgs, &.{call});
+    try appendRunningToolCalls(&test_deps, &guard, &job, &msgs, alloc, &.{.{ .ready = call }});
     try persistRecoveryCheckpointWithAction(
         &test_deps,
         &guard,

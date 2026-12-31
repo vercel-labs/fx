@@ -937,7 +937,7 @@ pub const Runtime = struct {
             r.resolved.engine_server = try arena.dupe(usize, resolved.engine_server);
         }
         const proxies = net_proxy.proxies();
-        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open }, .spawner = process_door.spawner }, .{
+        try r.engine.init(io, gpa, .{ .context = r, .prepare_tls = &tls_roots.prepareAnyClient, .allow = allow, .log = log, .proxy = .{ .http = proxies.http, .https = proxies.https, .request = net_proxy.open, .routes = net_proxy.uses }, .spawner = process_door.spawner }, .{
             .client = .{ .info = .{ .name = "fx", .version = options.client_version }, .capabilities = declaredCapabilities(options.questions) },
             .gate = mcp.core.engine.limitsFor(options.idle_ms),
             .judge = dropped_tools.judge(&r.gpa),
@@ -8930,4 +8930,16 @@ test "drain and toolsBatch resolve more than 56 idle-kept non-shared servers wit
     const results = try r.toolsBatch(a, &names, null);
     try testing.expectEqual(@as(usize, server_count), results.len);
     for (results) |result| try testing.expect(result == .tools);
+}
+
+test "signInFailure includes a refused private address and leaves empty internal messages unchanged" {
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(
+        "its sign-in server points at an internal address fx won't contact (refused private address 10.0.0.5:443)",
+        signInFailure(&buf, .internal_endpoint, "refused private address 10.0.0.5:443"),
+    );
+    try testing.expectEqualStrings(
+        "its sign-in server points at an internal address fx won't contact",
+        signInFailure(&buf, .internal_endpoint, ""),
+    );
 }

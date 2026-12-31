@@ -124,21 +124,18 @@ pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
     };
 }
 
-/// Parses one line once. A frame that nests too deep is classified from the
-/// object it already parsed, so its answer needs no second parse.
+/// Parses one line after verifying its nesting depth stays within
+/// `max_value_depth` beneath the root object. A deeper line is classified from
+/// its top-level fields without building a JSON DOM.
 pub fn parseFrame(alloc: Allocator, line: []const u8) !Frame {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch
-        return error.ParseError;
+    if (scanDepth(line, 0, max_value_depth + 1, false) == null) return .{ .too_deep = try classifyTooDeep(alloc, line) };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.ParseError;
     defer parsed.deinit();
 
     const root = parsed.value;
     if (root != .object) return error.InvalidRequest;
 
-    const msg = buildMessage(alloc, root) catch |err| switch (err) {
-        error.NestingTooDeep => return .{ .too_deep = try classifyTooDeep(alloc, root.object) },
-        else => return err,
-    };
-    return .{ .message = msg };
+    return .{ .message = try buildMessage(alloc, root) };
 }
 
 fn buildMessage(alloc: Allocator, root: std.json.Value) !Message {
@@ -178,18 +175,83 @@ fn buildMessage(alloc: Allocator, root: std.json.Value) !Message {
     return msg;
 }
 
-/// Classifies a frame that buildMessage refused for nesting. It is a
+fn parseJson(alloc: Allocator, slice: []const u8) !std.json.Value {
+    return std.json.parseFromSliceLeaky(std.json.Value, alloc, slice, .{}) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.ParseError;
+}
+
+fn stringEnd(s: []const u8, start: usize) usize {
+    var i = start;
+    while (std.mem.findScalarPos(u8, s, i, '"')) |q| : (i = q + 1) if ((q - start - std.mem.trimEnd(u8, s[start..q], "\\").len) % 2 == 0) return q;
+    return s.len;
+}
+
+/// Scans brackets outside strings in O(1) memory. Returns `null` past `max`
+/// (or on an unclosed container when `stop` is true), else the index right
+/// after the matching closer when `stop` is true, or `s.len`.
+fn scanDepth(s: []const u8, start: usize, max: usize, stop: bool) ?usize {
+    var d: usize = 0;
+    var i = start;
+    while (i < s.len) : (i += 1) switch (s[i]) {
+        '"' => i = stringEnd(s, i + 1),
+        '{', '[' => d = if (d == max) return null else d + 1,
+        '}', ']' => d = if (d == 0) 0 else if (d == 1 and stop) return i + 1 else d - 1,
+        else => {},
+    };
+    return if (stop and d != 0) null else s.len;
+}
+
+fn skipWs(s: []const u8, i: usize) usize {
+    return std.mem.findNonePos(u8, s, i, " \t\r\n") orelse s.len;
+}
+
+fn skipValue(s: []const u8, i: usize) !usize {
+    if (i >= s.len) return error.ParseError;
+    const end = switch (s[i]) {
+        '"' => stringEnd(s, i + 1) +| 1,
+        '{', '[' => scanDepth(s, i, std.math.maxInt(usize), true) orelse return error.ParseError,
+        else => std.mem.findAnyPos(u8, s, i, " \t\r\n,}{[]:\"") orelse s.len,
+    };
+    return if (end == i or end > s.len) error.ParseError else end;
+}
+
+/// Classifies a line that `scanDepth` refused without building a DOM. It is a
 /// notification only when it names a method, has no id, and has neither a
-/// result nor an error: a frame that carries a result is never dropped as a
-/// notification. Any other frame keeps its id only when it names a method.
-fn classifyTooDeep(alloc: Allocator, object: std.json.ObjectMap) !TooDeep {
-    const method = object.get("method") orelse return .{ .answer = null };
-    if (method != .string or method.string.len == 0) return .{ .answer = null };
-    if (object.get("id") == null and object.get("result") == null and object.get("error") == null) {
-        return .{ .notification = try alloc.dupe(u8, method.string) };
+/// result nor an error. Any other object keeps its id only when it names a
+/// method. Last duplicate key wins; escaped keys up to 6 `\uXXXX` escapes (36
+/// bytes) are decoded on a stack buffer.
+noinline fn classifyTooDeep(alloc: Allocator, line: []const u8) !TooDeep {
+    var i = skipWs(line, 0);
+    if (i < line.len and line[i] == '[') return if (skipWs(line, try skipValue(line, i)) == line.len) error.InvalidRequest else error.ParseError;
+    if (i >= line.len or line[i] != '{') return error.ParseError;
+    var method_raw: ?[]const u8 = null;
+    var id_raw: ?[]const u8 = null;
+    var has_resp = false;
+    var scratch: [512]u8 = undefined;
+    while (true) {
+        const ks = skipWs(line, i + 1);
+        if (ks >= line.len or line[ks] != '"') return error.ParseError;
+        const ke = try skipValue(line, ks);
+        i = skipWs(line, ke);
+        if (i >= line.len or line[i] != ':') return error.ParseError;
+        const vs = skipWs(line, i + 1);
+        const ve = try skipValue(line, vs);
+        var kf: std.heap.FixedBufferAllocator = .init(&scratch);
+        const key = if (ke - ks <= 38 and std.mem.findScalar(u8, line[ks + 1 .. ke - 1], '\\') != null) (try parseJson(kf.allocator(), line[ks..ke])).string else line[ks + 1 .. ke - 1];
+        if (std.mem.eql(u8, key, "method")) method_raw = line[vs..ve] else if (std.mem.eql(u8, key, "id")) id_raw = line[vs..ve] else if (std.mem.eql(u8, key, "result") or std.mem.eql(u8, key, "error")) has_resp = true;
+        i = skipWs(line, ve);
+        if (i < line.len and line[i] == '}') break;
+        if (i >= line.len or line[i] != ',') return error.ParseError;
     }
-    const id = object.get("id") orelse return .{ .answer = null };
-    const answer_id: ?RequestId = switch (id) {
+    if (skipWs(line, i + 1) != line.len) return error.ParseError;
+    if (method_raw == null or method_raw.?[0] != '"') return .{ .answer = null };
+    var fb: std.heap.BufferFirstAllocator = .init(&scratch, alloc);
+    var arena: std.heap.ArenaAllocator = .init(fb.allocator());
+    defer arena.deinit();
+    const method = (try parseJson(arena.allocator(), method_raw.?)).string;
+    if (method.len == 0) return .{ .answer = null };
+    if (id_raw == null and !has_resp) return .{ .notification = try alloc.dupe(u8, method) };
+    if (id_raw == null or id_raw.?[0] == '[' or id_raw.?[0] == '{') return .{ .answer = null };
+    const answer_id: ?RequestId = switch (try parseJson(arena.allocator(), id_raw.?)) {
         .integer => |n| RequestId{ .integer = n },
         .string => |s| RequestId{ .string = try alloc.dupe(u8, s) },
         else => null,
@@ -780,5 +842,297 @@ test "writeId handles all id types" {
         defer out.deinit();
         try writeId(&out.writer, null);
         try std.testing.expectEqualStrings("null", out.writer.buffered());
+    }
+}
+
+test "parseFrame keeps allocations O(1) on deeply nested frames and propagates OutOfMemory" {
+    const alloc = std.testing.allocator;
+    const deep = try nestedArraysText(alloc, 50_000);
+    defer alloc.free(deep);
+
+    const int_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{s}}}", .{deep});
+    defer alloc.free(int_frame);
+    const int_res = try parseTooDeepFrame(std.testing.failing_allocator, int_frame);
+    try expectAnswerId(int_res, RequestId{ .integer = 7 });
+
+    try std.testing.expectError(error.OutOfMemory, parseFrame(std.testing.failing_allocator, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}"));
+
+    const str_frame = try alloc.print("{{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"session/prompt\",\"params\":{s}}}", .{deep});
+    defer alloc.free(str_frame);
+    try std.testing.expectError(error.OutOfMemory, parseFrame(std.testing.failing_allocator, str_frame));
+
+    const CountingAllocator = struct {
+        child: Allocator,
+        bytes: usize = 0,
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = a, .resize = r, .remap = m, .free = f } };
+        }
+        fn a(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.bytes += len;
+            return self.child.rawAlloc(len, alignment, ra);
+        }
+        fn r(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > buf.len) self.bytes += new_len - buf.len;
+            return self.child.rawResize(buf, alignment, new_len, ra);
+        }
+        fn m(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > buf.len) self.bytes += new_len - buf.len;
+            return self.child.rawRemap(buf, alignment, new_len, ra);
+        }
+        fn f(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(buf, alignment, ra);
+        }
+    };
+    var counting = CountingAllocator{ .child = alloc };
+    const str_res = try parseTooDeepFrame(counting.allocator(), str_frame);
+    defer freeTooDeep(alloc, str_res);
+    try expectAnswerId(str_res, RequestId{ .string = "req-7" });
+    try std.testing.expectEqual(@as(usize, "req-7".len), counting.bytes);
+
+    // Long method and id spill past the 512-byte stack buffer without leaking.
+    const long_method = try alloc.alloc(u8, 700);
+    defer alloc.free(long_method);
+    @memset(long_method, 'm');
+    const long_id = try alloc.alloc(u8, 700);
+    defer alloc.free(long_id);
+    @memset(long_id, 'i');
+    const shallow_deep = try nestedArraysText(alloc, 300);
+    defer alloc.free(shallow_deep);
+    const long_frame = try alloc.print("{{\"method\":\"{s}\",\"id\":\"{s}\",\"params\":{s}}}", .{ long_method, long_id, shallow_deep });
+    defer alloc.free(long_frame);
+    const long_res = try parseTooDeepFrame(alloc, long_frame);
+    defer freeTooDeep(alloc, long_res);
+    try expectAnswerId(long_res, RequestId{ .string = long_id });
+}
+
+test "parseFrame checks exact total depth boundary 257 vs 258" {
+    const alloc = std.testing.allocator;
+    const at_limit = try nestedArraysText(alloc, max_value_depth);
+    defer alloc.free(at_limit);
+    const over_limit = try nestedArraysText(alloc, max_value_depth + 1);
+    defer alloc.free(over_limit);
+    const root_258 = try nestedArraysText(alloc, max_value_depth + 2);
+    defer alloc.free(root_258);
+
+    const ok_frame = try alloc.print("{{\"method\":\"x\",\"params\":{s}}}", .{at_limit});
+    defer alloc.free(ok_frame);
+    switch (try parseFrame(alloc, ok_frame)) {
+        .message => |m| {
+            var copy = m;
+            freeMessage(alloc, &copy);
+        },
+        .too_deep => return error.TestUnexpectedResult,
+    }
+
+    const bad_frame = try alloc.print("{{\"method\":\"x\",\"params\":{s}}}", .{over_limit});
+    defer alloc.free(bad_frame);
+    const too_deep = try parseTooDeepFrame(alloc, bad_frame);
+    defer freeTooDeep(alloc, too_deep);
+    try std.testing.expectEqualStrings("x", too_deep.notification);
+
+    const bad_extra = try alloc.print("{{\"method\":\"x\",\"id\":2,\"extra\":{s}}}", .{over_limit});
+    defer alloc.free(bad_extra);
+    const extra_res = try parseTooDeepFrame(alloc, bad_extra);
+    defer freeTooDeep(alloc, extra_res);
+    try expectAnswerId(extra_res, RequestId{ .integer = 2 });
+
+    try std.testing.expectError(error.InvalidRequest, parseFrame(alloc, over_limit));
+    try std.testing.expectError(error.InvalidRequest, parseFrame(alloc, root_258));
+    try std.testing.expectError(error.ParseError, parseFrame(alloc, root_258[0 .. max_value_depth + 2]));
+
+    const trailing_arr = try alloc.print("{s} 1", .{root_258});
+    defer alloc.free(trailing_arr);
+    try std.testing.expectError(error.ParseError, parseFrame(alloc, trailing_arr));
+}
+
+test "parseFrame ignores brackets and escaped quotes inside strings" {
+    const alloc = std.testing.allocator;
+    const brackets = try nestedArraysText(alloc, 400);
+    defer alloc.free(brackets);
+    const ok = try alloc.print("{{\"method\":\"a\\\\\",\"params\":[\"x\\\"{s}\\\\\",\"\\\\\"]}}", .{brackets});
+    defer alloc.free(ok);
+    switch (try parseFrame(alloc, ok)) {
+        .message => |m| {
+            var copy = m;
+            defer freeMessage(alloc, &copy);
+            try std.testing.expectEqualStrings("a\\", copy.method);
+        },
+        .too_deep => return error.TestUnexpectedResult,
+    }
+
+    const deep = try nestedArraysText(alloc, 300);
+    defer alloc.free(deep);
+    const with_str = try alloc.print("{{\"pad\":\"}}}},\\\"id\\\":99\",\"params\":{s},\"id\":11,\"method\":\"ok\"}}", .{deep});
+    defer alloc.free(with_str);
+    const res = try parseTooDeepFrame(alloc, with_str);
+    defer freeTooDeep(alloc, res);
+    try expectAnswerId(res, RequestId{ .integer = 11 });
+
+    const unterm = try alloc.print("{{\"method\":\"x\",\"params\":{s},\"tail\":\"abc", .{deep});
+    defer alloc.free(unterm);
+    try std.testing.expectError(error.ParseError, parseFrame(alloc, unterm));
+}
+
+test "parseFrame classifies too-deep fields before and after deep value, duplicates, escapes, and syntax errors" {
+    const alloc = std.testing.allocator;
+    const deep = try nestedArraysText(alloc, 300);
+    defer alloc.free(deep);
+
+    const after_req = try alloc.print("{{\"params\":{s},\"id\":\"after-1\",\"method\":\"m\"}}", .{deep});
+    defer alloc.free(after_req);
+    const r1 = try parseTooDeepFrame(alloc, after_req);
+    defer freeTooDeep(alloc, r1);
+    try expectAnswerId(r1, RequestId{ .string = "after-1" });
+
+    const after_notif = try alloc.print("{{\"params\":{s},\"method\":\"m/notify\"}}", .{deep});
+    defer alloc.free(after_notif);
+    const r2 = try parseTooDeepFrame(alloc, after_notif);
+    defer freeTooDeep(alloc, r2);
+    try std.testing.expectEqualStrings("m/notify", r2.notification);
+
+    const dup_wins = try alloc.print("{{\"id\":1,\"method\":\"a\",\"params\":{s},\"id\":2,\"method\":\"b\"}}", .{deep});
+    defer alloc.free(dup_wins);
+    const r3 = try parseTooDeepFrame(alloc, dup_wins);
+    defer freeTooDeep(alloc, r3);
+    try expectAnswerId(r3, RequestId{ .integer = 2 });
+
+    const dup_empty_method = try alloc.print("{{\"id\":1,\"method\":\"a\",\"params\":{s},\"method\":\"\"}}", .{deep});
+    defer alloc.free(dup_empty_method);
+    try expectAnswerId(try parseTooDeepFrame(alloc, dup_empty_method), null);
+
+    const dup_deep_id = try alloc.print("{{\"id\":1,\"method\":\"a\",\"params\":{s},\"id\":{s}}}", .{ deep, deep });
+    defer alloc.free(dup_deep_id);
+    try expectAnswerId(try parseTooDeepFrame(std.testing.failing_allocator, dup_deep_id), null);
+
+    const escaped = try alloc.print("{{\"\\u006d\\u0065\\u0074\\u0068\\u006f\\u0064\":\"ok\",\"\\u0069d\":8,\"params\":{s}}}", .{deep});
+    defer alloc.free(escaped);
+    try expectAnswerId(try parseTooDeepFrame(alloc, escaped), RequestId{ .integer = 8 });
+
+    const escaped_resp = try alloc.print("{{\"method\":\"ok\",\"\\u0072esult\":{s}}}", .{deep});
+    defer alloc.free(escaped_resp);
+    try expectAnswerId(try parseTooDeepFrame(alloc, escaped_resp), null);
+
+    const long_escaped_key = try alloc.print("{{\"\\u006d\\u0065\\u0074\\u0068\\u006f\\u0064\\u0061\":\"ok\",\"params\":{s}}}", .{deep});
+    defer alloc.free(long_escaped_key);
+    try expectAnswerId(try parseTooDeepFrame(alloc, long_escaped_key), null);
+
+    const empty_id = try alloc.print("{{\"method\":\"ok\",\"id\":\"\",\"params\":{s}}}", .{deep});
+    defer alloc.free(empty_id);
+    const r_empty = try parseTooDeepFrame(alloc, empty_id);
+    defer freeTooDeep(alloc, r_empty);
+    try expectAnswerId(r_empty, RequestId{ .string = "" });
+
+    for ([_][]const u8{ "9223372036854775808", "1.5", "true", "null", "[1]" }) |non_id| {
+        const line = try alloc.print("{{\"method\":\"ok\",\"id\":{s},\"params\":{s}}}", .{ non_id, deep });
+        defer alloc.free(line);
+        try expectAnswerId(try parseTooDeepFrame(alloc, line), null);
+    }
+
+    const bad_cases = [_][]const u8{
+        "{{\"method\":\"ok\",\"id\":123abc,\"params\":{s}}}",
+        "{{\"method\":\"ok\",\"params\":{s},}}",
+        "{{\"method\":\"ok\",\"params\":{s} \"id\":1}}",
+        "{{\"method\":\"ok\",\"params\":{s}}} extra",
+        "{{}}{s}",
+        "123 {s}",
+        "\x0c{{\"method\":\"ok\",\"params\":{s}}}",
+        "{{\"\\q\":1,\"params\":{s}}}",
+        "{{\"method\":\"ok\",\"params\":{s}",
+    };
+    inline for (bad_cases) |fmt| {
+        const line = try alloc.print(fmt, .{deep});
+        defer alloc.free(line);
+        try std.testing.expectError(error.ParseError, parseFrame(alloc, line));
+    }
+}
+
+test "parseFrame fixed-seed fuzz keeps too-deep classification consistent and leak-free" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x1a2b_3c4d_5e6f_7788);
+    const rand = prng.random();
+    const deep = try nestedArraysText(alloc, 260);
+    defer alloc.free(deep);
+
+    const methods = [_][]const u8{ "", "a", "session/cancel", "m\\\"[]{}", "a\nb" };
+    const ids = [_]?RequestId{ null, .{ .integer = 0 }, .{ .integer = -42 }, .{ .string = "" }, .{ .string = "id-1" }, .{ .string = "a\"b\\c" }, .null };
+    for (0..300) |_| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeByte('{');
+        const fields = rand.intRangeAtMost(usize, 1, 6);
+        const deep_pos = rand.uintLessThan(usize, fields);
+        var exp_method: ?[]const u8 = null;
+        var exp_id: ?RequestId = null;
+        var has_id = false;
+        var has_resp = false;
+        for (0..fields) |idx| {
+            if (idx > 0) try w.writeByte(',');
+            if (idx == deep_pos) {
+                const k = rand.uintLessThan(u8, 3);
+                try w.writeAll(switch (k) {
+                    0 => "\"params\":",
+                    1 => if (rand.boolean()) "\"result\":" else "\"\\u0072esult\":",
+                    else => "\"error\":",
+                });
+                if (k != 0) has_resp = true;
+                try w.writeAll(deep);
+                continue;
+            }
+            switch (rand.uintLessThan(u8, 4)) {
+                0 => {
+                    const m = methods[rand.uintLessThan(usize, methods.len)];
+                    try w.writeAll(if (rand.boolean()) "\"method\":" else "\"m\\u0065thod\":");
+                    try writeJsonStr(m, w);
+                    exp_method = m;
+                },
+                1 => {
+                    const picked = ids[rand.uintLessThan(usize, ids.len)];
+                    try w.writeAll(if (rand.boolean()) "\"id\":" else "\"\\u0069d\":");
+                    if (picked) |id| {
+                        try writeId(w, id);
+                        exp_id = if (id == .null) null else id;
+                    } else {
+                        try w.writeAll("[1,2]");
+                        exp_id = null;
+                    }
+                    has_id = true;
+                },
+                2 => {
+                    try w.writeAll("\"pad\":");
+                    try writeJsonStr("}],\"id\":999,\\\"method\\\":", w);
+                },
+                else => {
+                    try w.writeAll("\"extra\":{\"nested\":[1,true,null]}");
+                },
+            }
+        }
+        try w.writeByte('}');
+        const res = try parseTooDeepFrame(alloc, out.written());
+        defer freeTooDeep(alloc, res);
+        const method_ok = exp_method != null and exp_method.?.len > 0;
+        if (method_ok and !has_id and !has_resp) {
+            try std.testing.expectEqualStrings(exp_method.?, res.notification);
+        } else {
+            try expectAnswerId(res, if (method_ok) exp_id else null);
+        }
+    }
+
+    const alphabet = "[]{}\"\\:, \t\r\nabc012";
+    var buf: [400]u8 = undefined;
+    for (0..400) |_| {
+        const len = rand.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        if (parseFrame(alloc, buf[0..len])) |frame| switch (frame) {
+            .message => |m| {
+                var copy = m;
+                freeMessage(alloc, &copy);
+            },
+            .too_deep => |td| freeTooDeep(alloc, td),
+        } else |_| {}
     }
 }
