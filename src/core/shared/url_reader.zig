@@ -189,7 +189,7 @@ fn inspect(raw: []const u8, depth: u8) Cut {
             cut = if (s >= url.authority_end + 3 and isSlashTokenAt(raw, s - 2, path_end)) prev_s else s;
             break;
         }
-        if (!isPlain(raw[s..pos], true, allow_at) or hasSecret(raw[s..pos])) {
+        if (text_utils.hasSecretTokenCutShort(raw[s..pos]) or !isSafePath(raw[s..pos], allow_at)) {
             cut = s;
             break;
         }
@@ -203,7 +203,7 @@ fn inspect(raw: []const u8, depth: u8) Cut {
         cut = scanPairs(raw, qpos + 1, qpos + 1 + url.query.?.len, trimmed_end, depth);
         qpos += 1 + url.query.?.len;
     }
-    if (cut == trimmed_end and url.fragment != null) {
+    if (cut == trimmed_end and url.fragment != null and !isSemver(url.fragment.?)) {
         cut = scanPairs(raw, qpos + 1, qpos + 1 + url.fragment.?.len, trimmed_end, depth);
     }
     return .{ .ui_start = if (keep_ui) ui_s else 0, .ui_end = if (keep_ui) ui_e else 0, .tail = cut };
@@ -312,12 +312,15 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
         } else break;
     }
     const full = i;
+    var excess: isize = 0;
+    for (slice[start..full]) |b| excess += if (b == ')') @as(isize, 1) else if (b == '(') -1 else 0;
     while (i > start) {
         const b = slice[i - 1];
-        const trailing = std.mem.findScalar(u8, "\"'<>`\\)},;!?", b) != null or
+        const trailing = std.mem.findScalar(u8, "\"'<>`\\},;!?", b) != null or (b == ')' and excess > 0) or
             (b == ']' and !std.mem.endsWith(u8, slice[start..i], redacted_text)) or
             (b == '.' and (i - start < 2 or slice[i - 2] != '.'));
         if (trailing) i -= 1 else break;
+        excess -= @intFromBool(b == ')');
     }
     return .{ i, full };
 }
@@ -451,7 +454,7 @@ pub noinline fn spanAt(
         const host = body[0 .. std.mem.findAny(u8, body, "/?#") orelse body.len];
         const mask_whole = !is_uri or tr.glued or tr.end <= after or
             std.mem.find(u8, body, "//") != null or
-            std.mem.findNone(u8, body[0..b_end], "/" ++ plain_ascii) != null or
+            (b_end > 0 and !isPlainUri(scheme, body[host.len..b_end], host)) or
             text_utils.hostHoldsKey(host) or hasSecret(slice[start..tr.end]);
         break :blk if (mask_whole) .{ .end = raw_end, .first = .{ start, raw_end } } else .{ .end = tr.end };
     };
@@ -556,18 +559,58 @@ noinline fn nestedCut(val: []const u8, depth: u8) ?usize {
     return if (c.whole or c.ui_end > 0) 0 else if (c.tail < sub.len) (if (pct) 0 else c.tail) else null;
 }
 
-fn isPlain(part: []const u8, allow_space: bool, allow_at: bool) bool {
+/// Whether a non-http(s) URI's host/port (or empty host for `file:`) and remaining
+/// path/query/fragment (trimmed of trailing `/[redacted]`) are all plain and safe.
+noinline fn isPlainUri(scheme: []const u8, rest: []const u8, host: []const u8) bool {
+    const ok_host = if (host.len == 0) std.ascii.eqlIgnoreCase(scheme, "file") else switch (hostEnd(host)) {
+        .end => |he| he == host.len or isPort(host[he + 1 ..]),
+        .unreadable => false,
+    };
+    const p = std.mem.findAny(u8, rest, "?#") orelse rest.len;
+    const h = std.mem.findScalarPos(u8, rest, p, '#') orelse rest.len;
+    return ok_host and std.mem.findNone(u8, rest[0..p], "/" ++ plain_ascii) == null and
+        (p == h or scanPairs(rest, p + 1, h, rest.len, 2) == rest.len) and
+        (h == rest.len or isSemver(rest[h + 1 ..]) or scanPairs(rest, h + 1, rest.len, rest.len, 2) == rest.len);
+}
+
+/// Whether a fragment is a tight `semver:` constraint (`0-9A-Za-z.+-^~`) with no secret token.
+noinline fn isSemver(f: []const u8) bool {
+    return f.len > 7 and std.mem.startsWith(u8, f, "semver:") and
+        std.mem.findNone(u8, f[7..], plain_ascii[0..65] ++ "^~") == null and !text_utils.hasSecretTokenCutShort(f);
+}
+
+/// Whether an http(s) path segment is plain with balanced parens and at most `%20`/`%28`/`%29`
+/// or valid safe percent-encoded UTF-8, with no secret token before or after decoding.
+noinline fn isSafePath(part: []const u8, allow_at: bool) bool {
+    if (std.mem.findAny(u8, part, "%()") == null) return isPlain(part, false, allow_at);
+    var buf: [2048]u8 = undefined;
+    if (part.len > buf.len or std.mem.findScalar(u8, part, ' ') != null) return false;
+    var n: usize, var i: usize = .{ 0, 0 };
+    while (i < part.len) : (n += 1) {
+        const e = part[i] == '%';
+        if (e and i + 2 >= part.len) return false;
+        buf[n] = if (e) (std.fmt.charToDigit(part[i + 1], 16) catch return false) * 16 + (std.fmt.charToDigit(part[i + 2], 16) catch return false) else part[i];
+        if (e and buf[n] < 0x80 and std.mem.findScalar(u8, " ()", buf[n]) == null) return false;
+        i += if (e) 3 else 1;
+    }
+    if (!isPlain(buf[0..n], true, allow_at) or text_utils.hasSecretTokenCutShort(buf[0..n])) return false;
+    for (buf[0..n], 0..) |c, j| if (std.mem.findScalar(u8, "-_.", c) != null and text_utils.hasSecretTokenCutShort(buf[j + 1 .. n])) return false;
+    return true;
+}
+
+// `allow_space` is true only from `isSafePath` (after rejecting raw `' '`), enabling decoded `%20` and balanced parens.
+noinline fn isPlain(part: []const u8, allow_space: bool, allow_at: bool) bool {
     if (std.mem.eql(u8, part, redacted_text)) return true;
     var has_hi = false;
+    var parens: usize = 0;
     var i: usize = 0;
     while (i < part.len) {
         const b = part[i];
         if (b < 0x80) {
-            if (std.mem.findScalar(u8, plain_ascii, b) != null or (allow_at and b == '@')) {
-                i += 1;
-            } else if (allow_space and std.mem.startsWith(u8, part[i..], "%20")) {
-                i += 3;
-            } else return false;
+            i += 1;
+            if (std.mem.findScalar(u8, plain_ascii, b) != null or (allow_at and b == '@') or (allow_space and b == ' ')) continue;
+            if (!allow_space or (b != '(' and (b != ')' or parens == 0))) return false;
+            parens = if (b == '(') parens + 1 else parens - 1;
         } else {
             const len = std.unicode.utf8ByteSequenceLength(b) catch return false;
             if (i + len > part.len) return false;
@@ -587,7 +630,7 @@ fn isPlain(part: []const u8, allow_space: bool, allow_at: bool) bool {
             i += len;
         }
     }
-    return !has_hi or text_utils.isLinkAddressText(part);
+    return parens == 0 and (!has_hi or text_utils.isLinkAddressText(part));
 }
 
 fn hasSecret(part: []const u8) bool {
@@ -1662,8 +1705,8 @@ test "single_url_rule: space escape, unicode, fragment, and edge cases" {
         .{ .in = "https://example.com/p/Bearer%20secret1234567890123456", .want = "https://example.com/p/[redacted]" },
         .{ .in = "https://example.com/p?sig%20=tok_test_S1", .want = "https://example.com/p?[redacted]" },
         .{ .in = "https://example.com/p?key%20=tok_test_K1", .want = "https://example.com/p?[redacted]" },
-        .{ .in = "https://example.com/p/a%20" ++ text_utils.repeat("b", 260), .want = "https://example.com/p/[redacted]" },
-        .{ .in = "https://example.com/caf%C3%A9/menu", .want = "https://example.com/[redacted]" },
+        .{ .in = "https://example.com/p/a%20" ++ text_utils.repeat("b", 2050), .want = "https://example.com/p/[redacted]" },
+        .{ .in = "https://example.com/caf%C3%A9/menu", .want = "https://example.com/caf%C3%A9/menu" },
         .{ .in = "https://example.com/#token=#tok_test_M1", .want = "https://example.com/#token=[redacted]" },
         .{ .in = "https://example.com/p?token=#tok_test_M1", .want = "https://example.com/p?token=[redacted]" },
         .{ .in = "https://example.com/p?tok_test_M1=sk-1234567890123456", .want = "https://example.com/p?[redacted]" },
@@ -2161,6 +2204,385 @@ test "single_url_rule: trailing punctuation query password is masked in free tex
             const out2 = try entry.f(a, out);
             errdefer std.debug.print("{s} idem in={s}\ngot={s}\nagain={s}\n", .{ entry.name, idem_in, out, out2 });
             try std.testing.expectEqualStrings(out, out2);
+        }
+    }
+}
+
+test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http URIs stay visible while secrets stay hidden" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const MaskFn = *const fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error![]const u8;
+    const fns = [_]struct { name: []const u8, f: MaskFn }{
+        .{ .name = "maskSecrets", .f = text_utils.maskSecrets },
+        .{ .name = "maskSecretsCutShort", .f = text_utils.maskSecretsCutShort },
+        .{ .name = "maskForDisplay", .f = maskForDisplay },
+    };
+
+    // http(s) URLs that must stay visible in both displayAlloc and free-text masking.
+    const visible_http = [_][]const u8{
+        "https://en.wikipedia.org/wiki/Zig_(programming_language)",
+        "https://de.wikipedia.org/wiki/K%C3%A4se",
+        "https://de.wikipedia.org/wiki/K%c3%a4se",
+        "https://de.wikipedia.org/wiki/K%C3%a4se",
+        "https://ja.wikipedia.org/wiki/%E3%83%86%E3%82%B9%E3%83%88",
+        "https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC",
+        "https://en.wikipedia.org/wiki/Caf%C3%A9_(disambiguation)",
+        "https://en.wikipedia.org/wiki/Zig_%28programming_language%29",
+        "https://en.wikipedia.org/wiki/A_(b_(c))",
+        "https://github.com/user/repo.git#semver:^5.0",
+        "https://github.com/vercel/next.js/tree/canary?ref=main",
+        "https://example.com/?page=2&sort=asc",
+        "https://example.com/search?q=token+limits&page=2",
+        "https://example.com/cb?code=summer&state=open",
+        "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz#0123456789abcdef0123456789abcdef01234567",
+        "https://example.com/p?next=https%3A%2F%2Fde.wikipedia.org%2Fwiki%2FK%25C3%25A4se",
+        "https://example.com/p/a%20" ++ text_utils.repeat("b", 260),
+    };
+    for (visible_http) |u| {
+        errdefer std.debug.print("visible_http: {s}\n", .{u});
+        try expectDisplay(u, u);
+        try expectStableDisplay(u);
+        for (fns) |entry| {
+            _ = arena_state.reset(.retain_capacity);
+            const out = try entry.f(arena_state.allocator(), u);
+            try std.testing.expectEqualStrings(u, out);
+        }
+    }
+
+    // Free-text wrappers and plain non-http(s) URIs that must stay visible.
+    const visible_free = [_][]const u8{
+        "[Zig](https://en.wikipedia.org/wiki/Zig_(programming_language))",
+        "(https://en.wikipedia.org/wiki/Zig_(programming_language))",
+        "[Zig](https://en.wikipedia.org/wiki/Zig_(programming_language)).",
+        "https://en.wikipedia.org/wiki/Zig_(programming_language).",
+        "[Zig](https://en.wikipedia.org/wiki/Zig_%28programming_language%29)",
+        "[A](https://en.wikipedia.org/wiki/A_(b_(c)))",
+        "[docs](https://example.com/docs)",
+        "(https://example.com/p)",
+        "REDIS_URL=redis://localhost:6379",
+        "redis://localhost:6379/0",
+        "redis://[::1]:6379/0",
+        "postgres://localhost/db",
+        "postgres://localhost:5432/mydb",
+        "amqp://mq:5672/vhost",
+        "mongodb+srv://cluster.example/prod",
+        "s3://bucket/path?versionId=abc",
+        "s3://bucket/path/to/file?versionId=abc",
+        "s3://bucket/path?versionId=abc&partNumber=1",
+        "s3://bucket/path?versionId=abc#top",
+        "s3://bucket/path?versionId=abc#semver:^5.0",
+        "git+https://github.com/user/repo.git#semver:^5.0",
+        "git+https://github.com/user/repo.git#v1.2.3",
+        "git+https://github.com/user/repo.git#semver:~1.2.3-alpha.1+build.4",
+        "file:///etc/passwd",
+        "s3://bucket/[redacted]",
+        "redis://localhost:6379/[redacted]",
+        "s3://[redacted]",
+    };
+    for (visible_free) |t| {
+        for (fns) |entry| {
+            _ = arena_state.reset(.retain_capacity);
+            const out = try entry.f(arena_state.allocator(), t);
+            errdefer std.debug.print("{s} visible_free in={s}\ngot={s}\n", .{ entry.name, t, out });
+            try std.testing.expectEqualStrings(t, out);
+            const again = try entry.f(arena_state.allocator(), out);
+            try std.testing.expectEqualStrings(out, again);
+        }
+    }
+
+    // Exact displayAlloc redactions (ASCII percent-escapes, forbidden UTF-8, unbalanced parens, key/sig, query/frag scope).
+    const masked_http_exact = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "https://example.com/wiki/%73k-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/%76ck_0123456789abcdef0123", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/sk%2dproj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/sk-proj-%31%32%33%34%35%36%37%38%39%30", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%2Fb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%3Bb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%40b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%3Fb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%23b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%3Db", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/%25C3%25A4", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/%2573k-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%00b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%1Fb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%7Fb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%5Cb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%22b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%27b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%3Cb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%3Eb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%60b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%5Bb%5D", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a[b]", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C2%A0b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C2%80b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C2%9Bb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C2%ADb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%E2%80%AEb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%E2%80%8Bb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%EF%BF%BDb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C0%AFb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%E0%80%AFb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%ED%A0%80b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C3", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%C", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%FFb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%ZZb", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a %C3%A4", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%28sk-proj-0123456789abcdef%29", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(Bearer%20sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se-sk-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se_vck_0123456789abcdef0123", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se.sk-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(Kase-sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se-sk-proj-0123%E2%80%A6", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/sk-proj-0123%E2%80%A6", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(b;token=x)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(password=foo)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/Bearer%20eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a(b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a)b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a)b(", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%28b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%29b%28", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/a(b/c)", .want = "https://example.com/[redacted]" },
+        .{ .in = "https://example.com/p?a=(1)", .want = "https://example.com/p?a=[redacted]" },
+        .{ .in = "https://example.com/p?a=%C3%A4", .want = "https://example.com/p?a=[redacted]" },
+        .{ .in = "https://example.com/p#a(1)", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p#%C3%A4", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p#semver:", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p#semver:sk-proj-0123456789abcdef", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p#semver:a=b", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p#other:secret", .want = "https://example.com/p#[redacted]" },
+        .{ .in = "https://example.com/p?key=name&sort=asc", .want = "https://example.com/p?key=[redacted]" },
+        .{ .in = "https://example.com/p?sig=none", .want = "https://example.com/p?sig=[redacted]" },
+        .{ .in = "https://example.com/p?ref=\\u0061bc&x=1", .want = "https://example.com/p?ref=[redacted]" },
+        .{ .in = "https://example.com/p?next=https%3A%2F%2Fa.com%2Fwiki%2F%2573k-proj-0123456789abcdef", .want = "https://example.com/p?next=[redacted]" },
+        .{ .in = "https://example.com/login?next=/home&token_type=bearer", .want = "https://example.com/login?next=[redacted]" },
+        .{ .in = "https://h/wiki/A_(b)?token=tok_test_S1", .want = "https://h/wiki/A_(b)?token=[redacted]" },
+        .{ .in = "https://h/wiki/%E6%9D%B1?token=tok_test_S2", .want = "https://h/wiki/%E6%9D%B1?token=[redacted]" },
+    };
+    for (masked_http_exact) |c| {
+        errdefer std.debug.print("masked_http_exact in={s}\n", .{c.in});
+        try expectDisplay(c.want, c.in);
+        try expectStableDisplay(c.in);
+    }
+
+    // Free-text query password with parens, and full hidden-secret matrix.
+    const free_exact = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "https://example.com/p?password=abc(1)", .want = "https://example.com/p?password=[redacted]" },
+        .{ .in = "https://example.com/p?password=abc)", .want = "https://example.com/p?password=[redacted]" },
+        .{ .in = "https://example.com/a(b)?password=abc)", .want = "https://example.com/a(b)?password=[redacted]" },
+        .{ .in = "https://example.com/a(b)?token=abc&page=2)", .want = "https://example.com/a(b)?token=[redacted])" },
+        .{ .in = "https://example.com/wiki/a(b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a)b", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a)b(", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/a%28b)", .want = "https://example.com/wiki/[redacted])" },
+        .{ .in = "redis://:6379", .want = "[redacted]" },
+        .{ .in = "redis://localhost:99999", .want = "[redacted]" },
+        .{ .in = "file://:80/etc/passwd", .want = "[redacted]" },
+        .{ .in = "s3://bucket//path", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path(1)", .want = "[redacted]" },
+        .{ .in = "s3://bucket/K%C3%A4se", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path?next=https://a.com/x", .want = "[redacted]" },
+        .{ .in = "s3://bucket?a=1/[redacted]", .want = "[redacted]" },
+    };
+    for (free_exact) |c| {
+        for (fns) |entry| {
+            _ = arena_state.reset(.retain_capacity);
+            const out = try entry.f(arena_state.allocator(), c.in);
+            errdefer std.debug.print("{s} free_exact in={s}\ngot={s}\n", .{ entry.name, c.in, out });
+            try std.testing.expectEqualStrings(c.want, out);
+            try std.testing.expectEqualStrings(out, try entry.f(arena_state.allocator(), out));
+        }
+    }
+
+    const ghp = "ghp_tok_test_" ++ text_utils.repeat("Z", 27);
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b2tfdGVzdF9qd3QifQ.c2lnbmF0dXJlMTIzNDU";
+    const k39 = "tok_test_" ++ text_utils.repeat("k", 30);
+    const s43 = "tok_test_" ++ text_utils.repeat("s", 34);
+    const hex64 = text_utils.repeat("ab12", 16);
+    const hidden_cases = [_]struct { in: []const u8, secret: []const u8 }{
+        .{ .in = "https://sam:tok_test_H1@h/p", .secret = "tok_test_H1" },
+        .{ .in = "HTTPS://sam:tok_test_H2@h", .secret = "tok_test_H2" },
+        .{ .in = "https://tok_test_H3@github.com/u/r.git", .secret = "tok_test_H3" },
+        .{ .in = "https://x-access-token:tok_test_H4@github.com/u/r.git", .secret = "tok_test_H4" },
+        .{ .in = "git+https://sam:tok_test_H5@h/r.git#semver:^5.0", .secret = "tok_test_H5" },
+        .{ .in = "git+https://tok_test_GH@github.com/user/repo.git#semver:^5.0", .secret = "tok_test_GH" },
+        .{ .in = "postgres://app:tok_test_D1@h:1/db", .secret = "tok_test_D1" },
+        .{ .in = "postgres://app:tok_test_D1s@h:1/db?sslmode=require", .secret = "tok_test_D1s" },
+        .{ .in = "postgres://app:tok_test_D1p%40x@h:1/db", .secret = "tok_test_D1p" },
+        .{ .in = "DATABASE_URL=postgres://app:tok_test_D1e@h:1/db", .secret = "tok_test_D1e" },
+        .{ .in = "DATABASE_URL=postgres://localhost:5432/mydb", .secret = "localhost" },
+        .{ .in = "postgresql://app:tok_test_D2@h:1/db", .secret = "tok_test_D2" },
+        .{ .in = "mysql://app:tok_test_D3@h:1/db", .secret = "tok_test_D3" },
+        .{ .in = "amqp://app:tok_test_D4@h:1/db", .secret = "tok_test_D4" },
+        .{ .in = "mongodb+srv://app:tok_test_D5@h:1/db", .secret = "tok_test_D5" },
+        .{ .in = "rediss://app:tok_test_D6@h:1/db", .secret = "tok_test_D6" },
+        .{ .in = "redis://:tok_test_D7@h:6379", .secret = "tok_test_D7" },
+        .{ .in = "redis://:tok_test_RD@cache:6379/0", .secret = "tok_test_RD" },
+        .{ .in = "postgres://bob:tok_test_P4@db/prod", .secret = "tok_test_P4" },
+        .{ .in = "postgres://bob:tok_test_PG@db:5432/prod", .secret = "tok_test_PG" },
+        .{ .in = "postgres://u:pw\"tok_test_LEAK...", .secret = "tok_test_LEAK" },
+        .{ .in = "postgres://[::1]:tok_test_P4/prod", .secret = "tok_test_P4" },
+        .{ .in = "https://h/p?token=tok_test_Q1", .secret = "tok_test_Q1" },
+        .{ .in = "https://h/p?access_token=tok_test_Q2&x=1", .secret = "tok_test_Q2" },
+        .{ .in = "https://h/p?page=2&api_key=tok_test_Q3", .secret = "tok_test_Q3" },
+        .{ .in = "https://h/p?key=" ++ k39, .secret = "tok_test_" },
+        .{ .in = "https://h/p?sig=" ++ s43 ++ "%3D", .secret = "tok_test_" },
+        .{ .in = "https://h/p?X-Amz-Credential=x&X-Amz-Signature=" ++ hex64, .secret = hex64 },
+        .{ .in = "s3://bucket/path?X-Amz-Credential=x&X-Amz-Signature=" ++ hex64, .secret = hex64 },
+        .{ .in = "s3://bucket/path?X-Amz-Signature=tok_test_S1", .secret = "tok_test_S1" },
+        .{ .in = "s3://bucket/path?a=1&token=tok_test_S2", .secret = "tok_test_S2" },
+        .{ .in = "s3://bucket/path?key=tok_test_S3", .secret = "tok_test_S3" },
+        .{ .in = "s3://bucket/path?sig=tok_test_S4", .secret = "tok_test_S4" },
+        .{ .in = "s3://bucket/path?ref=%61tok_test_S5", .secret = "tok_test_S5" },
+        .{ .in = "s3://bucket/path?ref=\\u0061tok_test_S6", .secret = "tok_test_S6" },
+        .{ .in = "s3://bucket/path?a=1;DATABASE_URL=postgres://u:tok_test_S7@h", .secret = "tok_test_S7" },
+        .{ .in = "s3://bucket/path?v=sk-proj-0123456789abcdef", .secret = "sk-proj" },
+        .{ .in = "s3://api.sk-proj-0123456789abcdef/path", .secret = "sk-proj" },
+        .{ .in = "https://h/p?password=tok_test_Q4", .secret = "tok_test_Q4" },
+        .{ .in = "https://h/p?client_id=a&client_secret=tok_test_Q5", .secret = "tok_test_Q5" },
+        .{ .in = "https://h/p#access_token=tok_test_Q6&token_type=bearer", .secret = "tok_test_Q6" },
+        .{ .in = "redis://localhost:6379?password=tok_test_Q7", .secret = "tok_test_Q7" },
+        .{ .in = "https://h/p?%74oken=tok_test_Q8", .secret = "tok_test_Q8" },
+        .{ .in = "https://h/p?tok\\u0065n=tok_test_Q9", .secret = "tok_test_Q9" },
+        .{ .in = "https://h/p?t=" ++ jwt, .secret = "t2tfdGVzd" },
+        .{ .in = "https://h/p?ref=\\u0061bc&x=1", .secret = "\\u0061bc" },
+        .{ .in = "https://h/wiki/A_(b)?token=tok_test_P1", .secret = "tok_test_P1" },
+        .{ .in = "https://h/wiki/%E6%9D%B1?token=tok_test_P2", .secret = "tok_test_P2" },
+        .{ .in = "https://h/x/(" ++ ghp ++ ")", .secret = "tok_test_" },
+        .{ .in = "https://h/x/%67hp_tok_test_" ++ text_utils.repeat("Z", 27), .secret = "tok_test_" },
+        .{ .in = "git+https://github.com/user/repo.git#token=tok_test_G1", .secret = "tok_test_G1" },
+        .{ .in = "git+https://github.com/user/repo.git#semver:sk-proj-0123456789abcdef", .secret = "sk-proj" },
+        .{ .in = "git+https://github.com/user/repo.git#semver:tok_test_G2@bar", .secret = "tok_test_G2" },
+        .{ .in = "git+https://github.com/user/repo.git#semver:a=tok_test_G3", .secret = "tok_test_G3" },
+        .{ .in = "git+https://github.com/user/repo.git#other:tok_test_G4", .secret = "tok_test_G4" },
+        .{ .in = "git+https://h/r.git#semver:^5.0&token=tok_test_G5", .secret = "tok_test_G5" },
+        .{ .in = "redis://localhost:6379/" ++ ghp, .secret = "tok_test_" },
+        .{ .in = "https://h/x/" ++ ghp ++ "/y", .secret = "tok_test_" },
+        .{ .in = "https://h/x/sk-proj-0123456789abcdef", .secret = "0123456789abcdef" },
+        .{ .in = "https://h/verify/" ++ jwt, .secret = "t2tfdGVzd" },
+        .{ .in = "https://api.telegram.org/bot123456:tok_test_TG/send", .secret = "tok_test_TG" },
+        .{ .in = "https://example.com/wiki/a(Bearer 1234567890abcdef)", .secret = "1234567890abcdef" },
+    };
+    for (hidden_cases) |c| {
+        const shown = try displayAlloc(alloc, c.in);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, c.secret) == null);
+        for (fns) |entry| {
+            _ = arena_state.reset(.retain_capacity);
+            const out = try entry.f(arena_state.allocator(), c.in);
+            errdefer std.debug.print("{s} leaked {s} in {s} -> {s}\n", .{ entry.name, c.secret, c.in, out });
+            try std.testing.expect(std.mem.find(u8, out, c.secret) == null);
+            try std.testing.expectEqualStrings(out, try entry.f(arena_state.allocator(), out));
+        }
+    }
+}
+
+test "single_url_rule: seeded fuzz checks path parens, percent escapes, secrets, non-http URIs, and idempotence" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x20261231);
+    const rng = prng.random();
+    const secrets = [_][]const u8{
+        "sk-proj-0123456789abcdef",
+        "ghp_tok_test_" ++ text_utils.repeat("Q", 27),
+        "vck_0123456789abcdef0123",
+    };
+    const bad_utf8 = [_][]const u8{ "%C2%A0", "%C2%85", "%C2%9B", "%C2%AD", "%E2%80%AE", "%E2%80%8B", "%EF%BF%BD", "%C0%AF", "%ED%A0%80", "%C3", "%C", "%", "%FF", "%ZZ", "%25C3%25A4", "%2F", "%3B", "%40", "%3D", "%00", "%1B", "%7F", "%5C" };
+    const good_utf8 = [_][]const u8{ "%C3%A4", "%c3%a4", "%E6%9D%B1", "%E3%83%86", "%20", "%28", "%29", "a", "Z", "9", "_", "-", "(", ")" };
+    const schemes = [_][]const u8{ "redis", "postgres", "s3", "amqp", "mongodb+srv", "git+https", "file" };
+    for (0..800) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        var buf: std.ArrayList(u8) = .empty;
+        const kind = iter % 5;
+        if (kind == 0) {
+            // Random http(s) path segment with mixed parens and UTF-8 / ASCII percent escapes.
+            try buf.appendSlice(a, "https://example.com/wiki/");
+            const n = 1 + rng.uintLessThan(usize, 10);
+            for (0..n) |_| try buf.appendSlice(a, good_utf8[rng.uintLessThan(usize, good_utf8.len)]);
+            const url = buf.items;
+            const shown = try displayAlloc(a, url);
+            try std.testing.expectEqualStrings(shown, try displayAlloc(a, shown));
+            // Kept unmasked iff decoded parens are balanced.
+            const seg = url["https://example.com/wiki/".len..];
+            var depth: isize = 0;
+            var balanced = true;
+            var i: usize = 0;
+            while (i < seg.len) {
+                if (seg[i] == '(' or std.mem.startsWith(u8, seg[i..], "%28")) {
+                    depth += 1;
+                } else if (seg[i] == ')' or std.mem.startsWith(u8, seg[i..], "%29")) {
+                    depth -= 1;
+                    if (depth < 0) balanced = false;
+                }
+                i += if (seg[i] == '%') 3 else 1;
+            }
+            if (depth != 0) balanced = false;
+            try std.testing.expectEqual(balanced, std.mem.eql(u8, shown, url));
+        } else if (kind == 1) {
+            // Forbidden UTF-8 or percent-encoded ASCII must always be masked.
+            const b = bad_utf8[rng.uintLessThan(usize, bad_utf8.len)];
+            try buf.appendSlice(a, "https://example.com/wiki/pre_");
+            try buf.appendSlice(a, b);
+            try buf.appendSlice(a, "_post");
+            const shown = try displayAlloc(a, buf.items);
+            try std.testing.expectEqualStrings("https://example.com/wiki/[redacted]", shown);
+            try std.testing.expectEqualStrings(shown, try displayAlloc(a, shown));
+            const m = try maskForDisplay(a, buf.items);
+            try std.testing.expect(std.mem.find(u8, m, b) == null);
+            try std.testing.expectEqualStrings(m, try maskForDisplay(a, m));
+        } else if (kind == 2) {
+            // Random ASCII byte (< 0x80) percent-encoded in path: only %20, %28, %29 allowed.
+            const byte: u8 = rng.uintLessThan(u8, 0x80);
+            if (byte == ' ' or byte == '(' or byte == ')') continue;
+            var hex: [3]u8 = undefined;
+            _ = std.mem.print(&hex, "%{X:0>2}", .{byte}) catch unreachable;
+            const url = try std.mem.concat(a, u8, &.{ "https://example.com/wiki/x", &hex, "y" });
+            const shown = try displayAlloc(a, url);
+            try std.testing.expectEqualStrings("https://example.com/wiki/[redacted]", shown);
+        } else if (kind == 3) {
+            // Embedded raw or percent-prefixed secret in http(s) path must never survive.
+            const sec = secrets[rng.uintLessThan(usize, secrets.len)];
+            const wrap = rng.uintLessThan(usize, 4);
+            const url = switch (wrap) {
+                0 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/a(", sec, ")" }),
+                1 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/K%C3%A4se-", sec }),
+                2 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/a%20", sec }),
+                else => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/", sec[0..12], "%E2%80%A6" }),
+            };
+            const shown = try displayAlloc(a, url);
+            const masked = try maskForDisplay(a, url);
+            const needle = sec[0..8];
+            errdefer std.debug.print("fuzz secret leaked url={s}\nshown={s}\nmasked={s}\n", .{ url, shown, masked });
+            try std.testing.expect(std.mem.find(u8, shown, needle) == null);
+            try std.testing.expect(std.mem.find(u8, masked, needle) == null);
+            try std.testing.expectEqualStrings(shown, try displayAlloc(a, shown));
+            try std.testing.expectEqualStrings(masked, try maskForDisplay(a, masked));
+        } else {
+            // Random non-http(s) URIs with credentials/bad ports/secret params must hide tag.
+            const sc = schemes[rng.uintLessThan(usize, schemes.len)];
+            const tag = "tok_test_FZ";
+            const shape = rng.uintLessThan(usize, 5);
+            const url = switch (shape) {
+                0 => try std.mem.concat(a, u8, &.{ sc, "://u:", tag, "@host:6379/db" }),
+                1 => try std.mem.concat(a, u8, &.{ sc, "://host:", tag, "/db" }),
+                2 => try std.mem.concat(a, u8, &.{ sc, "://host/p?token=", tag }),
+                3 => try std.mem.concat(a, u8, &.{ sc, "://host/p#semver:^1.0&sig=", tag }),
+                else => try std.mem.concat(a, u8, &.{ sc, "://host/p?ref=%61", tag }),
+            };
+            const masked = try maskForDisplay(a, url);
+            errdefer std.debug.print("fuzz uri leaked url={s} -> {s}\n", .{ url, masked });
+            try std.testing.expect(std.mem.find(u8, masked, tag) == null);
+            try std.testing.expectEqualStrings(masked, try maskForDisplay(a, masked));
         }
     }
 }
