@@ -2,7 +2,7 @@ name: Release build
 
 # Reusable unsigned release-build workflow shared by release-dry-run.yml and
 # (in a follow-up) release.yml. Builds the three split-opt targets natively
-# and cross-builds x86_64-macos from Linux, verifies each binary, and guards
+# and cross-builds x86_64-macos from macOS, verifies each binary, and guards
 # all four artifacts without signing, notarization, tagging, or publishing.
 
 on:
@@ -197,7 +197,7 @@ jobs:
 
   build-macos-x86_64:
     name: Build macos-x86_64 (unsigned)
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     timeout-minutes: 120
     permissions:
       contents: read
@@ -215,35 +215,77 @@ jobs:
           version: "0.17.1"
           use-cache: false
 
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
       - name: Build
         env:
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.require_oauth_secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
           REQUIRE_OAUTH_SECRET: ${{ inputs.require_oauth_secret }}
+          ENFORCE_ARTIFACT: ${{ inputs.enforce_artifact }}
+          TARGET: x86_64-macos
+          CHANNEL: ${{ inputs.channel }}
+          LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          if [ "$REQUIRE_OAUTH_SECRET" = true ] && [ -z "${FX_GOOGLE_OAUTH_CLIENT_SECRET:-}" ]; then
-            echo "::error::FX_GOOGLE_OAUTH_CLIENT_SECRET is required when require_oauth_secret is true"
+          if [ "$CHANNEL" != stable ] && [ "$CHANNEL" != dev ]; then
+            echo "::error::channel must be 'stable' or 'dev', got ${CHANNEL}"
             exit 1
           fi
-          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
+          work="$RUNNER_TEMP/split-opt"
+          out="$RUNNER_TEMP/release-out"
+          rm -rf "$work" "$out"
+          mkdir -p "$work" "$out"
+          args=(
+            --target "$TARGET"
+            --artifact fx
+            --update-channel "$CHANNEL"
+            --llvm-bin "$LLVM_BIN"
+            --work-dir "$work"
+            --output "$out/fx"
+            --keep-pre-strip
+          )
+          if [ "$REQUIRE_OAUTH_SECRET" = true ]; then
+            args+=(--require-oauth-secret)
+          fi
+          if [ "$ENFORCE_ARTIFACT" != true ]; then
+            args+=(--no-enforce-artifact)
+          fi
+          python3 -B -m scripts.split_opt_build "${args[@]}"
 
       - name: Check the unsigned Intel binary
         id: binary
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          python3 -B -m scripts.check_stable zig-out/bin/fx
-          file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
-          grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
-          (cd zig-out/bin && sha256sum fx > fx.sha256)
-          echo "sha256=$(cut -d' ' -f1 zig-out/bin/fx.sha256)" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/release-out"
+          pre="$RUNNER_TEMP/split-opt/fx.pre-strip"
+          chmod +x "$out/fx"
+          if [ "$CHANNEL" = stable ]; then
+            python3 -B -m scripts.check_stable "$out/fx"
+          fi
+          test "$(xcrun lipo -archs "$out/fx")" = x86_64
+          codesign --verify --strict --verbose=2 "$out/fx"
+          python3 -B -m scripts.check_forbidden_symbols \
+            --binary "$pre" \
+            --check-binary-symbols \
+            --require-symbols \
+            --min-simple-panic 20 \
+            --link-map "$RUNNER_TEMP/split-opt/fx.link.map"
+          (cd "$out" && shasum -a 256 fx > fx.sha256)
+          echo "sha256=$(cut -d' ' -f1 "$out/fx.sha256")" >> "$GITHUB_OUTPUT"
 
       - name: Upload the unsigned Intel binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-macos-x86_64
           path: |
-            zig-out/bin/fx
-            zig-out/bin/fx.sha256
+            ${{ runner.temp }}/release-out/fx
+            ${{ runner.temp }}/release-out/fx.sha256
           retention-days: ${{ inputs.retention_days }}
           if-no-files-found: error
 

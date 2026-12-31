@@ -522,7 +522,7 @@ const App = struct {
     }
 
     pub fn promptPolicy(_: *const Self, agent: *const agents.Agent) prompt_policy.Policy {
-        var policy = builtin_context.prompt_policy;
+        var policy = builtin_context.promptPolicy();
         if (agent.profile.system_prompt) |system_prompt| policy.system_prompt = system_prompt;
         return policy;
     }
@@ -1049,7 +1049,7 @@ const App = struct {
 
         if (launch.modifiers.profile_name) |name| {
             if (comptime host_profile.tools) {
-                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+                try ProfileAppRuntime.applyLaunchProfile(app, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             }
         }
         const launch_profile = &app.main_agent.profile.profile;
@@ -5666,7 +5666,7 @@ const App = struct {
     /// Applies profile `name` to instance `agent`.
     pub fn applyInstanceProfile(self: *App, agent: *agents.Agent, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyProfile(self, agent, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.reportProfile(self, agent, "instance");
             try ProfileAppRuntime.noticeProfileWarnings(self, agent);
         }
@@ -5676,7 +5676,7 @@ const App = struct {
     /// `--profile` would have: its tools, prompt, and permission mode.
     pub fn applyFirstInstanceProfile(self: *App, name: []const u8) !void {
         if (comptime host_profile.tools) {
-            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.prompt_policy.system_prompt, builtin_tools.advertisement_set);
+            try ProfileAppRuntime.applyLaunchProfile(self, name, builtin_context.promptPolicy().system_prompt, builtin_tools.advertisement_set);
             try ProfileAppRuntime.applyLaunchMode(self);
         }
     }
@@ -6865,12 +6865,13 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
         try writeStderrFast("fx: FX_AUTH_MODE must be local or host-managed\n");
         exitFast(1);
     };
-    const cfg = if (cli_args.len == 0)
+    var cfg = if (cli_args.len == 0)
         emptyEntryConfig(auth_mode)
     else if (needsFullEntryConfig(cli_args))
         fullEntryConfig(auth_mode)
     else
         localEntryConfig(auth_mode);
+    if (needsLocalToolSet(cli_args)) cfg.tool_set = builtinToolSet();
 
     var early_threaded: ?std.Io.Threaded = null;
     defer if (early_threaded) |*threaded| threaded.deinit();
@@ -7052,6 +7053,11 @@ fn needsFullEntryConfig(args: []const [:0]const u8) bool {
         std.mem.eql(u8, command, "issue");
 }
 
+fn needsLocalToolSet(args: []const [:0]const u8) bool {
+    const command = cli_surface.commandAfterGlobalLaunchArgs(args) orelse return false;
+    return std.mem.eql(u8, command, "permissions") or std.mem.eql(u8, command, "mcp") or std.mem.eql(u8, command, "doctor");
+}
+
 fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
     if (cli_surface.plainCommandHelp(builtin_commands.top_level_registry, args) != null) return false;
     if (needsFullEntryConfig(args)) return true;
@@ -7209,6 +7215,17 @@ test "full entry config commands also use early threaded io" {
         @as([:0]const u8, "--no-additional-dirs"),
         @as([:0]const u8, "acp"),
     }));
+}
+
+test "only local commands that inspect tools request the built-in tool set" {
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "permissions")}));
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "mcp")}));
+    try std.testing.expect(needsLocalToolSet(&.{@as([:0]const u8, "doctor")}));
+    try std.testing.expect(needsLocalToolSet(&.{ "--profile", "p", "doctor" }));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "--version")}));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "status")}));
+    try std.testing.expect(!needsLocalToolSet(&.{@as([:0]const u8, "sessions")}));
+    try std.testing.expect(!needsLocalToolSet(&.{}));
 }
 
 test "plain command help does not request early threaded io" {
@@ -8564,7 +8581,7 @@ test "native app preserves the built-in tool set without workspace metadata" {
     try std.testing.expectEqual(builtin_tools.advertisement_set.order.len, advertised.order.len);
 }
 
-fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
+noinline fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     return .{
         .version = version,
         .revision = build_options.git_commit,
@@ -8582,7 +8599,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .process_provider = shell_process_provider.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,
-        .prompt_policy = builtin_context.prompt_policy,
+        .prompt_policy = builtin_context.promptPolicy(),
         .skill_root_policy = builtin_skills.root_policy,
         .ignored_list_entries = &ignored_list_entries,
         .max_list_entries = max_list_entries,
@@ -8631,7 +8648,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .max_history_turns = 0,
         .context_registry = default_context_registry,
         .mode_registry = builtin_modes.registry,
-        .tool_set = builtin_tools.advertisement_set,
+        .tool_set = tool_set_contract.empty,
         .inspect_mcp_profile_config = builtin_mcp.inspectProfileConfig,
         .inspect_mcp_local_config = builtin_mcp.inspectLocalConfig,
         .load_mcp_host = builtin_mcp.loadHost,
@@ -8640,7 +8657,7 @@ fn localEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     };
 }
 
-fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
+noinline fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
     return .{
         .version = version,
         .revision = build_options.git_commit,
@@ -8676,6 +8693,10 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .mcp_server_names = builtin_mcp.configuredServerNames,
         .acp_runner = .{ .run_fn = runAcpServer },
     };
+}
+
+noinline fn builtinToolSet() tool_set_contract.ToolSet {
+    return builtin_tools.advertisement_set;
 }
 
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
