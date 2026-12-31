@@ -63,7 +63,7 @@ CI runs every file on each PR, split into 12 parts, each file in its own process
 4. Turn the trace on: set `FX_TRACE_LOG` to a file in the check's profile.
 5. Wait for what the user sees: `waitForText()`, `waitForStableGrid()`, `waitForComposer()`, or `waitForSessionEnd()`. Before you read the saved session or send the next message after a reply, use `waitForReplyAndTurnEnd()`: a reply's text can show before its turn ends.
 6. Check only what comes out (see the top of this file).
-7. Add to the closest existing file first. A new file goes at the root of `tests/e2e/`, named `<area>.test.ts` (`tui-<area>.test.ts` for terminal flows), with its CI entries in the same change: a weight in `ci-shard-weights.json`, a line in `scripts/pgso/corpus.json`, and the macOS entries when it differs by platform. The wiring check names any missing entry.
+7. Add to the closest existing file first. A new file goes at the root of `tests/e2e/`, named `<area>.test.ts` (`tui-<area>.test.ts` for terminal flows), with its CI entries in the same change: a weight in `ci-shard-weights.json`, a weight in `macos-shard-weights.json`, and an entry in `macos-platform-tests.json` when it differs by platform. The wiring check names any missing entry.
 
 ## Never
 

@@ -1243,11 +1243,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target="aarch64-linux",
                 total_delta_bytes=20 * KIB,
                 diff=diff,
-                pgso_ratio=0.53,
-                pgso_nightly_sha="1" * 40,
             )
             self.assertIn("+20.00 KiB", md)
-            self.assertIn("Estimated PGSO delta", md)
             self.assertIn("Top 10 growing namespaces", md)
             self.assertIn("Top 15 growing functions", md)
             self.assertIn("`core.agent`", md)
@@ -1357,15 +1354,13 @@ class BinarySizeBudgetTests(unittest.TestCase):
             )
             self.assertNotEqual(0, missing_res.returncode)
 
-    def test_attribute_cli_supports_nm_inputs_and_rejects_bad_pgso_ratio(self) -> None:
+    def test_attribute_cli_supports_nm_inputs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-binary-size-nm-") as tmp:
             root = pathlib.Path(tmp)
             base_nm = root / "base.nm"
             head_nm = root / "head.nm"
             base_nm.write_text("00001000 00000100 T core.agent.run\n", encoding="utf-8")
             head_nm.write_text("00001000 00000500 T core.agent.run\n", encoding="utf-8")
-            bad_pgso = root / "pgso.json"
-            bad_pgso.write_text('{"nightly_sha":"' + "a" * 40 + '","targets":{"aarch64-linux":{"ratio":true}}}', encoding="utf-8")
             res = subprocess.run(
                 [
                     sys.executable, "-m", "scripts.binary_size_attribution",
@@ -1373,7 +1368,6 @@ class BinarySizeBudgetTests(unittest.TestCase):
                     "--total-delta-bytes", "16384",
                     "--base-nm", str(base_nm),
                     "--head-nm", str(head_nm),
-                    "--pgso-estimate-json", str(bad_pgso),
                     "--output-json", str(root / "attr.json"),
                     "--output-markdown", str(root / "attr.md"),
                 ],
@@ -1382,12 +1376,11 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertEqual(0, res.returncode, res.stdout + res.stderr)
             md = (root / "attr.md").read_text(encoding="utf-8")
             self.assertIn("`core.agent.run`", md)
-            self.assertIn("unavailable", md)
 
     def test_enforced_failure_still_runs_attribution_and_uploads(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
-        for step_name in ("Estimate the PGSO size", "Attribute Linux size growth", "Upload size growth attribution"):
+        for step_name in ("Attribute Linux size growth", "Upload size growth attribution"):
             step = workflow_step(workflow, f"      - name: {step_name}\n")
             self.assertIn("!cancelled()", step, step_name)
         for step_name in ("Annotate notable growth", "Upload binaries for investigation"):

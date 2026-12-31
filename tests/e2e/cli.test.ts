@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import {
   chmodSync,
   closeSync,
+  constants,
   existsSync,
   linkSync,
   lstatSync,
@@ -20,6 +21,7 @@ import {
   symlinkSync,
   utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { homedir, platform, tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
@@ -6392,6 +6394,321 @@ describe("cli: status", () => {
     }
   }, TIMEOUT);
 
+  test("FX_HOME rejects root, home, ancestors, and symlinks to them without changing permissions", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-guard-")));
+    const modeOf = (p: string) => lstatSync(p).mode & 0o777;
+    try {
+      chmodSync(root, 0o755);
+      const home = join(root, "home");
+      const sub = join(home, "sub");
+      const workspace = join(root, "workspace");
+      const traceLog = join(workspace, "trace.log");
+      const linkToHome = join(root, "link-to-home");
+      const linkToRoot = join(root, "link-to-root");
+      const linkToRootFs = join(root, "link-to-root-fs");
+      const realOther = join(root, "real-other");
+      const linkToOther = join(root, "link-to-other");
+      mkdirSync(sub, { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      mkdirSync(realOther, { mode: 0o755 });
+      chmodSync(home, 0o755);
+      chmodSync(sub, 0o755);
+      chmodSync(realOther, 0o755);
+      symlinkSync(home, linkToHome);
+      symlinkSync(root, linkToRoot);
+      symlinkSync("/", linkToRootFs);
+      symlinkSync(realOther, linkToOther);
+
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        HOME: home,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+      };
+      const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+      const rootErr = "fx: FX_HOME can't be the root folder\n";
+      const unresolvableErr = "fx: can't find the folder in FX_HOME; check the path\n";
+      const homeEntriesBefore = readdirSync(home).sort();
+
+      const loopLink = join(root, "loop");
+      symlinkSync("loop", loopLink);
+
+      const rejected: Array<[string, string]> = [
+        [`${home}/.`, homeErr],
+        [`${home}/sub/..`, homeErr],
+        [`${home}/missing/..`, homeErr],
+        [`${home}/..`, homeErr],
+        [root, homeErr],
+        ["/.", rootErr],
+        [linkToHome, homeErr],
+        [`${linkToHome}/.`, homeErr],
+        [`${linkToHome}/missing/..`, homeErr],
+        [`${linkToRoot}/home`, homeErr],
+        [linkToRoot, homeErr],
+        [linkToRootFs, rootErr],
+        [loopLink, unresolvableErr],
+      ];
+
+      for (const [fxHome, expectedErr] of rejected) {
+        for (const args of [
+          ["status"],
+          ["mcp", "add", "probe", "--", "/bin/echo", "hi"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+          expect({ fxHome, args, code: res.code, stderr: res.stderr }).toEqual({
+            fxHome,
+            args,
+            code: 1,
+            stderr: expectedErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+          expect(readdirSync(home).sort()).toEqual(homeEntriesBefore);
+          expect(existsSync(join(root, "mcp.json"))).toBe(false);
+          expect(existsSync(join(root, "settings.json"))).toBe(false);
+          expect(existsSync(traceLog)).toBe(false);
+        }
+      }
+
+      // Symlinked HOME matches real home and its ancestors too.
+      const viaLinkedHome = await runFx(["status"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: linkToHome, FX_HOME: home },
+      });
+      expect(viaLinkedHome.code).toBe(1);
+      expect(viaLinkedHome.stderr).toBe(homeErr);
+
+      // Trailing "/." on a symlinked custom profile normalizes to the symlink, so it is refused.
+      const linkedLeaf = await runFx(["config", "set", "theme", "light"], {
+        cwd: workspace,
+        env: { ...baseEnv, FX_HOME: `${linkToOther}/.` },
+      });
+      expect(linkedLeaf.code).toBe(1);
+      expect(modeOf(realOther)).toBe(0o755);
+
+      // Allowed: sibling prefix, child under symlinked parent, and normalized child with "/.".
+      const sibling = join(root, "home-other");
+      const viaLink = join(linkToRoot, "home-fx");
+      const withDotBase = join(home, "my-fx");
+      for (const [fxHome, expectedDisplay] of [
+        [sibling, sibling],
+        [viaLink, viaLink],
+        [`${withDotBase}/.`, withDotBase],
+      ] as const) {
+        const st = await runFx(["status", "--json"], { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(expectedDisplay);
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: fxHome },
+        });
+        expect(add.code).toBe(0);
+      }
+
+      // Unset HOME with a valid FX_HOME remains allowed.
+      const noHomeFx = join(root, "no-home-fx");
+      const noHomeSt = await runFx(["status", "--json"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: undefined, FX_HOME: noHomeFx },
+      });
+      expect(noHomeSt.code).toBe(0);
+      expect(JSON.parse(noHomeSt.stdout).fx_home).toBe(noHomeFx);
+
+      if (platform() === "darwin") {
+        const dataHome = `/System/Volumes/Data${home}`;
+        const dataRoot = `/System/Volumes/Data${root}`;
+        const dataLink = join(root, "fl");
+        symlinkSync(dataRoot, dataLink);
+        for (const [envHome, fxHome] of [
+          [home, dataHome],
+          [home, `${dataHome}/.`],
+          [home, `${dataHome}/missing/..`],
+          [home, dataRoot],
+          [dataHome, home],
+          [home, join(dataLink, "home")],
+        ] as const) {
+          const res = await runFx(["config", "set", "theme", "light"], {
+            cwd: workspace,
+            env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+          });
+          expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+            envHome,
+            fxHome,
+            code: 1,
+            stderr: homeErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+        }
+
+        const dataOk = `/System/Volumes/Data${join(root, "data-ok")}`;
+        const dataOkSt = await runFx(["status", "--json"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: dataOk },
+        });
+        expect(dataOkSt.code).toBe(0);
+
+        // Exact PATH_MAX (1024 B) path fails closed both directly and through a short symlink.
+        let cur = root;
+        const targetCurLen = 1022;
+        while (cur.length < targetCurLen) {
+          const rem = targetCurLen - cur.length;
+          const segLen = rem <= 65 ? rem - 1 : rem === 66 ? 63 : 64;
+          cur = join(cur, "d".repeat(segLen));
+        }
+        mkdirSync(cur, { recursive: true, mode: 0o755 });
+        const shortDeep = join(root, "s");
+        symlinkSync(cur, shortDeep);
+        const mk = spawnSync("/bin/mkdir", ["-m", "755", "h"], { cwd: cur, encoding: "utf8" });
+        expect(mk.status).toBe(0);
+        const deepHomeViaLink = join(shortDeep, "h");
+        const deepMode = () => spawnSync("/usr/bin/stat", ["-f", "%Lp", "h"], { cwd: cur, encoding: "utf8" }).stdout.trim();
+        try {
+          for (const [envHome, fxHome] of [
+            [`${cur}/h`, `${cur}/H`],
+            [deepHomeViaLink, join(shortDeep, "H")],
+          ] as const) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: workspace,
+              env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+            });
+            expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+              envHome,
+              fxHome,
+              code: 1,
+              stderr: unresolvableErr,
+            });
+            expect(deepMode()).toBe("755");
+          }
+        } finally {
+          spawnSync("/bin/rm", ["-rf", "h"], { cwd: cur });
+        }
+      }
+
+      expect(modeOf(home)).toBe(0o755);
+      expect(modeOf(root)).toBe(0o755);
+    } finally {
+      chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME and ~/.fx preserve 0.0.21 saved profiles with 0755 folder mode", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-compat-")));
+    try {
+      for (const kind of ["default", "custom"] as const) {
+        const caseRoot = join(root, kind);
+        const home = join(caseRoot, "home");
+        const workspace = join(caseRoot, "workspace");
+        const profileDir = kind === "default" ? join(home, ".fx") : join(caseRoot, "custom-021");
+        mkdirSync(home, { recursive: true, mode: 0o755 });
+        mkdirSync(workspace, { recursive: true, mode: 0o755 });
+        mkdirSync(profileDir, { recursive: true, mode: 0o755 });
+        chmodSync(profileDir, 0o755);
+
+        const authBytes =
+          JSON.stringify({
+            version: 1,
+            issuer: "https://vercel.com",
+            client_id: "test-client",
+            access_token: SEEDED_GATEWAY_TOKEN,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: Date.now() + 60 * 60 * 1000,
+            scope: "openid",
+            token_type: "Bearer",
+          }) + "\n";
+        const apiKeyBytes = "fx-compat-api-key\n";
+        const geminiKeyBytes = "fx-compat-gemini-key\n";
+        const settingsBytes = JSON.stringify({ theme: "dark" }) + "\n";
+        writeFileSync(join(profileDir, "auth.json"), authBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "api-key"), apiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "gemini-api-key"), geminiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "settings.json"), settingsBytes, { mode: 0o600 });
+        for (const name of ["auth.json", "api-key", "gemini-api-key", "settings.json"]) {
+          chmodSync(join(profileDir, name), 0o600);
+        }
+
+        const env = {
+          ...NO_GATEWAY_AUTH,
+          ...NO_SETTING_ENV,
+          HOME: home,
+          FX_HOME: kind === "custom" ? profileDir : undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+        };
+        const st = await runFx(["status", "--json"], { cwd: workspace, env });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(profileDir);
+
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], { cwd: workspace, env });
+        expect(add.code).toBe(0);
+        expect(lstatSync(profileDir).mode & 0o777).toBe(0o700);
+        expect(readFileSync(join(profileDir, "auth.json"), "utf8")).toBe(authBytes);
+        expect(readFileSync(join(profileDir, "api-key"), "utf8")).toBe(apiKeyBytes);
+        expect(readFileSync(join(profileDir, "gemini-api-key"), "utf8")).toBe(geminiKeyBytes);
+        expect(readFileSync(join(profileDir, "settings.json"), "utf8")).toBe(settingsBytes);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME fixed-seed fuzz never changes home or ancestor permissions", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-fuzz-")));
+    const root = join(outer, "a", "b", "r");
+    const seed = 0x2026_1230;
+    let state = seed >>> 0;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const steps: string[] = [];
+    try {
+      const home = join(root, "home");
+      const workspace = join(outer, "workspace");
+      mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      chmodSync(outer, 0o755);
+      chmodSync(root, 0o755);
+      chmodSync(home, 0o755);
+      symlinkSync(home, join(root, "lh"));
+      symlinkSync(root, join(root, "lr"));
+
+      const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
+      const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      for (let i = 0; i < 24; i++) {
+        let candidate = bases[next() % bases.length];
+        const depth = next() % 3;
+        for (let d = 0; d < depth; d++) {
+          const sepStr = next() % 3 === 0 ? "//" : "/";
+          candidate += sepStr + parts[next() % parts.length];
+        }
+        steps.push(candidate);
+        await runFx(["config", "set", "theme", "light"], {
+          cwd: workspace,
+          env: {
+            ...NO_GATEWAY_AUTH,
+            ...NO_SETTING_ENV,
+            HOME: home,
+            FX_HOME: candidate,
+            FX_DISABLE_KEYCHAIN: "1",
+          },
+        });
+        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+    } catch (err) {
+      throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
+    } finally {
+      chmodSync(outer, 0o755);
+      if (existsSync(root)) chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fresh and resumed asks retain an unavailable exact login with an environment key", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-ask-exact-source-"));
     const gateway = startFakeGateway([
@@ -9386,6 +9703,296 @@ describe("cli: logout", () => {
       }
       expect(non200TwoXx).toBeGreaterThan(0);
       expect(nonTwoXx).toBeGreaterThan(0);
+    },
+    60_000,
+  );
+
+  test(
+    "pending revocation retries 500 then 200, unblocks future-pinned lease, and keeps 0.0.21 files",
+    async () => {
+      // 1. 500 then 200 retry preserves 0.0.21 api-key and settings.json.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const tracePath = join(realHome, "pending-retry.log");
+        const apiKeyValue = "vck_saved_0021_key";
+        const settingsValue = JSON.stringify({ provider: "gateway" }) + "\n";
+        const server = startRevokeServer(
+          (attempt) => ({ status: attempt < 2 ? 500 : 200 }),
+          join(fxDir, "auth.json"),
+        );
+        try {
+          writeSeededFxAuth(realHome, undefined, server.issuerUrl);
+          writeFileSync(apiKeyPath, apiKeyValue, { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, settingsValue, { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+
+          const r1 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx1 = `r1 trace=${tracePath} stderr=${JSON.stringify(r1.stderr)}`;
+          expect(r1.code, ctx1).toBe(0);
+          expect(anyFxLoginStored(realHome), ctx1).toBe(false);
+          expect(existsSync(keptPath), ctx1).toBe(true);
+          expect(lstatSync(keptPath).mode & 0o777, ctx1).toBe(0o600);
+          expect(readFileSync(keptPath, "utf8"), ctx1).toContain("seeded-refresh-token");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx1).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx1).toBe(settingsValue);
+
+          const r2 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx2 = `r2 trace=${tracePath} stderr=${JSON.stringify(r2.stderr)}`;
+          expect(r2.code, ctx2).toBe(0);
+          expect(existsSync(keptPath), ctx2).toBe(false);
+          expect(server.posts.length, ctx2).toBe(4);
+          expect(readFileSync(apiKeyPath, "utf8"), ctx2).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx2).toBe(settingsValue);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Unrelated pending revocation leaves a 0.0.21 saved login untouched.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const authKeptPath = join(fxDir, "auth-revocations.json");
+        const googleKeptPath = join(fxDir, "google-revocations.json");
+        const tracePath = join(realHome, "pending-unrelated.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "google-auth.json"));
+        try {
+          writeSeededFxAuth(realHome, "team_saved_0021", server.issuerUrl);
+          writeFileSync(apiKeyPath, "vck_unrelated_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+          writeFileSync(
+            authKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{
+                saved_at_ms: Date.now() - 60_000,
+                refresh_token: "other-account-refresh",
+                access_token: "other-account-access",
+                issuer: server.issuerUrl,
+                client_id: "test-client",
+              }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(authKeptPath, 0o600);
+          writeFileSync(
+            googleKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{ saved_at_ms: Date.now() - 60_000, refresh_token: "1//other-google-refresh" }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(googleKeptPath, 0o600);
+
+          const status = await runFx(["status", "--json"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          expect(status.code, `status trace=${tracePath}`).toBe(0);
+          expect(anyFxLoginStored(realHome)).toBe(true);
+
+          const gLogout = await runFx(["logout", "google"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, { FX_TEST_GOOGLE_REVOKE_URL: server.revokeUrl }),
+            timeoutMs: TIMEOUT,
+          });
+          const gCtx = `google-logout trace=${tracePath} stderr=${JSON.stringify(gLogout.stderr)}`;
+          expect(gLogout.code, gCtx).toBe(0);
+          expect(existsSync(googleKeptPath), gCtx).toBe(false);
+          expect(server.posts.map((p) => p.token), gCtx).toEqual(["1//other-google-refresh"]);
+          expect(anyFxLoginStored(realHome), gCtx).toBe(true);
+          expect(readFileSync(apiKeyPath, "utf8"), gCtx).toBe("vck_unrelated_key");
+          expect(readFileSync(settingsPath, "utf8"), gCtx).toBe("{}\n");
+          expect(existsSync(authKeptPath), gCtx).toBe(true);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 3. Future-pinned lease is retried immediately while an in-cap lease is respected.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, "pending-lease-cap.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          writeFileSync(apiKeyPath, "vck_lease_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(
+            keptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [
+                {
+                  saved_at_ms: now - 10_000,
+                  refresh_token: "pinned-refresh",
+                  access_token: "pinned-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 3_600_000,
+                },
+                {
+                  saved_at_ms: now - 5_000,
+                  refresh_token: "active-refresh",
+                  access_token: "active-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 60_000,
+                },
+              ],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(keptPath, 0o600);
+
+          const res = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx = `lease-cap trace=${tracePath} posts=${JSON.stringify(server.posts)} stderr=${JSON.stringify(res.stderr)}`;
+          expect(res.code, ctx).toBe(0);
+          expect(server.posts.map((p) => p.token), ctx).toEqual(["pinned-refresh", "pinned-access"]);
+          expect(existsSync(keptPath), ctx).toBe(true);
+          expect(readFileSync(keptPath, "utf8"), ctx).toContain("active-refresh");
+          expect(readFileSync(keptPath, "utf8"), ctx).not.toContain("pinned-refresh");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe("vck_lease_key");
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "pending revocation fuzz retry and lease cap across 20 trials",
+    async () => {
+      const seed = 0x4b45_5054;
+      const rng = new SeededRng(seed);
+      const leaseKinds = ["none", "expired", "within_cap", "future_pinned", "huge"] as const;
+      for (let trial = 0; trial < 20; trial += 1) {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const markerPath = join(fxDir, "auth-revocations.keychain");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, `pending-fuzz-${trial}.log`);
+        const leaseKind = leaseKinds[trial < leaseKinds.length ? trial : rng.int(0, leaseKinds.length - 1)]!;
+        const failFirst = rng.chance(0.5);
+        const writeStaleMarker = rng.chance(0.5);
+        const writeApiKey = rng.chance(0.5);
+        const steps = [
+          `trial=${trial}`,
+          `lease=${leaseKind}`,
+          `failFirst=${failFirst}`,
+          `marker=${writeStaleMarker}`,
+          `apiKey=${writeApiKey}`,
+        ];
+        let failOnce = failFirst;
+        const server = startRevokeServer(() => {
+          if (failOnce) {
+            failOnce = false;
+            return { status: 500 };
+          }
+          return { status: 200 };
+        }, join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          const entry: Record<string, unknown> = {
+            saved_at_ms: now - 10_000,
+            refresh_token: `fuzz-refresh-${trial}`,
+            access_token: `fuzz-access-${trial}`,
+            issuer: server.issuerUrl,
+            client_id: "test-client",
+          };
+          if (leaseKind === "expired") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now - 5_000;
+          } else if (leaseKind === "within_cap") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 60_000;
+          } else if (leaseKind === "future_pinned") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 3_600_000;
+          } else if (leaseKind === "huge") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = Number.MAX_SAFE_INTEGER;
+          }
+          writeFileSync(keptPath, JSON.stringify({ version: 1, entries: [entry] }) + "\n", { mode: 0o600 });
+          chmodSync(keptPath, 0o600);
+          if (writeStaleMarker) {
+            writeFileSync(markerPath, "1\n", { mode: 0o600 });
+            chmodSync(markerPath, 0o600);
+          }
+          const keyVal = `vck_fuzz_key_${trial}`;
+          if (writeApiKey) {
+            writeFileSync(apiKeyPath, keyVal, { mode: 0o600 });
+            chmodSync(apiKeyPath, 0o600);
+          }
+
+          const env = logoutEnv(realHome, tracePath, {});
+          const r1 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+          steps.push(`r1.code=${r1.code}`, `posts1=${server.posts.length}`);
+          const ctx = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+          expect(r1.code, ctx).toBe(0);
+          if (leaseKind === "within_cap") {
+            expect(server.posts.length, ctx).toBe(0);
+            expect(existsSync(keptPath), ctx).toBe(true);
+          } else if (failFirst) {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(true);
+            const r2 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+            steps.push(`r2.code=${r2.code}`, `posts2=${server.posts.length}`);
+            const ctx2 = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+            expect(r2.code, ctx2).toBe(0);
+            expect(server.posts.length, ctx2).toBe(4);
+            expect(existsSync(keptPath), ctx2).toBe(false);
+          } else {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(false);
+          }
+          if (writeApiKey) expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe(keyVal);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
     },
     60_000,
   );
@@ -18638,6 +19245,118 @@ describe("fx ask --json recovery", () => {
   );
 });
 
+describe("fx session --id bidi escaping", () => {
+  test("escapes bidi formatting controls while keeping directional marks and emoji joiners across fixed-seed messages", async () => {
+    const home = createIsolatedTestHome("session-bidi");
+    const ws = mkdtempSync(join(tmpdir(), "fx-session-bidi-ws-"));
+    const traceLog = join(home, "trace.log");
+    const forbidden = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"];
+    const replies: string[] = [
+      "safe \u202etxet\u202c \u2066iso\u2069 mark\u200f emoji\u{1f469}\u200d\u{1f4bb} \u0645\u0631\u062d\u0628\u0627 \u05e9\u05dc\u05d5\u05dd",
+    ];
+    let seed = 0x74600022;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const parts = [...forbidden, "\u061c", "\u200e", "\u200f", "\u{1f469}\u200d\u{1f4bb}", "ok", "123"];
+    for (let i = 0; i < 19; i++) {
+      let s = `m${i}_`;
+      for (let j = 0; j < 8; j++) s += parts[next() % parts.length]!;
+      s += forbidden[i % forbidden.length]!;
+      replies.push(s);
+    }
+    const gateway = startFakeGateway(replies.map((r) => fakeGatewayFinalText(r)));
+    try {
+      const env = {
+        HOME: home,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: traceLog,
+        AI_GATEWAY_API_KEY: "test-bidi-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: gateway.model,
+      };
+      for (let i = 0; i < replies.length; i++) {
+        const ask = await runFx(["ask", "--json", `p${i} \u202ex`], { cwd: ws, env });
+        expect(ask.code, `i=${i} stderr=${ask.stderr} trace=${traceLog}`).toBe(0);
+        const sid = JSON.parse(ask.stdout).session_id as string;
+        const sess = await runFx(["session", "--id", sid], { cwd: ws, env });
+        expect(sess.code, `i=${i} stderr=${sess.stderr}`).toBe(0);
+        for (const ch of forbidden) {
+          expect(sess.stdout.includes(ch), `i=${i} leaked U+${ch.codePointAt(0)!.toString(16)}`).toBe(false);
+        }
+        expect(sess.stdout, `i=${i}`).toContain("\\u{202e}");
+        if (i === 0) {
+          expect(sess.stdout).toContain("safe \\u{202e}txet\\u{202c} \\u{2066}iso\\u{2069} mark\u200f emoji\u{1f469}\u200d\u{1f4bb}");
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("fx ask on a PTY keeps directional-mark entities decoded while leaving &#x202e; literal", async () => {
+    const home = createIsolatedTestHome("ask-bidi-entities");
+    const ws = mkdtempSync(join(tmpdir(), "fx-ask-bidi-entities-ws-"));
+    const ptyDir = join(home, "pty");
+    mkdirSync(ptyDir);
+    const traceLog = join(home, "trace.log");
+    const reply = "safe \u202etxet\u202c html&#x202e;h ent&#x200f;m dec&#8207;k lrm&#x200e;a alm&#x061c;b";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({
+        bin: FX_BIN,
+        args: ["ask", "--no-save", "--no-color", "hi"],
+        cwd: ws,
+        dir: ptyDir,
+        cols: 120,
+        rows: 30,
+        env: {
+          HOME: home,
+          PATH: "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_TRACE_LOG: traceLog,
+          AI_GATEWAY_API_KEY: "test-bidi-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+      });
+      const exit = await pty.waitForExit(15_000);
+      expect(exit, `trace: ${traceLog} stderr: ${pty.stderr()}`).toEqual({ code: 0, signal: null });
+      await pty.waitForOutput((o) => o.includes("alm"), 5_000);
+      // Strip ANSI CSI/OSC sequences so cursor positioning never splits a token.
+      const shown = pty.output().replace(/\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x1b\x07]*(?:\x1b\\|\x07))/g, "");
+      const ctx = `trace: ${traceLog} shown: ${JSON.stringify(shown)}`;
+      expect(shown, ctx).toContain("safe \\u{202e}txet\\u{202c}");
+      expect(shown, ctx).toContain("html&#x202e;h");
+      expect(shown, ctx).toContain("ent\u200fm");
+      expect(shown, ctx).toContain("dec\u200fk");
+      expect(shown, ctx).toContain("lrm\u200ea");
+      expect(shown, ctx).toContain("alm\u061cb");
+      expect(shown, ctx).not.toContain("\u202e");
+      expect(shown, ctx).not.toContain("\u202c");
+      for (const literal of ["&#x200f;", "&#8207;", "&#x200e;", "&#x061c;"]) {
+        expect(shown, ctx).not.toContain(literal);
+      }
+    } finally {
+      if (pty) await pty.dispose();
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
 describe("cli: ask stream events", () => {
   test(
     "fx ask --stream-events emits turn_start, tool_start, tool_end, result in order and keeps --json the same apart from tool call times",
@@ -19228,6 +19947,645 @@ describe("cli: ask stream events", () => {
       }
     },
     TIMEOUT,
+  );
+
+  function makeFifoGate(path: string): { release: () => void; close: () => void } {
+    expect(spawnSync("mkfifo", [path]).status, `mkfifo ${path}`).toBe(0);
+    const fd = openSync(path, constants.O_RDWR | constants.O_NONBLOCK | (constants.O_CLOEXEC ?? 0));
+    let released = false;
+    let closed = false;
+    return {
+      release: () => {
+        if (released || closed) return;
+        released = true;
+        writeSync(fd, "go\n");
+      },
+      close: () => {
+        if (closed) return;
+        if (!released) {
+          released = true;
+          try {
+            writeSync(fd, "go\n");
+          } catch {}
+        }
+        closed = true;
+        closeSync(fd);
+      },
+    };
+  }
+
+  function toolResultByCallId<T = { state?: string; session_id?: string; output_delta?: string; exit_code?: number }>(
+    body: string,
+    callId: string,
+  ): T | undefined {
+    const request = JSON.parse(body);
+    const messages = request.prompt ?? request.messages ?? [];
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg?.role !== "tool" || !Array.isArray(msg.content)) continue;
+      for (const part of msg.content) {
+        if (part?.toolCallId === callId) return parseToolResultJson<T>(part.output);
+      }
+    }
+    return undefined;
+  }
+
+  function cliAskTraceLines(tracePath: string): string[] {
+    if (!existsSync(tracePath)) return [];
+    return readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[cli_ask]"));
+  }
+
+  function writeShScript(path: string, body: string): void {
+    writeFileSync(path, `#!/bin/sh\n${body}\n`, "utf8");
+    chmodSync(path, 0o755);
+  }
+
+  test(
+    "fx ask --json and --stream-events keep secret cut across shell yield, interact, stop, and exit",
+    async () => {
+      if (platform() === "win32") return;
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      const fxHome = join(home, ".fx");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(fxHome, { recursive: true });
+
+      const batch = (calls: Array<{ id: string; input: Record<string, unknown> }>) =>
+        fakeGatewaySse([
+          ...calls.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: "shell", input: c.input })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+
+      let handler: (body: string) => Promise<Response> | Response = () => fakeGatewayFinalText("UNSET");
+      const gateway = startDynamicFakeGateway(async (body) => handler(body));
+
+      try {
+        const makeEnv = (tracePath: string) => ({
+          AI_GATEWAY_API_KEY: "fake-ask-yield-cut-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_MODEL: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "cli_ask",
+        });
+
+        for (const mode of ["--json", "--stream-events"] as const) {
+          const tag = mode === "--json" ? "json" : "stream";
+          const dir = join(home, `case-${tag}`);
+          mkdirSync(dir, { recursive: true });
+
+          // (a) Yield + interact: post-yield output stays suppressed on stderr and stdout JSON, while model sees it.
+          {
+            const gate = makeFifoGate(join(dir, "a.gate"));
+            try {
+              const ready = join(dir, "a.ready");
+              const script = join(dir, "a.sh");
+              const tracePath = join(dir, "a.trace");
+              writeShScript(
+                script,
+                [
+                  "printf '%s\\n' 'before-cut' 'API_KEY=synth-one' 'after-cut-before-yield'",
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "a.gate"))} || true`,
+                  "printf '%s\\n' 'post-yield-opaque'",
+                ].join("\n"),
+              );
+              let step = 0;
+              let modelSawPostYield = false;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_run", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const runRes = toolResultByCallId(body, "call_run");
+                  expect(runRes?.state, `${mode} (a) run state`).toBe("running");
+                  expect(runRes?.session_id, `${mode} (a) session_id`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (a) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_interact", input: { action: "interact", session_id: runRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                const interactRes = toolResultByCallId(body, "call_interact");
+                modelSawPostYield = Boolean(interactRes?.output_delta?.includes("post-yield-opaque"));
+                return fakeGatewayFinalText("DONE_A");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run yield interact"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (a) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(modelSawPostYield, ctx).toBe(true);
+              expect(run.stderr, ctx).toContain("before-cut");
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).not.toContain("after-cut-before-yield");
+              expect(run.stderr, ctx).not.toContain("post-yield-opaque");
+              expect(run.stderr, ctx).not.toContain("synth-one");
+
+              const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+              const calls = lines.at(-1).tool_calls;
+              const runCall = calls.find((c: { call_id: string }) => c.call_id === "call_run");
+              const interactCall = calls.find((c: { call_id: string }) => c.call_id === "call_interact");
+              expect(JSON.stringify(runCall), ctx).not.toContain("post-yield-opaque");
+              expect(JSON.stringify(runCall), ctx).not.toContain("synth-one");
+              expect(JSON.stringify(interactCall), ctx).not.toContain("post-yield-opaque");
+              expect(JSON.stringify(interactCall), ctx).not.toContain("synth-one");
+              expect(interactCall.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(true);
+              expect(interactCall.result.truncated, ctx).toBe(true);
+              expect(run.stdout, ctx).not.toContain("post-yield-opaque");
+              expect(run.stdout, ctx).not.toContain("synth-one");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).toContain("event=shell_result_cut_recorded");
+              expect(trace, ctx).toContain("event=shell_result_cut_latched");
+              expect(trace, ctx).not.toContain("synth-one");
+              expect(trace, ctx).not.toContain("post-yield-opaque");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+
+          // (b) Yield + stop with concurrent clean sibling session: secret session stays cut, clean sibling stays uncut.
+          {
+            const gate1 = makeFifoGate(join(dir, "b1.gate"));
+            const gate1Hold = makeFifoGate(join(dir, "b1h.gate"));
+            const gate2 = makeFifoGate(join(dir, "b2.gate"));
+            try {
+              const ready1 = join(dir, "b1.ready");
+              const post1 = join(dir, "b1.post");
+              const ready2 = join(dir, "b2.ready");
+              const script1 = join(dir, "b1.sh");
+              const script2 = join(dir, "b2.sh");
+              const tracePath = join(dir, "b.trace");
+              writeShScript(
+                script1,
+                [
+                  "printf '%s\\n' 'before-stop-cut' 'API_KEY=synth-stop'",
+                  `printf 'ready\\n' > ${shellQuote(ready1)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b1.gate"))} || true`,
+                  "printf '%s\\n' 'post-stop-opaque'",
+                  `printf 'post\\n' > ${shellQuote(post1)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b1h.gate"))} || true`,
+                ].join("\n"),
+              );
+              writeShScript(
+                script2,
+                [
+                  "printf '%s\\n' 'clean-two-head'",
+                  `printf 'ready\\n' > ${shellQuote(ready2)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "b2.gate"))} || true`,
+                  "printf '%s\\n' 'clean-two-tail'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_sec", input: { action: "run", command: `/bin/sh ${shellQuote(script1)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_clean", input: { action: "run", command: `/bin/sh ${shellQuote(script2)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const secRes = toolResultByCallId(body, "call_sec");
+                  const cleanRes = toolResultByCallId(body, "call_clean");
+                  expect(secRes?.session_id, `${mode} (b) sec session`).toBeTruthy();
+                  expect(cleanRes?.session_id, `${mode} (b) clean session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready1) && existsSync(ready2), 5_000, 10), `${mode} (b) ready`).toBe(true);
+                  gate1.release();
+                  gate2.release();
+                  expect(await waitForCondition(() => existsSync(post1), 5_000, 10), `${mode} (b) post`).toBe(true);
+                  return batch([
+                    { id: "call_stop", input: { action: "stop", session_id: secRes!.session_id, force: true } },
+                    { id: "call_clean_interact", input: { action: "interact", session_id: cleanRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_B");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run yield stop"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (b) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain("before-stop-cut");
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).toContain("clean-two-head");
+              expect(run.stderr, ctx).toContain("clean-two-tail");
+              expect(run.stderr, ctx).not.toContain("synth-stop");
+              expect(run.stderr, ctx).not.toContain("post-stop-opaque");
+
+              const lines = run.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+              const calls = lines.at(-1).tool_calls;
+              const stopCall = calls.find((c: { call_id: string }) => c.call_id === "call_stop");
+              const cleanCall = calls.find((c: { call_id: string }) => c.call_id === "call_clean");
+              const cleanInteract = calls.find((c: { call_id: string }) => c.call_id === "call_clean_interact");
+              expect(stopCall.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(true);
+              expect(stopCall.result.truncated, ctx).toBe(true);
+              expect(JSON.stringify(stopCall), ctx).not.toContain("post-stop-opaque");
+              expect(JSON.stringify(stopCall), ctx).not.toContain("synth-stop");
+              expect(cleanInteract.result.text.startsWith(SECRET_CUT_MARKER), ctx).toBe(false);
+              expect(`${cleanCall.result.text}\n${cleanInteract.result.text}`, ctx).toContain("clean-two-head");
+              expect(`${cleanCall.result.text}\n${cleanInteract.result.text}`, ctx).toContain("clean-two-tail");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).toContain("event=shell_result_cut_recorded");
+              expect(trace, ctx).toContain("event=shell_result_cut_latched");
+              expect(trace, ctx).not.toContain("synth-stop");
+              expect(trace, ctx).not.toContain("post-stop-opaque");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate1.close();
+              gate1Hold.close();
+              gate2.close();
+            }
+          }
+
+          // (c) Partial >= 4 KiB line split across yield cuts without emitting premature prefix or secret.
+          {
+            const gate = makeFifoGate(join(dir, "c.gate"));
+            try {
+              const ready = join(dir, "c.ready");
+              const prefixFile = join(dir, "c.prefix");
+              const script = join(dir, "c.sh");
+              const tracePath = join(dir, "c.trace");
+              writeFileSync(prefixFile, `${"a".repeat(4096)}API_`, "utf8");
+              writeShScript(
+                script,
+                [
+                  `cat ${shellQuote(prefixFile)}`,
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "c.gate"))} || true`,
+                  "printf '%s\\n' 'KEY=synth-split'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_split", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const splitRes = toolResultByCallId(body, "call_split");
+                  expect(splitRes?.session_id, `${mode} (c) session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (c) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_split_interact", input: { action: "interact", session_id: splitRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_C");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run split line"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (c) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain(SECRET_CUT_MARKER);
+              expect(run.stderr, ctx).not.toContain("synth-split");
+              expect(run.stderr, ctx).not.toContain("a".repeat(64));
+              expect(run.stdout, ctx).not.toContain("synth-split");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).not.toContain("synth-split");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+
+          // (d) Post-yield unterminated clean tail is flushed on exit.
+          {
+            const gate = makeFifoGate(join(dir, "d.gate"));
+            try {
+              const ready = join(dir, "d.ready");
+              const script = join(dir, "d.sh");
+              const tracePath = join(dir, "d.trace");
+              writeShScript(
+                script,
+                [
+                  "printf '%s\\n' 'head-ok'",
+                  `printf 'ready\\n' > ${shellQuote(ready)}`,
+                  `IFS= read -r _ < ${shellQuote(join(dir, "d.gate"))} || true`,
+                  "printf '%s' 'tail-without-newline'",
+                ].join("\n"),
+              );
+              let step = 0;
+              handler = async (body) => {
+                step += 1;
+                if (step === 1) {
+                  return batch([
+                    { id: "call_tail", input: { action: "run", command: `/bin/sh ${shellQuote(script)}`, profile: "clean", yield_time_ms: 500 } },
+                    { id: "call_pad", input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } },
+                  ]);
+                }
+                if (step === 2) {
+                  const tailRes = toolResultByCallId(body, "call_tail");
+                  expect(tailRes?.session_id, `${mode} (d) session`).toBeTruthy();
+                  expect(await waitForCondition(() => existsSync(ready), 5_000, 10), `${mode} (d) ready`).toBe(true);
+                  gate.release();
+                  return batch([
+                    { id: "call_tail_interact", input: { action: "interact", session_id: tailRes!.session_id, yield_time_ms: 30_000 } },
+                  ]);
+                }
+                return fakeGatewayFinalText("DONE_D");
+              };
+
+              const run = await runFx(
+                ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Run tail flush"],
+                { cwd: workspace, env: makeEnv(tracePath), timeoutMs: 20_000 },
+              );
+              const ctx = `${mode} (d) trace=${tracePath}`;
+              expect(run.code, `${ctx}\n${run.stderr}`).toBe(0);
+              expect(run.stderr, ctx).toContain("head-ok");
+              expect(run.stderr, ctx).toContain("tail-without-newline");
+
+              const trace = cliAskTraceLines(tracePath).join("\n");
+              expect(trace, ctx).toContain("event=held_command_output_retained");
+              expect(trace, ctx).not.toContain("shell-");
+            } finally {
+              gate.close();
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "seeded fuzz keeps ask JSON secret cut latched across shuffled yield and interact orders",
+    async () => {
+      if (platform() === "win32") return;
+      const home = createIsolatedTestHome();
+      const workspace = join(home, "workspace");
+      const fxHome = join(home, ".fx");
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(fxHome, { recursive: true });
+
+      const rng = new SeededRng(0x4c7a19d3);
+      const shuffle = <T>(items: T[]): T[] => {
+        for (let i = items.length - 1; i > 0; i -= 1) {
+          const j = rng.int(0, i);
+          [items[i], items[j]] = [items[j]!, items[i]!];
+        }
+        return items;
+      };
+      const placements = ["before", "line1", "split", "after", "none"] as const;
+      const followUps = ["interact", "stop", "none"] as const;
+      const splitPrefixPath = join(home, "fuzz-split-prefix");
+      writeFileSync(splitPrefixPath, `${"a".repeat(4096)}API_`, "utf8");
+
+      const batch = (calls: Array<{ id: string; input: Record<string, unknown> }>) =>
+        fakeGatewaySse([
+          ...calls.map((c) => ({ type: "tool-call" as const, toolCallId: c.id, toolName: "shell", input: c.input })),
+          { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+
+      let handler: (body: string) => Promise<Response> | Response = () => fakeGatewayFinalText("UNSET");
+      const gateway = startDynamicFakeGateway(async (body) => handler(body));
+
+      try {
+        for (let trial = 0; trial < 20; trial += 1) {
+          const dir = join(home, `trial-${trial}`);
+          mkdirSync(dir, { recursive: true });
+          const tracePath = join(dir, "trace.log");
+          const mode = rng.chance(0.5) ? "--json" : "--stream-events";
+          const sessionCount = rng.int(1, 2);
+
+          type Spec = {
+            index: number;
+            callId: string;
+            placement: (typeof placements)[number];
+            trailingNewline: boolean;
+            followUp: (typeof followUps)[number];
+            script: string;
+            ready: string;
+            post: string;
+            gatePath: string;
+            holdPath: string;
+            gate: ReturnType<typeof makeFifoGate>;
+            holdGate?: ReturnType<typeof makeFifoGate>;
+            headTok: string;
+            tailTok: string;
+            forbidden: string[];
+          };
+
+          const specs: Spec[] = [];
+          try {
+            for (let s = 0; s < sessionCount; s += 1) {
+              const placement = placements[rng.int(0, placements.length - 1)]!;
+              const trailingNewline = rng.chance(0.5);
+              const followUp = followUps[rng.int(0, followUps.length - 1)]!;
+              const gatePath = join(dir, `s${s}.gate`);
+              const holdPath = join(dir, `s${s}.hold`);
+              const ready = join(dir, `s${s}.ready`);
+              const post = join(dir, `s${s}.post`);
+              const script = join(dir, `s${s}.sh`);
+              const headTok = `HEADT${trial}S${s}`;
+              const tailTok = `TAILT${trial}S${s}`;
+              const secTok = `VALT${trial}S${s}`;
+              const preOpaque = `OPQPRET${trial}S${s}`;
+              const postOpaque = `OPQPOSTT${trial}S${s}`;
+              const forbidden: string[] = [];
+              const nl = trailingNewline ? "\\n" : "";
+
+              const lines: string[] = [];
+              if (placement === "before") {
+                lines.push(`printf '%s\\n' '${headTok}' 'API_KEY=${secTok}' '${preOpaque}'`);
+                forbidden.push(secTok, preOpaque, postOpaque);
+              } else if (placement === "line1") {
+                lines.push(`printf '%s\\n' 'API_KEY=${secTok}' '${preOpaque}'`);
+                forbidden.push(secTok, preOpaque, postOpaque);
+              } else if (placement === "split") {
+                lines.push(`cat ${shellQuote(splitPrefixPath)}`);
+                forbidden.push(secTok, postOpaque);
+              } else {
+                lines.push(`printf '%s\\n' '${headTok}'`);
+              }
+
+              lines.push(`printf 'ready\\n' > ${shellQuote(ready)}`);
+              lines.push(`IFS= read -r _ < ${shellQuote(gatePath)} || true`);
+
+              if (placement === "split") {
+                lines.push(`printf 'KEY=%s\\n' '${secTok}'`);
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+              } else if (placement === "after") {
+                lines.push(`printf 'API_KEY=%s\\n' '${secTok}'`);
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+                forbidden.push(secTok, postOpaque);
+              } else if (placement === "before" || placement === "line1") {
+                lines.push(`printf '%s${nl}' '${postOpaque}'`);
+              } else {
+                lines.push(`printf '%s${nl}' '${tailTok}'`);
+              }
+
+              lines.push(`printf 'post\\n' > ${shellQuote(post)}`);
+              const holdGate = followUp === "stop" ? makeFifoGate(holdPath) : undefined;
+              if (holdGate) {
+                lines.push(`IFS= read -r _ < ${shellQuote(holdPath)} || true`);
+              }
+              writeShScript(script, lines.join("\n"));
+
+              specs.push({
+                index: s,
+                callId: `c_t${trial}_s${s}`,
+                placement,
+                trailingNewline,
+                followUp,
+                script,
+                ready,
+                post,
+                gatePath,
+                holdPath,
+                gate: makeFifoGate(gatePath),
+                holdGate,
+                headTok,
+                tailTok,
+                forbidden,
+              });
+            }
+
+            let step = 0;
+            handler = async (body) => {
+              step += 1;
+              if (step === 1) {
+                const runCalls = shuffle(
+                  specs.map((spec) => ({
+                    id: spec.callId,
+                    input: { action: "run", command: `/bin/sh ${shellQuote(spec.script)}`, profile: "clean", yield_time_ms: 350 },
+                  })),
+                );
+                runCalls.push({ id: `c_t${trial}_pad`, input: { action: "run", command: "echo pad", profile: "clean", yield_time_ms: 10_000 } });
+                return batch(runCalls);
+              }
+              if (step === 2) {
+                expect(
+                  await waitForCondition(() => specs.every((spec) => existsSync(spec.ready)), 5_000, 10),
+                  `trial=${trial} ready`,
+                ).toBe(true);
+                for (const spec of shuffle([...specs])) spec.gate.release();
+                if (specs.some((spec) => spec.followUp === "stop")) {
+                  expect(
+                    await waitForCondition(
+                      () => specs.filter((spec) => spec.followUp === "stop").every((spec) => existsSync(spec.post)),
+                      5_000,
+                      10,
+                    ),
+                    `trial=${trial} post`,
+                  ).toBe(true);
+                }
+                const nextCalls: Array<{ id: string; input: Record<string, unknown> }> = [];
+                for (const spec of shuffle([...specs])) {
+                  const res = toolResultByCallId(body, spec.callId);
+                  if (!res?.session_id) continue;
+                  if (spec.followUp === "interact") {
+                    nextCalls.push({ id: `f_${spec.callId}`, input: { action: "interact", session_id: res.session_id, yield_time_ms: 30_000 } });
+                  } else if (spec.followUp === "stop") {
+                    nextCalls.push({ id: `f_${spec.callId}`, input: { action: "stop", session_id: res.session_id, force: true } });
+                  }
+                }
+                if (nextCalls.length > 0) return batch(nextCalls);
+                return fakeGatewayFinalText(`DONE_T${trial}`);
+              }
+              return fakeGatewayFinalText(`DONE_T${trial}`);
+            };
+
+            const run = await runFx(
+              ["ask", mode, "--no-save", "--full-access", "--model", FAKE_GATEWAY_MODEL, `Fuzz trial ${trial}`],
+              {
+                cwd: workspace,
+                env: {
+                  AI_GATEWAY_API_KEY: "fake-ask-yield-fuzz-key",
+                  VERCEL_OIDC_TOKEN: undefined,
+                  HOME: home,
+                  FX_HOME: fxHome,
+                  FX_SOUND: "0",
+                  FX_MODEL: undefined,
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_GATEWAY_BASE_URL: gateway.baseUrl,
+                  FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+                  FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "cli_ask",
+                },
+                timeoutMs: 20_000,
+              },
+            );
+
+            const summary = `trial=${trial} mode=${mode} specs=${JSON.stringify(
+              specs.map((s) => ({ p: s.placement, nl: s.trailingNewline, f: s.followUp })),
+            )} trace=${tracePath}`;
+            expect(run.code, `${summary}\n${run.stderr}`).toBe(0);
+
+            const rawLines = run.stdout.trimEnd().split("\n").filter((l) => l.length > 0);
+            if (mode === "--json") {
+              expect(rawLines.length, summary).toBe(1);
+            }
+            const parsedLines = rawLines.map((line) => JSON.parse(line));
+            const calls = parsedLines.at(-1).tool_calls;
+            expect(Array.isArray(calls), summary).toBe(true);
+
+            const trace = cliAskTraceLines(tracePath).join("\n");
+            expect(trace, summary).not.toContain("shell-");
+
+            for (const spec of specs) {
+              for (const tok of spec.forbidden) {
+                expect(run.stderr, `${summary} stderr ${tok}`).not.toContain(tok);
+                expect(run.stdout, `${summary} stdout ${tok}`).not.toContain(tok);
+                expect(trace, `${summary} trace ${tok}`).not.toContain(tok);
+              }
+              if (spec.placement === "none" && spec.followUp === "interact") {
+                expect(run.stderr, `${summary} clean head`).toContain(spec.headTok);
+                expect(run.stderr, `${summary} clean tail`).toContain(spec.tailTok);
+                const runCall = calls.find((c: { call_id: string }) => c.call_id === spec.callId);
+                const followCall = calls.find((c: { call_id: string }) => c.call_id === `f_${spec.callId}`);
+                expect(followCall?.result?.text?.startsWith(SECRET_CUT_MARKER), summary).toBe(false);
+                expect(`${runCall?.result?.text ?? ""}\n${followCall?.result?.text ?? ""}`, summary).toContain(spec.headTok);
+                expect(`${runCall?.result?.text ?? ""}\n${followCall?.result?.text ?? ""}`, summary).toContain(spec.tailTok);
+              }
+            }
+          } finally {
+            for (const spec of specs) {
+              spec.gate.close();
+              spec.holdGate?.close();
+            }
+          }
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    120_000,
   );
 
   test(
@@ -21398,6 +22756,117 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
       expect(trace).not.toContain("the presentation was freed before the ask's subagents were joined");
     } finally {
       gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
+
+describe("fx status --json UTF-8", () => {
+  test.skipIf(process.platform === "win32")(
+    "status --json escapes invalid UTF-8 env bytes as \\ufffd across fixed-seed inputs",
+    () => {
+      const home = createIsolatedTestHome("status-invalid-utf8");
+      const traceLog = join(home, "trace.log");
+      try {
+        const script = [
+          "import json, os, random, subprocess, sys",
+          "fx, home, trace_log = sys.argv[1], sys.argv[2], sys.argv[3]",
+          "base = {'PATH': os.environ.get('PATH', ''), 'HOME': home, 'FX_SOUND': '0', 'FX_TRACE_LOG': trace_log}",
+          "fixed = [b'a/b\\xff', b'\\xfe\\xff', b'\\x80\\xbf', b'\\xc0\\xaf', b'\\xe0\\x80\\xaf', b'\\xed\\xa0\\x80', b'\\xf4\\x90\\x80\\x80', b'caf\\xc3\\xa9\\xff', b'q\"s\\\\\\nbad\\xc3']",
+          "rng = random.Random(0x74610022)",
+          "for _ in range(25):",
+          "    fixed.append(bytes(rng.randint(1, 255) for _ in range(rng.randint(1, 20))))",
+          "for idx, raw_model in enumerate(fixed):",
+          "    env = dict(base)",
+          "    env[b'FX_MODEL'] = raw_model",
+          "    p = subprocess.run([fx, 'status', '--json'], env=env, capture_output=True)",
+          "    assert p.returncode == 0, f'case {idx} rc={p.returncode} err={p.stderr!r}'",
+          "    text = p.stdout.decode('utf-8')",
+          "    obj = json.loads(text)",
+          "    assert obj['kind'] == 'status' and obj['model_origin'] == 'FX_MODEL'",
+          "    if raw_model == b'a/b\\xff':",
+          "        assert br'\"model\":\"a/b\\ufffd\"' in p.stdout, p.stdout[:120]",
+          "        assert obj['model'] == 'a/b\\ufffd'",
+          "env_home = dict(base)",
+          "env_home[b'FX_HOME'] = os.fsencode(home) + b'/bad\\xfe'",
+          "p2 = subprocess.run([fx, 'status', '--json'], env=env_home, capture_output=True)",
+          "assert p2.returncode == 0, p2.stderr",
+          "obj2 = json.loads(p2.stdout.decode('utf-8'))",
+          "assert obj2['fx_home'].endswith('bad\\ufffd')",
+          "print('OK')",
+        ].join("\n");
+        const run = spawnSync("python3", ["-c", script, FX_BIN, home, traceLog], {
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(run.status, `trace=${traceLog}\nstderr=${run.stderr}`).toBe(0);
+        expect(run.stdout.trim(), `trace=${traceLog}`).toBe("OK");
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    45_000,
+  );
+});
+
+describe("fx config nesting depth limit", () => {
+  test("rejects settings and project config nested past 64 levels without crashing, while allowing 64 and startup", async () => {
+    const home = createIsolatedTestHome("config-depth");
+    const ws = mkdtempSync(join(tmpdir(), "fx-config-depth-ws-"));
+    const traceLog = join(home, "trace.log");
+    try {
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const nested = (key: string, brackets: number) => `{"${key}":${"[".repeat(brackets)}${"]".repeat(brackets)}}\n`;
+      const env = { ...NO_GATEWAY_AUTH, HOME: home, FX_TRACE_LOG: traceLog };
+
+      // 64 total levels (1 object + 63 arrays) is accepted.
+      writeFileSync(join(home, ".fx", "settings.json"), nested("permission", 63));
+      writeFileSync(join(ws, ".fx.json"), nested("context", 63));
+      const ok = await runFx(["config", "list"], { cwd: ws, env });
+      expect(ok.code, `trace=${traceLog}\nstderr=${ok.stderr}`).toBe(0);
+
+      // 65 and 258 total levels are rejected cleanly with exit 1 (no SIGABRT 134).
+      for (const brackets of [64, 257]) {
+        writeFileSync(join(ws, ".fx.json"), nested("context", brackets));
+        const proj = await runFx(["config", "list"], { cwd: ws, env });
+        expect(proj.code, `brackets=${brackets}\ntrace=${traceLog}`).toBe(1);
+        expect(proj.stderr).toContain(".fx.json is nested more than 64 levels deep; flatten it by hand first");
+        const projJson = await runFx(["config", "list", "--json"], { cwd: ws, env });
+        expect(projJson.code).toBe(1);
+        expect(JSON.parse(projJson.stdout)).toMatchObject({ kind: "config", code: "SettingsTooDeep" });
+      }
+      rmSync(join(ws, ".fx.json"));
+
+      for (const brackets of [64, 257]) {
+        const original = nested("permission", brackets);
+        writeFileSync(join(home, ".fx", "settings.json"), original);
+        const list = await runFx(["config", "list"], { cwd: ws, env });
+        expect(list.code, `brackets=${brackets}\ntrace=${traceLog}`).toBe(1);
+        expect(list.stderr).toContain("is nested more than 64 levels deep; flatten it by hand first");
+        const set = await runFx(["config", "set", "fast_mode", "true"], { cwd: ws, env });
+        expect(set.code).toBe(1);
+        expect(set.stderr).toContain("it is nested more than 64 levels deep; flatten it by hand first");
+        expect(readFileSync(join(home, ".fx", "settings.json"), "utf8")).toBe(original);
+        // Startup loading (fx status --json) stays permissive on deeply nested settings.
+        const status = await runFx(["status", "--json"], { cwd: ws, env });
+        expect(status.code, `status stderr=${status.stderr}`).toBe(0);
+      }
+
+      // Fixed-seed check across depths 1..300 for .fx.json.
+      writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+      let seed = 0x74590022;
+      const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      for (let i = 0; i < 25; i++) {
+        const brackets = (next() % 300) + 1;
+        writeFileSync(join(ws, ".fx.json"), nested("context", brackets));
+        const res = await runFx(["config", "list"], { cwd: ws, env });
+        expect(res.code, `iter=${i} brackets=${brackets}`).toBe(brackets >= 64 ? 1 : 0);
+      }
+    } finally {
+      rmSync(ws, { recursive: true, force: true });
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);

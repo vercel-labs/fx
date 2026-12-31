@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
-  barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
-  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
+  assertPendingCardFrameStability, barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  releaseGates, replayTapeStdoutFrames, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
 } from "./deferred-shell-helpers";
+import { solidPng } from "./fixtures/image-encoding";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
@@ -477,6 +478,339 @@ describe("deferred shell execution", () => {
     }));
     await runSubagentTtyStopRounds("cap-tty-fuzz", rounds, true);
   }, 120_000);
+
+  const STALE_READ_MESSAGE = "File changed while an earlier call in this step was running; call read_file again.";
+
+  type AskToolCallRecord = {
+    call_id: string;
+    name: string;
+    status: string;
+    result?: { text: string; bytes: number; truncated: boolean };
+  };
+
+  type StepCallSpec = { id: string; name: string; input: Record<string, unknown> };
+
+  const deferredShellCall = (id: string, command: string, yieldMs = 5_000): StepCallSpec => ({
+    id,
+    name: "shell",
+    input: { action: "run", command, profile: "clean", yield_time_ms: yieldMs },
+  });
+  const readFileCall = (id: string, path: string): StepCallSpec => ({ id, name: "read_file", input: { path } });
+  const editFileCall = (id: string, path: string, old_string: string, new_string: string): StepCallSpec => ({
+    id,
+    name: "edit_file",
+    input: { path, old_string, new_string },
+  });
+
+  function promptHasImagePart(rawBody: string): boolean {
+    const parsed = JSON.parse(rawBody) as { prompt?: Array<{ content?: unknown }> };
+    for (const msg of parsed.prompt ?? []) {
+      if (!Array.isArray(msg.content)) continue;
+      for (const part of msg.content as Array<Record<string, unknown>>) {
+        if (part.type === "image" || part.type === "input_image") return true;
+        if (part.type === "file" && typeof part.mediaType === "string" && part.mediaType.startsWith("image/")) return true;
+      }
+    }
+    return false;
+  }
+
+  async function runFreshnessStep(
+    tag: string,
+    setup: (workspace: string) => void,
+    calls: readonly StepCallSpec[],
+    opts: { vision?: boolean } = {},
+  ) {
+    const f = createFixture(tag);
+    const gw = startFakeGateway(
+      [sseCalls(calls), fakeGatewayFinalText(`${tag}_DONE`)],
+      {
+        classifierDecision: "clear",
+        ...(opts.vision ? { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use", "vision", "file-input"] }] } : {}),
+      },
+    );
+    try {
+      setup(f.workspace);
+      const res = await runAsk(
+        ["--permission-mode", "auto", "--json", "--no-save", `Run ${tag}.`],
+        f,
+        gw,
+        { FX_HOME: join(f.home, ".fx") },
+      );
+      expect(res.code, `${tag}: stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+      const json = JSON.parse(res.stdout) as { output: string; tool_calls: AskToolCallRecord[] };
+      expect(gw.requests.length, `${tag}: expected 2 gateway requests\n${traceTail(f.tracePath)}`).toBe(2);
+      const req2 = gw.requests[1]!.body;
+      const gwMap = new Map(gwToolResults(req2).map((r) => [r.toolCallId, r]));
+      const tcMap = new Map(json.tool_calls.map((c) => [c.call_id, c]));
+      const staleEvents = parseTrace(f.tracePath).filter((e) => e.event === "stale_concurrent_read");
+      const trace = traceTail(f.tracePath, 40);
+      return { req2, gwMap, tcMap, staleEvents, trace, json };
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }
+
+  type FreshnessOutcome = Awaited<ReturnType<typeof runFreshnessStep>>;
+
+  function assertStaleRead(
+    tag: string,
+    readId: string,
+    outcome: FreshnessOutcome,
+    opts: { forbidden?: string; allowedReasons?: readonly string[] } = {},
+  ) {
+    const diag = `${tag} (${readId}): gw=${JSON.stringify(outcome.gwMap.get(readId))} tc=${JSON.stringify(outcome.tcMap.get(readId))}\n${outcome.trace}`;
+    const gwRes = outcome.gwMap.get(readId);
+    expect(gwRes, diag).toBeDefined();
+    const rawOut = gwRes!.rawOutput as { type?: string; value?: unknown };
+    expect(rawOut.type, diag).toBe("error-text");
+    expect(rawOut.value, diag).toBe(STALE_READ_MESSAGE);
+    if (opts.forbidden) expect(gwRes!.outputText, diag).not.toContain(opts.forbidden);
+    const tc = outcome.tcMap.get(readId);
+    expect(tc, diag).toBeDefined();
+    expect(tc!.status, diag).toBe("error");
+    if (opts.forbidden) expect(JSON.stringify(tc), diag).not.toContain(opts.forbidden);
+    const events = outcome.staleEvents.filter((e) => e.fields.call_id === readId);
+    expect(events, diag).toHaveLength(1);
+    if (opts.allowedReasons) expect(opts.allowedReasons, diag).toContain(events[0]!.fields.reason);
+  }
+
+  function assertFreshRead(tag: string, readId: string, outcome: FreshnessOutcome, expectedText: string) {
+    const diag = `${tag} (${readId}): gw=${JSON.stringify(outcome.gwMap.get(readId))} tc=${JSON.stringify(outcome.tcMap.get(readId))}\n${outcome.trace}`;
+    const gwRes = outcome.gwMap.get(readId);
+    expect(gwRes, diag).toBeDefined();
+    const rawOut = gwRes!.rawOutput as { type?: string; value?: unknown };
+    expect(rawOut.type, diag).toBe("text");
+    expect(gwRes!.outputText, diag).toContain(expectedText);
+    const tc = outcome.tcMap.get(readId);
+    expect(tc, diag).toBeDefined();
+    expect(tc!.status, diag).toBe("success");
+    expect(outcome.staleEvents.filter((e) => e.fields.call_id === readId), diag).toEqual([]);
+  }
+
+  async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+    const results = new Array<R>(items.length);
+    let next = 0;
+    const worker = async () => {
+      while (true) {
+        const idx = next;
+        next += 1;
+        if (idx >= items.length) return;
+        results[idx] = await fn(items[idx]!, idx);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
+  }
+
+  test("read_file flags stale content when an earlier concurrent shell modifies the file", async () => {
+    const png1 = solidPng(1, 1);
+    const png2 = solidPng(3, 2);
+    expect(png1.length).not.toBe(png2.length);
+
+    const [outA, outB, outC, outD, outE] = await Promise.all([
+      runFreshnessStep(
+        "stale-inplace",
+        (ws) => writeFileSync(join(ws, "target.txt"), "OLD_CONTENT\n"),
+        [
+          deferredShellCall("sh_a", "sleep 0.25; printf 'NEW_INPLACE\\n' > target.txt"),
+          readFileCall("rd_a", "target.txt"),
+        ],
+      ),
+      runFreshnessStep(
+        "stale-rename",
+        (ws) => writeFileSync(join(ws, "target2.txt"), "OLD_CONTENT\n"),
+        [
+          deferredShellCall("sh_b", "sleep 0.25; printf 'NEW_RENAME\\n' > tmp.txt && mv tmp.txt target2.txt"),
+          readFileCall("rd_b", "target2.txt"),
+        ],
+      ),
+      runFreshnessStep(
+        "stale-png",
+        (ws) => {
+          writeFileSync(join(ws, "img.png"), png1);
+          writeFileSync(join(ws, "img2.png"), png2);
+        },
+        [
+          deferredShellCall("sh_c", "sleep 0.25; cp img2.png img.png"),
+          readFileCall("rd_c", "img.png"),
+        ],
+        { vision: true },
+      ),
+      runFreshnessStep(
+        "stale-unrelated",
+        (ws) => writeFileSync(join(ws, "keep.txt"), "KEEP_ME\n"),
+        [
+          deferredShellCall("sh_d", "sleep 0.2; printf 'OTHER\\n' > other.txt"),
+          readFileCall("rd_d", "keep.txt"),
+        ],
+      ),
+      runFreshnessStep(
+        "stale-edit-retire",
+        (ws) => writeFileSync(join(ws, "ed.txt"), "BEFORE\n"),
+        [
+          deferredShellCall("sh_e", "sleep 0.2; printf ok > other2.txt"),
+          readFileCall("rd_e", "ed.txt"),
+          editFileCall("ed_e", "ed.txt", "BEFORE", "AFTER"),
+        ],
+      ),
+    ]);
+
+    assertStaleRead("subA", "rd_a", outA, { forbidden: "OLD_CONTENT", allowedReasons: ["size", "mtime", "ctime"] });
+    assertStaleRead("subB", "rd_b", outB, { forbidden: "OLD_CONTENT", allowedReasons: ["identity"] });
+    assertStaleRead("subC", "rd_c", outC, { allowedReasons: ["size", "identity", "mtime", "ctime"] });
+    expect(promptHasImagePart(outC.req2), `subC: unexpected image part in request 2\n${outC.trace}`).toBe(false);
+    expect(outC.req2, `subC: stale PNG base64 leaked into request 2\n${outC.trace}`).not.toContain(png1.toString("base64"));
+    assertFreshRead("subD", "rd_d", outD, "KEEP_ME");
+    assertFreshRead("subE", "rd_e", outE, "BEFORE");
+    expect(outE.tcMap.get("ed_e")?.status, `subE edit_file\n${outE.trace}`).toBe("success");
+  }, TIMEOUT);
+
+  test("read_file concurrent shell freshness matches oracle across fuzzed steps", async () => {
+    type FuzzKind = "overwrite" | "rename" | "unlink" | "touch" | "chmod" | "unrelated" | "parallel_one_mod" | "parallel_both_fresh" | "edit_retire";
+    const kinds: readonly FuzzKind[] = [
+      "overwrite",
+      "rename",
+      "unlink",
+      "touch",
+      "chmod",
+      "unrelated",
+      "parallel_one_mod",
+      "parallel_both_fresh",
+      "edit_retire",
+    ];
+    const rng = mulberry32(0x31415926);
+    const token = (len: number) => {
+      const alpha = "abcdefghijklmnopqrstuvwxyz0123456789";
+      let out = "";
+      for (let i = 0; i < len; i += 1) out += alpha[Math.floor(rng() * alpha.length)];
+      return out;
+    };
+
+    type ReadExpect = { id: string; stale: boolean; original: string; allowedReasons?: readonly string[] };
+    type FuzzPlan = {
+      tag: string;
+      kind: FuzzKind;
+      setup: (ws: string) => void;
+      calls: StepCallSpec[];
+      reads: ReadExpect[];
+      editId?: string;
+    };
+
+    const mutationCmd = (file: string, op: "overwrite" | "rename" | "unlink" | "touch" | "chmod", tok: string): { cmd: string; reasons: readonly string[] } => {
+      switch (op) {
+        case "overwrite": return { cmd: `printf 'NEW_${tok}_UPDATED\\n' > ${file}`, reasons: ["size", "mtime", "ctime"] };
+        case "rename": return { cmd: `printf 'REN_${tok}\\n' > tmp_${tok}.txt && mv tmp_${tok}.txt ${file}`, reasons: ["identity"] };
+        case "unlink": return { cmd: `rm -f ${file}`, reasons: ["missing"] };
+        case "touch": return { cmd: `touch -t 202001010000 ${file}`, reasons: ["mtime", "ctime"] };
+        case "chmod": return { cmd: `chmod 600 ${file}`, reasons: ["ctime"] };
+      }
+    };
+
+    const plans: FuzzPlan[] = Array.from({ length: 20 }, (_, i) => {
+      const kind = i < kinds.length ? kinds[i]! : kinds[Math.floor(rng() * kinds.length)]!;
+      const tag = `fz-${i}-${kind}`;
+      const tokA = `ORIG_A_${i}_${token(8)}`;
+      const tokB = `ORIG_B_${i}_${token(8)}`;
+      const mutTok = token(8);
+      const shId = `sh_${i}`;
+      const rdA = `rd_a_${i}`;
+      const rdB = `rd_b_${i}`;
+      const edId = `ed_${i}`;
+
+      switch (kind) {
+        case "overwrite":
+        case "rename":
+        case "unlink":
+        case "touch":
+        case "chmod": {
+          const { cmd, reasons } = mutationCmd("a.txt", kind, mutTok);
+          return {
+            tag,
+            kind,
+            setup: (ws) => {
+              const p = join(ws, "a.txt");
+              writeFileSync(p, `${tokA}\n`);
+              chmodSync(p, 0o644);
+            },
+            calls: [deferredShellCall(shId, `sleep 0.2; ${cmd}`), readFileCall(rdA, "a.txt")],
+            reads: [{ id: rdA, stale: true, original: tokA, allowedReasons: reasons }],
+          };
+        }
+        case "unrelated":
+          return {
+            tag,
+            kind,
+            setup: (ws) => writeFileSync(join(ws, "a.txt"), `${tokA}\n`),
+            calls: [deferredShellCall(shId, `sleep 0.2; printf 'SIDE_${mutTok}\\n' > side.txt`), readFileCall(rdA, "a.txt")],
+            reads: [{ id: rdA, stale: false, original: tokA }],
+          };
+        case "parallel_one_mod": {
+          const modB = rng() < 0.5;
+          const mutOps = ["overwrite", "rename", "unlink"] as const;
+          const op = mutOps[Math.floor(rng() * mutOps.length)]!;
+          const { cmd, reasons } = mutationCmd(modB ? "b.txt" : "a.txt", op, mutTok);
+          return {
+            tag,
+            kind,
+            setup: (ws) => {
+              writeFileSync(join(ws, "a.txt"), `${tokA}\n`);
+              writeFileSync(join(ws, "b.txt"), `${tokB}\n`);
+            },
+            calls: [deferredShellCall(shId, `sleep 0.2; ${cmd}`), readFileCall(rdA, "a.txt"), readFileCall(rdB, "b.txt")],
+            reads: [
+              { id: rdA, stale: !modB, original: tokA, allowedReasons: !modB ? reasons : undefined },
+              { id: rdB, stale: modB, original: tokB, allowedReasons: modB ? reasons : undefined },
+            ],
+          };
+        }
+        case "parallel_both_fresh":
+          return {
+            tag,
+            kind,
+            setup: (ws) => {
+              writeFileSync(join(ws, "a.txt"), `${tokA}\n`);
+              writeFileSync(join(ws, "b.txt"), `${tokB}\n`);
+            },
+            calls: [deferredShellCall(shId, `sleep 0.2; printf 'SIDE_${mutTok}\\n' > side.txt`), readFileCall(rdA, "a.txt"), readFileCall(rdB, "b.txt")],
+            reads: [
+              { id: rdA, stale: false, original: tokA },
+              { id: rdB, stale: false, original: tokB },
+            ],
+          };
+        case "edit_retire":
+          return {
+            tag,
+            kind,
+            setup: (ws) => writeFileSync(join(ws, "a.txt"), `${tokA}\n`),
+            calls: [
+              deferredShellCall(shId, `sleep 0.2; printf 'SIDE_${mutTok}\\n' > side.txt`),
+              readFileCall(rdA, "a.txt"),
+              editFileCall(edId, "a.txt", tokA, `EDITED_${mutTok}`),
+            ],
+            reads: [{ id: rdA, stale: false, original: tokA }],
+            editId: edId,
+          };
+      }
+    });
+
+    const outcomes = await mapWithConcurrency(plans, 5, (plan) => runFreshnessStep(plan.tag, plan.setup, plan.calls));
+    for (let i = 0; i < plans.length; i += 1) {
+      const plan = plans[i]!;
+      const outcome = outcomes[i]!;
+      const expectedStale = plan.reads.filter((r) => r.stale).map((r) => r.id).sort();
+      const actualStale = outcome.staleEvents.map((e) => e.fields.call_id).sort();
+      expect(actualStale, `${plan.tag}: stale_concurrent_read mismatch\n${outcome.trace}`).toEqual(expectedStale);
+      for (const r of plan.reads) {
+        if (r.stale) {
+          assertStaleRead(plan.tag, r.id, outcome, { forbidden: r.original, allowedReasons: r.allowedReasons });
+        } else {
+          assertFreshRead(plan.tag, r.id, outcome, r.original);
+        }
+      }
+      if (plan.editId) expect(outcome.tcMap.get(plan.editId)?.status, `${plan.tag}: edit_file\n${outcome.trace}`).toBe("success");
+    }
+  }, TIMEOUT * 2);
 });
 
 describe("deferred shell cancel outcomes", () => {
@@ -957,6 +1291,83 @@ describe("deferred shell cancel outcomes", () => {
     expect(sawCompleted, "expected at least one completed shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
     expect(sawAborted, "expected at least one aborted shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
   }, 180_000);
+
+  tTui("T_pending_steer_frame: consumed 12-line steer during 12 running shells keeps Still running, blank gap, and Working phase", async () => {
+    const f = createFixture("pending-steer-frame");
+    const tapePath = join(f.home, "session.fxtape");
+    const assistantLine1 = "ASSISTANT_BATCH_INTRO_ALPHA";
+    const assistantLine2 = "ASSISTANT_BATCH_INTRO_BETA";
+    const calls = Array.from({ length: 12 }, (_, i) => {
+      const k = String(i + 1).padStart(2, "0");
+      return shellCall(
+        `ps_${k}`,
+        `seq 1 40; echo start_${k}; ${gatedCmd(f, `ps_${k}`, "rel_ps", `DONE_${k}`, 600)}`,
+      );
+    });
+    const gw = startFakeGateway([
+      fakeGatewayFinalText("WARMUP_REPLY_OK"),
+      sseCalls(calls, `${assistantLine1}\n${assistantLine2}`),
+      fakeGatewayFinalText("STEER_ACK_DONE"),
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: f.workspace,
+        width: 98,
+        height: 27,
+        isolated: true,
+        remainOnExit: true,
+        stderrPath: f.stderrPath,
+        env: fxEnv(f, gw, {
+          FX_PERMISSION_MODE: "full-access",
+          FX_RECORD: tapePath,
+          FX_DEBUG_RECORD_SILENT_BANNER: "1",
+          FX_TEST_STEER_YIELD_GRACE_MS: "0",
+          FX_TRACE_SCOPES: "scroll,render,frame_plan,frame_commit,tool,worker,mailbox,agent,input",
+        }),
+      });
+      await s.waitForComposer(TIMEOUT);
+      await s.sendText("Warmup turn.");
+      await s.waitForReplyAndTurnEnd("WARMUP_REPLY_OK", TIMEOUT);
+
+      await s.sendText("Run 12 shell commands.");
+      await waitForCondition(
+        () => calls.every((_, i) => existsSync(join(f.markers, `ps_${String(i + 1).padStart(2, "0")}.ready`))),
+        TIMEOUT,
+      );
+      await s.waitForPane((p) => p.includes("Running"), TIMEOUT);
+
+      const steerLines = Array.from({ length: 12 }, (_, i) => `STEER_LINE_${String(i + 1).padStart(2, "0")}`).join("\n") + "\n";
+      await s.pasteText(steerLines);
+      await s.sendKeys("Enter");
+
+      await s.waitForReplyAndTurnEnd("STEER_ACK_DONE", TIMEOUT);
+      releaseGates(f);
+      await s.sendKeys("C-d");
+      await waitForCondition(() => !s!.isPaneAlive(), 5_000);
+      expect(readStderr(f), `stderr not empty (trace=${f.tracePath})`).toBe("");
+
+      const frames = replayTapeStdoutFrames(f, tapePath, "T_pending_steer_frame");
+      expect(
+        frames.some((fr) => fr.rows.some((r) => r.includes("Still running"))),
+        `T_pending_steer_frame: never saw Still running in ${frames.length} frames (trace=${f.tracePath})`,
+      ).toBe(true);
+      // Deterministic entry into the undrained pending_feedback window is pinned by the Zig wire test in src/core/app/app_render_runtime.zig.
+      assertPendingCardFrameStability({
+        frames,
+        cardMarker: "STEER_LINE_01",
+        label: "T_pending_steer_frame",
+        tracePath: f.tracePath,
+        requireCardSeen: true,
+      });
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      if (s) await s.kill();
+      cleanupFixture(f);
+    }
+  }, 60_000);
 });
 
 describe("step wait budget and mail yield interaction", () => {
