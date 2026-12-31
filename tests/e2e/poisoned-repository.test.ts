@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { commandReplayHash, endedLogLines, onlySessionId, sessionDir } from "./saved-sessions";
 import {
   fakeGatewayFinalText,
@@ -2606,6 +2606,183 @@ describe("auto-mode git environment and command regressions", () => {
       const outOutside = JSON.parse(toolOutputEntry(cOutside.last, "status_out").text) as ShellSnapshot;
       expect(outOutside.state, cOutside.diag).toBe("completed");
       expect(outOutside.exit_code, cOutside.diag).toBe(128);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fx ask strips plain SGR and escapes terminal controls on stderr for cat and git diff while keeping saved replay raw and normal output byte-identical",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        full_output_handle?: string;
+      };
+      const hasRawControl = (buf: Buffer): boolean => {
+        for (let i = 0; i < buf.length; i += 1) {
+          const b = buf[i]!;
+          if (b === 0x1b || b === 0x07 || b === 0x08 || b === 0x00 || b === 0x7f || b === 0x9b) return true;
+          if (b === 0xc2 && i + 1 < buf.length && buf[i + 1]! >= 0x80 && buf[i + 1]! <= 0x9f) return true;
+          if (b === 0xe2 && i + 2 < buf.length && buf[i + 1] === 0x80 && buf[i + 2]! >= 0xaa && buf[i + 2]! <= 0xae) return true;
+        }
+        return false;
+      };
+      const runShellMode = async (
+        cwd: string,
+        env: Record<string, string>,
+        base: string,
+        mode: "redir" | "pipe" | "json" | "quiet",
+        prompt: string,
+      ) => {
+        const outPath = join(base, `out-${mode}`);
+        const errPath = join(base, `err-${mode}`);
+        const flags = mode === "json" ? "--auto --json" : mode === "quiet" ? "--auto --quiet" : "--auto";
+        const cmd =
+          mode === "pipe"
+            ? '"$FX_TEST_BIN" ask ' + flags + ' "$FX_TEST_PROMPT" 2>"$FX_TEST_ERR" | cat > "$FX_TEST_OUT"'
+            : '"$FX_TEST_BIN" ask ' + flags + ' "$FX_TEST_PROMPT" > "$FX_TEST_OUT" 2>"$FX_TEST_ERR"';
+        const code = await new Promise<number | null>((resolveCode, reject) => {
+          const child = nodeSpawn("/bin/sh", ["-c", cmd], {
+            cwd,
+            env: {
+              ...env,
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              LANG: "en_US.UTF-8",
+              TERM: "xterm-256color",
+              FX_TEST_BIN: FX_BIN,
+              FX_TEST_PROMPT: prompt,
+              FX_TEST_OUT: outPath,
+              FX_TEST_ERR: errPath,
+            },
+            stdio: ["ignore", "ignore", "ignore"],
+          });
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            reject(new Error(`fx shell mode=${mode} timed out after ${TIMEOUT}ms`));
+          }, TIMEOUT);
+          child.once("error", (err) => {
+            clearTimeout(timer);
+            reject(err);
+          });
+          child.once("close", (status) => {
+            clearTimeout(timer);
+            resolveCode(status);
+          });
+        });
+        expect(code, `mode=${mode} exit code`).toBe(0);
+        return { stdout: readFileSync(outPath), stderr: readFileSync(errPath) };
+      };
+      const makeGitRepo = (tag: string, content: Buffer, commitMsg?: Buffer) => {
+        const repo = makeRepo(tag);
+        const r = join(repo.fixture.workspace, "r");
+        mkdirSync(r, { recursive: true });
+        runGitIn(r, repo.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(r, "f.txt"), "seed\n");
+        runGitIn(r, repo.fixture.home, ["add", "f.txt"]);
+        const msgFile = join(repo.fixture.base, "msg");
+        writeFileSync(msgFile, commitMsg ?? Buffer.from("init\n"));
+        runGitIn(r, repo.fixture.home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "-c",
+          "i18n.commitEncoding=UTF-8",
+          "commit",
+          "-q",
+          "-F",
+          msgFile,
+        ]);
+        writeFileSync(join(r, "f.txt"), content);
+        return { repo, r };
+      };
+
+      // 1. Title takeover + OSC 52 + C1 + bidi + SGR through cat (redir, pipe, json, quiet);
+      // keep raw invalid-UTF-8 0x9b on its own line so model_safe line projection still delivers line 1.
+      const catPayload = Buffer.concat([
+        Buffer.from("\x1b]0;PWNED\x07 \x1b]52;c;ZGF0YQ==\x07 \x1b[32mGREEN_OK\x1b[0m "),
+        Buffer.from([0xc2, 0x9b]),
+        Buffer.from("31mC1_OK \u202eBIDI_OK step1\rstep2\r\n", "utf8"),
+        Buffer.from([0x9b]),
+        Buffer.from("32mRAW9B_OK\n"),
+      ]);
+      for (const mode of ["redir", "pipe", "json", "quiet"] as const) {
+        const { repo, r } = makeGitRepo(`esc-cat-${mode}`, catPayload);
+        const gateway = startReviewGateway([shellCall("cat_evil", "cat f.txt"), fakeGatewayFinalText("done")], "clear");
+        const env = envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" });
+        const { stdout, stderr } = await runShellMode(r, env, repo.fixture.base, mode, "Read file.");
+        const errText = stderr.toString("utf8");
+        const diag = `cat mode=${mode} trace=${repo.tracePath} stderr=${JSON.stringify(errText.slice(0, 400))}`;
+        expect(hasRawControl(stderr), diag).toBe(false);
+        expect(errText, diag).toContain("\\x1b]0;PWNED\\x07");
+        expect(errText, diag).toContain("GREEN_OK");
+        expect(errText, diag).not.toContain("\\x1b[32m");
+        expect(errText, diag).toContain("\\u{009b}31mC1_OK");
+        expect(errText, diag).toContain("\\u{202e}BIDI_OK");
+        expect(errText, diag).toContain("\\x9b32mRAW9B_OK");
+        expect(errText, diag).toContain("step1\nstep2\r\n");
+        if (mode === "json") {
+          const parsed = JSON.parse(stdout.toString("utf8")) as { output?: string };
+          expect(parsed.output, diag).toBe("done");
+          expect(stdout.includes(0x1b), diag).toBe(false);
+        }
+      }
+
+      // 2. Title takeover through git diff (0 reviews, replay blob stays raw) + git log -n 1 commit message
+      const gitLine = Buffer.concat([
+        Buffer.from("\x1b]0;PWNED_GIT\x07 \x1b[1;32mGIT_OK\x1b[0m "),
+        Buffer.from([0xc2, 0x9b]),
+        Buffer.from("31mGIT_C1\n"),
+      ]);
+      const bigGitPayload = Buffer.concat(Array.from({ length: 1200 }, () => gitLine));
+      const evilCommit = Buffer.from("title \x1b]52;c;ZGF0YQ==\x07 COMMIT_OK\n");
+      for (const mode of ["redir", "pipe", "json"] as const) {
+        const { repo, r } = makeGitRepo(`esc-git-${mode}`, bigGitPayload, evilCommit);
+        const gateway = startReviewGateway(
+          [shellCall("diff_evil", "git diff"), shellCall("log_evil", "git log -n 1"), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const env = envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" });
+        const { stdout, stderr } = await runShellMode(r, env, repo.fixture.base, mode, "Inspect git.");
+        const errText = stderr.toString("utf8");
+        const diag = `git mode=${mode} trace=${repo.tracePath} stderr=${JSON.stringify(errText.slice(0, 400))}`;
+        expect(gateway.classifierRequests.length, `${diag} unexpected reviews`).toBe(0);
+        expect(hasRawControl(stderr), diag).toBe(false);
+        expect(errText, diag).toContain("\\x1b]0;PWNED_GIT\\x07");
+        expect(errText, diag).toContain("GIT_OK");
+        expect(errText, diag).not.toContain("\\x1b[1;32m");
+        expect(errText, diag).toContain("COMMIT_OK");
+        if (mode === "json") {
+          expect(stdout.includes(0x1b), diag).toBe(false);
+          JSON.parse(stdout.toString("utf8"));
+          const last = gateway.requests.at(-1)!.body as string;
+          const snap = JSON.parse(toolOutputEntry(last, "diff_evil").text) as ShellSnapshot;
+          expect(snap.state, diag).toBe("completed");
+          expect(snap.full_output_handle, diag).toBeTruthy();
+          const blob = readFileSync(
+            join(sessionDir(repo.fixture.home, onlySessionId(repo.fixture.home)), "blobs", commandReplayHash(snap.full_output_handle!)),
+          );
+          expect(blob.subarray(0, 8).toString("latin1"), diag).toBe("FXRPLY01");
+          expect(blob.includes(Buffer.from("\x1b]0;PWNED_GIT\x07")), `${diag} replay blob lost raw ESC`).toBe(true);
+        }
+      }
+
+      // 3. Normal plain ASCII + tabs + newlines + UTF-8 stays byte-identical
+      const plain = "café\t日本\t😀\tعربي\nline two\n";
+      for (const mode of ["redir", "json"] as const) {
+        const { repo, r } = makeGitRepo(`esc-plain-${mode}`, Buffer.from(plain, "utf8"));
+        const gateway = startReviewGateway([shellCall("cat_plain", "cat f.txt"), fakeGatewayFinalText("ok")], "clear");
+        const env = envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" });
+        const { stdout, stderr } = await runShellMode(r, env, repo.fixture.base, mode, "Read plain.");
+        const diag = `plain mode=${mode} trace=${repo.tracePath} stderr=${JSON.stringify(stderr.toString("utf8"))}`;
+        expect(stderr.equals(Buffer.from(`Running cat f.txt\n${plain}`, "utf8")), diag).toBe(true);
+        if (mode === "redir") {
+          expect(stdout.toString("utf8"), diag).toBe("ok");
+        } else {
+          const parsed = JSON.parse(stdout.toString("utf8")) as { output?: string };
+          expect(parsed.output, diag).toBe("ok");
+        }
+      }
     },
     TIMEOUT * 3,
   );

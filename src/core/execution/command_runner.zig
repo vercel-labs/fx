@@ -1144,11 +1144,9 @@ pub fn executeDirectArgv(cfg: Config, arena: Allocator, command: []const u8, cwd
     var scratch_state = std.heap.ArenaAllocator.init(arena);
     defer mem_utils.deinit_arena_ref(&scratch_state);
     var effective_cfg = cfg;
-    effective_cfg.timeout_stop = .graceful;
-    if (effective_cfg.timeout_started_ms == null) effective_cfg.timeout_started_ms = io_mod.milliTimestamp();
+    effective_cfg.timeout_stop, effective_cfg.timeout_started_ms = .{ .graceful, effective_cfg.timeout_started_ms orelse io_mod.milliTimestamp() };
     try ExecutionControl.init(effective_cfg).check();
-    const result = try executeProcessWithDetachedSession(scratch_state.allocator(), effective_cfg, argv, cwd, "", environ_map);
-    return formatCollectedOutput(arena, command, cwd, result);
+    return formatCollectedOutput(arena, command, cwd, try executeProcessWithDetachedSession(scratch_state.allocator(), effective_cfg, argv, cwd, "", environ_map));
 }
 
 /// Whether this build runs `user` profile commands from the shell snapshot at

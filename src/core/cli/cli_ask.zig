@@ -1044,6 +1044,8 @@ const AskContext = struct {
     /// the command's worker task writes its output while the agent thread
     /// ends commands.
     command_output_line_open: bool = false,
+    /// Streaming SGR/control/CR/UTF-8 filter for command output on stderr. Guarded by `command_output_mutex`.
+    command_output_filter: StderrOutputFilter = .{},
     command_output_mutex: std.Io.Mutex = .init,
     /// In the JSON modes, the part of each command's output on stderr not
     /// shown yet (`writeHeldCommandOutput`). Guarded by `command_output_mutex`.
@@ -1199,6 +1201,7 @@ const AskContext = struct {
         self.final_output.deinit(self.alloc);
         self.final_output_raw.deinit(self.alloc);
         for (self.held_command_output.items) |*held| if (!held.cut and !self.cut_all_shell_sessions and held.pending.items.len > 0) writeHeldCommandOutputLine(self, held, held.pending.items) catch {}; // best-effort flush in deinit
+        self.command_output_filter.feed(self, "", true) catch {}; // best-effort flush in deinit
         for (self.held_command_output.items) |*held| held.deinit(self.alloc);
         self.held_command_output.deinit(self.alloc);
         if (self.output_mode.capturesJson() and self.command_output_line_open) self.writeStderr("\n") catch {}; // best-effort trailing newline in deinit
@@ -5716,7 +5719,11 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
 /// buffer so callers without an allocator stay allocation-free (RULES S8,
 /// RULES A8), preserving the exact error returned by `write_fn`.
 fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
-    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    return writeTerminalSafeWith(ctx, write_fn, raw, false);
+}
+
+fn writeTerminalSafeWith(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8, comptime keep_layout: bool) !void {
+    if (if (keep_layout) text_utils.isTerminalSafeText(raw) else text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
     var buf: [256]u8 = undefined;
     var sink: WriteFnWriter = .{
         .ctx = ctx,
@@ -5724,9 +5731,38 @@ fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void
         .cancel = null,
         .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
     };
-    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    (if (keep_layout) text_utils.terminalSafeText(raw).format(&sink.interface) else text_utils.terminalSafe(raw).format(&sink.interface)) catch return sink.err orelse error.WriteFailed;
     sink.interface.flush() catch return sink.err orelse error.WriteFailed;
 }
+
+/// Streams untrusted command output to stderr across arbitrary chunk splits
+/// (RULES S8): strips bounded plain SGR (`ESC [ [0-9;]* m`, max 64 bytes),
+/// keeps `\r\n` verbatim, turns lone/trailing `\r` into `\n`, preserves valid
+/// UTF-8 (including `\n`/`\t`), and escapes all other controls and invalid
+/// bytes through `writeTerminalSafeWith(..., true)`.
+const StderrOutputFilter = struct {
+    s: struct { buf: [64]u8 = undefined, len: u8 = 0, mode: enum { none, sgr, utf8, cr } = .none } = .{},
+
+    noinline fn feed(self: *StderrOutputFilter, ctx: *AskContext, raw: []const u8, final: bool) !void {
+        var out: [256]u8 = undefined;
+        var n, var i, const m = .{ @as(usize, 0), @as(usize, 0), &self.s };
+        while (i <= raw.len) {
+            const b = if (i < raw.len) raw[i] else 0;
+            const end_sgr, const keep, const lead = .{ i < raw.len and m.mode == .sgr and m.len >= 2 and b == 'm', i < raw.len and ((m.mode == .sgr and m.len < 64 and (if (m.len == 1) b == '[' else std.ascii.isDigit(b) or b == ';')) or (m.mode == .utf8 and m.len < 4 and b & 0xc0 == 0x80)), i < raw.len and b >= 0x80 and (std.unicode.utf8ByteSequenceLength(b) catch 0) > 1 };
+            const emit_m = (m.mode != .none and !end_sgr and !keep and (i < raw.len or final)) or (keep and m.mode == .utf8 and m.len + 1 >= (std.unicode.utf8ByteSequenceLength(m.buf[0]) catch 1));
+            if (keep) m.buf[m.len], m.len = .{ b, m.len + 1 };
+            const chunk: []const u8, const ok: bool = if (emit_m) .{ if (m.mode == .cr) (if (b == '\n') "\r\n" else "\n") else m.buf[0..m.len], m.mode == .cr } else if (i < raw.len and m.mode == .none and !lead and b != 0x1b and b != '\r') .{ raw[i .. i + 1], b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f) } else .{ "", false };
+            const direct = i < raw.len and chunk.len > 0 and (ok or text_utils.isTerminalSafeText(chunk));
+            const flush = n > 0 and ((chunk.len > 0 and (!direct or n + chunk.len > out.len)) or i == raw.len);
+            if (flush) try ctx.writeStderr(out[0..n]);
+            if (flush) ctx.command_output_line_open, n = .{ out[n - 1] != '\n', 0 };
+            if (direct) @memcpy(out[n..][0..chunk.len], chunk) else if (chunk.len > 0) try writeTerminalSafeWith(ctx, writeAskStderr, chunk, true);
+            if (direct) n += chunk.len else if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n' or !ok;
+            i += @intFromBool(i == raw.len or end_sgr or keep or m.mode == .none or (m.mode == .cr and b == '\n'));
+            if (end_sgr or emit_m) m.mode = .none else if (m.mode == .none and (lead or b == 0x1b)) m.buf[0], m.len, m.mode = .{ b, 1, if (b == 0x1b) .sgr else .utf8 } else if (m.mode == .none and b == '\r') m.mode = .cr;
+        }
+    }
+};
 
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
@@ -5827,6 +5863,7 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !v
             if (!held.cut and !ctx.cut_all_shell_sessions and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
         }
     }
+    try ctx.command_output_filter.feed(ctx, "", true);
     if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
     ctx.command_output_line_open = false;
@@ -5887,8 +5924,7 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, _: comm
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
     if (ctx.output_mode.capturesJson()) return writeHeldCommandOutput(ctx, if (id) |value| value.call_id else "", chunk);
-    try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+    try ctx.command_output_filter.feed(ctx, chunk, false);
 }
 
 /// One command's output that the JSON modes hold back from stderr: the line
@@ -6006,6 +6042,7 @@ noinline fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutpu
     if (ask_tool_call_json.holdsSecretWord(line)) {
         held.cut = true;
         held.pending.clearRetainingCapacity();
+        try ctx.command_output_filter.feed(ctx, "", true);
         if (ctx.command_output_line_open) try ctx.writeStderr("\n");
         try ctx.writeStderr(ask_tool_call_json.secret_cut_marker ++ "]\n");
         ctx.command_output_line_open = false;
@@ -6013,8 +6050,7 @@ noinline fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutpu
     }
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, line);
     defer mem_utils.free(ctx.alloc, shown);
-    try ctx.writeStderr(shown);
-    if (shown.len > 0) ctx.command_output_line_open = shown[shown.len - 1] != '\n';
+    try ctx.command_output_filter.feed(ctx, shown, false);
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -18947,6 +18983,122 @@ test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves write
     defer capture.deinit(alloc);
     try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
     try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
+}
+
+test "cli_ask onCommandOutputChunk filters SGR, controls, CR, and split UTF-8 across chunks" {
+    const alloc = std.testing.allocator;
+    const Runner = struct {
+        fn run(a: Allocator, chunks: []const []const u8, close_line: bool) ![]u8 {
+            var out: TestCapture = .{};
+            defer out.deinit(a);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(a);
+            var ctx = AskContext.init(a, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = .raw;
+            for (chunks) |c| try onCommandOutputChunk(&ctx, null, .stdout, c);
+            if (close_line) try pushCommandOutputComplete(&ctx, null) else try ctx.command_output_filter.feed(&ctx, "", true);
+            return a.dupe(u8, err_cap.bytes.items);
+        }
+    };
+    const cases = [_]struct { chunks: []const []const u8, expected: []const u8 }{
+        .{ .chunks = &.{"\x1b[m\x1b[32mhi\x1b[1;32m \x1b[38;5;208mok\x1b[0m\n"}, .expected = "hi ok\n" },
+        .{ .chunks = &.{ "\x1b", "[32mA\x1b[1;", "32mB\n" }, .expected = "AB\n" },
+        .{ .chunks = &.{"\x1b]0;TITLE\x07\x1b]52;c;ZGF0YQ==\x07\n"}, .expected = "\\x1b]0;TITLE\\x07\\x1b]52;c;ZGF0YQ==\\x07\n" },
+        .{ .chunks = &.{"\x1b[2J\x1b[H\x1b[?25l\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b[38:5:1m\x1bm\n"}, .expected = "\\x1b[2J\\x1b[H\\x1b[?25l\\x1bPdcs\\x1b\\\\x1b_apc\\x1b\\\\x1b[38:5:1m\\x1bm\n" },
+        .{ .chunks = &.{"\x1b[" ++ text_utils.repeat("1", 66) ++ "m\n"}, .expected = "\\x1b[" ++ text_utils.repeat("1", 66) ++ "m\n" },
+        .{ .chunks = &.{"\x1b\x1b[32mok\n"}, .expected = "\\x1bok\n" },
+        .{ .chunks = &.{"tail\x1b[32"}, .expected = "tail\\x1b[32\n" },
+        .{ .chunks = &.{ "step 1\rstep 2\r", "done\r\n" }, .expected = "step 1\nstep 2\ndone\r\n" },
+        .{ .chunks = &.{ "crlf\r", "\n\r\r\nend\r" }, .expected = "crlf\r\n\n\r\nend\n" },
+        .{ .chunks = &.{ "\xc3", "\xa9 ", "\xe6", "\x97", "\xa5 ", "\xf0", "\x9f", "\x98", "\x80 ", "عربي \u{1f469}\u{200d}\u{1f4bb}\u{061c}\n" }, .expected = "é 日 😀 عربي \u{1f469}\u{200d}\u{1f4bb}\u{061c}\n" },
+        .{ .chunks = &.{ "\xc2", "\x9b31m ", "\x9b32m ", "\xe2\x80", "\xaeX\n" }, .expected = "\\u{009b}31m \\x9b32m \\u{202e}X\n" },
+        .{ .chunks = &.{"\x00\x07\x08\x7fa\xffb\xc3A\xc0\xaf\xe0\x80\xaf\n"}, .expected = "\\x00\\x07\\x08\\x7fa\\xffb\\xc3A\\xc0\\xaf\\xe0\\x80\\xaf\n" },
+        .{ .chunks = &.{"a\xc3"}, .expected = "a\\xc3\n" },
+        .{ .chunks = &.{text_utils.repeat("café\t日本\n", 40)}, .expected = text_utils.repeat("café\t日本\n", 40) },
+    };
+    for (cases) |case| {
+        const got = try Runner.run(alloc, case.chunks, true);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+    // Trailing incomplete UTF-8 flushes cleanly on deinit without pushCommandOutputComplete.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+        ctx.output_mode = .raw;
+        try onCommandOutputChunk(&ctx, null, .stdout, "z\xc3");
+        ctx.deinit();
+        try std.testing.expectEqualStrings("z\\xc3", err_cap.bytes.items);
+    }
+    // JSON held command output filters lines and flushes pending filter bytes before secret-cut marker.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .json;
+        const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c1" };
+        try onCommandOutputChunk(&ctx, id, .stdout, "\x1b]0;T\x07\x1b[32mok\t\x1b[0m\r\n");
+        try ctx.command_output_filter.feed(&ctx, "p\xc3", false);
+        try onCommandOutputChunk(&ctx, id, .stdout, "API_KEY=synth-secret\n");
+        try pushCommandOutputComplete(&ctx, id);
+        try std.testing.expectEqualStrings("\\x1b]0;T\\x07ok\t\r\np\\xc3\n" ++ ask_tool_call_json.secret_cut_marker ++ "]\n", err_cap.bytes.items);
+    }
+}
+
+test "cli_ask onCommandOutputChunk seeded fuzz preserves chunk invariance and terminal safety" {
+    const alloc = std.testing.allocator;
+    const alphabet = "ab019;m[]P_\\:\r\n\t\x1b\x00\x07\x08\x7f\x80\x9b\xa9\xae\xc2\xc3\xe2\xe6\xf0\xff";
+    var prng = std.Random.DefaultPrng.init(0x5294_a5c1);
+    const rng = prng.random();
+    const Run = struct {
+        fn feedAll(a: Allocator, data: []const u8, r: ?std.Random) ![]u8 {
+            var out: TestCapture = .{};
+            defer out.deinit(a);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(a);
+            var ctx = AskContext.init(a, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = .raw;
+            if (r) |rand| {
+                var pos: usize = 0;
+                while (pos < data.len) {
+                    const step = rand.intRangeAtMost(usize, 1, @min(7, data.len - pos));
+                    try onCommandOutputChunk(&ctx, null, .stdout, data[pos .. pos + step]);
+                    pos += step;
+                }
+            } else try onCommandOutputChunk(&ctx, null, .stdout, data);
+            try ctx.command_output_filter.feed(&ctx, "", true);
+            return a.dupe(u8, err_cap.bytes.items);
+        }
+    };
+    var buf: [96]u8 = undefined;
+    for (0..400) |_| {
+        const len = rng.uintAtMost(usize, buf.len);
+        for (buf[0..len]) |*slot| slot.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        const whole = try Run.feedAll(alloc, buf[0..len], null);
+        defer alloc.free(whole);
+        const split = try Run.feedAll(alloc, buf[0..len], rng);
+        defer alloc.free(split);
+        try std.testing.expectEqualStrings(whole, split);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(whole));
+        for (whole, 0..) |b, idx| {
+            try std.testing.expect(b != 0x1b and b != 0x7f);
+            if (b == '\r') try std.testing.expect(idx + 1 < whole.len and whole[idx + 1] == '\n') else try std.testing.expect(b >= 0x20 or b == '\n' or b == '\t');
+        }
+        var it = std.unicode.Utf8View.initUnchecked(whole).iterator();
+        while (it.nextCodepoint()) |cp| {
+            try std.testing.expect(!(cp >= 0x80 and cp <= 0x9f));
+            try std.testing.expect(!(cp >= 0x202a and cp <= 0x202e));
+            try std.testing.expect(!(cp >= 0x2066 and cp <= 0x2069));
+        }
+    }
 }
 
 fn expectPromptLinesTerminalSafe(bytes: []const u8) !void {

@@ -39,10 +39,6 @@ pub const CommandResult = struct {
     result: command_runner.CommandExecutionResult,
 };
 
-fn isDirectGitSingleStage(plan: command_effect.DirectReadOnlyPlan) bool {
-    return (comptime command_runner.supports_foreground_session) and plan.stages.len == 1 and plan.stages[0].environment_profile == .git_read_only;
-}
-
 /// Upper bound for raw callback bytes that can still be represented by the
 /// command's ordinary foreground result. Above this bound execution either
 /// rejects output or promotes it to an unordered command artifact.
@@ -51,7 +47,7 @@ pub fn foregroundResultComparisonLimit(
     approved_shell_limit: usize,
 ) usize {
     return switch (command) {
-        .direct_read_only => |plan| if (isDirectGitSingleStage(plan)) approved_shell_limit else direct_command.direct_output_limit_bytes,
+        .direct_read_only => |plan| if ((comptime command_runner.supports_foreground_session) and plan.stages.len == 1 and plan.stages[0].environment_profile == .git_read_only) approved_shell_limit else direct_command.direct_output_limit_bytes,
         .approved_shell => approved_shell_limit,
     };
 }
@@ -72,7 +68,7 @@ pub fn executePreparedCommand(
 ) !CommandResult {
     return switch (command) {
         .direct_read_only => |plan| .{
-            .result = if (isDirectGitSingleStage(plan)) blk: {
+            .result = if ((comptime command_runner.supports_foreground_session) and plan.stages.len == 1 and plan.stages[0].environment_profile == .git_read_only) blk: {
                 var env = try safe_git.environment(alloc);
                 defer env.deinit();
                 break :blk try command_runner.executeDirectArgv(cfg, alloc, plan.command, plan.cwd, plan.stages[0].argv, &env);
