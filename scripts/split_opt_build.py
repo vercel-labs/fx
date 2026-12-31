@@ -78,7 +78,8 @@ ARTIFACT_BINARIES: dict[str, str] = {
 UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
 COLD_MODES: tuple[str, ...] = ("oz", "os")
 OPT_PASSES = "default<O3>,mergefunc,constmerge"
-OPT_CLEANUP_PASSES = "globaldce"
+OPT_CLEANUP_PASSES = "constmerge,globaldce,mergefunc"
+COLD_RODATA_MAX_CHUNK_BYTES = 65536
 # Leaves hot -O3/-O2 functions at 10 while raising minsize from 4 to 10 so small
 # cold switches emit compare/branch chains instead of 4-9 entry jump tables.
 AARCH64_CODEGEN_FLAGS: tuple[str, ...] = (
@@ -89,6 +90,14 @@ AARCH64_OUTLINER_FLAGS: tuple[str, ...] = (
     "-machine-outliner-reruns=1",
     "-homogeneous-prolog-epilog",
 )
+X86_64_CODEGEN_FLAGS: tuple[str, ...] = ("-min-jump-table-entries=10",)
+# Without profile counts, conservative-pgo outlines Attribute::Cold functions
+# (oz mode; skipped under --cold-mode os) while leaving unmarked helpers alone.
+X86_64_OUTLINER_FLAGS: tuple[str, ...] = (
+    "-enable-machine-outliner=conservative-pgo",
+    "-machine-outliner-reruns=1",
+)
+_LINUX_ICF_PROBE_STEM = "_split_opt_icf_probe"
 DEFAULT_TARGET = "aarch64-macos"
 DEFAULT_MIN_MACOS = "15.0.0"
 MACOS_STACK_SIZE_HEX = "1000000"  # 16 MiB, matching Zig's LC_MAIN stacksize
@@ -269,6 +278,10 @@ def is_aarch64_target(target: str) -> bool:
     return target.split("-", 1)[0] == "aarch64"
 
 
+def is_x86_64_target(target: str) -> bool:
+    return target.split("-", 1)[0] == "x86_64"
+
+
 def is_macos_target(target: str) -> bool:
     parts = target.split("-")
     return len(parts) >= 2 and parts[1] == "macos"
@@ -392,6 +405,11 @@ def build_ir_merge_similar_argv(
     ]
 
 
+def _compress_cold_rodata_options(exclude_functions: pathlib.Path | None) -> tuple[str, ...]:
+    opts = ("--max-chunk-bytes", str(COLD_RODATA_MAX_CHUNK_BYTES))
+    return ("--exclude-functions", str(exclude_functions), *opts) if exclude_functions is not None else opts
+
+
 def plan_data_size_passes(
     in_bc: pathlib.Path,
     work_dir: pathlib.Path,
@@ -400,6 +418,7 @@ def plan_data_size_passes(
     opt_path: str | pathlib.Path,
     libllvm_path: pathlib.Path | str,
     cold_machine_outliner: bool,
+    target: str | None = None,
     compact_error_names: bool = True,
     compress_cold_rodata: bool = True,
     rodata_exclude_functions: pathlib.Path | None = None,
@@ -407,9 +426,9 @@ def plan_data_size_passes(
 ) -> list[tuple[str, list[str], pathlib.Path]]:
     """Plan the ordered post-`opt` profile-free `ir_size` pipeline steps.
 
-    Runs `sparse-constants` through `opt -passes=globaldce`, followed by
-    `zeroext-i16`. Every intermediate `.bc` file lives directly inside
-    `work_dir`.
+    Runs `sparse-constants` through `opt -passes=<OPT_CLEANUP_PASSES>`,
+    followed by `zeroext-i16`. Every intermediate `.bc` file lives directly
+    inside `work_dir`.
     """
     steps: list[tuple[str, list[str], pathlib.Path]] = []
     current = in_bc
@@ -439,7 +458,12 @@ def plan_data_size_passes(
     if artifact == "fx" and compact_error_names:
         add_ir_size("compact-error-names")
     add_ir_size("tail-merge-strings")
-    add_ir_size("cold-memops")
+    add_ir_size(
+        "cold-memops",
+        options=("--fixed-helpers",)
+        if (target is not None and is_x86_64_target(target) and artifact == "fx")
+        else (),
+    )
 
     merged_bc = work_dir / f"{artifact}.merge-similar-cold.bc"
     steps.append(
@@ -457,14 +481,11 @@ def plan_data_size_passes(
     current = merged_bc
 
     if artifact == "fx" and compress_cold_rodata:
-        ccr_opts: tuple[str, ...] = (
-            ("--exclude-functions", str(rodata_exclude_functions))
-            if rodata_exclude_functions is not None
-            else ()
-        )
-        add_ir_size("compress-cold-rodata", options=ccr_opts)
+        add_ir_size("compress-cold-rodata", options=_compress_cold_rodata_options(rodata_exclude_functions))
 
     add_ir_size("overlay-pointer-constants")
+    if target is not None and is_aarch64_target(target) and is_linux_target(target) and artifact == "fx":
+        add_ir_size("cold-arm64-scheduling")
     if cold_machine_outliner:
         add_ir_size("cold-frame-pointer", options=("--mode", "non-leaf"))
 
@@ -512,14 +533,19 @@ def build_llc_argv(
     ]
     if is_aarch64_target(target):
         argv.extend(AARCH64_CODEGEN_FLAGS)
+    elif is_x86_64_target(target):
+        argv.extend(X86_64_CODEGEN_FLAGS)
     if cold_machine_outliner:
-        if not is_aarch64_target(target):
+        if is_aarch64_target(target):
+            argv.extend(AARCH64_OUTLINER_FLAGS)
+        elif is_x86_64_target(target):
+            argv.extend(X86_64_OUTLINER_FLAGS)
+        else:
             raise SplitOptError(
-                f"--cold-machine-outliner is only supported on aarch64 targets (got {target})"
+                f"--cold-machine-outliner is only supported on aarch64 and x86_64 targets (got {target})"
             )
-        argv.extend(AARCH64_OUTLINER_FLAGS)
     if is_linux_target(target):
-        argv.extend(("-function-sections", "-data-sections"))
+        argv.extend(("-function-sections", "-data-sections", "--addrsig"))
     argv.extend((str(opt_bc), "-o", str(obj_path)))
     return argv
 
@@ -1116,6 +1142,7 @@ def run_data_size_passes(
     opt_path: str | pathlib.Path,
     libllvm_path: pathlib.Path | str,
     cold_machine_outliner: bool,
+    target: str | None = None,
     compact_error_names: bool = True,
     compress_cold_rodata: bool = True,
     rodata_exclude_functions: pathlib.Path | None = None,
@@ -1141,6 +1168,7 @@ def run_data_size_passes(
         opt_path=opt_path,
         libllvm_path=libllvm_path,
         cold_machine_outliner=cold_machine_outliner,
+        target=target,
         compact_error_names=compact_error_names,
         compress_cold_rodata=compress_cold_rodata,
         rodata_exclude_functions=rodata_exclude_functions,
@@ -1161,17 +1189,12 @@ def run_data_size_passes(
                     prefix_rules_path=rodata_exclude_prefixes,
                     explicit_functions_path=rodata_exclude_functions,
                 )
-                ccr_opts: tuple[str, ...] = (
-                    ("--exclude-functions", str(merged_path))
-                    if merged_path is not None
-                    else ()
-                )
                 argv = build_ir_size_argv(
                     "compress-cold-rodata",
                     current,
                     out_bc,
                     libllvm_path=libllvm_path,
-                    options=ccr_opts,
+                    options=_compress_cold_rodata_options(merged_path),
                 )
             elif rodata_exclude_functions is not None:
                 ccr_exclude_count = len(_read_exact_function_names(rodata_exclude_functions))
@@ -1616,7 +1639,10 @@ def build_macos_ld_argv(
         "-e",
         "_main",
         "-deduplicate",
-        "-no_function_starts",
+        # Rosetta 2's AOT translator (oahd) relies on LC_FUNCTION_STARTS to map
+        # entry points for x86_64 binaries; stripping it drops indirect targets
+        # and outlined stubs back to per-launch JIT (~6x slower `fx ask`).
+        *(("-no_function_starts",) if arch != "x86_64" else ()),
         "-no_compact_unwind",
         "-no_adhoc_codesign",
         "-map",
@@ -1722,12 +1748,68 @@ def build_linux_zig_cc_argv(
         "-target",
         target,
         "-O2",
+        "-fno-unwind-tables",
+        "-Wl,--no-eh-frame-hdr",
         *link_flags,
     ]
     if strip:
         argv.append("-s")
     argv.extend([str(obj_path), "-o", str(output_path), "-lc"])
     return argv
+
+
+def rewrite_linux_lld_argv(
+    probe_output: str,
+    *,
+    probe_obj: str,
+    probe_out: str,
+    obj_path: str,
+    output_path: str,
+    strip: bool,
+) -> list[str]:
+    """Extract the final `ld.lld` command from `zig cc -###` and add `--icf=safe`."""
+    if probe_obj == probe_out:
+        raise SplitOptError("linux linker probe object and output paths must differ")
+    tokens: list[str] | None = None
+    for raw_line in reversed(probe_output.splitlines()):
+        line = raw_line.strip()
+        if "ld.lld" not in line or line.startswith("ld.lld:"):
+            continue
+        try:
+            parsed = shlex.split(line)
+        except ValueError:
+            continue
+        if parsed and os.path.basename(parsed[0]) == "ld.lld":
+            tokens = parsed
+            break
+    if tokens is None:
+        raise SplitOptError("zig cc -### did not emit an ld.lld link command")
+    args = tokens[1:]
+    if "-r" in args or "--relocatable" in args:
+        raise SplitOptError("zig cc -### final ld.lld command is relocatable (-r)")
+    obj_indices = [i for i, tok in enumerate(args) if tok == probe_obj]
+    out_indices = [i for i, tok in enumerate(args) if tok == probe_out]
+    if len(obj_indices) != 1 or (obj_indices[0] > 0 and args[obj_indices[0] - 1] in ("-o", "--output")):
+        raise SplitOptError(f"expected probe object {probe_obj!r} exactly once in ld.lld args")
+    if len(out_indices) != 1 or out_indices[0] == 0 or args[out_indices[0] - 1] not in ("-o", "--output"):
+        raise SplitOptError(f"expected -o {probe_out!r} exactly once in ld.lld args")
+    obj_idx, out_idx = obj_indices[0], out_indices[0]
+    out_args: list[str] = []
+    for i, tok in enumerate(args):
+        if i == obj_idx:
+            out_args.append(obj_path)
+        elif i == out_idx:
+            out_args.append(output_path)
+        elif tok in ("--eh-frame-hdr", "--icf=all", "--icf=none") or (
+            not strip and tok in ("-s", "--strip-all")
+        ):
+            continue
+        else:
+            out_args.append(tok)
+    for flag in ("--gc-sections", "--no-eh-frame-hdr", "--icf=safe"):
+        if flag not in out_args:
+            out_args.append(flag)
+    return out_args
 
 
 def _resolve_linux_strip_tool(llvm_bin: pathlib.Path | None = None) -> pathlib.Path:
@@ -1763,40 +1845,71 @@ def _link_linux(
         if output_path.resolve() == keep_pre_strip.resolve():
             raise SplitOptError(f"--output must not collide with pre-strip path: {keep_pre_strip}")
         keep_pre_strip.parent.mkdir(parents=True, exist_ok=True)
-        link_cmd = build_linux_zig_cc_argv(
+        link_out = keep_pre_strip
+    else:
+        link_out = output_path
+    strip_in_link = keep_pre_strip is None
+
+    # Zig 0.17.1 `zig cc` rejects `--icf=safe`, and `zig cc -###` still runs the
+    # link, so probe on a tiny stub object and invoke `zig ld.lld` directly.
+    probe_c = work_dir / f"{_LINUX_ICF_PROBE_STEM}.c"
+    probe_o = work_dir / f"{_LINUX_ICF_PROBE_STEM}.o"
+    probe_out = work_dir / f"{_LINUX_ICF_PROBE_STEM}.out"
+    try:
+        probe_t0 = time.perf_counter()
+        probe_c.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        _run_timed(
+            "probe-linux-ld-compile",
+            (str(zig), "cc", "-c", "-target", target, "-O2", "-fno-unwind-tables", str(probe_c), "-o", str(probe_o)),
+            cwd=work_dir,
+            env=env,
+        )
+        probe_cc_cmd = build_linux_zig_cc_argv(
             zig,
             target=target,
-            obj_path=obj_path,
-            output_path=keep_pre_strip,
+            obj_path=probe_o,
+            output_path=probe_out,
             link_flags=ZIG_CC_LINK_FLAGS,
-            strip=False,
+            strip=strip_in_link,
         )
+        probe_res, _ = _run_timed(
+            "probe-linux-ld",
+            (probe_cc_cmd[0], probe_cc_cmd[1], "-###", *probe_cc_cmd[2:]),
+            cwd=work_dir,
+            env=env,
+            timeout_s=900.0,
+        )
+        probe_s = round(time.perf_counter() - probe_t0, 4)
+        lld_args = rewrite_linux_lld_argv(
+            f"{probe_res.stdout or ''}\n{probe_res.stderr or ''}",
+            probe_obj=str(probe_o),
+            probe_out=str(probe_out),
+            obj_path=str(obj_path),
+            output_path=str(link_out),
+            strip=strip_in_link,
+        )
+        link_cmd = [str(zig), "ld.lld", *lld_args]
         _, link_s = _run_timed("link", link_cmd, cwd=work_dir, env=env, timeout_s=900.0)
+    finally:
+        for path in (probe_c, probe_o, probe_out):
+            path.unlink(missing_ok=True)
+
+    if keep_pre_strip is not None:
         pre_strip_size = _require_nonempty_file(keep_pre_strip, "pre-strip executable")
-        if output_path.exists():
-            output_path.unlink()
+        output_path.unlink(missing_ok=True)
         shutil.copy2(keep_pre_strip, output_path)
         strip_tool = _resolve_linux_strip_tool(llvm_bin)
         strip_cmd = [str(strip_tool), "--strip-all", str(output_path)]
         _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
         _require_nonempty_file(output_path, "stripped executable")
         return (
-            {"link": link_s, "strip": strip_s},
+            {"probe_linux_ld": probe_s, "link": link_s, "strip": strip_s},
             {"link": link_cmd, "strip": strip_cmd},
             {"pre_strip_binary": pre_strip_size},
         )
 
-    link_cmd = build_linux_zig_cc_argv(
-        zig,
-        target=target,
-        obj_path=obj_path,
-        output_path=output_path,
-        link_flags=ZIG_CC_LINK_FLAGS,
-        strip=True,
-    )
-    _, link_s = _run_timed("link", link_cmd, cwd=work_dir, env=env, timeout_s=900.0)
     _require_nonempty_file(output_path, "stripped executable")
-    return ({"link": link_s}, {"link": link_cmd}, {})
+    return ({"probe_linux_ld": probe_s, "link": link_s}, {"link": link_cmd}, {})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1843,8 +1956,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--cold-machine-outliner",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Enable LLVM AArch64 machine outliner and homogeneous prolog/epilog flags "
-        "(default: enabled on aarch64, disabled on non-aarch64; aarch64 targets only).",
+        help="Enable LLVM machine outliner flags (plus homogeneous prolog/epilog on aarch64; "
+        "conservative-pgo on x86_64; default: enabled on aarch64 and x86_64).",
     )
     parser.add_argument(
         "--outliner-suffix",
@@ -1998,11 +2111,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not (is_macos_target(args.target) or is_linux_target(args.target)):
         parser.error(f"unsupported target {args.target!r}: expected <arch>-macos or <arch>-linux")
+    supports_outliner = is_aarch64_target(args.target) or is_x86_64_target(args.target)
     if args.cold_machine_outliner is None:
-        args.cold_machine_outliner = is_aarch64_target(args.target)
-    elif args.cold_machine_outliner and not is_aarch64_target(args.target):
+        args.cold_machine_outliner = supports_outliner
+    elif args.cold_machine_outliner and not supports_outliner:
         parser.error(
-            f"--cold-machine-outliner is only supported on aarch64 targets (got {args.target})"
+            f"--cold-machine-outliner is only supported on aarch64 and x86_64 targets (got {args.target})"
         )
     if args.outliner_suffix is None:
         args.outliner_suffix = is_aarch64_target(args.target)
@@ -2324,6 +2438,7 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             opt_path=opt_path,
             libllvm_path=libllvm_path,
             cold_machine_outliner=args.cold_machine_outliner,
+            target=args.target,
             compact_error_names=not args.no_compact_error_names,
             compress_cold_rodata=args.compress_cold_rodata,
             rodata_exclude_functions=rodata_exclude,

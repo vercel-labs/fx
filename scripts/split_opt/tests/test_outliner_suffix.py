@@ -2095,6 +2095,234 @@ OUTLINED_FUNCTION_EPILOG_TAIL_x19x20x21x22x30x29:
                     label,
                 )
 
+    def test_prolog_fusion_frame_pointer_setup_macos_elf_and_rejections(self) -> None:
+        # ELF: `add x29, sp, #imm` (including hex/zero/max 12-bit and mid-helper
+        # scheduling matching LLVM 22 FRAME16/FRAME0) and `mov x29, sp`.
+        for label, pbody in (
+            ("add_dec", "\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #16\n\tret\n"),
+            ("add_zero", "\tstp\tx20, x19, [sp, #16]\n\tadd\tx29, sp, #0\n\tret\n"),
+            ("add_hex_zero", "\tstp\tx20, x19, [sp, #16]\n\tadd\tx29, sp, #0x0\n\tret\n"),
+            ("add_hex", "\tstp\tx20, x19, [sp, #-80]!\n\tadd\tx29, sp, #0x50\n\tret\n"),
+            ("add_hex_upper", "\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #0X10\n\tret\n"),
+            ("add_max_12bit", "\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #4095\n\tret\n"),
+            ("add_max_hex", "\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #0xfff\n\tret\n"),
+            ("add_mid_helper", "\tstp\td9, d8, [sp, #-16]!\n\tstp\tx22, x21, [sp, #32]\n\tadd\tx29, sp, #16\n\tstp\tx20, x19, [sp, #48]\n\tret\n"),
+            ("add_comment", "\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #16 // fp\n\tret\n"),
+            ("add_spaces", "\tstp\tx20, x19, [sp, #-16]!\n\tadd   x29 , sp , #16\n\tret\n"),
+            ("mov_fp_sp", "\tstp\tx20, x19, [sp, #16]\n\tmov\tx29, sp\n\tret\n"),
+            ("mov_mid_helper", "\tstp\tx22, x21, [sp, #16]\n\tmov\tx29, sp\n\tstp\tx20, x19, [sp, #32]\n\tret\n"),
+            ("mov_comment", "\tstp\tx20, x19, [sp, #16]\n\tmov\tx29, sp // fp\n\tret\n"),
+            ("with_cfi_bounds", "\t.cfi_startproc\n\tstp\tx20, x19, [sp, #-16]!\n\tadd\tx29, sp, #16\n\tret\n\t.cfi_endproc\n"),
+        ):
+            with self.subTest(elf_allow=label):
+                summary = self._run_prolog_case("\tnop\n", prolog_body=pbody)
+                self.assertEqual(1, summary["prolog_helpers"], label)
+                self.assertEqual(6, summary["prolog_rewritten_sites"], label)
+
+        # Unsafe or unsupported `add`/`mov` and CFI forms must fail closed.
+        for label, bad_insn in (
+            ("adds", "\tadds\tx29, sp, #16\n"),
+            ("add_x16_dst", "\tadd\tx16, sp, #16\n"),
+            ("add_x30_dst", "\tadd\tx30, sp, #16\n"),
+            ("add_x0_dst", "\tadd\tx0, sp, #16\n"),
+            ("add_sp_dst", "\tadd\tsp, sp, #16\n"),
+            ("add_sp_from_x29", "\tadd\tsp, x29, #16\n"),
+            ("add_w29", "\tadd\tw29, sp, #16\n"),
+            ("add_wsp", "\tadd\tx29, wsp, #16\n"),
+            ("add_x0_src", "\tadd\tx29, x0, #16\n"),
+            ("add_xzr_src", "\tadd\tx29, xzr, #16\n"),
+            ("add_reg_rhs", "\tadd\tx29, sp, x0\n"),
+            ("add_xzr_rhs", "\tadd\tx29, sp, xzr\n"),
+            ("add_lsl_12", "\tadd\tx29, sp, #16, lsl #12\n"),
+            ("add_lsl_0", "\tadd\tx29, sp, #16, lsl #0\n"),
+            ("add_uxtx", "\tadd\tx29, sp, #16, uxtx\n"),
+            ("add_neg", "\tadd\tx29, sp, #-16\n"),
+            ("add_plus", "\tadd\tx29, sp, #+16\n"),
+            ("add_no_hash", "\tadd\tx29, sp, 16\n"),
+            ("add_sym", "\tadd\tx29, sp, #sym\n"),
+            ("add_reloc", "\tadd\tx29, sp, #:lo12:sym\n"),
+            ("add_4096", "\tadd\tx29, sp, #4096\n"),
+            ("add_0x1000", "\tadd\tx29, sp, #0x1000\n"),
+            ("add_octal", "\tadd\tx29, sp, #010\n"),
+            ("add_double_zero", "\tadd\tx29, sp, #00\n"),
+            ("add_huge_dec", f"\tadd\tx29, sp, #{'1' * 5000}\n"),
+            ("add_semi_elf", "\tadd\tx29, sp, #16; mov x16, #0\n"),
+            ("add_block_comment", "\tadd\tx29, sp, #16 /* c */\n"),
+            ("add_upper", "\tADD\tX29, SP, #16\n"),
+            ("add_fp_alias", "\tadd\tfp, sp, #16\n"),
+            ("mov_x16_dst", "\tmov\tx16, sp\n"),
+            ("mov_x30_dst", "\tmov\tx30, sp\n"),
+            ("mov_x0_dst", "\tmov\tx0, sp\n"),
+            ("mov_sp_dst", "\tmov\tsp, x29\n"),
+            ("mov_x0_src", "\tmov\tx29, x0\n"),
+            ("mov_xzr_src", "\tmov\tx29, xzr\n"),
+            ("mov_imm", "\tmov\tx29, #0\n"),
+            ("mov_w29_wsp", "\tmov\tw29, wsp\n"),
+            ("mov_extra_op", "\tmov\tx29, sp, #0\n"),
+            ("mov_semi_elf", "\tmov\tx29, sp; nop\n"),
+            ("movs", "\tmovs\tx29, sp\n"),
+            ("movk", "\tmovk\tx29, #0\n"),
+            ("mov_upper", "\tMOV\tX29, SP\n"),
+            ("cfi_def_cfa", "\t.cfi_def_cfa_offset 16\n\tadd\tx29, sp, #16\n"),
+        ):
+            with self.subTest(reject=label):
+                pbody = f"\tstp\tx20, x19, [sp, #-16]!\n{bad_insn}\tret\n"
+                self.assertEqual(0, self._run_prolog_case("\tnop\n", prolog_body=pbody)["prolog_helpers"], label)
+
+        # `add x29, sp, #16` after `ret` is still rejected.
+        with self.subTest(reject="after_ret"):
+            pbody = "\tstp\tx20, x19, [sp, #-16]!\n\tret\n\tadd\tx29, sp, #16\n"
+            self.assertEqual(0, self._run_prolog_case("\tnop\n", prolog_body=pbody)["prolog_helpers"])
+
+        # Fixed-seed randomized check of `add` immediates and register pairs.
+        rng = random.Random(0x507A1)
+        regs = ("x0", "x1", "x16", "x17", "x28", "x29", "x30", "w29", "sp", "wsp", "xzr", "fp", "lr")
+        for _ in range(120):
+            dst = rng.choice(regs)
+            src = rng.choice(regs)
+            imm = rng.choice([rng.randint(-64, 8192), 0, 16, 80, 144, 4095, 4096])
+            fmt = rng.choice(("dec", "hex", "shift"))
+            if fmt == "hex" and imm >= 0:
+                rhs = f"#{imm:#x}"
+            elif fmt == "shift":
+                rhs = f"#{max(imm, 0)}, lsl #12"
+            else:
+                rhs = f"#{imm}"
+            op = rng.choice(("add", "adds", "sub"))
+            insn = f"\t{op}\t{dst}, {src}, {rhs}\n"
+            expected = 1 if (op == "add" and dst == "x29" and src == "sp" and fmt != "shift" and 0 <= imm <= 0xFFF) else 0
+            actual = self._run_prolog_case("\tnop\n", prolog_body=f"\tstp\tx20, x19, [sp, #-16]!\n{insn}\tret\n")["prolog_helpers"]
+            self.assertEqual(expected, actual, insn.strip())
+
+        # Mach-O: LLVM 22 FRAME32 helper with `.cfi_startproc`/`.cfi_endproc` and `;` comment.
+        ir_path = self.root / "mac_fp.ll"
+        ir_path.write_text(
+            'target triple = "aarch64-apple-macosx15.0.0"\n'
+            + "".join(f"define internal i32 @f{i}(i64 %a) #0 {{ ret i32 0 }}\n" for i in range(5))
+            + "attributes #0 = { cold minsize }\n",
+            encoding="utf-8",
+        )
+        mac_fns = "".join(
+            f"_f{i}:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_FRAME32_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #32\n"
+            "\tldr\tx8, [x29]\n"
+            "\tmov\tx9, sp\n"
+            "\tsub\tx9, x29, x9\n"
+            "\tcmp\tx8, x0\n"
+            "\tcsel\tw0, w9, wzr, eq\n"
+            "\tadd\tw0, w0, #1\n"
+            "\tadd\tsp, sp, #32\n"
+            "\tb\t_OUTLINED_FUNCTION_EPILOG_TAIL_x30x29x19x20x21x22\n"
+            "\t; -- End function\n"
+            for i in range(5)
+        )
+        mac_asm = (
+            "\t.section\t__TEXT,__text,regular,pure_instructions\n"
+            "\t.globl\t_main\n"
+            "\t.p2align\t2\n"
+            "_main:\n"
+            "\tstp\tx29, x30, [sp, #-16]!\n"
+            "\tmov\tx29, sp\n"
+            "\tmov\tx0, x29\n"
+            "\tbl\t_f0\n"
+            "\tldp\tx29, x30, [sp], #16\n"
+            "\tret\n"
+            "\t; -- End function\n"
+            + mac_fns
+            + "\t.globl\t_OUTLINED_FUNCTION_PROLOG_FRAME32_x30x29x19x20x21x22\n"
+            "\t.weak_def_can_be_hidden\t_OUTLINED_FUNCTION_PROLOG_FRAME32_x30x29x19x20x21x22\n"
+            "\t.p2align\t2\n"
+            "_OUTLINED_FUNCTION_PROLOG_FRAME32_x30x29x19x20x21x22: ; @PROLOG\n"
+            "\t.cfi_startproc\n"
+            "; %bb.0:\n"
+            "\tstp\tx22, x21, [sp, #-32]!\n"
+            "\tstp\tx20, x19, [sp, #16]\n"
+            "\tadd\tx29, sp, #32 ; =0x20\n"
+            "\tret\n"
+            "\t.cfi_endproc\n"
+            "\t; -- End function\n"
+            "_OUTLINED_FUNCTION_EPILOG_TAIL_x30x29x19x20x21x22:\n"
+            "\tldp\tx29, x30, [sp, #32]\n"
+            "\tldp\tx20, x19, [sp, #16]\n"
+            "\tldp\tx22, x21, [sp], #48\n"
+            "\tret\n"
+            "\t; -- End function\n"
+            ".subsections_via_symbols\n"
+        )
+        mac_summary, mac_rewritten = self.rewrite(mac_asm, is_macos=True, ir_path=ir_path)
+        self.assertEqual(1, mac_summary["prolog_helpers"])
+        self.assertEqual(5, mac_summary["prolog_rewritten_sites"])
+        self.assertEqual(4, mac_summary["prolog_saved_bytes_estimate"])
+        self.assertIn(
+            "_pgso_osfx_prolog_0:\n"
+            "\tmov\tx16, x30\n"
+            "\tbl\t_OUTLINED_FUNCTION_PROLOG_FRAME32_x30x29x19x20x21x22\n"
+            "\tsub\tsp, sp, #32\n"
+            "\tret\tx16\n",
+            mac_rewritten,
+        )
+        if LLVM_BIN is not None:
+            mac_out = self.root / "mac_fp_out.s"
+            mac_obj = self.root / "mac_fp.o"
+            mac_out.write_text(mac_rewritten, encoding="utf-8")
+            subprocess.run(
+                [
+                    str(LLVM_BIN / "llvm-mc"),
+                    "-triple=arm64-apple-macosx15.0.0",
+                    "-mcpu=apple-m1",
+                    "-filetype=obj",
+                    str(mac_out),
+                    "-o",
+                    str(mac_obj),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            outliner_suffix.verify_macho_cold_symbols(mac_obj, expected=set(mac_summary["expected_cold_symbols"]))
+            cc = shutil.which("cc")
+            if sys.platform == "darwin" and platform.machine() == "arm64" and cc is not None:
+                mac_bin = self.root / "mac_fp_bin"
+                subprocess.run([cc, "-arch", "arm64", str(mac_obj), "-o", str(mac_bin)], check=True, capture_output=True)
+                res = subprocess.run([str(mac_bin)], capture_output=True)
+                # [x29] == caller x29 and x29 - sp == 64 (32 saved + 32 frame), plus 1 -> 65.
+                self.assertEqual(65, res.returncode)
+            elf_summary, elf_rewritten = self.rewrite(
+                "".join(
+                    f'\t.section\t.text.unlikely.e{i},"ax",@progbits\n'
+                    f"e{i}:\n\tstp\tx29, x30, [sp, #-48]!\n"
+                    "\tbl\tOUTLINED_FUNCTION_PROLOG_FRAME0_x19x20x21x22x30x29\n"
+                    "\tsub\tsp, sp, #64\n\tb\tepilog\n"
+                    f"\t.size\te{i}, .-e{i}\n"
+                    for i in range(5)
+                )
+                + '\t.section\t.text.OUTLINED_FUNCTION_PROLOG_FRAME0_x19x20x21x22x30x29,"ax",@progbits\n'
+                "OUTLINED_FUNCTION_PROLOG_FRAME0_x19x20x21x22x30x29:\n"
+                "\t.cfi_startproc\n\tstp\tx22, x21, [sp, #16]\n\tmov\tx29, sp\n\tstp\tx20, x19, [sp, #32]\n\tret\n"
+                "\t.cfi_endproc\n"
+                '\t.section\t".note.GNU-stack","",@progbits\n',
+                is_macos=False,
+            )
+            self.assertEqual(1, elf_summary["prolog_helpers"])
+            elf_out = self.root / "elf_fp_out.s"
+            elf_obj = self.root / "elf_fp.o"
+            elf_out.write_text(elf_rewritten, encoding="utf-8")
+            subprocess.run(
+                [
+                    str(LLVM_BIN / "llvm-mc"),
+                    "-triple=aarch64-unknown-linux-gnu",
+                    "-filetype=obj",
+                    str(elf_out),
+                    "-o",
+                    str(elf_obj),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

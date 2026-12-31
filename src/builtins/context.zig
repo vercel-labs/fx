@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const cold_blob = @import("../core/shared/cold_blob.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const host = @import("../core/hosts/host.zig");
@@ -33,8 +34,6 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
-const gateway_system_prompt = @embedFile("system_prompt.md");
-
 const terminal_identity = "You are fx, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are fx, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
 const terminal_rendering = "which fx renders in the terminal";
@@ -57,6 +56,7 @@ fn findOnce(comptime haystack: []const u8, comptime needle: []const u8) usize {
 
 const embedded_prompt_patches = blk: {
     @setEvalBranchQuota(4_000_000);
+    const gateway_system_prompt = @embedFile("system_prompt.md");
     const p0 = PromptReplacement{
         .start = findOnce(gateway_system_prompt, terminal_identity),
         .old_len = terminal_identity.len,
@@ -74,7 +74,7 @@ const embedded_prompt_patches = blk: {
 };
 
 const embedded_prompt_len: usize = blk: {
-    var len: usize = gateway_system_prompt.len;
+    var len: usize = @embedFile("system_prompt.md").len;
     for (embedded_prompt_patches) |patch| {
         len = len - patch.old_len + patch.replacement.len;
     }
@@ -90,6 +90,7 @@ var embedded_prompt_buf: [embedded_prompt_len]u8 = undefined;
 /// `gateway_system_prompt` so the binary ships one copy of the shared text.
 fn embeddedSystemPrompt() []const u8 {
     if (embedded_prompt_ready.load(.acquire)) return &embedded_prompt_buf;
+    const gateway_system_prompt = cold_blob.system_prompt.get();
     const io = io_mod.getIo();
     embedded_prompt_mutex.lockUncancelable(io);
     defer embedded_prompt_mutex.unlock(io);
@@ -111,10 +112,12 @@ fn embeddedSystemPrompt() []const u8 {
     return &embedded_prompt_buf;
 }
 
-pub const prompt_policy = prompt_policy_contract.Policy{
-    .system_prompt = gateway_system_prompt,
-    .embedded_system_prompt_fn = embeddedSystemPrompt,
-};
+pub fn promptPolicy() prompt_policy_contract.Policy {
+    return .{
+        .system_prompt = cold_blob.system_prompt.get(),
+        .embedded_system_prompt_fn = embeddedSystemPrompt,
+    };
+}
 
 pub const provider = context_contract.Provider{
     .id = "builtin.default_context",
@@ -6592,14 +6595,15 @@ test "runtime context lists active added roots without treating them as instruct
 }
 
 fn expectDefaultPromptContains(needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, gateway_system_prompt, needle) != null);
+    try std.testing.expect(std.mem.find(u8, cold_blob.system_prompt.get(), needle) != null);
 }
 
 fn expectDefaultPromptDoesNotContain(needle: []const u8) !void {
-    try std.testing.expect(std.mem.find(u8, gateway_system_prompt, needle) == null);
+    try std.testing.expect(std.mem.find(u8, cold_blob.system_prompt.get(), needle) == null);
 }
 
 test "gateway_system_prompt: compact ordered sections" {
+    const prompt = cold_blob.system_prompt.get();
     const sections = [_][]const u8{
         "# Identity and context",
         "# Working on a task",
@@ -6610,7 +6614,7 @@ test "gateway_system_prompt: compact ordered sections" {
 
     var previous_index: ?usize = null;
     for (sections) |heading| {
-        const found_index = std.mem.find(u8, gateway_system_prompt, heading) orelse {
+        const found_index = std.mem.find(u8, prompt, heading) orelse {
             std.debug.print("missing system prompt section: {s}\n", .{heading});
             return error.TestExpectedEqual;
         };
@@ -6618,13 +6622,14 @@ test "gateway_system_prompt: compact ordered sections" {
         previous_index = found_index;
     }
 
-    try std.testing.expect(gateway_system_prompt.len < 4 * 1024);
+    try std.testing.expect(prompt.len < 4 * 1024);
+    try std.testing.expectEqualStrings(@embedFile("system_prompt.md"), prompt);
 }
 
 test "gateway_system_prompt: the user's task sets the scope on both hosts" {
     try expectDefaultPromptContains(terminal_identity);
     for ([_]bool{ true, false }) |terminal_ui| {
-        const prompt = prompt_policy.systemPromptFor(terminal_ui);
+        const prompt = promptPolicy().systemPromptFor(terminal_ui);
         try expectContains(prompt, "including work across directories and repositories");
         try expectContains(prompt, "Follow each repository's rules, conventions, and workflow.");
         try expectNotContains(prompt, "Read outside the workspace only on explicit request");
@@ -6689,7 +6694,7 @@ test "gateway_system_prompt: replies follow the user's own language, not the con
 
 test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {
     for ([_]bool{ true, false }) |terminal_ui| {
-        const prompt = prompt_policy.systemPromptFor(terminal_ui);
+        const prompt = promptPolicy().systemPromptFor(terminal_ui);
         try expectContains(prompt, "Before the first tool call, always send one short update stating the goal and next step.");
         try expectContains(prompt, "When a finding changes the plan or you start a new phase of longer work");
         try expectContains(prompt, "Don't narrate routine tool calls.");
@@ -6753,16 +6758,17 @@ test "embedded system prompt drops only terminal identity and rendering claims" 
     // Every other section is shared with the terminal prompt.
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Safety") != null);
     try std.testing.expect(std.mem.find(u8, embedded_system_prompt, "# Tools and verification") != null);
+    const gateway_system_prompt = cold_blob.system_prompt.get();
     try std.testing.expectEqual(
         std.mem.count(u8, gateway_system_prompt, "\n"),
         std.mem.count(u8, embedded_system_prompt, "\n"),
     );
-    try std.testing.expectEqualStrings(embedded_system_prompt, prompt_policy.systemPromptFor(false));
-    try std.testing.expectEqualStrings(gateway_system_prompt, prompt_policy.systemPromptFor(true));
+    try std.testing.expectEqualStrings(embedded_system_prompt, promptPolicy().systemPromptFor(false));
+    try std.testing.expectEqualStrings(gateway_system_prompt, promptPolicy().systemPromptFor(true));
 }
 
 test "model prompt overlay is opt-in and transient guidance stays out of the base prompt" {
-    try std.testing.expect(prompt_policy.modelPromptOverlay("gpt-5.1") == null);
+    try std.testing.expect(promptPolicy().modelPromptOverlay("gpt-5.1") == null);
     try expectDefaultPromptDoesNotContain("# Model-specific guidance");
     try expectDefaultPromptDoesNotContain("direct status, meta, or explanation question");
 }
