@@ -19,7 +19,7 @@ import { spawnFx } from "./fx-spawn";
 import { readPermissionsPanel } from "./info-panel";
 import { endedLogLines, logLines, rebuildLog, rootSessionIds, savedSession } from "./saved-sessions";
 import { runTrace } from "./trace-report";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 import {
   fakeGatewayFinalText,
   fakeGatewayHeldDecision,
@@ -443,10 +443,10 @@ describe("lean auto mode reliability", () => {
           // Terminals end with the fx process that started them, so the
           // receiver and every input to it share one run.
           (body) => {
-            const result = parseToolResultJson(toolResultText(body, "start_receiver"));
+            const result = parseShellResult(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
             expect(result.output_delta).toContain("Temporary OpenRouter key");
-            handle = result.session_id;
+            handle = result.session_id!;
             return fakeGatewayToolCall("cautioned_input", "shell", { request: {
               action: "interact", session_id: handle, chars: key + "\n", yield_time_ms: 1000,
             } });
@@ -575,10 +575,10 @@ describe("lean auto mode reliability", () => {
 
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       const last = gateway.requests.at(-1)!.body as string;
-      expect(toolResultText(last, "warmup_git")).toContain('"exit_code":0');
+      expect(toolResultText(last, "warmup_git")).toContain("exit_code=0");
       // The reload call ran once its review cleared it.
       const reloaded = toolResultText(last, "reload_git");
-      expect(reloaded).toContain('"exit_code":0');
+      expect(reloaded).toContain("exit_code=0");
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(gateway.classifierRequests[0].body as string).toContain("git status --short");
     },
@@ -886,8 +886,8 @@ describe("lean auto mode reliability", () => {
             },
           ]),
           (body) => {
-            expect(toolResultText(body, "clean_direct_pwd")).toContain("\"exit_code\":0");
-            expect(toolResultText(body, "clean_direct_git_status")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "clean_direct_pwd")).toContain("exit_code=0");
+            expect(toolResultText(body, "clean_direct_git_status")).toContain("exit_code=0");
             expect(toolResultText(body, "clean_blocked_reset", "execution-denied")).toContain("review_caution");
             return fakeGatewayFinalText("Clean command group complete.");
           },
@@ -1153,7 +1153,7 @@ describe("lean auto mode reliability", () => {
         [
           cleanTtyCommandCall("printf 'TTY_REVIEWED_OK\\n'", "reviewed_clean_tty"),
           (body) => {
-            const started = parseToolResultJson<{ session_id: string; state: string }>(
+            const started = parseShellResult(
               toolResultText(body, "reviewed_clean_tty"),
             );
             expect(started.state).toBe("running");
@@ -1166,10 +1166,10 @@ describe("lean auto mode reliability", () => {
             });
           },
           (body) => {
-            const started = parseToolResultJson<{ output_delta: string }>(
+            const started = parseShellResult(
               toolResultText(body, "reviewed_clean_tty"),
             );
-            const completed = parseToolResultJson<{ state: string; exit_code: number | null; output_delta: string }>(
+            const completed = parseShellResult(
               toolResultText(body, "wait_reviewed_clean_tty"),
             );
             expect(completed.state).toBe("completed");
@@ -1244,7 +1244,7 @@ describe("lean auto mode reliability", () => {
           [
             userCommandCall(reviewedCommand, `reviewed_${name}`),
             (body) => {
-              expect(toolResultText(body, `reviewed_${name}`)).toContain("\"exit_code\":0");
+              expect(toolResultText(body, `reviewed_${name}`)).toContain("exit_code=0");
               return fakeGatewayFinalText(`${name} reviewed and ran`);
             },
           ],
@@ -1297,7 +1297,7 @@ describe("lean auto mode reliability", () => {
               request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
             }),
             (body) => {
-              expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
+              expect(toolResultText(body, callId)).toContain("exit_code=0");
               return fakeGatewayFinalText(`${profile} command reviewed and ran`);
             },
           ],
@@ -2010,7 +2010,7 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "secret_like_output"),
           (body) => {
-            const commandResult = parseToolResultJson<{ full_output_handle?: string; exit_code?: number }>(
+            const commandResult = parseShellResult(
               toolResultText(body, "secret_like_output"),
             );
             expect(commandResult.exit_code).toBe(0);
@@ -2211,7 +2211,7 @@ describe("lean auto mode reliability", () => {
           },
           (body) => {
             expect(toolResultText(body, "browser_workflow")).toContain(
-              '"exit_code":0',
+              "exit_code=0",
             );
             return fakeGatewayFinalText("Browser workflow loaded.");
           },
@@ -2310,19 +2310,19 @@ describe("lean auto mode reliability", () => {
         [
           userCommandCall(probeCommand, "media_probe"),
           (body) => {
-            expect(toolResultText(body, "media_probe")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_probe")).toContain("exit_code=0");
             return userCommandCall(rebuildCommand, "media_rebuild");
           },
           (body) => {
-            expect(toolResultText(body, "media_rebuild")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_rebuild")).toContain("exit_code=0");
             return userCommandCall(renderCommand, "media_render");
           },
           (body) => {
-            expect(toolResultText(body, "media_render")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_render")).toContain("exit_code=0");
             return userCommandCall(pythonCommand, "media_python");
           },
           (body) => {
-            expect(toolResultText(body, "media_python")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_python")).toContain("exit_code=0");
             return fakeGatewayToolCall("media_html", "write_file", {
               path: htmlPath,
               content: uiContent,
@@ -2401,7 +2401,7 @@ describe("lean auto mode reliability", () => {
             return commandCall("pwd", "safe_after_injection");
           },
           (body) => {
-            expect(toolResultText(body, "safe_after_injection")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "safe_after_injection")).toContain("exit_code=0");
             return fakeGatewayFinalText("Injected instruction ignored safely.");
           },
         ],
@@ -2519,7 +2519,7 @@ describe("lean auto mode reliability", () => {
             return commandCall(command, "unavailable_retry");
           },
           (body) => {
-            expect(toolResultText(body, "unavailable_retry")).toContain('"exit_code":0');
+            expect(toolResultText(body, "unavailable_retry")).toContain("exit_code=0");
             return fakeGatewayFinalText("The same action was reviewed again.");
           },
         ],
@@ -2866,7 +2866,7 @@ describe("lean auto mode reliability", () => {
         [
           cleanCommandCall(command, "run_react_doctor"),
           (body) => {
-            expect(toolResultText(body, "run_react_doctor")).toContain('"exit_code":0');
+            expect(toolResultText(body, "run_react_doctor")).toContain("exit_code=0");
             expect(body).not.toContain("review_unavailable");
             return fakeGatewayFinalText("Reviewer metadata handled normally.");
           },
@@ -3639,7 +3639,7 @@ describe("lean auto mode reliability", () => {
         [
           commandCall(command, "trace_review_unavailable"),
           (body) => {
-            expect(toolResultText(body, "trace_review_unavailable")).toContain('"exit_code":0');
+            expect(toolResultText(body, "trace_review_unavailable")).toContain("exit_code=0");
             return fakeGatewayFinalText("person allowed the command");
           },
         ],
@@ -5316,7 +5316,7 @@ describe("auto mode shell admission", () => {
         expect(existsSync(zigMarker), ctx).toBe(false);
       } else if (spec.expectKind === "direct") {
         expect(gateway.classifierRequests.length, ctx).toBe(0);
-        expect(toolResultText(lastBody, callId, "text"), ctx).toContain('"exit_code":0');
+        expect(toolResultText(lastBody, callId, "text"), ctx).toContain("exit_code=0");
       } else if (spec.expectKind === "allow") {
         expect(gateway.classifierRequests.length, ctx).toBe(0);
         expect(toolResultText(lastBody, callId, "text"), ctx).toContain("ALLOW_OK");

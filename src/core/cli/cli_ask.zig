@@ -4632,7 +4632,7 @@ fn appendToolCallRecord(
     const call_id = try ctx.alloc.dupe(u8, call.id);
     errdefer mem_utils.free(ctx.alloc, call_id);
     const own_result_preview = if (result) |execution|
-        if (latched) ask_tool_call_json.ResultPreview{ .text = try fmt_rt.allocPrint(ctx.alloc, ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{execution.model_output.len}), .bytes = execution.model_output.len, .truncated = true } else try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
+        if (latched) ask_tool_call_json.ResultPreview{ .text = try fmt_rt.allocPrint(ctx.alloc, ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{execution.model_output.len}), .bytes = execution.model_output.len, .truncated = true } else try ask_tool_call_json.previewResult(ctx.alloc, (if (call.executionProvenance() == .fx_local and (call.carried_by == null or toolbox.isCall(call.carried_by.?)) and call.toolbox_lookup == null and call.mcp_permission == null and is_shell) try text_utils.shell_result.toLegacyJson(scratch, execution.model_output) else null) orelse execution.model_output)
     else
         null;
     errdefer if (own_result_preview) |preview| preview.deinit(ctx.alloc);
@@ -5948,6 +5948,7 @@ const HeldCommandOutput = struct {
 };
 
 noinline fn jsonShellSessionId(scratch: Allocator, raw: []const u8, unwrap: bool) Allocator.Error!?[]const u8 {
+    if (!unwrap and std.mem.startsWith(u8, raw, "state=")) return if (text_utils.shell_result.leadingSessionId(raw)) |s| (if (s.len <= 255 and !tool_args.isNullPlaceholderText(s)) s else null) else null;
     const parsed = if (raw.len == 0) return null else if (json_depth.exceeds(raw)) return error.OutOfMemory else std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const obj = if (parsed != .object) return null else if (unwrap) (try tool_args.unwrapRequest(scratch, parsed.object)) orelse return null else parsed.object;
     const sid = tool_args.nullablePlaceholderStringArg(obj, "session_id") orelse return null;
@@ -16255,6 +16256,164 @@ test "CLI ask held output and session cut latch fuzz preserves fail-closed invar
             try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, needle) == null);
         }
     }
+}
+
+test "jsonShellSessionId parses plain-header shell snapshots and skips json_depth on stdout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "shell-42",
+        (try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session\noutput:\nok", false)).?,
+    );
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=null backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=" ++ text_utils.repeat("a", 256) ++ " backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=completed exit_code=0 duration_ms=1\noutput:\n" ++ text_utils.repeat("[", 200), false)) == null);
+    // Arguments (unwrap=true) remain JSON-only; legacy JSON outputs still parse when unwrap=false.
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session", true)) == null);
+    try std.testing.expectEqualStrings("shell-9", (try jsonShellSessionId(scratch, "{\"session_id\":\"shell-9\"}", false)).?);
+    try std.testing.expectEqualStrings("shell-7", (try jsonShellSessionId(scratch, "{\"request\":{\"session_id\":\"shell-7\"}}", true)).?);
+}
+
+test "appendToolCallRecord emits legacy JSON for local shell plain snapshots only when unlatched" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const plain = "state=completed exit_code=0 duration_ms=5\noutput:\nline \"q\"\n";
+    const want_json = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":5,\"output_delta\":\"line \\\"q\\\"\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "local_sh", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo\"}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    const local_preview = ctx.tool_call_records.items[0].own_result_preview.?;
+    try std.testing.expectEqualStrings(want_json, local_preview.text);
+    try std.testing.expectEqual(want_json.len, local_preview.bytes);
+
+    // Non-shell and carried calls stay plain text even when output starts with state=.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "other", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[1].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "carried", .name = "shell", .arguments_json = "{}", .carried_by = "toolbox" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[2].own_result_preview.?.text);
+
+    // Non-plain local shell output falls back unchanged.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "raw_err", .name = "shell", .arguments_json = "{}" },
+        "error",
+        .{ .status = .failure, .model_output = "plain failure" },
+        .tool_failed,
+        null,
+    );
+    try std.testing.expectEqualStrings("plain failure", ctx.tool_call_records.items[3].own_result_preview.?.text);
+
+    // Latched local shell keeps the secret-cut marker sized from execution.model_output.len.
+    const sec_plain = "state=running session_id=shell-99 backend=captured persistence=session\noutput:\nAPI_KEY=synth1\n";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "sec_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .status = .success, .model_output = sec_plain },
+        null,
+        null,
+    );
+    const after_plain = "state=completed session_id=shell-99 backend=captured persistence=session exit_code=0\noutput:\ntail\n";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "sec_int", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-99\"}" },
+        "success",
+        .{ .status = .success, .model_output = after_plain },
+        null,
+        null,
+    );
+    const latched_preview = ctx.tool_call_records.items[5].own_result_preview.?;
+    try std.testing.expect(std.mem.startsWith(u8, latched_preview.text, ask_tool_call_json.secret_cut_marker));
+    try std.testing.expectEqual(after_plain.len, latched_preview.bytes);
+    try std.testing.expect(latched_preview.truncated);
+
+    // Unwrapped toolbox call carrying shell gets legacy JSON; non-toolbox carrier, provider-executed, and MCP stay plain.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_wrap", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{}}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[6].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "other_carrier", .name = "shell", .arguments_json = "{}", .carried_by = "other" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[7].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "prov_sh", .name = "shell", .arguments_json = "{}", .provenance = .provider_executed },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[8].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "mcp_sh", .name = "shell", .arguments_json = "{}", .mcp_permission = .{ .name = "mcp_srv_shell" } },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[9].own_result_preview.?.text);
+
+    // Toolbox-carried shell stop action gets legacy JSON.
+    const stop_plain = "state=stopped session_id=shell-77 backend=captured persistence=session duration_ms=2";
+    const stop_want = "{\"session_id\":\"shell-77\",\"state\":\"stopped\",\"backend\":\"captured\",\"persistence\":\"session\",\"duration_ms\":2,\"output_delta\":\"\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_stop", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"stop\",\"session_id\":\"shell-77\"}}" },
+        "success",
+        .{ .status = .success, .model_output = stop_plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(stop_want, ctx.tool_call_records.items[10].own_result_preview.?.text);
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {

@@ -10,7 +10,7 @@ import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { processAlive } from "./process-alive";
 import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolResults, waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 
 function parseSeed(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -87,7 +87,7 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
           const g = b.gwMap.get(x.id)!;
           if (x.deny) { expect(g.outputType, desc).toBe("execution-denied"); expect(readCount(f, x.id), desc).toBe(0); continue; }
           expect(g.outputType, `${desc} ${x.id}`).not.toBe("execution-denied");
-          const p = parseToolResultJson(g.rawOutput);
+          const p = parseShellResult(g.rawOutput);
           expect(["running", "completed"], desc).toContain(p.state);
           if (p.state === "running") { expect(typeof p.session_id, desc).toBe("string"); if (act === "steer" || act === "mix_steer") expect(typeof p.steering_notice, desc).toBe("string"); } else if (x.kind === "fail") expect(p.exit_code, `${desc} ${x.id} exit`).toBe(x.code);
           if (p.state === "running" && x.kind === "never") expect(readCount(f, x.id), desc).toBeLessThanOrEqual(1); else expect(readCount(f, x.id), `${desc} count ${x.id}`).toBe(1);
@@ -119,7 +119,7 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
           }
           if (act === "esc2" || act === "steer_esc2") {
             let det = 0;
-            if (act === "steer_esc2") { expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), desc).toBe(true); const r2 = gw.requests[1]!.body; expect(r2, desc).toContain("<user_steering>"); expect(r2, desc).not.toMatch(/not executed/i); det = shells.filter((x) => parseToolResultJson((JSON.parse(r2).prompt ?? []).flatMap((m: any) => m?.role === "tool" ? m.content : []).find((p: any) => p?.toolCallId === x.id)?.output).state === "running").length; }
+            if (act === "steer_esc2") { expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), desc).toBe(true); const r2 = gw.requests[1]!.body; expect(r2, desc).toContain("<user_steering>"); expect(r2, desc).not.toMatch(/not executed/i); det = shells.filter((x) => parseShellResult((JSON.parse(r2).prompt ?? []).flatMap((m: any) => m?.role === "tool" ? m.content : []).find((p: any) => p?.toolCallId === x.id)?.output).state === "running").length; }
             await s.sendInterruptEscapePair(TIMEOUT); await s.waitForPane((p) => p.includes("Cancelled"), TIMEOUT); pane = await s.capturePane();
             expect(await waitForCondition(() => alive(f).length === 0, 5_000), `${desc} alive=${alive(f)}`).toBe(true);
             const ev = parseTrace(f.tracePath), sid = rootSessionIds(f.home)[0] ?? onlySessionId(f.home);

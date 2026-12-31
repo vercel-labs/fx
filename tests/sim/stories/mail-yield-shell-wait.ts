@@ -11,6 +11,7 @@
 // per `tests/sim/AGENTS.md`).
 // Note: `MAIL-2` turns on `experimental.monitor`, which requires a dev-channel
 // build (`-Dupdate-channel=dev`, matching `.github/workflows/simulator.yml`).
+import { tryParseShellResult } from "../../e2e/tool-result-json";
 import type { Fx, Seen } from "../fx";
 import type { Story } from "../run";
 
@@ -60,6 +61,10 @@ function runningShellSessionId(req: Seen | undefined): string | null {
       } else {
         break;
       }
+    }
+    if (typeof cur === "string") {
+      const plain = tryParseShellResult(cur);
+      if (plain?.state === "running" && plain.session_id) return plain.session_id;
     }
     if (cur && typeof cur === "object") {
       const obj = cur as Record<string, unknown>;

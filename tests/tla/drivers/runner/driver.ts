@@ -35,7 +35,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runTeardownSync } from "../../../evals/eval-helpers";
-import { binary, contentText, stripCarriedContextNotes, targetHelpers, testEnvironment, worktree } from "../lib/context";
+import { binary, contentText, stripCarriedContextNotes, targetHelpers, testEnvironment, tryParseShellResult, worktree } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "runner");
@@ -674,6 +674,8 @@ function toolResults(body: string): Map<string, string> {
 }
 
 function parseJson(text: string): Record<string, any> | null {
+  const plain = tryParseShellResult(text);
+  if (plain !== null) return plain;
   try {
     const value = JSON.parse(stripCarriedContextNotes(text));
     return value && typeof value === "object" ? value : null;

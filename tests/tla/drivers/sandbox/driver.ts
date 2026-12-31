@@ -216,9 +216,10 @@ function toolTexts(requests: Array<{ body: string }>): string {
 }
 
 function sessionId(body: string): string {
-  const match = /\\?"session_id\\?"\s*:\s*\\?"([^"\\]+)/.exec(body);
-  if (!match) throw new Error("the background result has no session_id");
-  return match[1]!;
+  const match = /(?:\\?"session_id\\?"\s*:\s*\\?"([^"\\]+)|\bsession_id=([^\s\\"']+))/.exec(body);
+  const id = match?.[1] ?? match?.[2];
+  if (!id) throw new Error("the background result has no session_id");
+  return id;
 }
 
 // fx's own refusals start with "fx did not run this command:"; the provider's

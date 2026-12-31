@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
@@ -1028,27 +1028,8 @@ function toolResultOutput(body: string, callId: string): string {
   return contentText(result.output);
 }
 
-// A shell result leaves out every field that is null or false.
-type ShellResult = {
-  session_id?: string;
-  state: string;
-  backend?: string;
-  persistence?: string;
-  output_delta: string;
-  output_truncated?: boolean;
-  output_terminal_safe?: true;
-  full_output_handle?: string;
-  exit_code?: number;
-  signal?: string;
-  termination_indeterminate?: true;
-  error?: string;
-  running_ms?: number;
-  quiet_ms?: number;
-  quiet_notice?: string;
-};
-
 function shellResult(body: string, callId: string): ShellResult {
-  return parseToolResultJson<ShellResult>(toolResultOutput(body, callId));
+  return parseShellResult(toolResultOutput(body, callId));
 }
 
 /** The text of tool result `callId` anywhere in the request, or null. */
@@ -7027,7 +7008,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedFailure);
+      const observedSnapshot = parseShellResult(observedFailure);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         termination_indeterminate: true,
@@ -7109,7 +7090,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      expect(parseToolResultJson(observedFailure)).toMatchObject({
+      expect(parseShellResult(observedFailure)).toMatchObject({
         state: "completed",
         exit_code: 0,
         output_incomplete: true,
@@ -7191,7 +7172,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedResult);
+      const observedSnapshot = parseShellResult(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -7271,7 +7252,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedResult);
+      const observedSnapshot = parseShellResult(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -7896,7 +7877,7 @@ describe("gateway stream lifecycle", () => {
       const liveBytes = Buffer.byteLength(liveRaw, "utf8");
       expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(48 * 1024);
       expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
-      const parsed = JSON.parse(liveRaw) as ShellResult;
+      const parsed = parseShellResult(liveRaw);
       expect(parsed.exit_code).toBe(0);
       expect(parsed.output_truncated).toBeUndefined();
       expect(parsed.full_output_handle).toBeUndefined();
@@ -7992,7 +7973,7 @@ describe("gateway stream lifecycle", () => {
       const plainBytes = Buffer.byteLength(plainRaw, "utf8");
       expect(plainBytes).toBeGreaterThan(12 * 1024);
       expect(plainBytes).toBeLessThanOrEqual(16 * 1024);
-      expect((JSON.parse(plainRaw) as ShellResult).output_truncated).toBe(true);
+      expect(parseShellResult(plainRaw).output_truncated).toBe(true);
       expect(plainHandle).toMatch(handleRe);
       expect(Buffer.byteLength(plainPage, "utf8")).toBeLessThanOrEqual(64 * 1024);
       expect(plainPage).toContain("P90_HEAD");
@@ -8003,7 +7984,7 @@ describe("gateway stream lifecycle", () => {
 
       const escBytes = Buffer.byteLength(escRaw, "utf8");
       expect(escBytes).toBeLessThanOrEqual(64 * 1024);
-      const escParsed = JSON.parse(escRaw) as ShellResult;
+      const escParsed = parseShellResult(escRaw);
       expect(escParsed.output_truncated).toBeUndefined();
       expect(escParsed.output_terminal_safe).toBe(true);
       expect(escHandle).toMatch(handleRe);
@@ -8163,11 +8144,9 @@ describe("gateway stream lifecycle", () => {
                 continue;
               }
               const bytes = Buffer.byteLength(raw, "utf8");
-              let parsed: ShellResult;
-              try {
-                parsed = JSON.parse(raw) as ShellResult;
-              } catch {
-                failures.push(`${trial.label} noSave=${noSave}: invalid JSON bytes=${bytes}`);
+              const parsed = tryParseShellResult(raw);
+              if (!parsed) {
+                failures.push(`${trial.label} noSave=${noSave}: invalid shell result bytes=${bytes}`);
                 continue;
               }
               const truncated = parsed.output_truncated === true;
@@ -8890,7 +8869,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (gatewayObservationError) throw gatewayObservationError;
       expect(json.output).toContain("Combined timeout cleanup complete.");
       expect(gateway.requestCount()).toBe(3);
-      expect(parseToolResultJson(timeoutOutput)).toMatchObject({
+      expect(parseShellResult(timeoutOutput)).toMatchObject({
         state: "stopped",
         error: "TimeoutExpired",
       });
@@ -9906,8 +9885,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(running.output_delta).toContain("LINE0000_");
           expect(running.output_delta).toContain("LINE0999_");
           expect(running.output_delta).toContain("bytes omitted");
-          if (running.output_delta.includes("use full_output_handle")) {
-            issues.push(`${mode}: running result without full_output_handle still says "use full_output_handle"`);
+          if (running.output_delta.includes("use read_tool_result with handle")) {
+            issues.push(`${mode}: running result without handle still says "use read_tool_result with handle"`);
           }
           sessionId = running.session_id!;
           return shellStop("stop_big", sessionId);
@@ -10031,7 +10010,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             continue;
           }
           const markerLine = match[1]!;
-          expect(markerLine).toContain("use full_output_handle");
+          expect(markerLine).toContain("use read_tool_result with handle");
 
           const head = res.output_delta.slice(0, match.index);
           const tail = res.output_delta.slice(match.index + match[0].length);
@@ -10148,7 +10127,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body, [gA, gB]) => {
           valid.forEach((ms, i) => { const r = shellResult(body, `v${i}`); if (ms === 0) expect(["running", "completed"]).toContain(r.state); else expect([r.state, r.exit_code, r.output_delta]).toEqual(["completed", 0, "ok"]); });
-          broken.forEach((_, i) => { const raw = toolResultOutput(body, `b${i}`); expect(raw).not.toContain("RAN_BAD"); expect(raw).not.toContain('"state":"completed"'); });
+          broken.forEach((_, i) => { const raw = toolResultOutput(body, `b${i}`); expect(raw).not.toContain("RAN_BAD"); expect(raw).not.toContain("state=completed"); });
           const sidA = shellResult(body, "ga").session_id;
           expect(sidA).toBeTruthy();
           timer = setTimeout(() => writeFileSync(gA!, "go\n"), 40);
@@ -10286,7 +10265,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nTAIL1\nTAIL2\n$/.test(nul.output_delta)) {
           issues.push(`nul: tail suffix mismatch: ${JSON.stringify(nul.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(nul.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(nul.output_delta)) {
           issues.push("nul: truncation marker is not bounded by raw newlines");
         }
 
@@ -10303,7 +10282,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\nT2\n$/.test(invalid.output_delta)) {
           issues.push(`invalidUtf8: tail suffix mismatch: ${JSON.stringify(invalid.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(invalid.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(invalid.output_delta)) {
           issues.push("invalidUtf8: truncation marker is not bounded by raw newlines");
         }
 
@@ -10322,7 +10301,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\t\\x1b\[32mGRN\\x1b\[0m\\xffTAIL\n$/i.test(mixed.output_delta)) {
           issues.push(`mixedEsc: tail suffix mismatch: ${JSON.stringify(mixed.output_delta.slice(-45))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(mixed.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(mixed.output_delta)) {
           issues.push("mixedEsc: truncation marker is not bounded by raw newlines");
         }
 
@@ -10381,7 +10360,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(res.output_delta).toContain("CTRL0000_");
         expect(res.output_delta).toContain("CTRL0999_");
         expect(res.output_delta).toContain("bytes omitted");
-        expect(res.output_delta).toContain("use full_output_handle");
+        expect(res.output_delta).toContain("use read_tool_result with handle");
         return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
           handle: res.full_output_handle!,
           query: "CTRL0500_",
@@ -10481,7 +10460,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (expectTruncated) {
             expect(res.output_truncated).toBe(true);
             expect(res.output_delta).toContain("bytes omitted");
-            expect(res.output_delta).toContain("use full_output_handle");
+            expect(res.output_delta).toContain("use read_tool_result with handle");
           } else {
             expect(res.output_truncated).toBeUndefined();
           }
@@ -11971,7 +11950,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = parseToolResultJson(toolResultOutput(body, "read-text-source"));
+            const source = parseShellResult(toolResultOutput(body, "read-text-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-text-page", "read_tool_result", {
@@ -12042,7 +12021,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = parseToolResultJson(toolResultOutput(body, "read-long-source"));
+            const source = parseShellResult(toolResultOutput(body, "read-long-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-long-page", "read_tool_result", {
@@ -12144,10 +12123,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 request: { action: "run", command: "printf 'once\\n' >> effects.txt; cat source.txt", profile: "clean", yield_time_ms: 30000 },
               });
             case 1: {
-              const source = parseToolResultJson(toolResultOutput(body, "retrieval-source"));
+              const source = parseShellResult(toolResultOutput(body, "retrieval-source"));
               expect(source.exit_code).toBe(0);
               expect(source.full_output_handle).toBeString();
-              sourceHandle = source.full_output_handle;
+              sourceHandle = source.full_output_handle!;
               return fakeGatewayToolCall("retrieval-page", "read_tool_result", {
                 request: { handle: source.full_output_handle, query: "RETRIEVAL_MATCH" },
               });
@@ -18103,10 +18082,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         case 0:
           return run("same-a", "printf 'SAME_OUTPUT\\377\\n'");
         case 1:
-          handles.push(parseToolResultJson(toolResultOutput(body, "same-a")).full_output_handle);
+          handles.push(parseShellResult(toolResultOutput(body, "same-a")).full_output_handle!);
           return run("same-b", "printf '%s\\377\\n' SAME_OUTPUT");
         case 2:
-          handles.push(parseToolResultJson(toolResultOutput(body, "same-b")).full_output_handle);
+          handles.push(parseShellResult(toolResultOutput(body, "same-b")).full_output_handle!);
           return fakeGatewayFinalText("DISTINCT_HANDLES_RECORDED");
         case 3:
           return read("read-a", handles[0]!);
@@ -28708,8 +28687,8 @@ describe("identical failure escalation", () => {
       expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
       const out2 = toolResultOutput(bodies[2]!, "sh_2");
       expect(out2.endsWith(escalationSuffix(2))).toBe(true);
-      const parsed1 = JSON.parse(toolResultOutput(bodies[1]!, "sh_1")) as { exit_code: number; output_delta: string };
-      const parsed2 = JSON.parse(out2.slice(0, -escalationSuffix(2).length)) as { exit_code: number; output_delta: string };
+      const parsed1 = parseShellResult(toolResultOutput(bodies[1]!, "sh_1"));
+      const parsed2 = parseShellResult(out2.slice(0, -escalationSuffix(2).length));
       expect(parsed1).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
       expect(parsed2).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
       expect(result.stderr).toContain(SHELL_STOP_NOTICE);
@@ -29015,7 +28994,7 @@ describe("identical failure escalation", () => {
           }
           if (step.kind === "shell") {
             if (step.reversed) coverage.reorderedKeys += 1;
-            const parsed = JSON.parse(payload) as { exit_code: number; output_delta: string; duration_ms: number };
+            const parsed = parseShellResult(payload);
             if (parsed.exit_code !== step.outcome.code || parsed.output_delta !== `${step.outcome.body}\n`) {
               mismatches.push(`${label}/${step.id}: shell payload mismatch ${payload}`);
             }
@@ -29123,6 +29102,8 @@ describe("scoped rules execution gate", () => {
   function parseShellPrefix(output: string): ShellResult | null {
     const marker = output.indexOf("\n\n<scoped-rules");
     const prefix = marker >= 0 ? output.slice(0, marker) : output;
+    const plain = tryParseShellResult(prefix);
+    if (plain !== null) return plain;
     try {
       return JSON.parse(prefix) as ShellResult;
     } catch {

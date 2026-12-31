@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat-completions";
+import { parseShellResult } from "./tool-result-json";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, nonRepeatingText, startDynamicFakeGateway } = await import("./tmux-helpers");
@@ -2088,7 +2089,7 @@ test("shell 50x60 KB inline outputs trigger automatic compaction and keep every 
       } else {
         inlineObserved += 1;
         const outBytes = Buffer.byteLength(out, "utf8");
-        const parsed = JSON.parse(out) as { output_truncated?: boolean; full_output_handle?: string; output_delta?: string };
+        const parsed = parseShellResult(out);
         if (outBytes > 64 * 1024) resultFailures.push(`sh_${tag}: bytes=${outBytes} > 64 KiB`);
         if (parsed.output_truncated !== undefined) resultFailures.push(`sh_${tag}: unexpectedly truncated`);
         if (parsed.full_output_handle !== undefined) resultFailures.push(`sh_${tag}: unexpected full_output_handle`);
@@ -2225,7 +2226,7 @@ test("small context windows keep shell requests within context_window and honor 
         const out = findShellToolResult(request, "sh_00");
         if (out !== null) {
           firstResultBytes = Buffer.byteLength(out, "utf8");
-          const parsed = JSON.parse(out) as { output_truncated?: boolean; full_output_handle?: string };
+          const parsed = parseShellResult(out);
           firstResultTruncated = parsed.output_truncated === true;
           firstResultHandle = parsed.full_output_handle !== undefined;
         }

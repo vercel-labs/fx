@@ -536,7 +536,7 @@ pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: [
 /// `output` is not that block, such as a result kept inline in the session.
 /// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
 /// text still sees the cause")
-pub fn storedPreview(output: []const u8) ?[]const u8 {
+pub noinline fn storedPreview(output: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, output, preview_prefix_head)) return null;
     const tag_end = std.mem.find(u8, output, preview_prefix_tail) orelse return null;
     const start = tag_end + preview_prefix_tail.len;

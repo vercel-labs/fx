@@ -924,7 +924,10 @@ export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCa
  */
 export function callFailure(call: ToolCallRecord): "rejected" | "exited" | null {
   if (!call.error) return null;
-  const started = call.commandStarted === true || /"state":"(running|completed|stopped|lost)"/.test(call.resultText);
+  const started =
+    call.commandStarted === true ||
+    /"state":"(running|completed|stopped|lost)"/.test(call.resultText) ||
+    /^state=(running|completed|stopped|lost)(?:[ \n]|$)/.test(call.resultText);
   return call.name === "shell" && started ? "exited" : "rejected";
 }
 

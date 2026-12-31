@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
-import { stripCarriedContextNotes, targetModule } from "../lib/context";
+import { stripCarriedContextNotes, targetModule, tryParseShellResult } from "../lib/context";
 
 const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
@@ -112,8 +112,10 @@ function parts(body: string): any[] {
 
 /** What fx did, read from the tool result body. */
 export function interpret(body: string, sid: string | null): Pick<ObservedCall, "executed" | "decoded" | "outcome"> {
-  let value: any;
-  try { value = JSON.parse(stripCarriedContextNotes(body)); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  let value: any = tryParseShellResult(body);
+  if (value === null) {
+    try { value = JSON.parse(stripCarriedContextNotes(body)); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  }
   const error = value?.error;
   if (error?.code === "invalid_shell_request" && error.executed === false) {
     return { executed: false, decoded: "none", outcome: "rejected" };

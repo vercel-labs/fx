@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 /// The caller owns the text. Null when the result has no such line, or is not
 /// a JSON object with a string `notice`.
 pub fn visibleNotice(alloc: Allocator, result_json: []const u8) Allocator.Error!?[]u8 {
+    if (std.mem.startsWith(u8, result_json, "state=")) return if (text_utils.shell_result.parse(result_json)) |r| text_utils.shell_result.joinNotices(alloc, r.prose, shell_snapshot.fallback_notice_prefix) else null;
     var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, result_json, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,

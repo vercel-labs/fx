@@ -2215,7 +2215,8 @@ fn runningCommandDecisionIn(
     output: []const u8,
 ) !?ToolOutcomeDecision {
     if (!std.mem.eql(u8, call.name, "shell")) return null;
-    if (std.mem.find(u8, output, "\"running\"") == null) return null;
+    const plain = text_utils.shell_result.parse(output);
+    if (if (plain) |r| !std.mem.eql(u8, r.state, "running") else std.mem.find(u8, output, "\"running\"") == null) return null;
     var scratch_state = std.heap.ArenaAllocator.init(scratch_backing);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -2226,6 +2227,7 @@ fn runningCommandDecisionIn(
         else => return null,
     };
     if (!tool_args.shellActionIsRun(args)) return null;
+    if (plain != null) return .{ .outcome = .completed, .label = still_running_label };
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2265,7 +2267,8 @@ test "a shell run that returns its command running reads Still running" {
 /// (publishSnapshotMetadata in src/tools/shell/shell.zig).
 pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
-    if (std.mem.find(u8, output, "\"completed\"") == null) return false;
+    const plain = text_utils.shell_result.parse(output);
+    if (if (plain) |r| !std.mem.eql(u8, r.state, "completed") else std.mem.find(u8, output, "\"completed\"") == null) return false;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -2276,6 +2279,7 @@ pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "interact")) return false;
     if (tool_args.shellInteractChars(args) != null) return false;
+    if (plain != null) return true;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,

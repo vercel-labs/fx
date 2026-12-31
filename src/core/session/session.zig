@@ -21,6 +21,7 @@ const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
+const result_store = @import("result_store.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1436,9 +1437,7 @@ fn collectShellIdsFromExecution(
                 try collectShellIdsFromText(alloc, result, out);
         }
         for (step.tool_results) |result| {
-            try collectShellIdsFromText(alloc, result.output, out);
-            if (result.preview) |preview|
-                try collectShellIdsFromText(alloc, preview, out);
+            for ([_]?[]const u8{ result.output, result.preview }) |maybe| if (maybe) |t| try collectShellIdsFromResult(alloc, std.mem.eql(u8, result.tool_name, "shell"), t, out);
         }
         if (step.provider_replay) |replay|
             try collectShellIdsFromText(alloc, replay.parts_json, out);
@@ -1469,6 +1468,14 @@ pub fn detectStaleShellHandles(
     return false;
 }
 
+noinline fn collectShellIdsFromResult(alloc: Allocator, is_shell: bool, text: []const u8, out: *std.ArrayList([]const u8)) !void {
+    const inner = result_store.storedPreview(text) orelse text;
+    if (!is_shell or !std.mem.startsWith(u8, inner, "state=")) return collectShellIdsFromText(alloc, inner, out);
+    const id = text_utils.shell_result.leadingSessionId(inner) orelse return;
+    if (!std.mem.startsWith(u8, id, "shell-") or id.len == 6 or std.mem.findScalar(u8, id, '.') != null) return;
+    for (out.items) |existing| if (std.mem.eql(u8, existing, id)) return;
+    return out.append(alloc, id);
+}
 fn collectShellIdsFromText(alloc: Allocator, text: []const u8, out: *std.ArrayList([]const u8)) !void {
     try collectShellIdsWithKey(alloc, text, shell_id_key_raw, out);
     try collectShellIdsWithKey(alloc, text, shell_id_key_escaped, out);
@@ -5621,4 +5628,69 @@ fn appendAssistantTurnForTest(runtime: *SessionRuntime, alloc: Allocator, user: 
     const turn = try dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast(user) }, .assistant = @constCast(assistant) } });
     errdefer freeHistoryTurn(alloc, turn);
     try runtime.agent.history.append(alloc, turn);
+}
+
+test "detectStaleShellHandles handles mixed legacy JSON and plain headers and ignores spoofed stdout" {
+    const alloc = std.testing.allocator;
+    var exec = managed_execution.Runtime.init(alloc);
+    defer exec.deinit();
+    var alive = try exec.registerTty(alloc, .{
+        .execution_id = "shell-1",
+        .command = "sleep 60",
+        .state = .running,
+        .max_output_bytes = 4096,
+        .published_running = true,
+    });
+    defer alive.deinit(alloc);
+
+    const out1 = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
+    const out2 = "state=completed exit_code=0\noutput:\nsession_id=shell-999 {\"session_id\":\"shell-999\"}";
+    const out3 = "state=running session_id=shell-2 backend=tty persistence=session";
+
+    // Alive legacy JSON shell-1 + spoofed stdout on completed plain shell -> false.
+    var safe_results = [_]core_types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("c1"),
+            .tool_name = @constCast("shell"),
+            .status = .success,
+            .output = @constCast(out1),
+            .output_bytes = out1.len,
+            .stored_output_bytes = out1.len,
+        },
+        .{
+            .tool_call_id = @constCast("c2"),
+            .tool_name = @constCast("shell"),
+            .status = .success,
+            .output = @constCast(out2),
+            .output_bytes = out2.len,
+            .stored_output_bytes = out2.len,
+        },
+    };
+    var safe_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = safe_results[0..] }};
+    const safe_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("check") },
+        .assistant = @constCast("ok"),
+        .execution = .{ .tool_steps = safe_steps[0..] },
+    } }};
+    try std.testing.expect(!(try detectStaleShellHandles(alloc, &safe_history, &exec)));
+
+    // Alive legacy JSON shell-1 + missing plain shell-2 -> true.
+    var stale_results = [_]core_types.PersistedToolResult{
+        safe_results[0],
+        .{
+            .tool_call_id = @constCast("c3"),
+            .tool_name = @constCast("shell"),
+            .status = .success,
+            .output = @constCast(out3),
+            .output_bytes = out3.len,
+            .stored_output_bytes = out3.len,
+        },
+    };
+    var stale_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = stale_results[0..] }};
+    const stale_history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("check") },
+        .assistant = @constCast("ok"),
+        .execution = .{ .tool_steps = stale_steps[0..] },
+    } }};
+    try std.testing.expect(try detectStaleShellHandles(alloc, &stale_history, &exec));
 }

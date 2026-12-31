@@ -444,6 +444,7 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
 /// lives in `scratch`; the returned text is built in `alloc` before the tree
 /// is freed.
 fn endedAtOnce(alloc: Allocator, scratch: Allocator, body: []const u8) Allocator.Error![]u8 {
+    if (text_utils.shell_result.parse(body)) |r| return endedText(alloc, r.body, if (r.exit_code) |c| .{ .exit_code = c } else .unknown);
     var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return endedText(alloc, "", .unknown),
@@ -601,6 +602,7 @@ fn shellArguments(alloc: Allocator, value: anytype) Allocator.Error![]u8 {
 /// lives in `scratch`. A result without one means the command had ended and
 /// left nothing to monitor.
 fn sessionId(alloc: Allocator, scratch: Allocator, body: []const u8) error{ OutOfMemory, NoSessionId }![]u8 {
+    if (std.mem.startsWith(u8, body, "state=")) return alloc.dupe(u8, (if (text_utils.shell_result.parse(body)) |r| r.session_id else null) orelse return error.NoSessionId);
     var parsed = std.json.parseFromSlice(std.json.Value, scratch, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.NoSessionId,

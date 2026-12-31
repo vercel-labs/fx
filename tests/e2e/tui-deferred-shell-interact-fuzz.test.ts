@@ -8,7 +8,7 @@ import {
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { processAlive } from "./process-alive";
 import { fakeGatewayFinalText, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 
 const SEED = 0x5a17_b001;
 const COUNT = 24;
@@ -71,7 +71,7 @@ describe("deferred shell interact fixed-seed fuzz (24 seeds)", () => {
           reqCount += 1;
           const outs = toolOutputs(body).map;
           expectedSids = startCalls.map((c) => {
-            const p = parseToolResultJson(outs.get(c.id) ?? "");
+            const p = parseShellResult(outs.get(c.id) ?? "");
             expect(typeof p.session_id, `${tag} ${c.id} sid`).toBe("string");
             return String(p.session_id);
           });

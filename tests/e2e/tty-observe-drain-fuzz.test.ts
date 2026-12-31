@@ -13,7 +13,7 @@ import {
   traceTail,
 } from "./deferred-shell-helpers";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, startDynamicFakeGateway } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const TRACE_EVENT = "tty_observe_project_v1";
@@ -225,7 +225,7 @@ describe("tty observe drain-on-exit fuzz", () => {
         if (phase === "read_handles") return finishWithReads(byId);
 
         const raw = byId.get(pendingCallId)!;
-        const json = parseToolResultJson<ShellJson>(raw.outputText);
+        const json: ShellJson = parseShellResult(raw.outputText);
         activePolls.push(json);
         activeSid = json.session_id ?? activeSid;
         const c = cases[idx]!;

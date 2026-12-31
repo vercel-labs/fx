@@ -488,6 +488,7 @@ noinline fn failureErrorDigest(alloc: Allocator, tool_name: []const u8, error_ou
 /// Hashes only stable semantic fields of a `shell` JSON error object (omitting
 /// volatile fields such as `duration_ms`, `session_id`, and handles).
 noinline fn hashShellErrorJsonAllowlist(alloc: Allocator, out: *std.Io.Writer, error_output: []const u8) Allocator.Error!bool {
+    if (std.mem.startsWith(u8, error_output, "state=")) return text_utils.shell_result.writeAllowlistDigest(out, error_output) catch false;
     const trimmed = std.mem.trimStart(u8, error_output, " \t\r\n");
     if (trimmed.len == 0 or trimmed[0] != '{') return false;
     var parsed = (try parseShallowJson(alloc, trimmed)) orelse return false;
@@ -1115,6 +1116,34 @@ fn fuzzIdenticalFailureEscalationObserve(_: void, smith: *std.testing.Smith) !vo
     defer jitter_state.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 1), try jitter_state.observe(alloc, sh, true, j1.written()));
     try std.testing.expectEqual(@as(u32, 2), try jitter_state.observe(alloc, sh, true, j2.written()));
+}
+
+test "shell plain-header failure escalation ignores volatile jitter and matches legacy JSON digest" {
+    const alloc = std.testing.allocator;
+    const sh: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+    const plain_a = "state=completed session_id=shell-1 backend=captured persistence=session exit_code=1 duration_ms=10 handle=fx-command-replay-a.bin\noutput:\nboom\n";
+    const plain_b = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=1 duration_ms=9999 running_ms=5 quiet_ms=2 accepted_bytes=4 truncated escaped handle=fx-command-replay-b.bin\nquiet_notice: quiet\nsteering_notice: steer\nnotice: ignore\noutput:\nboom\n";
+    const plain_diff = "state=completed session_id=shell-9 backend=tty persistence=process exit_code=2 duration_ms=9999\noutput:\nboom\n";
+    const legacy = "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":42,\"session_id\":\"shell-old\",\"output_delta\":\"boom\\n\"}";
+
+    var state: IdenticalFailureEscalationState = .{};
+    defer state.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, plain_a));
+    try std.testing.expectEqual(@as(u32, 2), try state.observe(alloc, sh, true, plain_b));
+    try std.testing.expectEqual(@as(u32, 1), try state.observe(alloc, sh, true, plain_diff));
+
+    const d_plain_a = try failureErrorDigest(alloc, "shell", plain_a);
+    const d_plain_b = try failureErrorDigest(alloc, "shell", plain_b);
+    const d_legacy = try failureErrorDigest(alloc, "shell", legacy);
+    try std.testing.expectEqualSlices(u8, &d_legacy, &d_plain_a);
+    try std.testing.expectEqualSlices(u8, &d_legacy, &d_plain_b);
+
+    // Exact digest match with all 8 semantic fields populated.
+    const plain_all = "state=stopped exit_code=-1 signal=9 indeterminate duration_ms=7 incomplete error=TimeoutExpired\nretry_guidance: retry later\noutput:\nerr body";
+    const legacy_all = "{\"error\":\"TimeoutExpired\",\"exit_code\":-1,\"output_delta\":\"err body\",\"output_incomplete\":true,\"retry_guidance\":\"retry later\",\"signal\":9,\"state\":\"stopped\",\"termination_indeterminate\":true,\"duration_ms\":999}";
+    const d_all_plain = try failureErrorDigest(alloc, "shell", plain_all);
+    const d_all_legacy = try failureErrorDigest(alloc, "shell", legacy_all);
+    try std.testing.expectEqualSlices(u8, &d_all_legacy, &d_all_plain);
 }
 
 test "the retry identity frees what it parsed when an allocation fails" {

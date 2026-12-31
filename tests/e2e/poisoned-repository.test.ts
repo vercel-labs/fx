@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawn as nodeSpawn } from "node:child_process";
+import { parseShellResult, tryParseShellResult } from "./tool-result-json";
 import {
   chmodSync,
   existsSync,
@@ -741,12 +742,8 @@ function expectDirectReadOnly(
 }
 
 function shellSucceeded(text: string): boolean {
-  try {
-    const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
-    return parsed.state === "completed" && parsed.exit_code === 0;
-  } catch {
-    return false;
-  }
+  const parsed = tryParseShellResult(text);
+  return parsed !== null && parsed.state === "completed" && parsed.exit_code === 0;
 }
 
 function headerWithZero(prefix: string, body: string): Buffer {
@@ -1852,7 +1849,7 @@ describe("auto-mode git environment and command regressions", () => {
 
       const initOut = toolOutputEntry(last, "init_missing");
       expect(initOut.text, `${diag} init=${initOut.text}`).not.toContain(HOLD_TEXT);
-      expect(initOut.text, `${diag} init=${initOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(initOut.text).exit_code, `${diag} init=${initOut.text}`).toBe(0);
       expect(existsSync(join(fixture.workspace, "x", ".git")), diag).toBe(true);
 
       const missingOut = toolOutputEntry(last, "missing_c");
@@ -1861,11 +1858,11 @@ describe("auto-mode git environment and command regressions", () => {
 
       const tildeCOut = toolOutputEntry(last, "tilde_c");
       expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).not.toContain(HOLD_TEXT);
-      expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(tildeCOut.text).exit_code, `${diag} tilde_c=${tildeCOut.text}`).toBe(0);
 
       const tildeGdOut = toolOutputEntry(last, "tilde_gd");
       expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).not.toContain(HOLD_TEXT);
-      expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(tildeGdOut.text).exit_code, `${diag} tilde_gd=${tildeGdOut.text}`).toBe(0);
 
       const heredocOut = toolOutputEntry(last, "heredoc_git");
       expect(heredocOut.text, `${diag} heredoc=${heredocOut.text}`).not.toContain(HOLD_TEXT);
@@ -1955,20 +1952,20 @@ describe("auto-mode git environment and command regressions", () => {
 
       const stCwd = toolOutputEntry(last, "st_cwd").text;
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain(HOLD_TEXT);
-      expect(stCwd, `${diag} st_cwd=${stCwd}`).toContain('"exit_code":0');
+      expect(parseShellResult(stCwd).exit_code, `${diag} st_cwd=${stCwd}`).toBe(0);
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("note.up");
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("blob.lfs");
 
       const diffClean = toolOutputEntry(last, "diff_clean").text;
-      expect(diffClean, `${diag} diff=${diffClean}`).toContain('"exit_code":0');
+      expect(parseShellResult(diffClean).exit_code, `${diag} diff=${diffClean}`).toBe(0);
       expect(diffClean, `${diag} diff=${diffClean}`).not.toContain("note.up");
 
       const commitOut = toolOutputEntry(last, "add_commit").text;
-      expect(commitOut, `${diag} commit=${commitOut}`).toContain('"exit_code":0');
+      expect(parseShellResult(commitOut).exit_code, `${diag} commit=${commitOut}`).toBe(0);
       expect(existsSync(hookMarker) ? readFileSync(hookMarker, "utf8") : "", diag).toContain("pre-commit");
 
-      expect(toolOutputEntry(last, "copy_st").text, diag).toContain('"exit_code":0');
-      expect(toolOutputEntry(last, "log_cap").text, diag).toContain('"exit_code":0');
+      expect(parseShellResult(toolOutputEntry(last, "copy_st").text).exit_code, diag).toBe(0);
+      expect(parseShellResult(toolOutputEntry(last, "log_cap").text).exit_code, diag).toBe(0);
       expect(toolOutputEntry(last, "cfg_user").text, diag).toContain("O'Brien");
 
       // 2. Captured `cd r` and `git -C r` from the clean non-repo parent `fixture.workspace`.
@@ -1989,8 +1986,8 @@ describe("auto-mode git environment and command regressions", () => {
       expect(parentRes.code, parentDiag).toBe(0);
       expect(parentGw.classifierRequests.length, parentDiag).toBe(2);
       const parentLast = parentGw.requests.at(-1)!.body as string;
-      expect(toolOutputEntry(parentLast, "st_cd").text, parentDiag).toContain('"exit_code":0');
-      expect(toolOutputEntry(parentLast, "st_c").text, parentDiag).toContain('"exit_code":0');
+      expect(parseShellResult(toolOutputEntry(parentLast, "st_cd").text).exit_code, parentDiag).toBe(0);
+      expect(parseShellResult(toolOutputEntry(parentLast, "st_c").text).exit_code, parentDiag).toBe(0);
 
       // 3. TTY commands inside a saved `fx ask` session (no `--no-save`).
       const ttyCmds = [
@@ -2009,9 +2006,10 @@ describe("auto-mode git environment and command regressions", () => {
             const entry = toolOutputEntry(body, activeTty.lastCallId);
             let parsed: TtyPayload;
             try {
-              parsed = JSON.parse(entry.text) as TtyPayload;
+              const res = parseShellResult(entry.text);
+              parsed = { ...res, exit_code: res.exit_code ?? null };
             } catch (err) {
-              throw new Error(`TTY call ${activeTty.lastCallId} returned non-JSON (${entry.kind}): ${entry.text} (${String(err)})`);
+              throw new Error(`TTY call ${activeTty.lastCallId} returned non-shell result (${entry.kind}): ${entry.text} (${String(err)})`);
             }
             activeTty.output += parsed.output_delta ?? "";
             if (parsed.state === "running") {
@@ -2249,7 +2247,7 @@ describe("auto-mode git environment and command regressions", () => {
           expect(activeGw.classifierRequests.length, activeDiag).toBe(1);
           const activeOut = toolOutputEntry(activeGw.requests.at(-1)!.body as string, `st_${attrCase.label}`).text;
           expect(activeOut, activeDiag).not.toContain(HOLD_TEXT);
-          expect(activeOut, activeDiag).toContain('"exit_code":0');
+          expect(parseShellResult(activeOut).exit_code, activeDiag).toBe(0);
           expect(activeOut, activeDiag).toContain("M a.txt");
           expect(existsSync(lfsMarker), `${activeDiag} fakeLfs did not execute`).toBe(true);
         } finally {
@@ -2531,7 +2529,7 @@ describe("auto-mode git environment and command regressions", () => {
         return {};
       });
       expect(Buffer.byteLength(expected200, "utf8")).toBeGreaterThan(200_000);
-      const out200 = JSON.parse(toolOutputEntry(c200.last, "diff_200k").text) as ShellSnapshot;
+      const out200 = parseShellResult(toolOutputEntry(c200.last, "diff_200k").text) as ShellSnapshot;
       expect(out200.state, `${c200.diag} out=${JSON.stringify(out200).slice(0, 500)}`).toBe("completed");
       expect(out200.exit_code, c200.diag).toBe(0);
       expect(out200.error ?? null, c200.diag).toBeNull();
@@ -2555,7 +2553,7 @@ describe("auto-mode git environment and command regressions", () => {
         return {};
       });
       expect(Buffer.byteLength(expected1m, "utf8")).toBeGreaterThan(1_050_000);
-      const out1m = JSON.parse(toolOutputEntry(c1m.last, "diff_1m").text) as ShellSnapshot;
+      const out1m = parseShellResult(toolOutputEntry(c1m.last, "diff_1m").text) as ShellSnapshot;
       expect(out1m.state, `${c1m.diag} out=${JSON.stringify(out1m).slice(0, 500)}`).toBe("completed");
       expect(out1m.exit_code, c1m.diag).toBe(0);
       expect(out1m.error ?? null, c1m.diag).toBeNull();
@@ -2575,7 +2573,7 @@ describe("auto-mode git environment and command regressions", () => {
         return {};
       });
       expect(Buffer.byteLength(expectedStatus, "utf8")).toBeGreaterThan(80_000);
-      const outStatus = JSON.parse(toolOutputEntry(cStatus.last, "status_big").text) as ShellSnapshot;
+      const outStatus = parseShellResult(toolOutputEntry(cStatus.last, "status_big").text) as ShellSnapshot;
       expect(outStatus.state, `${cStatus.diag} out=${JSON.stringify(outStatus).slice(0, 500)}`).toBe("completed");
       expect(outStatus.exit_code, cStatus.diag).toBe(0);
       expect(outStatus.error ?? null, cStatus.diag).toBeNull();
@@ -2589,12 +2587,12 @@ describe("auto-mode git environment and command regressions", () => {
           return {};
         },
       );
-      const outSmall = JSON.parse(toolOutputEntry(cExit.last, "diff_small").text) as ShellSnapshot;
+      const outSmall = parseShellResult(toolOutputEntry(cExit.last, "diff_small").text) as ShellSnapshot;
       expect(outSmall.state, cExit.diag).toBe("completed");
       expect(outSmall.exit_code, cExit.diag).toBe(0);
       expect(outSmall.output_truncated ?? false, cExit.diag).toBe(false);
       expect(outSmall.output_delta ?? "", cExit.diag).toContain("SMALL_DIFF_MARKER");
-      const outDiffCheck = JSON.parse(toolOutputEntry(cExit.last, "diff_check").text) as ShellSnapshot;
+      const outDiffCheck = parseShellResult(toolOutputEntry(cExit.last, "diff_check").text) as ShellSnapshot;
       expect(outDiffCheck.state, cExit.diag).toBe("completed");
       expect(outDiffCheck.exit_code, cExit.diag).toBe(2);
 
@@ -2603,7 +2601,7 @@ describe("auto-mode git environment and command regressions", () => {
         mkdirSync(outside, { recursive: true });
         return { cwd: outside };
       });
-      const outOutside = JSON.parse(toolOutputEntry(cOutside.last, "status_out").text) as ShellSnapshot;
+      const outOutside = parseShellResult(toolOutputEntry(cOutside.last, "status_out").text) as ShellSnapshot;
       expect(outOutside.state, cOutside.diag).toBe("completed");
       expect(outOutside.exit_code, cOutside.diag).toBe(128);
     },
@@ -2734,7 +2732,8 @@ describe("auto-mode git environment and command regressions", () => {
         Buffer.from([0xc2, 0x9b]),
         Buffer.from("31mGIT_C1\n"),
       ]);
-      const bigGitPayload = Buffer.concat(Array.from({ length: 1200 }, () => gitLine));
+      // > 64 KiB raw so plain-header output (without JSON control escaping) still truncates to a replay handle.
+      const bigGitPayload = Buffer.concat(Array.from({ length: 2000 }, () => gitLine));
       const evilCommit = Buffer.from("title \x1b]52;c;ZGF0YQ==\x07 COMMIT_OK\n");
       for (const mode of ["redir", "pipe", "json"] as const) {
         const { repo, r } = makeGitRepo(`esc-git-${mode}`, bigGitPayload, evilCommit);
@@ -2756,7 +2755,7 @@ describe("auto-mode git environment and command regressions", () => {
           expect(stdout.includes(0x1b), diag).toBe(false);
           JSON.parse(stdout.toString("utf8"));
           const last = gateway.requests.at(-1)!.body as string;
-          const snap = JSON.parse(toolOutputEntry(last, "diff_evil").text) as ShellSnapshot;
+          const snap = parseShellResult(toolOutputEntry(last, "diff_evil").text) as ShellSnapshot;
           expect(snap.state, diag).toBe("completed");
           expect(snap.full_output_handle, diag).toBeTruthy();
           const blob = readFileSync(

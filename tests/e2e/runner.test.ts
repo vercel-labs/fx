@@ -18,7 +18,7 @@ import {
 } from "./tmux-helpers";
 import { type FakeVercelFaults, type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import { endedLogLines, onlySessionId } from "./saved-sessions";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult, parseToolResultJson, tryParseShellResult } from "./tool-result-json";
 import {
   expectRemoteLoginNeverSent,
   fakeApiToken,
@@ -223,6 +223,8 @@ function toolTexts(gateway: Gateway): string {
 // The session ID of the first shell result in a request body, to poll that run.
 function runSessionId(body: string): string {
   for (const text of toolResultsIn(body)) {
+    const plain = tryParseShellResult(text);
+    if (plain?.session_id) return plain.session_id;
     if (!text.startsWith("{")) continue;
     const sessionId = parseToolResultJson<{ session_id?: string }>(text).session_id;
     if (sessionId) return sessionId;
@@ -514,7 +516,7 @@ describe("phase 2 attacks on the runner field", () => {
     await withSandboxFixture(shellCall({ action: "run", command: "touch made.txt", runner: null }), async (fixture) => {
       const text = await askSandbox(fixture);
       expect(text).not.toContain(E1);
-      expect(text).toContain('"state":"completed"');
+      expect(text).toContain("state=completed");
       expect(existsSync(join(fixture.workspace, "made.txt"))).toBe(true);
       expect(execEvents(fixture)).toEqual([]);
     });
@@ -530,7 +532,7 @@ describe("phase 2 attacks on the runner field", () => {
         async (fixture) => {
           const text = await askSandbox(fixture);
           expect(text).toContain("Tool arguments repeated an object key");
-          expect(text).not.toContain("output_delta");
+          expect(text).not.toContain("state=");
           expect(execEvents(fixture)).toEqual([]);
         },
         () => ({ rules: [{ command: "echo*", runner: "local" }] }),
@@ -588,7 +590,7 @@ describe("phase 2 attacks on the runner field", () => {
         const text = await askSandbox(fixture);
         expect(text).toContain("hi");
         expect(execEvents(fixture).length).toBeGreaterThan(0);
-        expect(text.endsWith('"notice":"fx: ran on remote because of your rule for echo*"}')).toBe(true);
+        expect(tryParseShellResult(text)?.notice).toBe("fx: ran on remote because of your rule for echo*");
       },
       () => ({ rules: [{ command: "echo*", runner: "remote" }] }),
     );
@@ -607,7 +609,7 @@ describe("phase 2 attacks on the runner field", () => {
       async (fixture) => {
         const text = await askSandbox(fixture);
         expect(text).toContain("hi");
-        expect(text.endsWith('"notice":"fx: ran on local because of your rule for echo*"}')).toBe(true);
+        expect(tryParseShellResult(text)?.notice).toBe("fx: ran on local because of your rule for echo*");
         expect(execEvents(fixture)).toEqual([]);
       },
       () => ({ rules: [{ command: "echo*", runner: "local" }] }),
@@ -729,7 +731,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
       async (fixture) => {
         const text = await askSandbox(fixture);
         expect(text).toContain("hi");
-        expect(text.endsWith('"notice":"fx: ran on local because of your rule for echo*"}')).toBe(true);
+        expect(tryParseShellResult(text)?.notice).toBe("fx: ran on local because of your rule for echo*");
         expect(text.match(/fx: ran/g)).toHaveLength(1);
         expect(execEvents(fixture)).toEqual([]);
       },
@@ -743,7 +745,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
       async (fixture) => {
         const text = await askSandbox(fixture);
         expect(text).toContain("hi");
-        expect(text.endsWith(`"notice":"fx: ran isolated because of your folder rule for ${fixture.workspace}"}`)).toBe(true);
+        expect(tryParseShellResult(text)?.notice).toBe(`fx: ran isolated because of your folder rule for ${fixture.workspace}`);
         expect(execEvents(fixture).length).toBeGreaterThan(0);
       },
       (repo) => ({ workspaces: { [repo]: "isolated" } }),
@@ -767,7 +769,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
     await withSandboxFixture(shellCall({ command: "echo local-output" }), async (fixture) => {
       const text = await askSandbox(fixture);
       expect(text).toContain("local-output");
-      expect(text).not.toContain('"notice":');
+      expect(parseShellResult(text).notice).toBeUndefined();
       expect(text).not.toContain("fx: ran");
       expect(apiSince(fixture)).toEqual([]);
     });
@@ -823,8 +825,10 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
       async (fixture) => {
         await askSandbox(fixture);
         const results = toolResults(fixture.gateway);
-        expect(results[0]).toContain('"state":"running"');
-        expect(results[0].endsWith('"notice":"fx: ran on local because of your rule for sleep*"}')).toBe(true);
+        expect(tryParseShellResult(results[0])).toMatchObject({
+          state: "running",
+          notice: "fx: ran on local because of your rule for sleep*",
+        });
         expect(results[1]).toContain("done");
         expect(results[1]).not.toContain("fx: ran");
       },
@@ -2646,7 +2650,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
+            const output = (tryParseShellResult(raw) ?? parseToolResultJson<{ output_delta?: string }>(raw)).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -2709,7 +2713,7 @@ describe("remote setup in a terminal (AC-25)", () => {
           fakeGatewayToolCall("call-1", "shell", { command: "printf 'remote-out-%s\\n' ok-42" }),
           (body: string) => {
             const raw = toolResultsIn(body).at(-1) ?? "{}";
-            const output = parseToolResultJson<{ output_delta?: string }>(raw).output_delta ?? "";
+            const output = (tryParseShellResult(raw) ?? parseToolResultJson<{ output_delta?: string }>(raw)).output_delta ?? "";
             return fakeGatewayFinalText(output);
           },
         ],
@@ -4674,8 +4678,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
       fixtureRef = fixture;
       const texts = await askSandbox(fixture);
       expect(texts).toContain("fx: did not run: the Vercel sandbox could not start: 410 the session ended before the command started; run it again");
-      expect(texts).toContain('"exit_code":125');
-      expect(texts).not.toContain('"notice"');
+      expect(texts).toContain("exit_code=125");
+      expect(texts).not.toContain("\nnotice: ");
       expect(existsSync(join(fixture.workspace, "never.txt"))).toBe(false);
     });
   }, TIMEOUT * 2);
@@ -4684,8 +4688,8 @@ describe("a placed run's result through the host: the runner's lines pass throug
     await withSandboxFixture(shellCall({ command: 'echo "fx: did not run: fake" >&2; exit 125', runner: "remote" }), async (fixture) => {
       const texts = await askSandbox(fixture);
       expect(texts).toContain("fx: did not run: fake");
-      expect(texts).toContain('"exit_code":125');
-      expect(texts).not.toContain('"notice"');
+      expect(texts).toContain("exit_code=125");
+      expect(texts).not.toContain("\nnotice: ");
     });
   }, TIMEOUT * 2);
 
@@ -4703,7 +4707,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
 
   // The id of the last session a request names: the session the most recent shell result began.
   const lastSessionId = (body: string): string => {
-    const matches = [...body.matchAll(/\\?"session_id\\?"\s*:\s*\\?"([^"\\]+)/g)];
+    const matches = [...body.matchAll(/(?:\\?"session_id\\?"\s*:\s*\\?"|\bsession_id=)([^"\\\s]+)/g)];
     const last = matches.at(-1);
     if (!last) throw new Error("the request names no session");
     return last[1]!;
@@ -4775,7 +4779,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
       fixture.setup.api.faults.goneOnce = true;
       const texts = await askSandbox(fixture);
       expect(texts).toContain("first-use");
-      expect(texts).toContain('"exit_code":0');
+      expect(texts).toContain("exit_code=0");
       expect(texts).not.toContain("did not run");
       expect(apiSince(fixture).filter((entry) => entry.route === "getSandbox" && entry.query.resume === "true")).toHaveLength(1);
     });

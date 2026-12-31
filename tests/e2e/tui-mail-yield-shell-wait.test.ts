@@ -10,7 +10,7 @@ import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, tmuxAvailable } from "./tmux-helpers";
-import { contentText, parseToolResultJson } from "./tool-result-json";
+import { contentText, parseShellResult, type ShellResult } from "./tool-result-json";
 
 // Never read process.env.FX_BIN: fx sets FX_BIN for every child command it runs.
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
@@ -144,7 +144,7 @@ function mailPostedCount(tracePath: string): number {
 function expectYieldedRunning(rawBody: string, callId: string, label: string): string {
   const res = gwToolResults(rawBody).find((r) => r.toolCallId === callId);
   expect(res, `${label}: missing tool result ${callId}`).toBeDefined();
-  const parsed = parseToolResultJson(res!.rawOutput);
+  const parsed = parseShellResult(res!.rawOutput);
   expect(parsed.state, `${label}: expected state=running, got ${JSON.stringify(parsed)}`).toBe("running");
   expect(typeof parsed.session_id, `${label}: missing session_id`).toBe("string");
   expect((parsed.session_id as string).length, `${label}: empty session_id`).toBeGreaterThan(0);
@@ -171,7 +171,7 @@ describe("mail yields active shell wait with burst batching", () => {
         const pid = readPid(join(f.markers, "sh.pid"));
         aliveAtYield = pid !== null && processAlive(pid);
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_1");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_1", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE1_DONE");
@@ -223,7 +223,7 @@ describe("mail yields active shell wait with burst batching", () => {
         const pid = readPid(join(f.markers, "sh.pid"));
         aliveAtYield = pid !== null && processAlive(pid);
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_2");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_2", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE2_DONE");
@@ -271,7 +271,7 @@ describe("mail yields active shell wait with burst batching", () => {
       if (n === 2) return parent2Hold.response;
       if (n === 3) {
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_3");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_3", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE3_DONE");
@@ -359,7 +359,7 @@ describe("mail yields active shell wait with burst batching", () => {
       if (n === 2) return sseCalls([shellRun("sh_5a", sleepCmd(f, "sh", 60))]);
       if (n === 3) {
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_5a");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_5a", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE5A_DONE");
@@ -413,7 +413,7 @@ describe("mail yields active shell wait with burst batching", () => {
       if (n === 2) return sseCalls([shellRun("sh_5b", sleepCmd(f, "sh", 60))]);
       if (n === 3) {
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_5b");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_5b", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE5B_DONE");
@@ -477,7 +477,7 @@ describe("mail yields active shell wait with burst batching", () => {
       const results = gwToolResults(raw);
       if (!sessionId) {
         const r = results.find((x) => x.toolCallId === "sh_burst");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
       }
       if (results.some((x) => x.toolCallId === "stop_burst")) return fakeGatewayFinalText("BURST_DONE");
       extraWakeups += 1;
@@ -536,7 +536,7 @@ describe("mail yields active shell wait with burst batching", () => {
         const pid = readPid(join(f.markers, "asksh.pid"));
         aliveAtYield = pid !== null && processAlive(pid);
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_7");
-        if (r) { const p = parseToolResultJson(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
+        if (r) { const p = parseShellResult(r.rawOutput); if (typeof p.session_id === "string") sessionId = p.session_id; }
         return sessionId ? sseCalls([shellStop("stop_7", sessionId)]) : fakeGatewayFinalText("NO_SID");
       }
       return fakeGatewayFinalText("CASE7_DONE");
@@ -607,7 +607,7 @@ describe("mail yields active shell wait with burst batching", () => {
         const r = gwToolResults(raw).find((x) => x.toolCallId === "sh_8");
         if (r) {
           try {
-            const p = parseToolResultJson(r.rawOutput);
+            const p = parseShellResult(r.rawOutput);
             if (typeof p.session_id === "string") sessionId = p.session_id;
           } catch {}
         }
@@ -692,7 +692,7 @@ describe("mail yields active shell wait with burst batching", () => {
       const parentReqs: ParentReq[] = [];
       const seenTokens = new Set<string>();
       const checkedWaits = new Set<string>();
-      const yieldChecks: Array<{ callId: string; outputType: string; outputText: string; parsed: Record<string, unknown>; aliveAtYield: boolean }> = [];
+      const yieldChecks: Array<{ callId: string; outputType: string; outputText: string; parsed: ShellResult; aliveAtYield: boolean }> = [];
       const nonYieldNotices: Array<{ callId: string; hasNotice: boolean }> = [];
       const parent2Hold = heldSse([{ type: "text-delta", id: "t0", delta: "Planning..." }]);
       let parentCancelHold: ReturnType<typeof heldFakeGatewayFinalText> | undefined;
@@ -722,7 +722,7 @@ describe("mail yields active shell wait with burst batching", () => {
           if (spec.phase === "during_interact") {
             const bg = results.find((r) => r.toolCallId === "bg_0");
             if (bg) {
-              const p = parseToolResultJson(bg.rawOutput) as Record<string, unknown>;
+              const p = parseShellResult(bg.rawOutput);
               if (typeof p.session_id === "string") sessionId = p.session_id;
               nonYieldNotices.push({ callId: "bg_0", hasNotice: p.steering_notice !== undefined });
             }
@@ -736,7 +736,7 @@ describe("mail yields active shell wait with burst batching", () => {
           if (!sawStop) {
             sawStop = true;
             try {
-              const p = parseToolResultJson(stopRes.rawOutput) as Record<string, unknown>;
+              const p = parseShellResult(stopRes.rawOutput);
               nonYieldNotices.push({ callId: "stop_0", hasNotice: p.steering_notice !== undefined });
             } catch {}
           }
@@ -746,7 +746,7 @@ describe("mail yields active shell wait with burst batching", () => {
         if (waitRes && !checkedWaits.has(lastWaitId)) {
           checkedWaits.add(lastWaitId);
           const pid = readPid(join(f.markers, "sh.pid"));
-          const parsed = parseToolResultJson(waitRes.rawOutput) as Record<string, unknown>;
+          const parsed = parseShellResult(waitRes.rawOutput);
           if (!sessionId && typeof parsed.session_id === "string") sessionId = parsed.session_id;
           yieldChecks.push({
             callId: lastWaitId,

@@ -44,6 +44,10 @@ describe("tool schema A/B helpers", () => {
     // A command that started counts as run even when it timed out or lost its process.
     expect(callFailure(call("shell", true, '{"state":"stopped","timed_out":true,"duration_ms":120000}'))).toBe("exited");
     expect(callFailure(call("shell", true, '{"state":"lost","duration_ms":5}'))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=completed exit_code=1 duration_ms=3\noutput:\nboom\n"))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=stopped duration_ms=120000 error=TimeoutExpired"))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=lost"))).toBe("exited");
+    expect(callFailure(call("shell", false, "state=completed exit_code=0 duration_ms=1"))).toBe(null);
     expect(callFailure(call("shell", true, "shell run cwd is invalid: FileNotFound"))).toBe("rejected");
   });
 

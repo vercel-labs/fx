@@ -1,5 +1,6 @@
 // Large direct read-only git diff in auto mode completes without review, saves
 // the full output, and keeps repo-local diff.external disabled.
+import { parseShellResult } from "../../e2e/tool-result-json";
 import type { Story } from "../run";
 
 export default [
@@ -28,7 +29,7 @@ export default [
       const req = JSON.parse(await fx.box.read("/box/run/req-2.json")) as { prompt?: Array<{ content?: Array<Record<string, any>> }> };
       const part = (req.prompt ?? []).flatMap((m) => m.content ?? []).find((p) => p.type === "tool-result");
       const raw = typeof part?.output?.value === "string" ? part.output.value : JSON.stringify(part ?? {});
-      const snap = JSON.parse(raw) as { state?: string; exit_code?: number; output_truncated?: boolean; full_output_handle?: string };
+      const snap = parseShellResult(raw) as { state?: string; exit_code?: number; output_truncated?: boolean; full_output_handle?: string };
       const fired = (await fx.box.run("test -e /data/ws/ext-fired.marker")).code === 0;
       const hash = /([a-f0-9]{64})\.bin$/.exec(snap.full_output_handle ?? "")?.[1] ?? "";
       const blobCheck = hash

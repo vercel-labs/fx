@@ -7238,9 +7238,12 @@ pub fn Runtime(comptime App: type) type {
         /// `"session_id"` field when a full parse fails.
         fn historicalSessionIdFromOutput(
             alloc: Allocator,
-            output: []const u8,
+            raw: []const u8,
             buffer: *[128]u8,
         ) ?[]const u8 {
+            const output = result_store.storedPreview(raw) orelse raw;
+            if (std.mem.startsWith(u8, output, "state=")) return if (text_utils.shell_result.leadingSessionId(output)) |id| copyHistoricalSessionId(id, buffer) else null;
+            if (output.len == 0 or output[0] != '{') return null;
             if (copyParsedSessionId(alloc, output, buffer)) |session_id| return session_id;
             const key = "\"session_id\":\"";
             const start = (std.mem.find(u8, output, key) orelse return null) + key.len;
@@ -8425,8 +8428,7 @@ pub fn Runtime(comptime App: type) type {
                     result.command_output_replay,
                     result.tool_call_id,
                 ) or
-                try writeStoredCommandOutput(app, agent, sink, result) or
-                try writeSavedCommandOutput(sink, result.output);
+                (!(std.mem.eql(u8, result.tool_name, "shell") and std.mem.startsWith(u8, result_store.storedPreview(result.output) orelse result.output, "state=")) and (try writeStoredCommandOutput(app, agent, sink, result) or try writeSavedCommandOutput(sink, result.output)));
             // Attach terminal detail after historical command chunks so typed
             // process presentation joins the existing block instead of
             // synthesizing a second, empty command-output block.
@@ -8449,7 +8451,7 @@ pub fn Runtime(comptime App: type) type {
                 "resume command replay fell back to raw result call_id={s}",
                 .{result.tool_call_id},
             );
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCommandReplay(
@@ -8802,7 +8804,7 @@ pub fn Runtime(comptime App: type) type {
                 .success => .completed,
                 .failure => .failed,
             }, status);
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCompletedToolStatus(
@@ -8872,10 +8874,12 @@ pub fn Runtime(comptime App: type) type {
             return body[0..end];
         }
 
-        fn writeReplayResultFallback(sink: anytype, output: []const u8) !void {
+        fn writeReplayResultFallback(alloc: std.mem.Allocator, sink: anytype, output: []const u8) !void {
             if (output.len == 0) return;
-            try sink.appendRaw(output);
-            if (!std.mem.endsWith(u8, output, "\n")) try sink.appendRaw("\n");
+            var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, output, std.math.maxInt(usize));
+            defer encoded.deinit(alloc);
+            try sink.appendRaw(encoded.bytes);
+            if (!std.mem.endsWith(u8, encoded.bytes, "\n")) try sink.appendRaw("\n");
         }
 
         fn AssistantHistoryMarkdownReplay(comptime Sink: type) type {
@@ -22799,4 +22803,124 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     var distinct = base;
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
+}
+
+test "historicalSessionIdFromOutput unwraps preview without fallthrough and writeReplayResultFallback escapes ESC while ignoring shell stdout tags" {
+    const alloc = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    const R = Runtime(TestApp);
+
+    // Plain-header inside <tool_result_preview> unwraps and reads leading session_id.
+    const wrapped_plain =
+        "<tool_result_preview handle=\"h1\" stored_bytes=\"99\">\n" ++
+        "state=running session_id=shell-55 backend=tty persistence=session\noutput:\nbody" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h1</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-55", R.historicalSessionIdFromOutput(alloc, wrapped_plain, &buf).?);
+
+    // Plain-header without leading session_id does NOT fall through to JSON scan in body.
+    const wrapped_no_id =
+        "<tool_result_preview handle=\"h2\" stored_bytes=\"99\">\n" ++
+        "state=completed exit_code=0\noutput:\n{\"session_id\":\"shell-999\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h2</tool_result_handle>";
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, wrapped_no_id, &buf) == null);
+
+    // Non-JSON, non-plain text does NOT fall through to JSON scan either.
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, "plain text \"session_id\":\"shell-999\"", &buf) == null);
+
+    // Legacy JSON inside preview still works.
+    const wrapped_json =
+        "<tool_result_preview handle=\"h3\" stored_bytes=\"40\">\n" ++
+        "{\"session_id\":\"shell-12\",\"state\":\"running\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h3</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-12", R.historicalSessionIdFromOutput(alloc, wrapped_json, &buf).?);
+
+    // writeReplayResultFallback escapes 0x1b and appends trailing newline.
+    const FakeSink = struct {
+        raw: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn appendRaw(self: *@This(), bytes: []const u8) !void {
+            try self.raw.appendSlice(self.alloc, bytes);
+        }
+    };
+    var sink = FakeSink{ .alloc = alloc };
+    defer sink.raw.deinit(alloc);
+    try R.writeReplayResultFallback(alloc, &sink, "hi\x1b[31mred");
+    try std.testing.expect(std.mem.findScalar(u8, sink.raw.items, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, sink.raw.items, "\n"));
+
+    // Execution replay for tool_name="shell" ignores <stdout> tag in plain output (no writeSavedCommandOutput).
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const shell_out = "state=completed exit_code=0\noutput:\n<stdout>\nSHOULD_NOT_PARSE_TAG\n</stdout>\n";
+    var calls = [_]types.ToolCall{.{
+        .id = "call_shell_tag",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_shell_tag"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(shell_out),
+        .output_bytes = shell_out.len,
+        .stored_output_bytes = shell_out.len,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), app.command_stdout.items.len);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "SHOULD_NOT_PARSE_TAG") != null);
+
+    // browser_shell-shaped saved result (tool_name="shell", exit_code=0 header) still parses <stdout>.
+    var browser_app = try TestApp.init(alloc, "/workspace");
+    defer browser_app.deinit();
+    const browser_out = "exit_code=0\n<stdout>\nBROWSER_OK\n</stdout>\n";
+    var browser_calls = [_]types.ToolCall{.{
+        .id = "call_browser_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}",
+    }};
+    var browser_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_browser_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(browser_out),
+        .output_bytes = browser_out.len,
+        .stored_output_bytes = browser_out.len,
+    }};
+    var browser_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = browser_calls[0..],
+        .tool_results = browser_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&browser_app, .{ .tool_steps = browser_steps[0..] });
+    try std.testing.expectEqualStrings("BROWSER_OK", browser_app.command_stdout.items);
+
+    // <tool_result_preview>-wrapped plain shell snapshot does NOT parse <stdout> tag.
+    var wrapped_app = try TestApp.init(alloc, "/workspace");
+    defer wrapped_app.deinit();
+    const wrapped_shell_out =
+        "<tool_result_preview handle=\"h4\" stored_bytes=\"120\">\n" ++
+        "state=completed exit_code=0\noutput:\n<stdout>\nFAKE_WRAPPED\n</stdout>\n" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h4</tool_result_handle>";
+    var wrapped_calls = [_]types.ToolCall{.{
+        .id = "call_wrapped_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var wrapped_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_wrapped_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(wrapped_shell_out),
+        .output_bytes = wrapped_shell_out.len,
+        .stored_output_bytes = wrapped_shell_out.len,
+    }};
+    var wrapped_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = wrapped_calls[0..],
+        .tool_results = wrapped_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&wrapped_app, .{ .tool_steps = wrapped_steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), wrapped_app.command_stdout.items.len);
 }
