@@ -226,4 +226,5 @@ test {
     _ = @import("core/execution/managed_execution.zig");
     _ = @import("core/agent/question_prompt.zig");
     _ = @import("core/input/gesture_state.zig");
+    _ = @import("core/workspace/pathing.zig");
 }

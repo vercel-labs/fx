@@ -1136,6 +1136,105 @@ if (durabilityKind === "memory") {
   });
 }
 
+if (!remote) {
+  test("a prompt after a failed open turn withdraws held steers and does not end early", async () => {
+    const internals = Symbol.for("libfx.durableInternals");
+    for (const { withCancel, cutP2 } of [
+      { withCancel: false, cutP2: false },
+      { withCancel: true, cutP2: false },
+      { withCancel: false, cutP2: true },
+    ]) {
+      const tag = `cancel=${withCancel},cutP2=${cutP2}`;
+      const dur1 = await durabilityFor({ maxDurationMs: 600_000, pollMs: 10 });
+      const held = gate("lookup");
+      const agent1 = createFxAgent(agentOptions(dur1));
+      let snap;
+      let sessionId;
+      try {
+        const s1 = agent1.session();
+        const t1 = s1.prompt("use lookup", { messageId: "p1" });
+        t1.result.catch(() => {});
+        ({ sessionId } = await t1.accepted);
+        const log1 = await agent1[internals].openLog(sessionId);
+        await held.started;
+        await s1.steer("held steer text", { messageId: "s1" });
+        // Native writes input_accepted immediately while the tool runs; Wasm queues steers in the host runtime until the next boundary.
+        if (engineBackend === "native") {
+          await until(
+            async () => (await log1.read()).some((item) => item.entry?.k === "record" && item.entry.marks?.some((mark) => mark.accepted === "s1")),
+            `s1 accepted (${tag})`,
+          );
+        }
+        agent1[internals].stopAtDeadline(sessionId);
+        held.open();
+        gates.delete("lookup");
+        await until(
+          async () => (await log1.read()).some((item) => item.entry?.k === "release" && item.entry.cutoff === "p1"),
+          `p1 cutoff release (${tag})`,
+        );
+        const entries = await log1.read();
+        const cutIdx = entries.findIndex((item) => item.entry?.k === "release" && item.entry.cutoff === "p1");
+        assert.ok(cutIdx >= 0, `found cutoff release (${tag})`);
+        snap = entries.slice(0, cutIdx + 1);
+      } finally {
+        gates.delete("lookup");
+        held.open();
+        await agent1.close();
+      }
+      const snapState = foldSessionLog(snap);
+      assert.equal(snapState.openTurn?.id, "p1", `p1 left open (${tag})`);
+      if (engineBackend === "native") assert.deepEqual(snapState.heldIds, ["s1"], `s1 left held (${tag})`);
+
+      const dur2 = await durabilityFor({ maxDurationMs: 600_000, pollMs: 10 });
+      const agent2 = createFxAgent(agentOptions(dur2));
+      try {
+        const seedLog = await agent2[internals].openLog(sessionId);
+        let head = null;
+        for (const { entry } of snap) {
+          if (entry.k === "lease" || entry.k === "release" || entry.k === "record") {
+            head = await seedLog.append({ ...entry, a: head });
+          } else {
+            await seedLog.append(entry);
+          }
+        }
+        await seedLog.append({ k: "failed", messageId: "p1", error: { name: "Error", message: "no engine" } });
+        await seedLog.ui.write([JSON.stringify({ type: "turn_end", messageId: "p1", stopReason: "error", usage: {}, error: { name: "Error", message: "no engine" }, epoch: 1 })]);
+        if (withCancel) {
+          await seedLog.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+        }
+        const seedCount = (await seedLog.read()).length;
+        const runsBefore = runs.length;
+        const slowBefore = slow.length;
+        const reqsBefore = requests.length;
+        const s2 = agent2.session(sessionId);
+        const t2 = s2.prompt(cutP2 ? "slow reply" : "after failed", { messageId: "p2" });
+        if (cutP2) {
+          await until(() => slow.length > slowBefore && slow.at(-1).sent >= 1, `p2 started streaming (${tag})`);
+          agent2[internals].stopAtDeadline(sessionId);
+          const boundary = await linesUntil(s2, (line) => line.messageId === "p2" && (line.type === "turn_yield" || line.type === "turn_end"), `p2 cut-off line (${tag})`);
+          const p2Boundary = boundary.filter((line) => line.messageId === "p2" && (line.type === "turn_yield" || line.type === "turn_end"));
+          assert.equal(p2Boundary[0].type, "turn_yield", `p2 yielded instead of ending early (${tag}), got ${JSON.stringify(p2Boundary)}`);
+          await s2.cancel();
+          const cutResult = await t2.result;
+          assert.equal(cutResult.stopReason, "cancelled", `p2 cancelled cleanly after yield (${tag})`);
+        } else {
+          const result = await t2.result;
+          assert.equal(result.stopReason, "end_turn", `p2 finished cleanly (${tag})`);
+        }
+        const marks2 = (await seedLog.read()).slice(seedCount).flatMap((item) => (item.entry?.k === "record" ? (item.entry.marks ?? []) : []));
+        const ui2 = await readLines(s2.stream(1), 128, 100);
+        assert.equal(runs.length, runsBefore, `lookup from failed p1 did not rerun (${tag})`);
+        if (snapState.heldIds.includes("s1")) assert.ok(marks2.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
+        assert.deepEqual(ui2.filter((line) => line.type === "turn_end" && line.messageId === "s1").map((line) => line.stopReason), ["end_turn"], `s1 ran as its own turn (${tag})`);
+        assert.ok(requests.slice(reqsBefore).some((prompt) => userTexts(prompt).includes("held steer text")), `s1 reached the model (${tag})`);
+        assert.deepEqual(ui2.filter((line) => line.messageId === "p1"), [], `no turn_resume or duplicate turn_end emitted for p1 (${tag})`);
+      } finally {
+        await agent2.close();
+      }
+    }
+  });
+}
+
 if (durabilityKind !== "memory") {
   test("a new session's first line reaches its viewer moments after it is written", async () => {
     const [appearing, seen] = streamsAppearOnWrite(await durabilityFor());
