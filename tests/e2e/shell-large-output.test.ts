@@ -606,7 +606,7 @@ describe("large shell output", () => {
         }
         if (OLD_BIN) {
           // fx lists parallel calls in the order they end, so sort them.
-          const plainTimes = (list: JsonCall[]) => list.toSorted((a, b) => a.call_id.localeCompare(b.call_id)).map((call) => [call.call_id, call.result.truncated, call.result.text.replace(/"duration_ms":\d+/, "").slice(0, 4_000)]);
+          const plainTimes = (list: JsonCall[]) => [...list].sort((a, b) => a.call_id.localeCompare(b.call_id)).map((call) => [call.call_id, call.result.truncated, call.result.text.replace(/"duration_ms":\d+/, "").slice(0, 4_000)]);
           const old = await ask(f, [() => sseCalls(calls), done], [mode], OLD_BIN);
           expect(plainTimes(shown), `${name}, ${mode}: as an older fx`).toEqual(plainTimes(jsonCalls(old.res.stdout)));
         }

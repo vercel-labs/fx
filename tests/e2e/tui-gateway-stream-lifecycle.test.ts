@@ -11864,7 +11864,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
           ]);
         }
-        const handle = listed.match(/fx-command-replay-[a-f0-9]{12}-[a-f0-9]{16}\b/)?.[0];
+        const handle = listed.match(/fx-command-replay-[A-Za-z0-9_.-]+?\.bin/)?.[0];
         if (!handle) return new Response("missing command output handle", { status: 500 });
         return fakeGatewaySse([
           { type: "tool-call", toolCallId: "search_tree", toolName: "read_tool_result", input: { handle, query: "blob" } },
