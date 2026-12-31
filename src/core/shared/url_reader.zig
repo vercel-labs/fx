@@ -136,6 +136,7 @@ pub const SpanCache = struct {
     sep: Slot = .{},
     cut: Slot = .{},
     nsc: Slot = .{},
+    no_at: Slot = .{},
     skip_start: usize = 0,
     skip_end: usize = 0,
     skip_limit: usize = 0,
@@ -304,7 +305,8 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
         const at = findCached(slice[0..ws], i, &cache.at, "@", .any);
         if (at < ws) {
             i += if (esc) 2 else 1;
-        } else if (findCached(slice, auth_s, &cache.colon, ":", .any) < i and
+        } else if ((!esc or slice[i + 1] == '"') and
+            findCached(slice, auth_s, &cache.colon, ":", .any) < i and
             findCached(slice, auth_s, &cache.sep, "/?@#", .any) >= i and
             findCached(slice[0..ws], i, &cache.cut, "", .cut) < ws)
         {
@@ -407,12 +409,14 @@ pub noinline fn spanAt(
         }
         if (std.mem.startsWith(u8, slice[start..], "//")) {
             if (start > seg_start and (text[start - 1] == ':' or text[start - 1] == '/')) break :blk null;
+            if (start >= cache.no_at.pos and start < cache.no_at.end) break :blk null;
             const ws = findCached(slice, start, &cache.ws, trimmed_bytes, .any);
             if (findCached(slice[0..ws], start, &cache.at, "@", .any) >= ws) break :blk null;
             const end = spanEnd(slice, start, start + 2, is_json, cache)[0];
             if (end > start + 2 and findCached(slice[0..end], start, &cache.at, "@", .any) < end) {
                 break :blk .{ .end = end, .first = .{ start, end } };
             }
+            cache.no_at = .{ .pos = start, .end = end };
             break :blk null;
         }
         if (start > seg_start and std.ascii.isAlphanumeric(text[start - 1]) and !afterEsc(text, seg_start, start)) {
@@ -2716,7 +2720,34 @@ test "single_url_rule: JSON escaped whitespace ends URL spans without hiding lat
         try std.testing.expect(try std.json.validate(a, got));
     }
 
-    // Linear scan when many escaped quotes precede `@` or `\n@`.
+    // Skipping repeated `//` runs inside `no_at` must not hide embedded URLs or credentials.
+    for ([_]Pair{
+        .{ .in = "{\"s\":\"//a;https://example.com/p?sig=tok_test\\n@host\"}", .want = "tok_test" },
+        .{ .in = "{\"s\":\"//a;https://u:tok_test\\n@host\"}", .want = "tok_test" },
+        .{ .in = "{\"s\":\"//a;foo:bar://u:tok_test@h\"}", .want = "tok_test" },
+        .{ .in = "{\"s\":\"//a;foo:bar://u:tok_test\\n@h\"}", .want = "tok_test" },
+    }) |c| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, c.in);
+        errdefer std.debug.print("leaked {s} after //:\n in={s}\ngot={s}\n", .{ c.want, c.in, got });
+        try std.testing.expect(std.mem.find(u8, got, c.want) == null);
+        try std.testing.expectEqualStrings(got, try maskForDisplay(a, got));
+        try std.testing.expect(try std.json.validate(a, got));
+    }
+    // `//a;` prefix stays consistent with standalone non-URI masking before `\n@scope`.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const standalone = try maskForDisplay(a, "{\"s\":\"foo:bar://baz\\n@scope\"}");
+        const prefixed = try maskForDisplay(a, "{\"s\":\"//a;foo:bar://baz\\n@scope\"}");
+        const body = standalone["{\"s\":\"".len .. standalone.len - 2];
+        const want = try std.mem.concat(a, u8, &.{ "{\"s\":\"//a;", body, "\"}" });
+        try std.testing.expectEqualStrings(want, prefixed);
+        try std.testing.expect(std.mem.find(u8, prefixed, "\\n@scope") != null);
+    }
+
+    // O(n) scan when many escaped quotes or repeated `//` runs precede escaped whitespace and `@`.
     {
         _ = arena_state.reset(.retain_capacity);
         const a = arena_state.allocator();
@@ -2732,6 +2763,26 @@ test "single_url_rule: JSON escaped whitespace ends URL spans without hiding lat
         try many_sec.appendSlice(a, "@host/p\"}");
         const masked = try maskForDisplay(a, many_sec.items);
         try std.testing.expect(std.mem.find(u8, masked, "tok_test_LIN") == null);
+
+        const Run = struct { unit: []const u8, count: usize, tail: []const u8 };
+        for ([_]Run{
+            .{ .unit = "//a", .count = 21000, .tail = "\\n@host\"}" },
+            .{ .unit = "//\\\"", .count = 16000, .tail = "\\n@host\"}" },
+            .{ .unit = "//'", .count = 16000, .tail = "\\n@host\"}" },
+            .{ .unit = "//\\n", .count = 40000, .tail = "@host\"}" },
+            .{ .unit = "//a", .count = 1000, .tail = "\\r@host\"}" },
+            .{ .unit = "//a", .count = 1000, .tail = "\\t@host\"}" },
+        }) |run| {
+            _ = arena_state.reset(.retain_capacity);
+            const ra = arena_state.allocator();
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.ensureTotalCapacity(ra, 6 + run.unit.len * run.count + run.tail.len);
+            try buf.appendSlice(ra, "{\"s\":\"");
+            for (0..run.count) |_| try buf.appendSlice(ra, run.unit);
+            try buf.appendSlice(ra, run.tail);
+            try std.testing.expectEqualStrings(buf.items, try maskForDisplay(ra, buf.items));
+            try std.testing.expect(try std.json.validate(ra, buf.items));
+        }
     }
 
     // Seeded fuzz: random JSON-escaped whitespace/quotes around `//` hashes and credentials.
