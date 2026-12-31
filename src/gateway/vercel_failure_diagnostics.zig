@@ -45,7 +45,7 @@ pub noinline fn anthropicRefusal(root: std.json.Value, fallback: *types.RefusalF
     const obj = (objectPath(root, &.{ "providerMetadata", "anthropic", "stopDetails" }) orelse return null).object;
     if (obj.get("category")) |cat| fallback.* = if (cat == .null) .allow else if (cat != .string or cat.string.len > 64) .no_fallback else blk: {
         for (@as([]const []const u8, &.{ "reasoning_extraction", "general_harms" })) |b| if (@call(.never_inline, std.ascii.eqlIgnoreCase, .{ std.mem.trim(u8, cat.string, " \t\r\n"), b })) break :blk .stop;
-        for (@as([]const []const u8, &.{ "cyber", "bio", "frontier_llm", "cryptanalysis" })) |ok| if (std.mem.eql(u8, cat.string, ok)) break :blk .allow;
+        for ([_][]const u8{ "cyber", "bio", "frontier_llm", "cryptanalysis" }, [_]types.RefusalFallback{ .cyber, .bio, .frontier_llm, .cryptanalysis }) |ok, tag| if (std.mem.eql(u8, cat.string, ok)) break :blk tag;
         break :blk .no_fallback;
     };
     return if (obj.get("explanation")) |t| if (t == .string and t.string.len <= max_error_body_bytes and std.mem.trim(u8, t.string, " \t\r\n").len > 0) t.string else null else null;
@@ -114,6 +114,95 @@ test "the size check and the diagnostics wipe their parse of an error body that 
     try std.testing.expectEqualStrings("path=prompt.0.SECRET_MARK received=SECRET_MARK", raw.schema orelse "");
     freeDiagnostics(scan.allocator(), raw);
     try scan.expectWiped();
+}
+
+test "refusal fallback category minIndex and chain alignment fixed-seed fuzz" {
+    const recovery = @import("../core/recovery/recovery.zig");
+    const mem_utils = @import("../core/shared/mem_utils.zig");
+    const alloc = std.testing.allocator;
+    const expected_chain = [_][]const u8{
+        "anthropic/claude-opus-5.6",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-4.8",
+    };
+    comptime {
+        if (recovery.opus_chain.len != 4) @compileError("expected 4-model Opus chain");
+        if (std.meta.fields(types.RefusalFallback).len != 7) @compileError("expected 7 RefusalFallback variants");
+        if (types.RefusalFallback.allow.minIndex().? != 0) @compileError("allow");
+        if (types.RefusalFallback.frontier_llm.minIndex().? != 1) @compileError("frontier_llm");
+        if (types.RefusalFallback.cryptanalysis.minIndex().? != 1) @compileError("cryptanalysis");
+        if (types.RefusalFallback.bio.minIndex().? != 2) @compileError("bio");
+        if (types.RefusalFallback.cyber.minIndex().? != 3) @compileError("cyber");
+        if (types.RefusalFallback.stop.minIndex() != null) @compileError("stop");
+        if (types.RefusalFallback.no_fallback.minIndex() != null) @compileError("no_fallback");
+    }
+    for (expected_chain, recovery.opus_chain) |want_id, entry| try std.testing.expectEqualStrings(want_id, entry.id);
+
+    const Case = struct { stop_details: []const u8, want_fb: types.RefusalFallback, want_min: ?u2 };
+    const cases = [_]Case{
+        .{ .stop_details = "{\"category\":\"cyber\"}", .want_fb = .cyber, .want_min = 3 },
+        .{ .stop_details = "{\"category\":\"bio\"}", .want_fb = .bio, .want_min = 2 },
+        .{ .stop_details = "{\"category\":\"frontier_llm\"}", .want_fb = .frontier_llm, .want_min = 1 },
+        .{ .stop_details = "{\"category\":\"cryptanalysis\"}", .want_fb = .cryptanalysis, .want_min = 1 },
+        .{ .stop_details = "{\"category\":null}", .want_fb = .allow, .want_min = 0 },
+        .{ .stop_details = "{}", .want_fb = .allow, .want_min = 0 },
+        .{ .stop_details = "{\"category\":\"future_cat\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"CYBER\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\" cyber \"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"allow\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"stop\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"no_fallback\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"" ++ @as([65]u8, @splat('c')) ++ "\"}", .want_fb = .no_fallback, .want_min = null },
+        .{ .stop_details = "{\"category\":\"reasoning_extraction\"}", .want_fb = .stop, .want_min = null },
+        .{ .stop_details = "{\"category\":\"general_harms\"}", .want_fb = .stop, .want_min = null },
+        .{ .stop_details = "{\"category\":\" GENERAL_HARMS \"}", .want_fb = .stop, .want_min = null },
+        .{ .stop_details = "{\"category\":42}", .want_fb = .no_fallback, .want_min = null },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_0c01_0001_0001);
+    const rng = prng.random();
+    for (0..500) |iter| {
+        errdefer std.debug.print("refusal fallback fuzz failed iter={d}\n", .{iter});
+        const pos: u2 = rng.int(u2);
+        const c = cases[rng.uintLessThan(usize, cases.len)];
+        const mask: u4 = rng.int(u4);
+        const payload = try alloc.print("{{\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{s}}}}}}}", .{c.stop_details});
+        defer alloc.free(payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+        defer mem_utils.deinitParsed(parsed);
+        var fb: types.RefusalFallback = .stop;
+        try std.testing.expectEqual(@as(?[]const u8, null), anthropicRefusal(parsed.value, &fb));
+        try std.testing.expectEqual(c.want_fb, fb);
+        const min_idx = fb.minIndex();
+        try std.testing.expectEqual(c.want_min, min_idx);
+
+        const start = if (min_idx) |m| @max(@as(usize, pos) + 1, m) else recovery.opus_chain.len;
+        try std.testing.expect(start >= 1 and start <= recovery.opus_chain.len);
+        var chosen: ?usize = null;
+        for (recovery.opus_chain[start..], start..) |_, cand| {
+            if ((mask & (@as(u4, 1) << @intCast(cand))) != 0) {
+                chosen = cand;
+                break;
+            }
+        }
+        var oracle: ?usize = null;
+        if (c.want_min) |wm| {
+            for (0..recovery.opus_chain.len) |j| {
+                if (j > pos and j >= wm and (mask & (@as(u4, 1) << @intCast(j))) != 0) {
+                    oracle = j;
+                    break;
+                }
+            }
+        }
+        try std.testing.expectEqual(oracle, chosen);
+        if (chosen) |ch| {
+            try std.testing.expect(ch > pos);
+            try std.testing.expect(ch >= min_idx.?);
+            try std.testing.expect((mask & (@as(u4, 1) << @intCast(ch))) != 0);
+        }
+    }
 }
 
 /// Returned diagnostics are owned by the caller; free `.schema` and `.request_shape` with `secret.zeroAndFree`.

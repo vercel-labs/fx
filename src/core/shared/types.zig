@@ -3592,7 +3592,25 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
-pub const RefusalFallback = enum { allow, stop, no_fallback };
+pub const RefusalFallback = enum {
+    allow,
+    cyber,
+    bio,
+    frontier_llm,
+    cryptanalysis,
+    stop,
+    no_fallback,
+
+    pub fn minIndex(self: RefusalFallback) ?u2 {
+        return switch (self) {
+            .allow => 0,
+            .frontier_llm, .cryptanalysis => 1,
+            .bio => 2,
+            .cyber => 3,
+            .stop, .no_fallback => null,
+        };
+    }
+};
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},

@@ -16143,7 +16143,8 @@ noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_reco
     var mode: runtime_request_recovery.Failure.Refusal = if (!std.mem.eql(u8, completion.finish_reason_raw.slice(), "refusal")) .none else if (completion.refusal_fallback == .stop) .stop else if (fb.start == null or job.provider != .gateway) .none else .retry_only;
     var next_idx: u2 = fb.pos;
     var fetched: ?*const model_capabilities.Capabilities = null;
-    if (mode == .retry_only and completion.refusal_fallback != .no_fallback and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[@as(usize, fb.pos) + 1 ..], @as(usize, fb.pos) + 1..) |entry, cand| {
+    const start = if (completion.refusal_fallback.minIndex()) |min_idx| @max(@as(usize, fb.pos) + 1, min_idx) else recovery_rules.opus_chain.len;
+    if (mode == .retry_only and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[start..], start..) |entry, cand| {
         if (rr.cancel_flag.load(.seq_cst)) return null;
         const c = rr.deps.resolve_model_capabilities(rr.deps.ctx, arena.*, entry.id) catch |err| if (err == error.Cancelled) break else return err;
         if (c.catalog_listed) {

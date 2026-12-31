@@ -20829,9 +20829,14 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  test.each([true, false] as const)(
-    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (succeeds=%s)",
-    async (succeeds) => {
+  test.each([
+    ["null ok", null, true],
+    ["null fail", null, false],
+    ["cyber ok", "cyber", true],
+    ["cyber fail", "cyber", false],
+  ] as const)(
+    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (%s)",
+    async (_label, category, succeeds) => {
       const root = createIsolatedRoot("fx-acp-opus-cascade-");
       const tracePath = join(root.root, "trace.log");
       const chain = [
@@ -20840,14 +20845,17 @@ describe("acp: model-independent", () => {
         "anthropic/claude-opus-5",
         "anthropic/claude-opus-4.8",
       ];
+      const direct = category === "cyber";
       const ref = (explanation?: string) => () =>
         fakeGatewaySse([{
           type: "finish",
           finishReason: { unified: "content-filter", raw: "refusal" },
-          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category, ...(explanation ? { explanation } : {}) } } },
         }]);
       const gateway = startFakeGateway(
-        [ref(), ref(), ref(), ref(), succeeds ? finalText("ACP_48_OK") : ref("All Opus models declined.")],
+        succeeds
+          ? [...Array.from({ length: direct ? 2 : 4 }, () => ref()), finalText("ACP_48_OK")]
+          : Array.from({ length: 5 }, (_, i) => (i >= (direct ? 2 : 4) ? ref("All Opus models declined.") : ref())),
         { models: chain.map((id) => ({ id, type: "language", tags: ["tool-use"] })) },
       );
       try {
@@ -20865,7 +20873,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const { promptResult, messages } = await runPrompt(client, "Trigger Opus cascade.", TIMEOUT);
         expect(promptResult.error).toBeUndefined();
-        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([chain[0], chain[0], chain[1], chain[2], chain[3]]);
+        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual(direct ? [chain[0], chain[0], chain[3]] : [chain[0], chain[0], chain[1], chain[2], chain[3]]);
         const text = messages
           .filter((m) => m.method === "session/update" && (m.params?.update?.sessionUpdate === "agent_message_chunk" || m.params?.update?.sessionUpdate === "notice"))
           .map((m) => m.params.update.content?.text ?? m.params.update.title ?? "")
@@ -20884,7 +20892,7 @@ describe("acp: model-independent", () => {
           expect(listed.error).toBeUndefined();
         }
         const trace = readFileSync(tracePath, "utf8");
-        expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+        expect(trace.split("event=refusal_fallback ").length - 1).toBe(direct ? 1 : 3);
         expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
         expect(client.stderr).toBe("");
       } finally {

@@ -52,7 +52,7 @@ export class Fx {
     refuses: (status: number, body: object = {}, chat: "main" | "subagent" = "main") => void this.answers.push({ chat, status, body }),
     /// Answers the next `count` requests from `chat` with the content filter's
     /// finish reason, as a provider blocks a reply.
-    filters: (count = 1, chat: "main" | "subagent" = "subagent") => { for (let i = 0; i < count; i++) this.answers.push({ chat, finish: "content_filter" }); },
+    filters: (count = 1, chat: "main" | "subagent" = "subagent", opts?: { raw?: string; providerMetadata?: Record<string, unknown> }) => { for (let i = 0; i < count; i++) this.answers.push({ chat, finish: "content_filter", ...(opts?.raw ? { finishRaw: opts.raw } : {}), ...(opts?.providerMetadata ? { providerMetadata: opts.providerMetadata } : {}) }); },
     /// The models the gateway lists, in this order.
     models: (ids: ModelSpec[]) => void (this.modelList = ids),
   };
