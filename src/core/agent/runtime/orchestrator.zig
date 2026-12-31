@@ -8796,7 +8796,7 @@ fn savedFailureDetail(arena: Allocator, result: runtime_gateway_step.StreamResul
 fn unansweredReply(completion: types.ModelCompletion) ?[]const u8 {
     return switch (types.classifyProviderCompletion(completion)) {
         .completed, .length_limited => null,
-        .provider_failure => if (types.isMalformedToolCallFinish(completion.finish_reason, completion.finish_reason_raw)) types.malformed_function_call_reason else @tagName(completion.finish_reason.?),
+        .provider_failure => @tagName(completion.finish_reason.?),
         .interrupted => "interrupted",
         .invalid_completion => "invalid_completion",
         // Only a turn's finish passes these; a completion never has them.
@@ -17932,6 +17932,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = repetition_retry.relaxed,
             };
+            var settled_record: types.ModelCallRecord = undefined;
             send: while (true) {
                 request_recovery.beginSend();
                 // Each send's trace record names its try, so a trace links a
@@ -18270,10 +18271,8 @@ fn processQueuedPromptLoop(
                     return err;
                 };
                 stream_result_set = true;
-                var settled_record = settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start);
-                // Keep the ordinary provider_error line when this malformed call will not enter the feedback/notice path.
-                if (types.isMalformedToolCallRecord(settled_record) and (config.cancel_flag.load(.seq_cst) or recovery_strategy == .reconcile_tool or settledAttemptToolEvidence(deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx) == .uncertain)) settled_record.failure = "provider_error";
-                noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery));
+                settled_record = settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start);
+                if (stream_result == .failed) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery));
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
@@ -18345,6 +18344,9 @@ fn processQueuedPromptLoop(
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
             }
+            // Classify and record completed calls after keepOwnReply (which may clear tool_calls) and before persistRecoveryCheckpoint.
+            if (stream_result == .completed and settled_record.outcome == .failed and !config.cancel_flag.load(.seq_cst) and recovery_strategy != .reconcile_tool and types.isMalformedToolCallFinish(streamCompletion(stream_result).finish_reason, streamCompletion(stream_result).finish_reason_raw) and settledAttemptToolEvidence(deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx) != .uncertain) settled_record.failure = types.malformed_function_call_reason;
+            if (stream_result == .completed) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery));
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
             if (streamCompletionPtr(&stream_result)) |completion| {
                 if (job.agent_settings.ultrafast_mode) {

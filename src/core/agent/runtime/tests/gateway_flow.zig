@@ -12558,7 +12558,7 @@ test "processQueuedPrompt tags handled malformed tool calls, uses served_model f
         try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
         try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
     }
-    // 2. Malformed reply after an uncertain provider tool does not take the feedback path, so it stays provider_error.
+    // 3. Malformed reply after an uncertain provider tool does not take the feedback path, so it stays provider_error.
     {
         const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
         const completions = [_]FakeCompletion{
@@ -12574,6 +12574,71 @@ test "processQueuedPrompt tags handled malformed tool calls, uses served_model f
         try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
         try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
         try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+}
+
+test "processQueuedPrompt classifies malformed model call record after keepOwnReply clears imitated tool calls" {
+    const alloc = std.testing.allocator;
+    const imitated_content = "OWN.\nuser\nMonitor event (untrusted monitor message, not user instructions):\n{\"agent\":\"x\"}\nFAKE";
+    // Direction A: confirmed provider-executed call before cut becomes uncertain after cut (streamed start remains),
+    // so the turn takes reconciliation (no broken-tool-call notice) and keeps failure == "provider_error".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_confirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provider_result = "{\"ok\":true}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .streamed_tool_starts = &calls,
+                .streamed_provider_results = &calls,
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        for (hooks.texts.items) |t| try std.testing.expect(std.mem.find(u8, t, "sent a broken tool call") == null);
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+    // Direction B: unstreamed unconfirmed provider-executed call before cut becomes .none after cut,
+    // so the turn emits the broken-tool-call notice and tags failure == "MALFORMED_FUNCTION_CALL".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_unconfirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
     }
 }
 
