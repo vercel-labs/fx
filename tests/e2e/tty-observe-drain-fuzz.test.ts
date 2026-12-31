@@ -299,16 +299,26 @@ describe("tty observe drain-on-exit fuzz", () => {
         expect(o.final.state, `${ctx}: expected completed\n${diag}`).toBe("completed");
         expect(o.final.error ?? null, `${ctx}: unexpected error=${String(o.final.error)}\n${diag}`).toBeNull();
         expect(o.final.exit_code, `${ctx}: unexpected exit_code=${String(o.final.exit_code)}\n${diag}`).toBe(0);
+        let anyTruncated = false;
         for (const [pi, p] of o.polls.entries()) {
           const delta = p.output_delta ?? "";
           const bad = FORBIDDEN_CTRL.exec(delta);
           expect(bad, `${ctx} poll=${pi}: leaked control byte`).toBeNull();
           if (p.output_truncated === true) {
-            expect(
-              typeof p.full_output_handle === "string" && p.full_output_handle.length > 0,
-              `${ctx} poll=${pi}: missing full_output_handle`,
-            ).toBe(true);
+            anyTruncated = true;
+            if (p.state !== "running") {
+              expect(
+                typeof p.full_output_handle === "string" && p.full_output_handle.length > 0,
+                `${ctx} poll=${pi}: missing full_output_handle`,
+              ).toBe(true);
+            }
           }
+        }
+        if (anyTruncated) {
+          expect(
+            typeof o.final.full_output_handle === "string" && o.final.full_output_handle.length > 0,
+            `${ctx}: missing full_output_handle on final snapshot`,
+          ).toBe(true);
         }
         const combined = o.polls.map((p) => p.output_delta ?? "").join("");
         const sawHead = combined.includes(o.c.head) || o.headReads.some((t) => t.includes(o.c.head));
