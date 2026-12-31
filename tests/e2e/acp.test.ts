@@ -33958,10 +33958,8 @@ test(
           FX_TRACE_SCOPES: "acp",
         },
       });
-      if (process.platform === "linux") {
-        // Best-effort single-CPU pinning to widen the worker-exit scheduling window.
-        try { execFileSync("taskset", ["-acp", "0", String(acpClient.processId)], { stdio: "ignore" }); } catch {}
-      }
+      // Best-effort single-CPU pinning to widen the worker-exit scheduling window.
+      try { execFileSync("taskset", ["-acp", "0", String(acpClient.processId)], { stdio: "ignore" }); } catch {}
       await startAutoSession(acpClient);
       for (let i = 0; i < 300; i++) {
         const result = await runPrompt(acpClient, `turn-${i}`, TIMEOUT);
