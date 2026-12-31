@@ -180,7 +180,8 @@ test "local executor runs a placed command through its provider and names the us
 }
 
 test "approved shell hands its termination grace to the runner config" {
-    const bound = shellConfig(.{ .max_command_output_bytes = 1 }, 7, 1500);
+    const bound = shellConfig(.{ .max_command_output_bytes = 1 }, 7, 1500, true);
     try std.testing.expectEqual(@as(?u64, 7), bound.shell_grant_epoch);
     try std.testing.expectEqual(@as(?i64, 1500), bound.termination_grace_ms);
+    try std.testing.expect(bound.safe_git_env);
 }
