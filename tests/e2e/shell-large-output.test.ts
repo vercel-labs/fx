@@ -25,7 +25,8 @@ import { fakeGatewayFinalText, shellQuote, startFakeGateway, TmuxSession, tmuxAv
 import { checkLargeOutputNotice, parseShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
-// An fx from before this view: with it, more is compared.
+// An fx from before this view that saves shell results in the plain format: with it, more is compared. 0.0.21 saves
+// them as JSON, which the view leaves whole.
 const OLD_BIN = process.env.FX_TEST_OLD_BIN;
 const TIMEOUT = 60_000;
 const LIMIT = 16 * 1024;
@@ -435,7 +436,7 @@ describe("large shell output", () => {
     ], ["--json", "--resume", session], OLD_BIN);
   }, TIMEOUT);
 
-  test.skipIf(!OLD_BIN)("a chat that an older fx (FX_TEST_OLD_BIN) saved gets the short view, and its short handle reads the middle", async () => {
+  test.skipIf(!OLD_BIN)("a plain-format result that an older fx (FX_TEST_OLD_BIN) saved gets the short view, and its short handle reads the middle", async () => {
     const f = makeFixture("old-chat");
     const lines = numberedLines(40_000).split("\n");
     lines[400] = "MIDDLE_LINE the one that was left out";
