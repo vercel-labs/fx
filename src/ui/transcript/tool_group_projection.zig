@@ -12181,7 +12181,7 @@ test "a line fx writes between steps starts a new row for the calls after it" {
     const Case = struct { site: []const u8, line: []const u8 };
     const cases = [_]Case{
         .{ .site = "image catalog down", .line = "fx couldn't connect to the AI Gateway to load the model catalog, so images from tools aren't reaching the model until it loads. Check your network connection or firewall." },
-        .{ .site = "malformed tool call retry", .line = "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again." },
+        .{ .site = "malformed tool call retry", .line = "Gemini sent a broken tool call · asking again" },
         .{ .site = "length-limited resend", .line = "The reply ran out of output tokens before any text. Retrying with a higher limit." },
         .{ .site = "empty-reply nudge", .line = "The model stopped without a reply (provider reason: UNEXPECTED_TOOL_CALL). Asking it to continue." },
     };

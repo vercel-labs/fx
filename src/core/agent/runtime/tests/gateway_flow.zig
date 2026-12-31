@@ -12141,8 +12141,8 @@ test "processQueuedPrompt starts the notice of an unreadable tool call on a line
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "the notice that asks again", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
-        .{ .name = "the notice that ends the turn", .notice = "could not be read 3 times in a row", .replies = &.{ malformed, malformed, malformed } },
+        .{ .name = "the notice that asks again", .notice = "Claude sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "the notice that ends the turn", .notice = "Claude sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.", .replies = &.{ malformed, malformed, malformed } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -12175,7 +12175,7 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
     const cut_text: FakeCompletion = .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "an unreadable tool call", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "an unreadable tool call", .notice = "GPT sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
         .{ .name = "cut text", .notice = "The reply reached", .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
     };
     for (cases) |case| {
@@ -12410,7 +12410,9 @@ test "processQueuedPrompt answers a malformed tool call at once with feedback an
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyNotContains(&gateway, 1, "fx did not execute that call");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "Asking it to try again.");
+    try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+    try std.testing.expectEqual(@as(usize, 3), hooks.model_calls.items.len);
+    try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -12433,7 +12435,7 @@ test "processQueuedPrompt asks for smaller calls after a second malformed tool c
     try expectBodyContains(&gateway, 2, "could not be read again");
     try expectBodyContains(&gateway, 2, "make smaller calls");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL)");
+    try expectShownText(&hooks, "Claude sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.");
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
@@ -12513,6 +12515,66 @@ test "processQueuedPrompt stops for review when a malformed reply answers a rese
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
     try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("MalformedToolCallDuringReconciliation", status.diagnostic.?.view());
+    // Neither the ordinary provider error nor the reconciliation malformed reply enters the feedback notice path.
+    for (hooks.model_calls.items) |call| {
+        try std.testing.expect(!types.isMalformedToolCallRecord(call));
+        try std.testing.expectEqualStrings("provider_error", call.failure.?);
+    }
+}
+
+test "processQueuedPrompt tags handled malformed tool calls, uses served_model family, and keeps uncertain ones as provider_error" {
+    const alloc = std.testing.allocator;
+    // 1. Handled malformed call with routed_model override names Gemini and is tagged for suppression.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .routed_model = "google/gemini-4-neon", .served_model = "openai/gpt-5" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 2. Handled malformed call with served_model override names Gemini when routed_model is absent.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .served_model = "google/gemini-2.5-pro" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 2. Malformed reply after an uncertain provider tool does not take the feedback path, so it stays provider_error.
+    {
+        const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+        const completions = [_]FakeCompletion{
+            .{ .streamed_tool_starts = &starts, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
 }
 
 test "processQueuedPrompt keeps tools after ReadFailed cut off a provider search start" {

@@ -2436,12 +2436,165 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForStableComposer(TIMEOUT);
     expect(queuedGateway.requests).toHaveLength(3);
     const scrollback = (await session.captureFullScrollback()).replace(/\s+/g, " ");
-    expect(scrollback).toContain(
-      "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
-    );
+    expect(scrollback).toContain("GPT sent a broken tool call · asking again");
+    expect(scrollback).not.toContain("MALFORMED_FUNCTION_CALL");
+    expect(scrollback).not.toContain("model call");
     expect(scrollback).not.toMatch(/· in \d+/);
     expect(scrollback).not.toContain("Tool state needs review");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("a Gemini malformed tool call shows the exact single notice, hides the duplicate model call error live and on resume, and keeps MALFORMED_FUNCTION_CALL in /trace", async () => {
+    const geminiModel = "google/gemini-4-neon";
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-gemini-malformed-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const resumedStderr = join(root, "stderr-resumed.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    writeFileSync(join(workspacePath, "notes.txt"), "gemini fixture\n");
+    const workspace = realpathSync(workspacePath);
+    const queuedGateway = startFakeGateway(
+      [
+        fakeGatewaySse([
+          { type: "finish", finishReason: { unified: "error", raw: "MALFORMED_FUNCTION_CALL" } },
+        ]),
+        fakeGatewaySse([
+          { type: "tool-call", toolCallId: "read_ok", toolName: "read_file", input: { path: "notes.txt" } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+        ]),
+        fakeGatewayFinalText("GEMINI_BROKEN_CALL_OK"),
+      ],
+      { models: [{ id: geminiModel, type: "language", tags: ["tool-use"] }] },
+    );
+    gateway = queuedGateway;
+    const env = {
+      HOME: home,
+      TMPDIR: root,
+      AI_GATEWAY_API_KEY: "fake-gemini-malformed-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_PERMISSION_MODE: "auto",
+      FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: geminiModel,
+    };
+
+    session = await TmuxSession.create({ cwd: workspace, stderrPath, width: 120, height: 40, env });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Read notes.txt.");
+    await session.waitForReplyAndTurnEnd("GEMINI_BROKEN_CALL_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    const compact = (await session.captureFullScrollback()).replace(/\s+/g, " ");
+    expect(compact).toContain("Gemini sent a broken tool call · asking again");
+    expect(compact).not.toContain("MALFORMED_FUNCTION_CALL");
+    expect(compact).not.toContain("model call");
+
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close", TIMEOUT);
+    const fullLive = await session.captureFullScrollback();
+    expect(fullLive).not.toContain("provider error");
+    expect(fullLive).not.toContain("Error ·");
+    await session.sendKeys("Escape");
+    await session.waitForComposer(TIMEOUT);
+
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    expect(
+      report.all("network_call").some((c) => c.stop_reason === "error" && c.provider_stop_reason === "MALFORMED_FUNCTION_CALL"),
+    ).toBe(true);
+    expect(
+      report.all("transcript_entry").some((e) => String(e.text ?? "").includes("✗ model call")),
+    ).toBe(false);
+
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    session = undefined;
+
+    session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume last`,
+      cwd: workspace,
+      stderrPath: resumedStderr,
+      width: 120,
+      height: 40,
+      env,
+    });
+    await session.waitForText("GEMINI_BROKEN_CALL_OK", TIMEOUT);
+    await session.waitForStableComposer(TIMEOUT);
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close", TIMEOUT);
+    const fullResumed = await session.captureFullScrollback();
+    expect(fullResumed).not.toContain("provider error");
+    expect(fullResumed).not.toContain("Error ·");
+    await session.sendKeys("Escape");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("an ordinary non-malformed provider error still keeps its model call error line in full detail and /trace", async () => {
+    const geminiModel = "google/gemini-4-neon";
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-ordinary-provider-err-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+    const queuedGateway = startFakeGateway(
+      [
+        fakeGatewaySse([
+          { type: "error", error: { code: "invalid_request_error", message: "bad input" } },
+          { type: "finish", finishReason: { unified: "error", raw: "provider_error" } },
+        ]),
+      ],
+      { models: [{ id: geminiModel, type: "language", tags: ["tool-use"] }] },
+    );
+    gateway = queuedGateway;
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-ordinary-err-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: geminiModel,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Trigger error.");
+    await session.waitForText("bad input", TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("invalid_request_error: bad input") && pane.includes("┃ Trigger error."), TIMEOUT);
+    await session.sendKeys("C-o");
+    await session.waitForText("esc close", TIMEOUT);
+    const full = await session.captureFullScrollback();
+    expect(full).toContain("provider error");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("esc close") && pane.includes("┃ Trigger error."), TIMEOUT);
+    await session.sendKeys("C-u");
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/trace");
+    const report = await waitForNewTraceReport(root);
+    expect(
+      report.all("transcript_entry").some((e) => String(e.text ?? "").includes("✗ model call: provider error")),
+    ).toBe(true);
     await session.sendText("/quit");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT * 2);

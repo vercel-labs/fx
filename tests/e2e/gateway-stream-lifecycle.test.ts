@@ -20955,11 +20955,15 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         '"toolChoice":{"type":"none"}',
       );
       expect(result.stderr).not.toMatch(/· in \d+/);
-      expect(`${result.stdout}\n${result.stderr}`).toContain("Asking it to try again.");
+      expect(result.stderr).toContain("GPT sent a broken tool call · asking again");
+      expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
+      expect(result.stderr).not.toContain("model call");
+      expect(json.notices?.some((n) => n.text === "MALFORMED_FUNCTION_CALL")).toBe(true);
       expect(toolResultOutput(gateway.requests[2]!.body, "read_resent")).toContain(
         "malformed call fixture",
       );
       expect(trace).toContain("event=malformed_tool_call_feedback");
+      expect(trace).toContain("provider_finish_reason=MALFORMED_FUNCTION_CALL");
       expect(trace).not.toContain("event=uncertain_provider_tool_rejected");
     } finally {
       gateway.stop();
@@ -21034,16 +21038,19 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           timeoutMs: 15_000,
         },
       );
-      const combined = `${result.stdout}\n${result.stderr}`;
+      const json = parseAskJson(result.stdout);
 
       expect(result.code).toBe(1);
       expect(gateway.requestCount()).toBe(3);
       expect(gateway.requests[1]!.body).toContain("Your last tool call could not be read");
       expect(gateway.requests[2]!.body).toContain("could not be read again");
       expect(gateway.requests[2]!.body).toContain("make smaller calls");
-      expect(combined).toContain(
-        "The model's tool call could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL).",
+      expect(result.stderr).toContain(
+        "GPT sent a broken tool call 3 times in a row. Continue with a follow-up prompt if needed.",
       );
+      expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
+      expect(json.error).toBe("MALFORMED_FUNCTION_CALL");
+      expect(json.notices?.filter((n) => n.text === "MALFORMED_FUNCTION_CALL")).toHaveLength(3);
       expect(result.stderr).not.toMatch(/· in \d+/);
     } finally {
       gateway.stop();

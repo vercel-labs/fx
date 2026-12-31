@@ -3892,6 +3892,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .failed and finished.failure != null and std.mem.eql(u8, finished.failure.?.view(), "malformed_tool_call")) ctx.typed_error_code = types.malformed_function_call_reason;
     if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
@@ -4958,7 +4959,10 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| mem_utils.free(ctx.alloc, old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
-        .model_call => |record| try noteServedModel(ctx, record.served_model),
+        .model_call => |record| {
+            try noteServedModel(ctx, record.served_model);
+            if (types.isMalformedToolCallRecord(record.*)) recordNotice(ctx, "model", "warning", types.malformed_function_call_reason);
+        },
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.showTurnPhase(update.phase) catch |err| {
@@ -14100,6 +14104,35 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
     defer parsed.deinit();
     try std.testing.expectEqualStrings(source_output, parsed.value.object.get("output").?.string);
     try std.testing.expectEqualStrings("final answer", parsed.value.object.get("final_output").?.string);
+}
+
+test "cli ask JSON keeps MALFORMED_FUNCTION_CALL in notices and terminal error, ignoring ordinary provider_error" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+
+    const ordinary: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "google/gemini-4-neon", .failure = "provider_error" };
+    const malformed: types.ModelCallRecord = .{ .at_ms = 2, .outcome = .failed, .provider = "gateway", .model = "google/gemini-4-neon", .failure = types.malformed_function_call_reason };
+    try deps.push_event(deps.ctx, .{ .model_call = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, ordinary)) });
+    try deps.push_event(deps.ctx, .{ .model_call = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, malformed)) });
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = .failed, .failure = types.ModelFailureDiagnostic.init("malformed_tool_call") });
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const rendered = try renderResultObject(alloc, result, false);
+    defer alloc.free(rendered);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(types.malformed_function_call_reason, parsed.value.object.get("error").?.string);
+    const notices = parsed.value.object.get("notices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), notices.len);
+    try std.testing.expectEqualStrings(types.malformed_function_call_reason, notices[0].object.get("text").?.string);
 }
 
 test "a question starts a new paragraph in raw and JSON output, as a tool does" {
