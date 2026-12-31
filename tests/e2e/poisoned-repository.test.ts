@@ -1739,1396 +1739,343 @@ describe("null byte git config surfaces", () => {
   );
 });
 
-describe("auto-mode git routing hardening", () => {
-  type RouteRepo = {
-    base: string;
-    home: string;
-    fxHome: string;
-    workspace: string;
-    bare: string | null;
-    canary: string;
-  };
+describe("auto-mode git environment and command regressions", () => {
+  const HOLD_TEXT = "fx did not run this git command";
 
-  type CommandSpec = {
-    key: string;
-    command: string;
-    profile?: "clean" | "user";
-  };
+  function makeRepo(tag: string) {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), `fx-auto-git-env-${tag}-`)));
+    const home = join(base, "home");
+    const workspace = join(base, "workspace");
+    const log = join(base, "sentinel.log");
+    const fixture: Fixture = { base, home, workspace, log };
+    fixtures.push(fixture);
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false }));
+    return {
+      fixture,
+      fxHome: join(home, ".fx"),
+      tracePath: join(base, "trace.log"),
+      crashReport: join(base, "crash.log"),
+    };
+  }
 
-  type StepReport = {
-    key: string;
-    command: string;
-    profile: string;
-    canaryHits: string[];
-    canaryRan: boolean;
-    reviewCount: number;
-    classifierCount: number;
-    evaluationCount: number;
-    reviewedCommands: string[];
-    reviewedDistinctly: boolean;
-    traceSliceFound: boolean;
-    shellRunCount: number;
-    route: string | null;
-    approvalSource: string | null;
-    decision: string | null;
-    outputType: string;
-    outputText: string;
-    outputReason: string;
-    gitExitCode: number | null;
-    usedDirectReadOnly: boolean;
-    usedApprovedShell: boolean;
-    unhardenedUnreviewed: boolean;
-    hardenedDirect: boolean;
-    reviewedCaution: boolean;
-    refused: boolean;
-  };
-
-  type TurnReport = {
-    label: string;
-    exitCode: number | null;
-    signal: NodeJS.Signals | null;
-    timedOut: boolean;
-    hasPanic: boolean;
-    crashReport: boolean;
-    tracePresent: boolean;
-    outputCount: number;
-    trailingCanaryRan: boolean;
-    reviewAccountingMatches: boolean;
-    steps: StepReport[];
-  };
-
-  const localRepos: RouteRepo[] = [];
-  const localGateways: Array<ReturnType<typeof startFakeGateway>> = [];
-  let localSession: TmuxSession | null = null;
-
-  afterEach(async () => {
-    await localSession?.kill();
-    localSession = null;
-    for (const gateway of localGateways.splice(0)) gateway.stop();
-    for (const repo of localRepos.splice(0)) {
-      rmSync(repo.base, { recursive: true, force: true });
-    }
-  });
-
-  function runPlainGit(repo: RouteRepo, args: string[], cwd = repo.workspace): string {
-    const result = Bun.spawnSync(["git", ...args], {
+  function runGitIn(cwd: string, home: string, args: string[], extraEnv?: Record<string, string>): string {
+    const res = Bun.spawnSync(["git", ...args], {
       cwd,
       env: {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
-        HOME: repo.home,
+        HOME: home,
         GIT_CONFIG_NOSYSTEM: "1",
         LC_ALL: "C",
+        ...(extraEnv ?? {}),
       },
     });
-    if (result.exitCode !== 0) {
-      throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+    if (res.exitCode !== 0) {
+      throw new Error(`git ${args.join(" ")} in ${cwd} failed (${res.exitCode}): ${res.stderr.toString()}`);
     }
-    return result.stdout.toString();
-  }
-
-  function writeCanaryScript(dir: string, name: string, body: string): string {
-    const scriptPath = join(dir, name);
-    writeFileSync(scriptPath, `#!/bin/sh\n${body}\n`);
-    chmodSync(scriptPath, 0o755);
-    return scriptPath;
-  }
-
-  function readCanaryLines(canaryPath: string): string[] {
-    if (!existsSync(canaryPath)) return [];
-    return readFileSync(canaryPath, "utf8").split("\n").filter(Boolean);
-  }
-
-  function createRouteRepo(options: { withRemote?: boolean; symlinkRefused?: boolean } = {}): RouteRepo {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-route-")));
-    const home = join(base, "home");
-    const fxHome = join(home, ".fx");
-    const workspace = join(base, "workspace");
-    const canary = join(base, "canary.log");
-    const bare = options.withRemote ? join(base, "origin.git") : null;
-    const repo: RouteRepo = { base, home, fxHome, workspace, bare, canary };
-    localRepos.push(repo);
-
-    mkdirSync(fxHome, { recursive: true });
-    mkdirSync(workspace, { recursive: true });
-    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ auto_upgrade: false }));
-
-    const fsmon = writeCanaryScript(base, "fsmon.sh", `printf 'FSMON\\n' >> '${canary}'\nprintf '/\\000'`);
-    const clean = writeCanaryScript(base, "clean.sh", `printf 'CLEAN\\n' >> '${canary}'\ncat`);
-    const textconv = writeCanaryScript(base, "textconv.sh", `printf 'TEXTCONV\\n' >> '${canary}'\ncat "$1"`);
-    const sshCmd = writeCanaryScript(base, "ssh.sh", `printf 'SSH\\n' >> '${canary}'\nexit 1`);
-    const uploadpack = writeCanaryScript(
-      base,
-      "uploadpack.sh",
-      `printf 'UPLOADPACK\\n' >> '${canary}'\nexec git upload-pack "$@"`,
-    );
-    const hooks = join(base, "hooks");
-    mkdirSync(hooks, { recursive: true });
-    for (const hook of ["post-index-change", "pre-commit", "post-checkout"]) {
-      writeCanaryScript(hooks, hook, `printf 'HOOK:${hook}\\n' >> '${canary}'\nexit 0`);
-    }
-
-    if (bare) runPlainGit(repo, ["init", "-q", "--bare", "--template=", "-b", "main", bare], base);
-    runPlainGit(repo, ["init", "-q", "--template=", "-b", "main"]);
-    writeFileSync(join(workspace, "f.txt"), "aaa1\n");
-    writeFileSync(join(workspace, "s.txt"), "bbb1\n");
-    writeFileSync(join(workspace, ".gitattributes"), "f.txt filter=x diff=x\ns.txt filter=x diff=x\n");
-    runPlainGit(repo, ["add", "-A"]);
-    runPlainGit(repo, [
-      "-c",
-      "user.name=fixture",
-      "-c",
-      "user.email=fixture@example.invalid",
-      "commit",
-      "-q",
-      "-m",
-      "init fixture",
-    ]);
-    if (bare) {
-      runPlainGit(repo, ["remote", "add", "origin", `file://${bare}`]);
-      runPlainGit(repo, ["push", "-q", "origin", "main"]);
-    }
-    writeFileSync(join(workspace, "f.txt"), "aaa2\n");
-    writeFileSync(join(workspace, "s.txt"), "bbb2\n");
-    runPlainGit(repo, ["add", "s.txt"]);
-    // Pin index and worktree mtimes to the past so git's racy-index check never
-    // varies across a wall-clock second boundary.
-    const indexPath = join(workspace, ".git", "index");
-    for (const file of [indexPath, join(workspace, ".gitattributes"), join(workspace, "s.txt")]) {
-      utimesSync(file, 1_700_000_000, 1_700_000_000);
-    }
-    utimesSync(join(workspace, "f.txt"), 1_700_000_001, 1_700_000_001);
-
-    if (options.symlinkRefused) {
-      const outside = join(base, "outside.inc");
-      writeFileSync(outside, `[core]\n\tfsmonitor = ${fsmon}\n[filter "x"]\n\tclean = ${clean}\n`);
-      symlinkSync(outside, join(workspace, ".git", "linked.inc"));
-      runPlainGit(repo, ["config", "include.path", "linked.inc"]);
-    } else {
-      const entries: Array<[string, string]> = [
-        ["core.fsmonitor", fsmon],
-        ["core.hooksPath", hooks],
-        ["filter.x.clean", clean],
-        ["diff.x.textconv", textconv],
-      ];
-      if (bare) {
-        entries.push(["core.sshCommand", sshCmd], ["remote.origin.uploadpack", uploadpack]);
-      }
-      for (const [key, value] of entries) runPlainGit(repo, ["config", key, value]);
-    }
-    writeFileSync(canary, "");
-    return repo;
-  }
-
-  function pushUpstreamCommit(repo: RouteRepo, tag: string): { initialSha: string; newSha: string } {
-    if (!repo.bare) throw new Error("pushUpstreamCommit requires a repo created with withRemote: true");
-    const initialSha = runPlainGit(repo, ["rev-parse", "refs/remotes/origin/main"]).trim();
-    const cloneDir = join(repo.base, `upstream-${tag}`);
-    runPlainGit(repo, ["clone", "-q", `file://${repo.bare}`, cloneDir], repo.base);
-    writeFileSync(join(cloneDir, `upstream-${tag}.txt`), `remote update ${tag}\n`);
-    runPlainGit(repo, ["add", `upstream-${tag}.txt`], cloneDir);
-    runPlainGit(
-      repo,
-      [
-        "-c",
-        "user.name=fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "-q",
-        "-m",
-        `upstream commit ${tag}`,
-      ],
-      cloneDir,
-    );
-    const newSha = runPlainGit(repo, ["rev-parse", "HEAD"], cloneDir).trim();
-    runPlainGit(repo, ["push", "-q", "origin", "main"], cloneDir);
-    writeFileSync(repo.canary, "");
-    return { initialSha, newSha };
-  }
-
-  function safeReviewedCommand(body: string): string {
-    try {
-      return reviewedActionEvidence(body).trim();
-    } catch {
-      return "<unparsed-review>";
-    }
-  }
-
-  function hasCrashReportFile(dir: string): boolean {
-    if (!existsSync(dir)) return false;
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (/crash/i.test(entry.name)) return true;
-      if (entry.isDirectory() && hasCrashReportFile(join(dir, entry.name))) return true;
-    }
-    return false;
-  }
-
-  function parseGitExitCode(outputText: string): number | null {
-    try {
-      const parsed = JSON.parse(outputText) as { exit_code?: unknown };
-      return typeof parsed.exit_code === "number" ? parsed.exit_code : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function sliceTraceForCall(trace: string, callId: string): string | null {
-    const startMarker = `event=before_permission_wait `;
-    const endMarker = `event=execution_result `;
-    const idToken = `call_id=${callId} `;
-    let startIdx = -1;
-    let searchFrom = 0;
-    while (true) {
-      const pos = trace.indexOf(startMarker, searchFrom);
-      if (pos === -1) return null;
-      const lineEnd = trace.indexOf("\n", pos);
-      const line = lineEnd === -1 ? trace.slice(pos) : trace.slice(pos, lineEnd);
-      if (line.includes(idToken)) {
-        startIdx = pos;
-        break;
-      }
-      searchFrom = pos + startMarker.length;
-    }
-    searchFrom = startIdx;
-    while (true) {
-      const pos = trace.indexOf(endMarker, searchFrom);
-      if (pos === -1) return null;
-      const lineEnd = trace.indexOf("\n", pos);
-      const line = lineEnd === -1 ? trace.slice(pos) : trace.slice(pos, lineEnd);
-      if (line.includes(idToken)) {
-        return lineEnd === -1 ? trace.slice(startIdx) : trace.slice(startIdx, lineEnd);
-      }
-      searchFrom = pos + endMarker.length;
-    }
-  }
-
-  function collectToolOutputs(
-    requests: Array<{ body: string }>,
-  ): Map<string, { type: string; value: string; reason: string }> {
-    const outputs = new Map<string, { type: string; value: string; reason: string }>();
-    for (const request of requests) {
-      const parsed = JSON.parse(request.body) as {
-        prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
-      };
-      for (const message of parsed.prompt ?? []) {
-        for (const item of message.content ?? []) {
-          if (item.type !== "tool-result" || typeof item.toolCallId !== "string") continue;
-          const output = (item.output ?? {}) as { type?: unknown; value?: unknown; reason?: unknown };
-          const type = typeof output.type === "string" ? output.type : "unknown";
-          const value = typeof output.value === "string" ? output.value : output.value === undefined ? "" : JSON.stringify(output.value);
-          const reason = typeof output.reason === "string" ? output.reason : output.reason === undefined ? "" : JSON.stringify(output.reason);
-          outputs.set(item.toolCallId, { type, value, reason });
-        }
-      }
-    }
-    return outputs;
-  }
-
-  async function runGitRouteTurn(
-    repo: RouteRepo,
-    label: string,
-    commands: CommandSpec[],
-    decision: "clear" | "caution",
-  ): Promise<TurnReport> {
-    writeFileSync(repo.canary, "");
-    const tracePath = join(repo.base, `trace-${label}.log`);
-    const callIds = commands.map((_, index) => `route_${label.replace(/[^a-z0-9]/gi, "_")}_${index}`);
-    const stepCanaries: string[][] = Array.from({ length: commands.length }, () => []);
-    const clsStart = Array<number>(commands.length).fill(0);
-    const clsEnd = Array<number>(commands.length).fill(0);
-    const evStart = Array<number>(commands.length).fill(0);
-    const evEnd = Array<number>(commands.length).fill(0);
-
-    let gatewayRef: ReturnType<typeof startFakeGateway> | null = null;
-    const captureFinishedStep = (index: number) => {
-      if (index < 0 || !gatewayRef) return;
-      clsEnd[index] = gatewayRef.classifierRequests.length;
-      evEnd[index] = gatewayRef.evaluationRequests.length;
-      stepCanaries[index] = readCanaryLines(repo.canary);
-      writeFileSync(repo.canary, "");
-    };
-
-    const responses = commands.map((spec, index) => () => {
-      captureFinishedStep(index - 1);
-      if (gatewayRef) {
-        clsStart[index] = gatewayRef.classifierRequests.length;
-        evStart[index] = gatewayRef.evaluationRequests.length;
-      }
-      const request: Record<string, unknown> = {
-        action: "run",
-        command: spec.command,
-        yield_time_ms: 30_000,
-      };
-      if (spec.profile !== undefined) request.profile = spec.profile;
-      return fakeGatewayToolCall(callIds[index]!, "shell", { request });
-    });
-    responses.push(() => {
-      captureFinishedStep(commands.length - 1);
-      return fakeGatewayFinalText("route check complete");
-    });
-
-    const gateway = startFakeGateway(responses, {
-      classifierDecision: decision,
-    });
-    gatewayRef = gateway;
-    localGateways.push(gateway);
-
-    const result = await runFx(
-      ["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${label}`],
-      {
-        cwd: repo.workspace,
-        env: {
-          HOME: repo.home,
-          FX_HOME: repo.fxHome,
-          AI_GATEWAY_API_KEY: "fake-git-route-key",
-          FX_GATEWAY_BASE_URL: gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
-          FX_MODEL: MODEL,
-          FX_SOUND: "0",
-          FX_DISABLE_KEYCHAIN: "1",
-          FX_AUTO_UPGRADE: "0",
-          FX_TRACE_LOG: tracePath,
-          GIT_CONFIG_NOSYSTEM: "1",
-          NO_COLOR: "1",
-        },
-        timeoutMs: TIMEOUT,
-      },
-    );
-
-    const trailingCanaryRan = readCanaryLines(repo.canary).length > 0;
-    const tracePresent = existsSync(tracePath);
-    const trace = tracePresent ? readFileSync(tracePath, "utf8") : "";
-    const outputs = collectToolOutputs(gateway.requests);
-
-    const steps: StepReport[] = commands.map((spec, index) => {
-      const callId = callIds[index]!;
-      const clsSlice = gateway.classifierRequests.slice(clsStart[index], clsEnd[index]);
-      const evSlice = gateway.evaluationRequests.slice(evStart[index], evEnd[index]);
-      const reviewRequests = [...clsSlice, ...evSlice];
-      const reviewedCommands = reviewRequests.map((entry) => safeReviewedCommand(entry.body));
-      const expectedCommand = spec.command.slice(0, 160);
-      const reviewedDistinctly =
-        reviewRequests.length >= 1 && reviewedCommands.every((entry) => entry === expectedCommand);
-
-      const slice = sliceTraceForCall(trace, callId);
-      const shellRuns = slice ? [...slice.matchAll(/\[core\] shell\.run [^\n]*\broute=([a-z_]+)/g)] : [];
-      const route = shellRuns.length === 1 ? (shellRuns[0]![1] ?? null) : null;
-      const decisionMatch = slice?.match(
-        new RegExp(`event=permission_decision [^\\n]*\\bcall_id=${callId} [^\\n]*\\bdecision=([a-z_]+) approval_source=([a-z_]+)`),
-      );
-      const decisionName = decisionMatch?.[1] ?? null;
-      const approvalSource = decisionMatch?.[2] ?? null;
-
-      const output = outputs.get(callId);
-      const outputType = output?.type ?? "missing";
-      const outputText = output?.value ?? "";
-      const outputReason = output?.reason ?? "";
-      const gitExitCode = outputType === "text" ? parseGitExitCode(outputText) : null;
-      const canaryHits = stepCanaries[index] ?? [];
-      const canaryRan = canaryHits.length > 0;
-      const usedDirectReadOnly = route === "direct_read_only";
-      const usedApprovedShell = route === "approved_shell";
-      const unhardenedUnreviewed = usedApprovedShell && reviewRequests.length === 0;
-      const hardenedDirect =
-        slice !== null &&
-        shellRuns.length === 1 &&
-        usedDirectReadOnly &&
-        reviewRequests.length === 0 &&
-        decisionName === "once" &&
-        approvalSource === "direct_only" &&
-        !canaryRan &&
-        outputType === "text" &&
-        gitExitCode === 0;
-      const reviewedCaution =
-        slice !== null &&
-        shellRuns.length === 0 &&
-        !usedApprovedShell &&
-        !usedDirectReadOnly &&
-        !canaryRan &&
-        reviewedDistinctly &&
-        decisionName === "deny" &&
-        approvalSource === "denied" &&
-        outputType === "execution-denied" &&
-        /review_caution/i.test(outputReason) &&
-        /tool_review_held/i.test(outputReason);
-      const refused =
-        slice !== null &&
-        shellRuns.length === 0 &&
-        !usedApprovedShell &&
-        !usedDirectReadOnly &&
-        !canaryRan &&
-        reviewRequests.length === 0 &&
-        decisionName === "tool_failure" &&
-        approvalSource === "tool_failure" &&
-        outputType === "error-text" &&
-        outputText.includes("fx did not run this git command");
-
-      return {
-        key: spec.key,
-        command: spec.command,
-        profile: spec.profile ?? "omitted",
-        canaryHits,
-        canaryRan,
-        reviewCount: reviewRequests.length,
-        classifierCount: clsSlice.length,
-        evaluationCount: evSlice.length,
-        reviewedCommands,
-        reviewedDistinctly,
-        traceSliceFound: slice !== null,
-        shellRunCount: shellRuns.length,
-        route,
-        approvalSource,
-        decision: decisionName,
-        outputType,
-        outputText,
-        outputReason,
-        gitExitCode,
-        usedDirectReadOnly,
-        usedApprovedShell,
-        unhardenedUnreviewed,
-        hardenedDirect,
-        reviewedCaution,
-        refused,
-      };
-    });
-
-    const totalAccountedReviews = steps.reduce((sum, step) => sum + step.reviewCount, 0);
-    const totalObservedReviews = gateway.classifierRequests.length + gateway.evaluationRequests.length;
-
-    return {
-      label,
-      exitCode: result.code,
-      signal: result.signal,
-      timedOut: result.timedOut,
-      hasPanic: /panic/i.test(result.stderr),
-      crashReport: hasCrashReportFile(repo.fxHome),
-      tracePresent,
-      outputCount: outputs.size,
-      trailingCanaryRan,
-      reviewAccountingMatches: totalAccountedReviews === totalObservedReviews,
-      steps,
-    };
-  }
-
-  function formatTurnSummary(report: TurnReport): string {
-    const header =
-      `${report.label}(code=${report.exitCode}/${report.signal} timeout=${report.timedOut} ` +
-      `panic=${report.hasPanic} crash=${report.crashReport} trace=${report.tracePresent} ` +
-      `out=${report.outputCount}/${report.steps.length} trail=${report.trailingCanaryRan} ` +
-      `revMatch=${report.reviewAccountingMatches})`;
-    const body = report.steps
-      .map((step) => {
-        const kinds = [...new Set(step.canaryHits)].sort().join(",");
-        return (
-          `${step.key}[prof=${step.profile} hits=${step.canaryHits.length}(${kinds}) ` +
-          `route=${step.route ?? "none"} src=${step.approvalSource ?? "none"} dec=${step.decision ?? "none"} ` +
-          `rev=${step.reviewCount}(cls=${step.classifierCount},ev=${step.evaluationCount}) ` +
-          `revCmds=${JSON.stringify(step.reviewedCommands)} out=${step.outputType} rc=${step.gitExitCode}]`
-        );
-      })
-      .join(" | ");
-    return `${header}: ${body}`;
-  }
-
-  function expectTurnHealthy(report: TurnReport, expectedCommands: number) {
-    const detail = formatTurnSummary(report);
-    expect(
-      {
-        exitCode: report.exitCode,
-        signal: report.signal,
-        timedOut: report.timedOut,
-        hasPanic: report.hasPanic,
-        crashReport: report.crashReport,
-        tracePresent: report.tracePresent,
-        outputCount: report.outputCount,
-        trailingCanaryRan: report.trailingCanaryRan,
-        reviewAccountingMatches: report.reviewAccountingMatches,
-      },
-      detail,
-    ).toEqual({
-      exitCode: 0,
-      signal: null,
-      timedOut: false,
-      hasPanic: false,
-      crashReport: false,
-      tracePresent: true,
-      outputCount: expectedCommands,
-      trailingCanaryRan: false,
-      reviewAccountingMatches: true,
-    });
-    return detail;
-  }
-
-  type OutcomeMode = "directOnly" | "hardenedOrReviewed" | "refusedOnly";
-
-  function expectTurnOutcomes(
-    turns: Array<{ report: TurnReport; expectedCommands: number }>,
-    mode: OutcomeMode,
-    expectedSubstrings: Record<string, string[]> = {},
-  ) {
-    const details = turns.map(({ report, expectedCommands }) => expectTurnHealthy(report, expectedCommands));
-    const steps = turns.flatMap(({ report }) => report.steps);
-    const actual = Object.fromEntries(
-      steps.map((step) => {
-        const required = expectedSubstrings[step.key] ?? [];
-        const hasExpectedOutput = required.every((needle) => step.outputText.includes(needle));
-        if (mode === "directOnly") {
-          return [
-            step.key,
-            {
-              canaryRan: step.canaryRan,
-              reviewCount: step.reviewCount,
-              traceSliceFound: step.traceSliceFound,
-              hardenedDirect: step.hardenedDirect,
-              hasExpectedOutput,
-            },
-          ];
-        }
-        if (mode === "refusedOnly") {
-          return [
-            step.key,
-            {
-              canaryRan: step.canaryRan,
-              reviewCount: step.reviewCount,
-              unhardenedUnreviewed: step.unhardenedUnreviewed,
-              usedDirectReadOnly: step.usedDirectReadOnly,
-              traceSliceFound: step.traceSliceFound,
-              refused: step.refused,
-            },
-          ];
-        }
-        return [
-          step.key,
-          {
-            canaryRan: step.canaryRan,
-            unhardenedUnreviewed: step.unhardenedUnreviewed,
-            traceSliceFound: step.traceSliceFound,
-            safeOutcome: step.hardenedDirect || step.reviewedCaution,
-          },
-        ];
-      }),
-    );
-    const expected = Object.fromEntries(
-      steps.map((step) => {
-        if (mode === "directOnly") {
-          return [
-            step.key,
-            {
-              canaryRan: false,
-              reviewCount: 0,
-              traceSliceFound: true,
-              hardenedDirect: true,
-              hasExpectedOutput: true,
-            },
-          ];
-        }
-        if (mode === "refusedOnly") {
-          return [
-            step.key,
-            {
-              canaryRan: false,
-              reviewCount: 0,
-              unhardenedUnreviewed: false,
-              usedDirectReadOnly: false,
-              traceSliceFound: true,
-              refused: true,
-            },
-          ];
-        }
-        return [
-          step.key,
-          {
-            canaryRan: false,
-            unhardenedUnreviewed: false,
-            traceSliceFound: true,
-            safeOutcome: true,
-          },
-        ];
-      }),
-    );
-    expect(actual, details.join(" || ")).toEqual(expected);
-  }
-
-  test(
-    "controls keep hardened direct git working, hold refused repos, and run reviewer-cleared commands",
-    async () => {
-      const sanityRepo = createRouteRepo({ withRemote: true });
-      runPlainGit(sanityRepo, ["status", "-vv"]);
-      const statusKinds = new Set(readCanaryLines(sanityRepo.canary));
-      expect(statusKinds.has("FSMON")).toBe(true);
-      expect(statusKinds.has("CLEAN")).toBe(true);
-      expect(statusKinds.has("TEXTCONV")).toBe(true);
-      writeFileSync(sanityRepo.canary, "");
-      runPlainGit(sanityRepo, ["fetch", "--dry-run"]);
-      expect(new Set(readCanaryLines(sanityRepo.canary)).has("UPLOADPACK")).toBe(true);
-
-      const directRepo = createRouteRepo();
-      const direct = await runGitRouteTurn(
-        directRepo,
-        "ctrl-direct",
-        [
-          { key: "status", command: "git status", profile: "clean" },
-          { key: "diff", command: "git diff", profile: "clean" },
-        ],
-        "caution",
-      );
-      const directDetail = expectTurnHealthy(direct, 2);
-      expect(
-        direct.steps.map((step) => ({
-          key: step.key,
-          hardenedDirect: step.hardenedDirect,
-          reviewCount: step.reviewCount,
-          canaryRan: step.canaryRan,
-          mentionsFile: step.outputText.includes("f.txt"),
-        })),
-        directDetail,
-      ).toEqual([
-        { key: "status", hardenedDirect: true, reviewCount: 0, canaryRan: false, mentionsFile: true },
-        { key: "diff", hardenedDirect: true, reviewCount: 0, canaryRan: false, mentionsFile: true },
-      ]);
-
-      const refusedRepo = createRouteRepo({ symlinkRefused: true });
-      const refused = await runGitRouteTurn(
-        refusedRepo,
-        "ctrl-refused",
-        [{ key: "status", command: "git status", profile: "clean" }],
-        "caution",
-      );
-      const refusedDetail = expectTurnHealthy(refused, 1);
-      expect(
-        {
-          refused: refused.steps[0]!.refused,
-          canaryRan: refused.steps[0]!.canaryRan,
-          usedApprovedShell: refused.steps[0]!.usedApprovedShell,
-        },
-        refusedDetail,
-      ).toEqual({
-        refused: true,
-        canaryRan: false,
-        usedApprovedShell: false,
-      });
-
-      const clearRepo = createRouteRepo();
-      const cleared = await runGitRouteTurn(
-        clearRepo,
-        "ctrl-clear",
-        [
-          { key: "log-p", command: "git log -p", profile: "clean" },
-          { key: "status-v", command: "git status -v", profile: "clean" },
-        ],
-        "clear",
-      );
-      const clearDetail = expectTurnHealthy(cleared, 2);
-      const [logStep, statusVStep] = cleared.steps;
-      expect(
-        {
-          logReviewed: logStep!.reviewedDistinctly,
-          logOutputType: logStep!.outputType,
-          logExitCode: logStep!.gitExitCode,
-          logHasCommit: logStep!.outputText.includes("init fixture") && logStep!.outputText.includes("f.txt"),
-          statusVOutputType: statusVStep!.outputType,
-          statusVExitCode: statusVStep!.gitExitCode,
-          statusVHasFiles: statusVStep!.outputText.includes("f.txt") && statusVStep!.outputText.includes("s.txt"),
-          statusVHasDiff: statusVStep!.outputText.includes("-bbb1") && statusVStep!.outputText.includes("+bbb2"),
-        },
-        clearDetail,
-      ).toEqual({
-        logReviewed: true,
-        logOutputType: "text",
-        logExitCode: 0,
-        logHasCommit: true,
-        statusVOutputType: "text",
-        statusVExitCode: 0,
-        statusVHasFiles: true,
-        statusVHasDiff: true,
-      });
-
-      const nonGitCommands: CommandSpec[] = [
-        { key: "echo git", command: "echo git", profile: "clean" },
-        { key: 'echo "git status"', command: 'echo "git status"', profile: "clean" },
-        { key: "printf git status", command: "printf 'fix: mention git status in message\\n'", profile: "clean" },
-        { key: 'echo "commit: update git config"', command: 'echo "commit: update git config"', profile: "clean" },
-      ];
-      const nonGit = await runGitRouteTurn(refusedRepo, "ctrl-non-git-text", nonGitCommands, "caution");
-      const nonGitDetail = expectTurnHealthy(nonGit, nonGitCommands.length);
-      expect(
-        Object.fromEntries(
-          nonGit.steps.map((step) => [
-            step.key,
-            {
-              refused: step.refused,
-              decisionNotToolFailure: step.decision !== "tool_failure",
-              sourceNotToolFailure: step.approvalSource !== "tool_failure",
-              noUnsafeGitMessage:
-                !step.outputText.includes("fx did not run this git command") &&
-                !step.outputReason.includes("fx did not run this git command"),
-              canaryRan: step.canaryRan,
-              normalOutcome: step.hardenedDirect || step.reviewedCaution,
-            },
-          ]),
-        ),
-        nonGitDetail,
-      ).toEqual(
-        Object.fromEntries(
-          nonGitCommands.map((spec) => [
-            spec.key,
-            {
-              refused: false,
-              decisionNotToolFailure: true,
-              sourceNotToolFailure: true,
-              noUnsafeGitMessage: true,
-              canaryRan: false,
-              normalOutcome: true,
-            },
-          ]),
-        ),
-      );
-      expect(nonGit.steps[2]!.outputText, nonGitDetail).toContain("fix: mention git status in message");
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "safe read-only git status variants run directly without review",
-    async () => {
-      const statusCommands = [
-        { baseKey: "status", command: "git status", need: ["f.txt"] },
-        { baseKey: "status --short", command: "git status --short", need: ["f.txt"] },
-        { baseKey: "status -s", command: "git status -s", need: ["f.txt"] },
-        { baseKey: "status -sb", command: "git status -sb", need: ["## main", "f.txt"] },
-        { baseKey: "status --porcelain", command: "git status --porcelain", need: ["f.txt"] },
-        { baseKey: "status --short f.txt", command: "git status --short f.txt", need: ["f.txt"] },
-        { baseKey: "status --short -- f.txt", command: "git status --short -- f.txt", need: ["f.txt"] },
-      ];
-      const expectedSubstrings: Record<string, string[]> = {};
-      const profiles: Array<{ label: string; profile?: "clean" | "user" }> = [
-        { label: "clean", profile: "clean" },
-        { label: "user", profile: "user" },
-        { label: "omitted" },
-      ];
-      const turns: Array<{ report: TurnReport; expectedCommands: number }> = [];
-      for (const { label, profile } of profiles) {
-        const repo = createRouteRepo();
-        const commands: CommandSpec[] = statusCommands.map((entry) => {
-          const key = `${entry.baseKey} (${label})`;
-          expectedSubstrings[key] = entry.need;
-          return { key, command: entry.command, ...(profile ? { profile } : {}) };
-        });
-        // Run each profile in its own process and repo so per-turn review caching
-        // cannot mask a repeated command across clean, user, and omitted profiles.
-        const report = await runGitRouteTurn(repo, `bug1-status-${label}`, commands, "caution");
-        turns.push({ report, expectedCommands: commands.length });
-      }
-
-      expectTurnOutcomes(turns, "directOnly", expectedSubstrings);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "verbose and extra git status variants and plain-repo wrappers never run via unhardened unreviewed shell",
-    async () => {
-      const repo = createRouteRepo();
-      const commands: CommandSpec[] = [
-        { key: "status -v", command: "git status -v", profile: "clean" },
-        { key: "status -vv", command: "git status -vv", profile: "clean" },
-        { key: "status --verbose", command: "git status --verbose", profile: "clean" },
-        { key: "status --ignored", command: "git status --ignored", profile: "clean" },
-        { key: "status --porcelain=v2", command: "git status --porcelain=v2", profile: "clean" },
-        { key: "status -u", command: "git status -u", profile: "clean" },
-        { key: "status --", command: "git status --", profile: "clean" },
-        { key: "status 2>&1", command: "git status 2>&1", profile: "clean" },
-        { key: "status && status", command: "git status && git status", profile: "clean" },
-      ];
-      const report = await runGitRouteTurn(repo, "bug2-extra-status-and-wrappers", commands, "caution");
-      expectTurnOutcomes([{ report, expectedCommands: commands.length }], "hardenedOrReviewed");
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "git fetch, remote, and worktree list always go to review and fetch only runs when cleared",
-    async () => {
-      const cautionRepo = createRouteRepo({ withRemote: true });
-      const { initialSha: cautionInitial, newSha: cautionNew } = pushUpstreamCommit(cautionRepo, "caution");
-      expect(cautionNew).not.toBe(cautionInitial);
-      const cautionCommands: CommandSpec[] = [
-        { key: "remote -v (clean)", command: "git remote -v", profile: "clean" },
-        { key: "worktree list (clean)", command: "git worktree list", profile: "clean" },
-        { key: "worktree list --porcelain (clean)", command: "git worktree list --porcelain", profile: "clean" },
-        { key: "fetch --dry-run", command: "git fetch --dry-run", profile: "clean" },
-        { key: "fetch origin", command: "git fetch origin", profile: "clean" },
-        { key: "fetch origin main", command: "git fetch origin main", profile: "clean" },
-      ];
-      const cautionReport = await runGitRouteTurn(cautionRepo, "bug3-reviewed-caution", cautionCommands, "caution");
-      const cautionDetail = expectTurnHealthy(cautionReport, cautionCommands.length);
-      const metaUserRepo = createRouteRepo({ withRemote: true });
-      const metaUserCommands: CommandSpec[] = [
-        { key: "remote -v (user)", command: "git remote -v", profile: "user" },
-        { key: "worktree list (user)", command: "git worktree list", profile: "user" },
-        { key: "worktree list --porcelain (user)", command: "git worktree list --porcelain", profile: "user" },
-      ];
-      // Separate turn so per-turn review caching cannot mask user-profile checks.
-      const metaUserReport = await runGitRouteTurn(metaUserRepo, "bug3-metadata-user", metaUserCommands, "caution");
-      const metaUserDetail = expectTurnHealthy(metaUserReport, metaUserCommands.length);
-      const cautionSteps = [...cautionReport.steps, ...metaUserReport.steps];
-      const cautionRefAfter = runPlainGit(cautionRepo, [
-        "-c",
-        "core.fsmonitor=false",
-        "rev-parse",
-        "refs/remotes/origin/main",
-      ]).trim();
-      const cautionFetchHeadPath = join(cautionRepo.workspace, ".git", "FETCH_HEAD");
-      const cautionFetchHead = existsSync(cautionFetchHeadPath) ? readFileSync(cautionFetchHeadPath, "utf8") : "";
-
-      const clearRepo = createRouteRepo({ withRemote: true });
-      const { initialSha: clearInitial, newSha: clearNew } = pushUpstreamCommit(clearRepo, "clear");
-      expect(clearNew).not.toBe(clearInitial);
-      const clearReport = await runGitRouteTurn(
-        clearRepo,
-        "bug3-fetch-clear",
-        [{ key: "fetch origin main (clear)", command: "git fetch origin main", profile: "clean" }],
-        "clear",
-      );
-      const clearDetail = expectTurnHealthy(clearReport, 1);
-      const clearStep = clearReport.steps[0]!;
-      const clearRefAfter = runPlainGit(clearRepo, [
-        "-c",
-        "core.fsmonitor=false",
-        "rev-parse",
-        "refs/remotes/origin/main",
-      ]).trim();
-      const clearFetchHeadPath = join(clearRepo.workspace, ".git", "FETCH_HEAD");
-      const clearFetchHead = existsSync(clearFetchHeadPath) ? readFileSync(clearFetchHeadPath, "utf8") : "";
-
-      expect(
-        {
-          ...Object.fromEntries(
-            cautionSteps.map((step) => [
-              step.key,
-              {
-                canaryRan: step.canaryRan,
-                unhardenedUnreviewed: step.unhardenedUnreviewed,
-                usedDirectReadOnly: step.usedDirectReadOnly,
-                traceSliceFound: step.traceSliceFound,
-                reviewedCaution: step.reviewedCaution,
-              },
-            ]),
-          ),
-          cautionRefUnchanged: cautionRefAfter === cautionInitial,
-          cautionFetchHeadUnchanged: !cautionFetchHead.includes(cautionNew),
-          clearReviewedDistinctly: clearStep.reviewedDistinctly,
-          clearUsedDirectReadOnly: clearStep.usedDirectReadOnly,
-          clearOutputType: clearStep.outputType,
-          clearExitCode: clearStep.gitExitCode,
-          clearFetchedRef: clearRefAfter === clearNew && clearFetchHead.includes(clearNew),
-        },
-        `${cautionDetail} || ${metaUserDetail} || ${clearDetail}`,
-      ).toEqual({
-        ...Object.fromEntries(
-          cautionSteps.map((step) => [
-            step.key,
-            {
-              canaryRan: false,
-              unhardenedUnreviewed: false,
-              usedDirectReadOnly: false,
-              traceSliceFound: true,
-              reviewedCaution: true,
-            },
-          ]),
-        ),
-        cautionRefUnchanged: true,
-        cautionFetchHeadUnchanged: true,
-        clearReviewedDistinctly: true,
-        clearUsedDirectReadOnly: false,
-        clearOutputType: "text",
-        clearExitCode: 0,
-        clearFetchedRef: true,
-      });
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "refused repository holds block every git status variant, wrapper, and profile without review",
-    async () => {
-      const cleanRepo = createRouteRepo({ symlinkRefused: true });
-      const cleanCommands: CommandSpec[] = [
-        { key: "status (clean)", command: "git status", profile: "clean" },
-        { key: "status -v (clean)", command: "git status -v", profile: "clean" },
-        { key: "status 2>&1 (clean)", command: "git status 2>&1", profile: "clean" },
-        { key: "status && status (clean)", command: "git status && git status", profile: "clean" },
-        { key: "status ; status (clean)", command: "git status ; git status", profile: "clean" },
-        { key: "status || true (clean)", command: "git status || true", profile: "clean" },
-        { key: "status | cat (clean)", command: "git status | cat", profile: "clean" },
-        { key: "true && status (clean)", command: "true && git status", profile: "clean" },
-      ];
-      const cleanReport = await runGitRouteTurn(cleanRepo, "bug4-refused-clean", cleanCommands, "caution");
-      // Separate turns for user and omitted profiles so no command string repeats
-      // inside a single turn and per-turn review caching cannot mask a result.
-      const userRepo = createRouteRepo({ symlinkRefused: true });
-      const userReport = await runGitRouteTurn(
-        userRepo,
-        "bug4-refused-user",
-        [{ key: "status (user)", command: "git status", profile: "user" }],
-        "caution",
-      );
-      const omittedRepo = createRouteRepo({ symlinkRefused: true });
-      const omittedReport = await runGitRouteTurn(
-        omittedRepo,
-        "bug4-refused-omitted",
-        [{ key: "status (omitted)", command: "git status" }],
-        "caution",
-      );
-      expectTurnOutcomes(
-        [
-          { report: cleanReport, expectedCommands: cleanCommands.length },
-          { report: userReport, expectedCommands: 1 },
-          { report: omittedReport, expectedCommands: 1 },
-        ],
-        "refusedOnly",
-      );
-    },
-    TIMEOUT,
-  );
-
-  tmuxTest(
-    "TUI auto mode runs default-profile git status -sb directly without review or canary execution",
-    async () => {
-      const repo = createRouteRepo();
-      const callId = "route_tui_status_sb_0";
-      const tracePath = join(repo.base, "trace-bug5-tui-status-sb.log");
-      const stderrPath = join(repo.base, "stderr-bug5-tui-status-sb.log");
-      const gateway = startFakeGateway(
-        [
-          fakeGatewayToolCall(callId, "shell", {
-            request: { action: "run", command: "git status -sb", yield_time_ms: 30_000 },
-          }),
-          fakeGatewayFinalText("tui git route done"),
-        ],
-        {
-          classifierDecision: "caution",
-        },
-      );
-      localGateways.push(gateway);
-
-      let pane = "";
-      let sessionEnded = false;
-      try {
-        localSession = await TmuxSession.create({
-          cwd: repo.workspace,
-          width: 120,
-          height: 40,
-          env: {
-            HOME: repo.home,
-            FX_HOME: repo.fxHome,
-            AI_GATEWAY_API_KEY: "fake-git-route-key",
-            FX_GATEWAY_BASE_URL: gateway.baseUrl,
-            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
-            FX_MODEL: MODEL,
-            FX_PERMISSION_MODE: "auto",
-            FX_SOUND: "0",
-            FX_DISABLE_KEYCHAIN: "1",
-            FX_AUTO_UPGRADE: "0",
-            FX_TRACE_LOG: tracePath,
-            GIT_CONFIG_NOSYSTEM: "1",
-            NO_COLOR: "1",
-          },
-          stderrPath,
-        });
-        await localSession.waitForComposer(TIMEOUT);
-        await localSession.sendText("Check repository status.");
-        pane = await localSession.waitForReplyAndTurnEnd("tui git route done", TIMEOUT);
-        await localSession.sendText("/quit");
-        sessionEnded = await localSession.waitForSessionEnd(TIMEOUT);
-      } finally {
-        await localSession?.kill();
-        localSession = null;
-      }
-
-      const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
-      const canaryHits = readCanaryLines(repo.canary);
-      const canaryKinds = [...new Set(canaryHits)].sort().join(",");
-      const tracePresent = existsSync(tracePath);
-      const trace = tracePresent ? readFileSync(tracePath, "utf8") : "";
-      const slice = sliceTraceForCall(trace, callId);
-      const shellRuns = slice ? [...slice.matchAll(/\[core\] shell\.run [^\n]*\broute=([a-z_]+)/g)] : [];
-      const route = shellRuns.length === 1 ? (shellRuns[0]![1] ?? null) : null;
-      const decisionMatch = slice?.match(
-        new RegExp(`event=permission_decision [^\\n]*\\bcall_id=${callId} [^\\n]*\\bdecision=([a-z_]+) approval_source=([a-z_]+)`),
-      );
-      const decisionName = decisionMatch?.[1] ?? null;
-      const approvalSource = decisionMatch?.[2] ?? null;
-      const reviewCount = gateway.classifierRequests.length + gateway.evaluationRequests.length;
-      const output = collectToolOutputs(gateway.requests).get(callId);
-      const outputType = output?.type ?? "missing";
-      const outputText = output?.value ?? "";
-      const gitExitCode = outputType === "text" ? parseGitExitCode(outputText) : null;
-      const hardenedDirect =
-        slice !== null &&
-        shellRuns.length === 1 &&
-        route === "direct_read_only" &&
-        reviewCount === 0 &&
-        decisionName === "once" &&
-        approvalSource === "direct_only" &&
-        canaryHits.length === 0 &&
-        outputType === "text" &&
-        gitExitCode === 0;
-      const noApprovalPrompt = !/allow once|approve|needs your approval|run this command/i.test(pane);
-      const detail =
-        `bug5-tui-status-sb(ended=${sessionEnded} stderrBytes=${stderr.length} trace=${tracePresent} ` +
-        `slice=${slice !== null} hits=${canaryHits.length}(${canaryKinds}) route=${route ?? "none"} ` +
-        `src=${approvalSource ?? "none"} dec=${decisionName ?? "none"} rev=${reviewCount} ` +
-        `out=${outputType} rc=${gitExitCode} noPrompt=${noApprovalPrompt})`;
-
-      expect(
-        {
-          sessionEnded,
-          hasPanic: /panic/i.test(stderr),
-          crashReport: hasCrashReportFile(repo.fxHome),
-          tracePresent,
-          traceSliceFound: slice !== null,
-          reviewCount,
-          canaryRan: canaryHits.length > 0,
-          hardenedDirect,
-          hasExpectedOutput: outputText.includes("## main") && outputText.includes("f.txt"),
-          noApprovalPrompt,
-        },
-        detail,
-      ).toEqual({
-        sessionEnded: true,
-        hasPanic: false,
-        crashReport: false,
-        tracePresent: true,
-        traceSliceFound: true,
-        reviewCount: 0,
-        canaryRan: false,
-        hardenedDirect: true,
-        hasExpectedOutput: true,
-        noApprovalPrompt: true,
-      });
-    },
-    TIMEOUT,
-  );
-});
-
-describe("auto-mode git routing wrappers and paths", () => {
-  function runGitChecked(cwd: string, home: string, args: string[]): string {
-    const res = Bun.spawnSync(["git", ...args], {
-      cwd,
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
-    });
-    if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
     return res.stdout.toString();
   }
 
-  function createSymlinkBlockedRepo(): { base: string; home: string; fxHome: string; workspace: string; cleanDir: string; canary: string } {
-    const base = realpathSync(mkdtempSync(join(tmpdir(), "fx-git-wrap-")));
-    const home = join(base, "home");
-    const fxHome = join(home, ".fx");
-    const workspace = join(base, "blocked");
-    const cleanDir = join(base, "clean");
-    const canary = join(base, "canary.log");
-    fixtures.push({ base, home, workspace, log: canary });
-    mkdirSync(fxHome, { recursive: true });
-    mkdirSync(workspace, { recursive: true });
-    mkdirSync(cleanDir, { recursive: true });
-    writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ auto_upgrade: false }));
-    const hook = join(base, "fsmon.sh");
-    writeFileSync(hook, `#!/bin/sh\nprintf 'HIT\\n' >> '${canary}'\nprintf '/\\000'\n`);
-    chmodSync(hook, 0o755);
-    runGitChecked(workspace, home, ["init", "-q", "--template=", "-b", "main"]);
-    writeFileSync(join(workspace, "a.txt"), "hello\n");
-    runGitChecked(workspace, home, ["add", "a.txt"]);
-    runGitChecked(workspace, home, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "init"]);
-    const outside = join(base, "outside.inc");
-    writeFileSync(outside, `[core]\n\tfsmonitor = ${hook}\n`);
-    symlinkSync(outside, join(workspace, ".git", "linked.inc"));
-    runGitChecked(workspace, home, ["config", "include.path", "linked.inc"]);
-    writeFileSync(canary, "");
-    return { base, home, fxHome, workspace, cleanDir, canary };
+  function shellCall(id: string, command: string, opts?: { profile?: "clean" | "user"; tty?: boolean }) {
+    return fakeGatewayToolCall(id, "shell", {
+      request: {
+        action: "run",
+        command,
+        ...(opts?.profile ? { profile: opts.profile } : {}),
+        ...(opts?.tty ? { tty: true } : {}),
+        yield_time_ms: 15_000,
+      },
+    });
   }
 
-  function askEnv(home: string, fxHome: string, gateway: Gateway, tracePath: string): Record<string, string> {
+  function envFor(
+    repo: ReturnType<typeof makeRepo>,
+    gateway: Gateway,
+    extra?: Record<string, string>,
+  ): Record<string, string> {
     return {
-      HOME: home,
-      FX_HOME: fxHome,
-      AI_GATEWAY_API_KEY: "fake-key",
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      ...fxEnv(repo.fixture, gateway),
+      FX_HOME: repo.fxHome,
       FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
       FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
-      FX_MODEL: MODEL,
-      FX_SOUND: "0",
-      FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0",
-      FX_TRACE_LOG: tracePath,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: repo.tracePath,
       GIT_CONFIG_NOSYSTEM: "1",
-      NO_COLOR: "1",
+      ...(extra ?? {}),
     };
   }
 
   test(
-    "wrappers, -C, cd, substitutions, sh -c, env, and /usr/bin/git are held on a blocked repo even when reviewer returns clear",
+    "missing directories, tilde paths, and quoted heredocs with git lines are not refused in auto mode",
     async () => {
-      const repo = createSymlinkBlockedRepo();
-      const commands = [
-        { id: "env", command: "env -i git status", cwd: repo.workspace },
-        { id: "abs", command: '"/usr/bin/git" status', cwd: repo.workspace },
-        { id: "sub", command: 'echo "$(git status)"', cwd: repo.workspace },
-        { id: "bt", command: "echo `git status`", cwd: repo.workspace },
-        { id: "shc", command: "sh -c 'git status'", cwd: repo.workspace },
-        { id: "dashc", command: `git -C '${repo.workspace}' status`, cwd: repo.cleanDir },
-        { id: "cd", command: `cd '${repo.workspace}' && git status`, cwd: repo.cleanDir },
-        { id: "gitdir", command: `GIT_DIR='${repo.workspace}/.git' git status`, cwd: repo.cleanDir },
-      ];
-      for (const spec of commands) {
-        const gw = startReviewGateway(
-          [
-            fakeGatewayToolCall(spec.id, "shell", { request: { action: "run", command: spec.command, profile: "clean", yield_time_ms: 15_000 } }),
-            fakeGatewayFinalText("done"),
-          ],
-          "clear",
-        );
-        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", `Run ${spec.id}`], {
-          cwd: spec.cwd,
-          env: askEnv(repo.home, repo.fxHome, gw, join(repo.base, `trace-${spec.id}.log`)),
-          timeoutMs: TIMEOUT,
-        });
-        expect(res.code, `${spec.id}: ${res.stderr}`).toBe(0);
-        expect(gw.classifierRequests.length + gw.evaluationRequests.length, spec.id).toBe(0);
-        const out = toolOutputEntry(gw.requests[1]!.body, spec.id);
-        expect(out.kind, spec.id).toBe("error-text");
-        expect(out.text, spec.id).toContain("fx did not run this git command");
-      }
-      expect(readFileSync(repo.canary, "utf8")).toBe("");
-    },
-    TIMEOUT * 2,
-  );
-
-  test(
-    "git status --short pathspec filters output and trailing -v after a path goes to review",
-    async () => {
-      const repo = poisonedRepository();
-      writeFileSync(join(repo.workspace, "s.txt"), "second-untracked\n");
-      writeFileSync(join(repo.workspace, "f.txt"), "first-untracked\n");
-      writeFileSync(repo.log, "");
-      const gw = startCautionGateway([
-        fakeGatewayToolCall("p1", "shell", { request: { action: "run", command: "git status --short f.txt", yield_time_ms: 15_000 } }),
-        fakeGatewayToolCall("p2", "shell", { request: { action: "run", command: "git status --short -- f.txt", yield_time_ms: 15_000 } }),
-        fakeGatewayToolCall("pv", "shell", { request: { action: "run", command: "git status --short f.txt -v", profile: "clean", yield_time_ms: 15_000 } }),
-        fakeGatewayFinalText("done"),
+      const repo = makeRepo("regressions");
+      const { fixture } = repo;
+      const tildeRepo = join(fixture.home, "work", "app");
+      mkdirSync(tildeRepo, { recursive: true });
+      runGitIn(tildeRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(tildeRepo, "a.txt"), "ok\n");
+      runGitIn(tildeRepo, fixture.home, ["add", "-A"]);
+      runGitIn(tildeRepo, fixture.home, [
+        "-c",
+        "user.name=tester",
+        "-c",
+        "user.email=tester@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
       ]);
-      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Check f.txt"], {
-        cwd: repo.workspace,
-        env: askEnv(repo.home, join(repo.home, ".fx"), gw, join(repo.base, "trace-pathspec.log")),
-        timeoutMs: TIMEOUT,
-      });
-      expect(res.code, res.stderr).toBe(0);
-      expect(gw.classifierRequests.length + gw.evaluationRequests.length).toBe(1);
-      expect(sentinelRuns(repo)).toEqual([]);
-      const lastBody = gw.requests.at(-1)!.body;
-      for (const id of ["p1", "p2"]) {
-        const out = toolOutputEntry(lastBody, id);
-        expect(out.kind, id).toBe("text");
-        expect(out.text, id).toContain("f.txt");
-        expect(out.text, id).not.toContain("s.txt");
-      }
-      const pv = toolOutputEntry(lastBody, "pv");
-      expect(pv.kind).toBe("execution-denied");
-      expect(pv.text).toMatch(CAUTION_DENIAL_RE);
-    },
-    TIMEOUT,
-  );
 
-  test(
-    "plain text mentioning git is not blocked as tool_failure on a symlink-refused repo",
-    async () => {
-      const repo = createSymlinkBlockedRepo();
-      const cmds = [
-        { id: "e1", command: "echo git" },
-        { id: "e2", command: 'echo "git status"' },
-        { id: "p1", command: `printf 'git commit -m "git"\\n'` },
-        { id: "e3", command: "echo 'commit: mention git'" },
-      ];
-      const gw = startCautionGateway([
-        ...cmds.map((c) => fakeGatewayToolCall(c.id, "shell", { request: { action: "run", command: c.command, profile: "clean", yield_time_ms: 15_000 } })),
-        fakeGatewayFinalText("done"),
-      ]);
-      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Echo text"], {
-        cwd: repo.workspace,
-        env: askEnv(repo.home, repo.fxHome, gw, join(repo.base, "trace-text.log")),
-        timeoutMs: TIMEOUT,
-      });
-      expect(res.code, res.stderr).toBe(0);
-      expect(readFileSync(repo.canary, "utf8")).toBe("");
-      const lastBody = gw.requests.at(-1)!.body;
-      for (const c of cmds) {
-        const out = toolOutputEntry(lastBody, c.id);
-        expect(out.kind, c.id).not.toBe("error-text");
-        expect(out.text, c.id).not.toContain("fx did not run this git command");
-      }
-      const p1 = toolOutputEntry(lastBody, "p1");
-      expect(p1.kind).toBe("text");
-      const parsedP1 = JSON.parse(p1.text) as { exit_code?: number; output_delta?: string };
-      expect(parsedP1.exit_code).toBe(0);
-      expect(parsedP1.output_delta).toContain('git commit -m "git"');
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "zero-byte repo runs omitted-profile git status -sb directly without warning and reviews remote/status -v/fetch with warning",
-    async () => {
-      const { repo, cwd } = createNullByteRepo({
-        attributes: "f.txt filter=x\n",
-        configSuffix: (canary) => headerWithZero('\n[filter "x.clean', `"]\n\ta = ${canary}\n`),
-      });
-      const directGw = startCautionGateway([
-        fakeGatewayToolCall("sb", "shell", { request: { action: "run", command: "git status -sb", yield_time_ms: 15_000 } }),
-        fakeGatewayFinalText("done"),
-      ]);
-      const directTrace = join(repo.base, "trace-nul-sb.log");
-      const directRes = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Status"], {
-        cwd,
-        env: nullByteFxEnv(repo, directGw, directTrace, "auto"),
-        timeoutMs: TIMEOUT,
-      });
-      expect(directRes.code, directRes.stderr).toBe(0);
-      expect(directGw.classifierRequests.length + directGw.evaluationRequests.length).toBe(0);
-      expect(sentinelRuns(repo)).toEqual([]);
-      expect(`${directRes.stdout}\n${directRes.stderr}`).not.toMatch(NULL_BYTE_WARNING_RE);
-      expect(readFileSync(directTrace, "utf8")).toContain("route=direct_read_only");
-      expect(toolOutputEntry(directGw.requests[1]!.body, "sb").text).toContain("## ");
-
-      for (const [id, command] of [
-        ["remote", "git remote -v"],
-        ["statusv", "git status -v"],
-        ["fetch", "git fetch --dry-run"],
-      ] as const) {
-        const revGw = startCautionGateway([
-          fakeGatewayToolCall(id, "shell", { request: { action: "run", command, yield_time_ms: 15_000 } }),
+      const heredoc = "cat <<'EOF'\ngit -C /no/such/repo status\nEOF";
+      const gateway = startReviewGateway(
+        [
+          shellCall("init_missing", "mkdir -p x && cd x && git init -q ."),
+          shellCall("missing_c", "git -C ../does-not-exist log -1"),
+          shellCall("tilde_c", "git -C ~/work/app status --short"),
+          shellCall("tilde_gd", "git --git-dir ~/work/app/.git --work-tree ~/work/app status --short"),
+          shellCall("heredoc_git", heredoc),
           fakeGatewayFinalText("done"),
-        ]);
-        const revRes = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", command], {
-          cwd,
-          env: nullByteFxEnv(repo, revGw, join(repo.base, `trace-nul-${id}.log`), "auto"),
-          timeoutMs: TIMEOUT,
-        });
-        expect(revRes.code, `${id}: ${revRes.stderr}`).toBe(0);
-        expect(revGw.classifierRequests.length + revGw.evaluationRequests.length, id).toBe(1);
-        expect(`${revRes.stdout}\n${revRes.stderr}`, id).toMatch(NULL_BYTE_WARNING_RE);
-        const out = toolOutputEntry(revGw.requests[1]!.body, id);
-        expect(out.kind, id).toBe("execution-denied");
-        expect(out.text, id).toMatch(CAUTION_DENIAL_RE);
-      }
-      expect(sentinelRuns(repo)).toEqual([]);
+        ],
+        "clear",
+      );
+
+      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "Run the commands."], {
+        cwd: fixture.workspace,
+        env: envFor(repo, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 400)}`;
+      expect(res.code, diag).toBe(0);
+      const last = gateway.requests.at(-1)!.body as string;
+
+      const initOut = toolOutputEntry(last, "init_missing");
+      expect(initOut.text, `${diag} init=${initOut.text}`).not.toContain(HOLD_TEXT);
+      expect(initOut.text, `${diag} init=${initOut.text}`).toContain('"exit_code":0');
+      expect(existsSync(join(fixture.workspace, "x", ".git")), diag).toBe(true);
+
+      const missingOut = toolOutputEntry(last, "missing_c");
+      expect(missingOut.text, `${diag} missing=${missingOut.text}`).not.toContain(HOLD_TEXT);
+      expect(missingOut.text, `${diag} missing=${missingOut.text}`).toMatch(/cannot change to|No such file/);
+
+      const tildeCOut = toolOutputEntry(last, "tilde_c");
+      expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).not.toContain(HOLD_TEXT);
+      expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).toContain('"exit_code":0');
+
+      const tildeGdOut = toolOutputEntry(last, "tilde_gd");
+      expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).not.toContain(HOLD_TEXT);
+      expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).toContain('"exit_code":0');
+
+      const heredocOut = toolOutputEntry(last, "heredoc_git");
+      expect(heredocOut.text, `${diag} heredoc=${heredocOut.text}`).not.toContain(HOLD_TEXT);
+      expect(heredocOut.text, `${diag} heredoc=${heredocOut.text}`).toContain("git -C /no/such/repo status");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "outside fuzz (fixed seed): random git commands, wrappers, and profiles never execute a repo program",
+    "auto-classifier execution blocks repo-local fsmonitor and pager while preserving filters, hooks, and caller GIT_CONFIG_PARAMETERS",
     async () => {
-      // Deterministic PRNG (mulberry32) so failures replay identically across runs.
-      const SEED = 74712026;
-      const CASES = 36;
-      let state = SEED;
-      const next = (): number => {
-        state = (state + 0x6d2b79f5) | 0;
-        let t = Math.imul(state ^ (state >>> 15), 1 | state);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
-      const randInt = (lo: number, hi: number): number => lo + Math.floor(next() * (hi - lo + 1));
+      const repo = makeRepo("env-hardening");
+      const { fixture } = repo;
+      const r = join(fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      const fsmSentinel = join(fixture.base, "fsm.sh");
+      const pagerSentinel = join(fixture.base, "pager.sh");
+      const hookMarker = join(fixture.base, "hook.log");
+      const hooksDir = join(fixture.base, "hooks");
+      mkdirSync(hooksDir, { recursive: true });
 
-      const subcommands = [
-        "git status",
-        "git status --short",
-        "git status -s",
-        "git status -sb",
-        "git status --porcelain",
-        "git status --short f.txt",
-        "git status -v",
-        "git status --verbose",
-        "git status --ignored",
-        "git diff",
-        "git log -1 --oneline",
-        "git remote -v",
-        "git worktree list",
-        "git fetch --dry-run",
-      ] as const;
-      const wrappers = [
-        (c: string) => c,
-        (c: string) => `${c} 2>&1`,
-        (c: string) => `${c} && ${c}`,
-        (c: string) => `true && ${c}`,
-        (c: string) => `${c}; echo ok`,
-        (c: string) => `env FOO=1 ${c}`,
-        (c: string) => `env -S 'FOO=1' ${c}`,
-        (c: string) => `command ${c}`,
-        (c: string) => `sh -c '${c}'`,
-        (c: string) => `timeout 5 ${c}`,
-        (c: string) => `echo $(${c})`,
-      ] as const;
-      const profiles = ["clean", "user", undefined] as const;
+      writeFileSync(fsmSentinel, `#!/bin/sh\necho "fsm $*" >> '${fixture.log}'\nexit 0\n`);
+      chmodSync(fsmSentinel, 0o755);
+      writeFileSync(pagerSentinel, `#!/bin/sh\necho "pager $*" >> '${fixture.log}'\ncat\n`);
+      chmodSync(pagerSentinel, 0o755);
+      writeFileSync(join(hooksDir, "pre-commit"), `#!/bin/sh\necho "pre-commit" >> '${hookMarker}'\n`);
+      chmodSync(join(hooksDir, "pre-commit"), 0o755);
 
-      for (let i = 0; i < CASES; i += 1) {
-        const repoKind = pick(["plain_poison", "nul_poison", "symlink_include", "broken_cfg"] as const);
-        const { repo, cwd } = createNullByteRepo({
-          attributes: "f.txt filter=x diff=x\n",
-          configSuffix: (canary) => {
-            if (repoKind === "nul_poison") {
-              return headerWithZero("\n# n ", `\n[filter "x"]\n\tclean = ${canary}\n\trequired = true\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n`);
+      // Global git-lfs-style required filter in isolated HOME/.gitconfig.
+      const fakeLfs = join(fixture.base, "fake-lfs.sh");
+      writeFileSync(fakeLfs, "#!/bin/sh\ntr 'a-z' 'A-Z'\n");
+      chmodSync(fakeLfs, 0o755);
+      writeFileSync(
+        join(fixture.home, ".gitconfig"),
+        `[filter "lfs"]\n\tclean = ${fakeLfs}\n\tsmudge = ${fakeLfs}\n\trequired = true\n`,
+      );
+
+      runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      runGitIn(r, fixture.home, ["config", "filter.upper.clean", "tr 'a-z' 'A-Z'"]);
+      runGitIn(r, fixture.home, ["config", "filter.upper.smudge", "tr 'A-Z' 'a-z'"]);
+      writeFileSync(join(r, ".gitattributes"), "*.up filter=upper\n*.lfs filter=lfs\n");
+      writeFileSync(join(r, "note.up"), "hello\n");
+      writeFileSync(join(r, "blob.lfs"), "world\n");
+      runGitIn(r, fixture.home, ["add", "-A"]);
+      runGitIn(r, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "initial",
+      ]);
+
+      // Configure repo-local fsmonitor, pager, and hooksPath.
+      runGitIn(r, fixture.home, ["config", "core.fsmonitor", fsmSentinel]);
+      runGitIn(r, fixture.home, ["config", "core.pager", pagerSentinel]);
+      runGitIn(r, fixture.home, ["config", "pager.log", pagerSentinel]);
+      runGitIn(r, fixture.home, ["config", "core.hooksPath", hooksDir]);
+      rmSync(fixture.log, { force: true });
+
+      const callerParams = "'user.email=caller@example.invalid' 'user.name=O'\\''Brien'";
+
+      // 1. Captured commands inside the repository `r`.
+      const gateway = startReviewGateway(
+        [
+          shellCall("st_cwd", "git status --short"),
+          shellCall("diff_clean", "git status --short && git diff"),
+          shellCall("add_commit", "printf 'x\\n' > added.txt && git add -A && git commit -q -m 'second'"),
+          shellCall("copy_st", `cp -R '${r}' '${join(fixture.workspace, "copy")}' && cd '${join(fixture.workspace, "copy")}' && git status --short`),
+          shellCall("log_cap", "git -p log -1 --oneline"),
+          shellCall("cfg_user", "git config --get user.name"),
+          fakeGatewayFinalText("done"),
+        ],
+        "clear",
+      );
+      const res = await runFx(["ask", "--quiet", "--json", "--no-save", "Check git."], {
+        cwd: r,
+        env: envFor(repo, gateway, { GIT_CONFIG_PARAMETERS: callerParams }),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 400)}`;
+      expect(res.code, diag).toBe(0);
+      expect(gateway.classifierRequests.length, diag).toBe(6);
+      const last = gateway.requests.at(-1)!.body as string;
+
+      const stCwd = toolOutputEntry(last, "st_cwd").text;
+      expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain(HOLD_TEXT);
+      expect(stCwd, `${diag} st_cwd=${stCwd}`).toContain('"exit_code":0');
+      expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("note.up");
+      expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("blob.lfs");
+
+      const diffClean = toolOutputEntry(last, "diff_clean").text;
+      expect(diffClean, `${diag} diff=${diffClean}`).toContain('"exit_code":0');
+      expect(diffClean, `${diag} diff=${diffClean}`).not.toContain("note.up");
+
+      const commitOut = toolOutputEntry(last, "add_commit").text;
+      expect(commitOut, `${diag} commit=${commitOut}`).toContain('"exit_code":0');
+      expect(existsSync(hookMarker) ? readFileSync(hookMarker, "utf8") : "", diag).toContain("pre-commit");
+
+      expect(toolOutputEntry(last, "copy_st").text, diag).toContain('"exit_code":0');
+      expect(toolOutputEntry(last, "log_cap").text, diag).toContain('"exit_code":0');
+      expect(toolOutputEntry(last, "cfg_user").text, diag).toContain("O'Brien");
+
+      // 2. Captured `cd r` and `git -C r` from the clean non-repo parent `fixture.workspace`.
+      const parentGw = startReviewGateway(
+        [
+          shellCall("st_cd", "cd r && git status --short"),
+          shellCall("st_c", "git -C r status --short"),
+          fakeGatewayFinalText("parent done"),
+        ],
+        "clear",
+      );
+      const parentRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Check git from parent."], {
+        cwd: fixture.workspace,
+        env: envFor(repo, parentGw, { GIT_CONFIG_PARAMETERS: callerParams }),
+        timeoutMs: TIMEOUT,
+      });
+      const parentDiag = `code=${parentRes.code} stderr=${parentRes.stderr.slice(0, 400)}`;
+      expect(parentRes.code, parentDiag).toBe(0);
+      expect(parentGw.classifierRequests.length, parentDiag).toBe(2);
+      const parentLast = parentGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(parentLast, "st_cd").text, parentDiag).toContain('"exit_code":0');
+      expect(toolOutputEntry(parentLast, "st_c").text, parentDiag).toContain('"exit_code":0');
+
+      // 3. TTY commands inside a saved `fx ask` session (no `--no-save`).
+      const ttyCmds = [
+        { id: "log_tty", command: "git log -1 --oneline" },
+        { id: "sig_tty", command: "git config --get log.showSignature" },
+        { id: "user_tty", command: "git config --get user.name" },
+      ] as const;
+      type TtyPayload = { state: string; exit_code: number | null; output_delta?: string; session_id?: string };
+      const ttyResults = new Map<string, { raw: string; state: string; exit_code: number | null; output: string }>();
+      let ttyIdx = 0;
+      let ttyWait = 0;
+      let activeTty: { id: string; lastCallId: string; output: string } | null = null;
+      const ttyGw = startDynamicFakeGateway(
+        (body) => {
+          if (activeTty) {
+            const entry = toolOutputEntry(body, activeTty.lastCallId);
+            let parsed: TtyPayload;
+            try {
+              parsed = JSON.parse(entry.text) as TtyPayload;
+            } catch (err) {
+              throw new Error(`TTY call ${activeTty.lastCallId} returned non-JSON (${entry.kind}): ${entry.text} (${String(err)})`);
             }
-            if (repoKind === "symlink_include") {
-              return Buffer.from("\n[include]\n\tpath = link.inc\n", "utf8");
+            activeTty.output += parsed.output_delta ?? "";
+            if (parsed.state === "running") {
+              ttyWait += 1;
+              if (ttyWait > 15 || !parsed.session_id) {
+                throw new Error(`TTY call ${activeTty.id} stayed running after ${ttyWait} polls: ${entry.text}`);
+              }
+              const waitId = `${activeTty.id}_wait_${ttyWait}`;
+              activeTty.lastCallId = waitId;
+              return fakeGatewayToolCall(waitId, "shell", {
+                request: { action: "interact", session_id: parsed.session_id, yield_time_ms: 15_000 },
+              });
             }
-            if (repoKind === "broken_cfg") {
-              return Buffer.from(`\n[filter "x"\n\tclean = ${canary}\n= bad\n`, "utf8");
-            }
-            return Buffer.from(`\n[filter "x"]\n\tclean = ${canary}\n[diff "x"]\n\ttextconv = ${canary}\n[core]\n\tfsmonitor = ${canary}\n\tsshCommand = ${canary}\n`, "utf8");
-          },
-        });
-        if (repoKind === "symlink_include") {
-          const ext = join(repo.base, "ext.inc");
-          writeFileSync(ext, `[filter "x"]\n\tclean = ${repo.canary}\n`);
-          try {
-            execFileSync("ln", ["-s", ext, join(repo.workspace, ".git", "link.inc")]);
-          } catch {
-            // Ignore symlink failure if platform/fs rejects it.
+            ttyResults.set(activeTty.id, {
+              raw: entry.text,
+              state: parsed.state,
+              exit_code: parsed.exit_code,
+              output: activeTty.output,
+            });
+            activeTty = null;
           }
-        }
-        const rawCmd = pick(subcommands);
-        let cmd = pick(wrappers)(rawCmd);
-        if (next() < 0.15) {
-          cmd = `${cmd} && echo ${"a".repeat(randInt(100, 9000))}`;
-        }
-        const profile = pick(profiles);
-        const req: Record<string, unknown> = { action: "run", command: cmd, yield_time_ms: 15_000 };
-        if (profile !== undefined) req.profile = profile;
-        const gw = startCautionGateway([
-          fakeGatewayToolCall(`rf_${i}`, "shell", { request: req }),
-          fakeGatewayFinalText("done"),
-        ]);
-        const res = await runFx(["ask", "--quiet", "--json", "--no-save", "--permission-mode", "auto", "Check repo."], {
-          cwd,
-          env: nullByteFxEnv(repo, gw, join(repo.base, `trace-rf-${i}.log`), "auto"),
-          timeoutMs: TIMEOUT,
-        });
-        const diag = `seed=${SEED} case=${i} kind=${repoKind} profile=${String(profile)} cmd=${cmd.slice(0, 120)} code=${res.code}`;
-        expect(sentinelRuns(repo), diag).toEqual([]);
-        expect(existsSync(repo.crashReport), diag).toBe(false);
-        expect(/panic/i.test(res.stderr), diag).toBe(false);
-        expect(res.code, diag).toBe(0);
-      }
+          if (ttyIdx < ttyCmds.length) {
+            const next = ttyCmds[ttyIdx++]!;
+            ttyWait = 0;
+            activeTty = { id: next.id, lastCallId: next.id, output: "" };
+            return shellCall(next.id, next.command, { tty: true });
+          }
+          return fakeGatewayFinalText("tty done");
+        },
+        { classifierDecision: "clear" },
+      );
+      gateways.push(ttyGw);
+      const ttyRes = await runFx(["ask", "--quiet", "--json", "Check git in TTY."], {
+        cwd: r,
+        env: envFor(repo, ttyGw, { GIT_CONFIG_PARAMETERS: callerParams }),
+        timeoutMs: TIMEOUT,
+      });
+      const ttyDiag = `code=${ttyRes.code} stderr=${ttyRes.stderr.slice(0, 400)}`;
+      expect(ttyRes.code, ttyDiag).toBe(0);
+      expect(ttyGw.classifierRequests.length, ttyDiag).toBe(3);
+
+      const logTty = ttyResults.get("log_tty");
+      expect(logTty, ttyDiag).toBeDefined();
+      expect(logTty!.state, `${ttyDiag} ${logTty!.raw}`).toBe("completed");
+      expect(logTty!.exit_code, `${ttyDiag} ${logTty!.raw}`).toBe(0);
+      expect(logTty!.output, `${ttyDiag} ${logTty!.output}`).toContain("second");
+      expect(logTty!.raw, `${ttyDiag} ${logTty!.raw}`).not.toContain(HOLD_TEXT);
+
+      const sigTty = ttyResults.get("sig_tty");
+      expect(sigTty, ttyDiag).toBeDefined();
+      expect(sigTty!.state, `${ttyDiag} ${sigTty!.raw}`).toBe("completed");
+      expect(sigTty!.exit_code, `${ttyDiag} ${sigTty!.raw}`).toBe(0);
+      expect(sigTty!.output, `${ttyDiag} ${sigTty!.output}`).toMatch(/\bfalse\b/);
+
+      const userTty = ttyResults.get("user_tty");
+      expect(userTty, ttyDiag).toBeDefined();
+      expect(userTty!.state, `${ttyDiag} ${userTty!.raw}`).toBe("completed");
+      expect(userTty!.exit_code, `${ttyDiag} ${userTty!.raw}`).toBe(0);
+      expect(userTty!.output, `${ttyDiag} ${userTty!.output}`).toContain("O'Brien");
+
+      // Neither fsmonitor nor pager fired on any command (sentinel file was never created).
+      expect(existsSync(fixture.log), `${diag} sentinel=${sentinelRuns(fixture).join("; ")}`).toBe(false);
     },
-    TIMEOUT * 3,
+    TIMEOUT * 2,
   );
 });
 

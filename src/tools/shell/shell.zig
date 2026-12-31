@@ -2359,7 +2359,7 @@ fn callTtyRun(
         configured,
         shell,
     ) catch |err| return runtimeFailure(ctx, err);
-    requireTtyShellAuthority(ctx, .{
+    const tty_source = requireTtyShellAuthority(ctx, .{
         .command = command,
         .resolved_cwd = cwd,
         .target_os = builtin.target.os.tag,
@@ -2394,7 +2394,14 @@ fn callTtyRun(
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
-    var bridge_variables: [child_env.bridge_variable_names.len]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_variables: [child_env.bridge_variable_names.len + 2]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_len: usize = if (bridge_registration) |registration| terminalBridgeVariables(registration, tty_variables[0..child_env.bridge_variable_names.len]).len else 0;
+    if (tty_source == .auto_classifier and placed.placement == .local) {
+        const merged = try child_env.mergeAutoGitConfigParameters(shell_arena_state.allocator(), io_mod.getenv(child_env.git_config_parameters_name));
+        tty_variables[tty_len] = .{ .name = child_env.git_pager_name, .value = "cat" };
+        tty_variables[tty_len + 1] = .{ .name = child_env.git_config_parameters_name, .value = merged orelse child_env.auto_git_config_parameters };
+        tty_len += 2;
+    }
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -2405,7 +2412,7 @@ fn callTtyRun(
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
         .identity = ctx.program_identity,
-        .environment = if (bridge_registration) |registration| terminalBridgeVariables(registration, &bridge_variables) else &.{},
+        .environment = tty_variables[0..tty_len],
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -2706,7 +2713,7 @@ fn ttyShell(
 fn requireTtyShellAuthority(
     ctx: tool_dispatch.DispatchContext,
     command_ctx: command_admission.CommandContext,
-) !void {
+) !command_admission.ShellAuthorizationSource {
     const execution_authority = ctx.execution_authority orelse
         return error.CommandAuthorityContextMismatch;
     const command_authority = switch (execution_authority) {
@@ -2720,6 +2727,7 @@ fn requireTtyShellAuthority(
     if (!shell_allowed.fingerprint.matches(command_ctx)) {
         return error.CommandAuthorityContextMismatch;
     }
+    return shell_allowed.source;
 }
 
 /// Test builds only: a test sets it to hold a tty `run` call after its start
@@ -5478,13 +5486,16 @@ test "TTY execution requires matching shell authority" {
         }, command_ctx),
     );
 
-    try requireTtyShellAuthority(.{
-        .allocator = std.testing.allocator,
-        .execution_authority = .{ .run_command = .{ .shell_allowed = .{
-            .fingerprint = .init(command_ctx),
-            .source = .auto_classifier,
-        } } },
-    }, command_ctx);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        try requireTtyShellAuthority(.{
+            .allocator = std.testing.allocator,
+            .execution_authority = .{ .run_command = .{ .shell_allowed = .{
+                .fingerprint = .init(command_ctx),
+                .source = .auto_classifier,
+            } } },
+        }, command_ctx),
+    );
 
     var changed = command_ctx;
     changed.environment = .{ .user = "/bin/bash" };

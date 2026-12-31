@@ -50,6 +50,7 @@ test {
     _ = @import("core/auth/grok_oauth.zig");
     _ = @import("core/auth/oauth.zig");
     _ = @import("core/auth/oauth_transport.zig");
+    _ = @import("core/execution/child_env_fuzz_test.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");
     _ = @import("core/cli/cli_config.zig");
     _ = @import("core/cli/cli_flags.zig");

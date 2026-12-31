@@ -549,7 +549,7 @@ describe("lean auto mode reliability", () => {
   // A routine command that reloads the startup files is checked after its
   // own reload, so it is not refused with exit 126 on every try.
   test(
-    "a routine command that reloads the startup files runs after one review",
+    "a routine command that reloads the startup files runs after two reviews",
     async () => {
       const root = createIsolatedRoot();
       runGit(root.workspace, ["init", "-q"]);
@@ -565,7 +565,10 @@ describe("lean auto mode reliability", () => {
           reloadCall("git status --short", "reload_git"),
           fakeGatewayFinalText("reloaded and ran"),
         ],
-        [fakeGatewayPermissionDecision("clear", "reload_review")],
+        [
+          fakeGatewayPermissionDecision("clear", "warmup_review"),
+          fakeGatewayPermissionDecision("clear", "reload_review"),
+        ],
       );
 
       const result = await runFx(
@@ -576,11 +579,12 @@ describe("lean auto mode reliability", () => {
       expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
       const last = gateway.requests.at(-1)!.body as string;
       expect(toolResultText(last, "warmup_git")).toContain('"exit_code":0');
-      // The reload call ran once its review cleared it.
+      // Both user-profile git calls ran once review cleared them.
       const reloaded = toolResultText(last, "reload_git");
       expect(reloaded).toContain('"exit_code":0');
-      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.classifierRequests).toHaveLength(2);
       expect(gateway.classifierRequests[0].body as string).toContain("git status --short");
+      expect(gateway.classifierRequests[1].body as string).toContain("git status --short");
     },
     TIMEOUT * 2,
   );
@@ -810,7 +814,7 @@ describe("lean auto mode reliability", () => {
       expect(initialized.exitCode).toBe(0);
       const gateway = startGateway(
         [
-          commandCall("git status --short --branch", "direct_git_status"),
+          cleanCommandCall("git status --short --branch", "direct_git_status"),
           fakeGatewayFinalText("git inspection complete"),
         ],
         [fakeGatewayPermissionDecision("clear", "approved_git_review")],
@@ -5261,7 +5265,7 @@ describe("auto mode shell admission", () => {
         { id: "rev_cat_file", command: "cat README.md", profile: "clean", expectKind: "reviewed" },
         { id: "rev_and", command: "ls && pwd", profile: "clean", expectKind: "reviewed" },
         { id: "rev_redir", command: "git status 2>&1", profile: "clean", expectKind: "reviewed" },
-        { id: "dir_git_def", command: "git status", profile: "default", expectKind: "direct" },
+        { id: "rev_git_def", command: "git status", profile: "default", expectKind: "reviewed" },
         { id: "dir_git_clean", command: "git status", profile: "clean", expectKind: "direct" },
         { id: "dir_pwd_clean", command: "pwd", profile: "clean", expectKind: "direct" },
         { id: "dir_ls_clean", command: "ls", profile: "clean", expectKind: "direct" },
@@ -5322,7 +5326,18 @@ describe("auto mode shell admission", () => {
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 
       const pools = {
-        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
+        reviewed_default: [
+          "zig build --help",
+          "npm test",
+          "node -v",
+          "which sh",
+          "ls",
+          "pwd",
+          "printf 'hi\\n'",
+          "git status",
+          "git diff",
+          "git log -n 1",
+        ],
         reviewed_clean: [
           "zig build --help",
           "npm test",
@@ -5348,9 +5363,8 @@ describe("auto mode shell admission", () => {
           "git diff",
           "git log -n 1",
         ],
-        direct_default: ["git status", "git diff", "git log -n 1"],
       } as const;
-      const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
+      const kinds = ["reviewed_default", "reviewed_clean", "direct_clean"] as const;
 
       const iterations = 18;
       const batchSize = 3;

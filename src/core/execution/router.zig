@@ -70,6 +70,7 @@ pub fn prepareAuthorizedRoute(
                 break :blk .{ .approved_shell = .{
                     .command_ctx = command_ctx,
                     .grant_epoch = shell.grant_epoch,
+                    .safe_git_env = shell.source == .auto_classifier,
                 } };
             }
             const admission = command_effect.plan(
@@ -81,6 +82,7 @@ pub fn prepareAuthorizedRoute(
             ) catch break :blk .{ .approved_shell = .{
                 .command_ctx = command_ctx,
                 .grant_epoch = shell.grant_epoch,
+                .safe_git_env = shell.source == .auto_classifier,
             } };
             switch (admission) {
                 .direct_read_only => |plan| {
@@ -92,6 +94,7 @@ pub fn prepareAuthorizedRoute(
                     break :blk .{ .approved_shell = .{
                         .command_ctx = command_ctx,
                         .grant_epoch = shell.grant_epoch,
+                        .safe_git_env = shell.source == .auto_classifier,
                     } };
                 },
             }
@@ -354,4 +357,32 @@ test "router keeps a local command on its own route beside a sandbox launch" {
     var route = try prepareAuthorizedRoute(std.testing.allocator, ctx, directAuthority(ctx));
     defer route.deinit(std.testing.allocator);
     try std.testing.expect(route == .direct_read_only);
+}
+
+test "router enables safe_git_env only for local auto_classifier shell routes" {
+    const provider = [_][]const u8{"/opt/fx/vercel.sh"};
+    const sandbox: launch.Launch = .{
+        .provider = &provider,
+        .state_dir = "/tmp/state",
+        .workspace_root = "/tmp",
+        .grace_ms = 2500,
+    };
+    const local_ctx = context("git status", false);
+    var user_ctx = local_ctx;
+    user_ctx.environment = .{ .user = "/bin/zsh" };
+    for ([_]command_admission.CommandContext{ user_ctx, context("echo hi", false) }) |ctx| {
+        for (std.enums.values(command_admission.ShellAuthorizationSource)) |source| {
+            var route = try prepareAuthorizedRoute(std.testing.allocator, ctx, shellAuthority(ctx, source));
+            defer route.deinit(std.testing.allocator);
+            try std.testing.expectEqual(source == .auto_classifier, route.approved_shell.safe_git_env);
+        }
+    }
+    if (comptime experiment_build.included and !host_target.is_wasm) {
+        var remote_ctx = user_ctx;
+        remote_ctx.placement = .remote;
+        remote_ctx.sandbox = &sandbox;
+        var remote_route = try prepareAuthorizedRoute(std.testing.allocator, remote_ctx, shellAuthority(remote_ctx, .auto_classifier));
+        defer remote_route.deinit(std.testing.allocator);
+        try std.testing.expect(!remote_route.approved_shell.safe_git_env);
+    }
 }

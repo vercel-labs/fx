@@ -1141,9 +1141,9 @@
       "iterations": 400000
     },
     {
-      "name": "collect_git_target_dirs",
+      "name": "merge_auto_git_config_parameters",
       "module": "fx",
-      "test": "collectGitTargetDirs stays bounded and fails closed on fuzzed commands",
+      "test": "mergeAutoGitConfigParameters stays bounded and produces valid git config syntax",
       "iterations": 400000
     },
     {

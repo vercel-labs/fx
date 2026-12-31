@@ -285,6 +285,41 @@ pub fn removeBridgeNames(environment: *std.process.Environ.Map, tell: Tell) void
     }
 }
 
+pub const git_pager_name = "GIT_PAGER";
+pub const git_config_parameters_name = "GIT_CONFIG_PARAMETERS";
+pub const auto_git_config_parameters = "'core.fsmonitor=false' 'log.showSignature=false'";
+
+/// Appends `auto_git_config_parameters` to `existing` when `existing` matches
+/// Git's `sq_dequote_to_argv` syntax (non-empty single-quoted entries, no leading
+/// whitespace or NUL); else returns null so callers use the constant. Caller frees.
+pub fn mergeAutoGitConfigParameters(alloc: std.mem.Allocator, existing: ?[]const u8) std.mem.Allocator.Error!?[]u8 {
+    const s = existing orelse return null;
+    if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return null;
+    var i: usize = 0;
+    while (i < s.len) {
+        const entry_start = i;
+        while (true) {
+            if (i >= s.len or s[i] != '\'') return null;
+            i = (std.mem.findScalarPos(u8, s, i + 1, '\'') orelse return null) + 1;
+            if (i == s.len or std.mem.findScalar(u8, " \t\n\r", s[i]) != null) break;
+            if (i + 1 >= s.len or s[i] != '\\' or (s[i + 1] != '\'' and s[i + 1] != '!')) return null;
+            i += 2;
+        }
+        if (i - entry_start == 2) return null;
+        while (i < s.len and std.mem.findScalar(u8, " \t\n\r", s[i]) != null) i += 1;
+    }
+    return try std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, s, " \t\n\r"), " ", auto_git_config_parameters });
+}
+
+/// Sets `GIT_PAGER=cat` and appends `auto_git_config_parameters` to a valid
+/// `GIT_CONFIG_PARAMETERS` value (or replaces an absent/malformed one).
+pub fn applyAutoGit(environment: *std.process.Environ.Map) std.mem.Allocator.Error!void {
+    const merged = try mergeAutoGitConfigParameters(environment.allocator, environment.get(git_config_parameters_name));
+    defer if (merged) |buf| environment.allocator.free(buf);
+    try environment.put(git_pager_name, "cat");
+    try environment.put(git_config_parameters_name, merged orelse auto_git_config_parameters);
+}
+
 /// Removes every variable in `own_credential_names` from `environment`
 /// (including empty values) without preserving order, and returns how many
 /// were removed. `VERCEL_OIDC_TOKEN` is intentionally preserved.
@@ -916,5 +951,71 @@ test "removeOwnCredentials fuzz preserves non-target entries" {
         try expectSameMap(&expected, &map);
         try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&map));
         try expectSameMap(&expected, &map);
+    }
+}
+
+test "mergeAutoGitConfigParameters and applyAutoGit handle valid, escaped, and malformed inputs" {
+    const alloc = std.testing.allocator;
+    const suffix = auto_git_config_parameters;
+    for ([_]?[]const u8{
+        null,
+        "",
+        "   \t ",
+        " 'user.name=Alice'",
+        "''",
+        "'user.name=a''b'",
+        "'user.name=unclosed",
+        "user.name=unquoted",
+        "'user.name=a'\\'",
+        "'user.name=a'\\x'b'",
+        "'user.name=a'\\",
+        "'user.name=a\x00b'",
+        "'user.name=A'\x0b'user.email=b@c'",
+        "'user.name=A'\x0c'user.email=b@c'",
+        "'user.name=A'\x0b",
+        "'user.name=A'\x0c",
+    }) |bad| {
+        try std.testing.expectEqual(@as(?[]u8, null), try mergeAutoGitConfigParameters(alloc, bad));
+    }
+    const valid_cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "'user.name=Alice'", .want = "'user.name=Alice' " ++ suffix },
+        .{ .in = "'a.b=1'  'c.d=2' ", .want = "'a.b=1'  'c.d=2' " ++ suffix },
+        .{ .in = "'user.name=O'\\''Brien'", .want = "'user.name=O'\\''Brien' " ++ suffix },
+        .{ .in = "'user.name=Hi'\\!'there'", .want = "'user.name=Hi'\\!'there' " ++ suffix },
+        .{ .in = "'core.fsmonitor=true'", .want = "'core.fsmonitor=true' " ++ suffix },
+    };
+    for (valid_cases) |case| {
+        const merged = (try mergeAutoGitConfigParameters(alloc, case.in)).?;
+        defer alloc.free(merged);
+        try std.testing.expectEqualStrings(case.want, merged);
+    }
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(git_pager_name, "less");
+    try env.put(git_config_parameters_name, "'user.name=O'\\''Brien'");
+    try applyAutoGit(&env);
+    try std.testing.expectEqualStrings("cat", env.get(git_pager_name).?);
+    try std.testing.expectEqualStrings("'user.name=O'\\''Brien' " ++ suffix, env.get(git_config_parameters_name).?);
+
+    for ([_][]const u8{ "'unclosed", "'user.name=A'\x0b'user.email=b@c'", "'user.name=A'\x0c" }) |bad_env| {
+        try env.put(git_config_parameters_name, bad_env);
+        try applyAutoGit(&env);
+        try std.testing.expectEqualStrings(suffix, env.get(git_config_parameters_name).?);
+    }
+
+    // Fixed-seed fuzz: arbitrary bytes never panic and always produce non-empty output.
+    var prng = std.Random.DefaultPrng.init(0x2026_1231);
+    const rng = prng.random();
+    const alphabet = "'\\! ab=\t\n\r\x0b\x0c\x00";
+    var buf: [32]u8 = undefined;
+    for (0..500) |_| {
+        const n = rng.uintLessThan(usize, buf.len + 1);
+        for (buf[0..n]) |*b| b.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        if (try mergeAutoGitConfigParameters(alloc, buf[0..n])) |out| {
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+            try std.testing.expect(std.mem.findScalar(u8, out, 0) == null);
+        }
     }
 }
