@@ -162,18 +162,25 @@ function toolResults(body: string): string[] {
   return prompt.filter((message) => message.role === "tool").map((message) => JSON.stringify(message.content));
 }
 
+type Host = {
+  session: TmuxSession;
+  ws: string;
+  /// What each subagent's model has read so far, one for each tool call.
+  results: Record<string, string[]>;
+  /// How many of its steps each subagent may take after its first.
+  next: Record<string, number>;
+  statuses: string[];
+  reviews: () => number;
+  /// How many questions fx has opened.
+  asked: () => number;
+  onDone: (name: string, act: (body: string) => Response | null) => void;
+};
+
 /// Main starts subagents in `ask` mode and ends its turn without an answer, so
 /// each of their questions is lent to main's screen.
 async function withAskingSubagents(
   work: Record<string, Step[]>,
-  run: (host: {
-    session: TmuxSession;
-    ws: string;
-    results: Record<string, string[]>;
-    statuses: string[];
-    reviews: () => number;
-    onDone: (name: string, act: (body: string) => Response | null) => void;
-  }) => Promise<void>,
+  run: (host: Host) => Promise<void>,
   // `hold` holds a subagent's model before a step, and `review` every safety
   // review. With `launched`, the subagents belong to a second instance.
   { hold = {}, review, mode = "ask", launched = false }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean } = {},
@@ -195,8 +202,10 @@ async function withAskingSubagents(
   }));
   for (const name of names) writeFileSync(join(ws, `${name}-edit.txt`), "0\n");
   const results: Record<string, string[]> = {};
+  const next: Record<string, number> = {};
   const statuses: string[] = [];
   const acts: Record<string, (body: string) => Response | null> = {};
+  let stopped = false;
   const gw = startDynamicFakeGateway(async (body) => {
     const child = subagentName(body);
     if (child) {
@@ -207,6 +216,7 @@ async function withAskingSubagents(
       if (seen.length === 0) return toolCall(`${child}_read`, "read_file", { path: `${child}-edit.txt` });
       const n = seen.length - 1;
       await hold[`${child}${n}`];
+      while (n > (next[child] ?? 0) && !stopped) await Bun.sleep(10);
       const step = steps[n];
       if (!step) return sseText(`${child}_done`, `${child.toUpperCase()}_DONE`);
       const edits = steps.slice(0, n).filter((each) => each.tool === "edit" && each.done).length;
@@ -251,7 +261,12 @@ async function withAskingSubagents(
       await session.waitForComposer(15_000);
     }
     await session.sendText("START_LENT");
-    await run({ session, ws, results, statuses, reviews: () => gw.classifierRequests.length, onDone: (name, act) => { acts[name] = act; } });
+    await run({
+      session, ws, results, next, statuses,
+      reviews: () => gw.classifierRequests.length,
+      asked: () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=approval_requested").length - 1 : 0),
+      onDone: (name, act) => { acts[name] = act; },
+    });
     for (const [name, steps] of Object.entries(work)) {
       const said = results[name]!.filter((result) => result.includes("user_denied")).length;
       expect(said, `${name} reads a no only where the person gave one`).toBe(steps.slice(0, results[name]!.length - 1).filter((step) => !step.done).length);
@@ -265,6 +280,7 @@ async function withAskingSubagents(
     throw error;
   } finally {
     if (session) await session.kill().catch(() => {});
+    stopped = true;
     gw.stop();
     proxy.close();
     rmSync(ws, { recursive: true, force: true });
@@ -283,7 +299,7 @@ const askingName = (pane: string) => /Subagent (\w+) needs permission/.exec(stri
 
 /// Waits until one of `names` asks its next question, and returns its name. A
 /// question refused without asking fails here at once, with what the subagent read.
-async function nextQuestion(session: TmuxSession, results: Record<string, string[]>, at: Record<string, number>): Promise<string> {
+async function nextQuestion({ session, results }: Host, at: Record<string, number>): Promise<string> {
   const deadline = Date.now() + 25_000;
   for (;;) {
     for (const [asker, step] of Object.entries(at)) {
@@ -299,18 +315,25 @@ async function nextQuestion(session: TmuxSession, results: Record<string, string
 }
 
 /// Answers `name`'s question `step` with `key`. fx ignores a yes that comes
-/// before the question is drawn whole, so the key goes again, as a person's would.
-async function answer(session: TmuxSession, name: string, step: number, key: string, results: Record<string, string[]>) {
-  await nextQuestion(session, results, { [name]: step });
-  for (let press = 0; press < 5; press += 1) {
-    await session.sendKeys(key);
-    const deadline = Date.now() + 2_500;
-    while (Date.now() < deadline) {
-      if ((results[name] ?? []).length > step + 1) return;
-      await Bun.sleep(25);
+/// before the question is drawn whole, so the key goes again, as a person's
+/// would. The subagent goes on once its question has left the screen, so the
+/// old one is never taken for the next.
+async function answer(host: Host, name: string, step: number, key: string) {
+  const { session, results, next } = host;
+  await nextQuestion(host, { [name]: step });
+  const deadline = Date.now() + 25_000;
+  for (let pressed = 0; ; await Bun.sleep(25)) {
+    const open = askingName(await session.capturePane()) === name;
+    if ((results[name] ?? []).length > step + 1) {
+      if (open) continue;
+      next[name] = step + 1;
+      return;
     }
+    if (Date.now() > deadline) throw new Error(`${key} did not answer ${name}'s question ${step}:\n${await session.capturePane()}`);
+    if (!open || Date.now() - pressed < 2_500) continue;
+    await session.sendKeys(key);
+    pressed = Date.now();
   }
-  throw new Error(`${key} did not answer ${name}'s question ${step}:\n${await session.capturePane()}`);
 }
 
 // Every tool twice or more, and every way to answer: once, a second question of
@@ -605,8 +628,9 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
   }, 90_000);
 
   test("a subagent asks again after each answer given on main's screen", async () => {
-    await withAskingSubagents({ asker: EVERY_ANSWER }, async ({ session, ws, results, statuses }) => {
-      for (const [n, step] of EVERY_ANSWER.entries()) await answer(session, "asker", n, step.key, results);
+    await withAskingSubagents({ asker: EVERY_ANSWER }, async (host) => {
+      const { session, ws, statuses } = host;
+      for (const [n, step] of EVERY_ANSWER.entries()) await answer(host, "asker", n, step.key);
       await session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT") && !askingName(pane), 25_000);
       expectWorkDone(ws, "asker", EVERY_ANSWER);
       await session.waitForComposer(20_000);
@@ -618,10 +642,11 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
   }, TIMEOUT_MS);
 
   test("a subagent asks again after each answer given on its own screen", async () => {
-    await withAskingSubagents({ asker: EVERY_ANSWER }, async ({ session, ws, results }) => {
+    await withAskingSubagents({ asker: EVERY_ANSWER }, async (host) => {
+      const { session, ws } = host;
       await session.waitForPane((pane) => askingName(pane) === "asker", 25_000);
       await showAgent(session, "asker");
-      for (const [n, step] of EVERY_ANSWER.entries()) await answer(session, "asker", n, step.key, results);
+      for (const [n, step] of EVERY_ANSWER.entries()) await answer(host, "asker", n, step.key);
       await session.waitForPane((pane) => stripAnsi(pane).includes("ASKER_DONE"), 25_000);
       expectWorkDone(ws, "asker", EVERY_ANSWER);
     });
@@ -635,11 +660,12 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       { tool: "shell", key: "1", done: true },
       { tool: "shell", key: "1", done: true },
     ];
-    await withAskingSubagents({ alpha: steps, beta: steps }, async ({ session, ws, results }) => {
+    await withAskingSubagents({ alpha: steps, beta: steps }, async (host) => {
+      const { ws } = host;
       const at: Record<string, number> = { alpha: 0, beta: 0 };
       for (let answered = 0; answered < steps.length * 2; answered += 1) {
-        const name = await nextQuestion(session, results, at);
-        await answer(session, name, at[name]!, steps[at[name]!]!.key, results);
+        const name = await nextQuestion(host, at);
+        await answer(host, name, at[name]!, steps[at[name]!]!.key);
         at[name] = at[name]! + 1;
       }
       for (const name of ["alpha", "beta"]) expectWorkDone(ws, name, steps);
@@ -649,11 +675,12 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
   test("a subagent closed while main's screen shows its question leaves the next one to ask", async () => {
     const other = deferred();
     const write: Step = { tool: "write", key: "1", done: true };
-    await withAskingSubagents({ alpha: [write, write, write], beta: [write, write] }, async ({ session, ws, results, onDone }) => {
+    await withAskingSubagents({ alpha: [write, write, write], beta: [write, write] }, async (host) => {
+      const { session, ws, onDone } = host;
       // Beta finishes first, so its report starts the turn in which main
       // closes alpha while alpha's second question is on screen.
-      await answer(session, "alpha", 0, "1", results);
-      await nextQuestion(session, results, { alpha: 1 });
+      await answer(host, "alpha", 0, "1");
+      await nextQuestion(host, { alpha: 1 });
       let closed = false;
       onDone("beta", (body) => {
         if (closed) return null;
@@ -662,8 +689,8 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       });
       await showAgent(session, "beta");
       other.resolve();
-      await answer(session, "beta", 0, "1", results);
-      await answer(session, "beta", 1, "1", results);
+      await answer(host, "beta", 0, "1");
+      await answer(host, "beta", 1, "1");
       await showAgent(session, "main");
       await session.waitForPane((pane) => closed && !askingName(pane) && stripAnsi(pane).includes("MAIN_LEAVES_IT"), 25_000);
       expect(existsSync(join(ws, "alpha-1.txt"))).toBe(false);
@@ -673,8 +700,9 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
 
   test("a second instance's subagent asks again after an answer on that instance's screen", async () => {
     const steps = EVERY_ANSWER.slice(0, 4);
-    await withAskingSubagents({ asker: steps }, async ({ session, ws, results }) => {
-      for (const [n, step] of steps.entries()) await answer(session, "asker", n, step.key, results);
+    await withAskingSubagents({ asker: steps }, async (host) => {
+      const { ws } = host;
+      for (const [n, step] of steps.entries()) await answer(host, "asker", n, step.key);
       expectWorkDone(ws, "asker", steps);
     }, { launched: true });
   }, TIMEOUT_MS);
@@ -683,10 +711,11 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     test(`main's approve reaches the question that waits, not the one the person answered${launched ? ", in a second instance" : ""}`, async () => {
       const other = deferred();
       const write: Step = { tool: "write", key: "1", done: true };
-      await withAskingSubagents({ alpha: [write, write], beta: [] }, async ({ session, ws, results, onDone }) => {
+      await withAskingSubagents({ alpha: [write, write], beta: [] }, async (host) => {
+        const { session, ws, results, onDone } = host;
         try {
-          await answer(session, "alpha", 0, "1", results);
-          await nextQuestion(session, results, { alpha: 1 });
+          await answer(host, "alpha", 0, "1");
+          await nextQuestion(host, { alpha: 1 });
           let told = "";
           onDone("beta", (body) => {
             const result = toolResults(body).find((each) => each.includes('"approve_alpha"'));
@@ -711,9 +740,10 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       const review = deferred(), other = deferred();
       // A command, since main's own check of it needs the reviewer.
       const steps: Step[] = [{ tool: "shell", key, done: key === "1" }, { tool: "shell", key: "3", done: false }];
-      await withAskingSubagents({ alpha: steps, beta: [] }, async ({ session, ws, results, reviews, onDone }) => {
+      await withAskingSubagents({ alpha: steps, beta: [] }, async (host) => {
+        const { session, ws, reviews, asked, onDone } = host;
         try {
-          await nextQuestion(session, results, { alpha: 0 });
+          await nextQuestion(host, { alpha: 0 });
           // Beta's report starts the turn in which main approves alpha's
           // question; main's safety review of it hangs.
           let approved = false;
@@ -726,14 +756,13 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
           });
           other.resolve();
           await session.waitForPane(() => reviews() > 0, 25_000);
-          await answer(session, "alpha", 0, key, results);
+          await answer(host, "alpha", 0, key);
           // The second question waits before main's check of the first ends.
-          await session.waitForPane((pane) => stripAnsi(pane).includes("alpha") && (results.alpha ?? []).length === 2, 10_000);
-          await Bun.sleep(500);
+          await session.waitForPane(() => asked() === 2, 10_000);
           review.resolve();
           await session.waitForPane(() => told !== "", 25_000);
           expect(told).toContain("no longer waiting");
-          await answer(session, "alpha", 1, "3", results);
+          await answer(host, "alpha", 1, "3");
           expectWorkDone(ws, "alpha", steps);
         } finally {
           other.resolve();
@@ -758,12 +787,13 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         if (random() < 0.4) work[name]!.push({ tool: pick(["write", "shell"] as const), key: "2", done: true });
       }
       try {
-        await withAskingSubagents(work, async ({ session, ws, results }) => {
+        await withAskingSubagents(work, async (host) => {
+          const { ws } = host;
           const at: Record<string, number> = Object.fromEntries(Object.keys(work).map((name) => [name, 0]));
           for (let left = Object.values(work).flat().length; left > 0; left -= 1) {
-            const name = await nextQuestion(session, results, at);
+            const name = await nextQuestion(host, at);
             const allowsRest = work[name]![at[name]!]!.key === "2";
-            await answer(session, name, at[name]!, work[name]![at[name]!]!.key, results);
+            await answer(host, name, at[name]!, work[name]![at[name]!]!.key);
             at[name] = at[name]! + 1;
             // The other one's questions of that kind need no answer any more.
             if (allowsRest) return;
