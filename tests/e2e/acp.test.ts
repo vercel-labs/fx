@@ -28164,6 +28164,123 @@ describe("acp: model-independent", () => {
     TIMEOUT * 3,
   );
 
+  const runSubagentBridgeModeSequence = async (label: string, modes: ReadonlyArray<"full-access" | "ask" | "auto">) => {
+    const root = mcpCallRoot(`subagent-mode-${label}`, askSettings);
+    const fx = JSON.stringify(FX_BIN);
+    const command = [
+      "echo ready > ready",
+      `i=0`,
+      `while [ "$i" -lt ${modes.length} ]; do`,
+      `  while [ ! -f "step-$i.go" ]; do [ -f stop ] && exit 0; sleep 0.02; done`,
+      `  ${fx} mcp call ${MCP_TOOL_NAME} "{\\"text\\":\\"s$i\\"}" > "out-$i.json" 2> "err-$i.txt"`,
+      `  echo $? > "code-$i"`,
+      `  i=$((i + 1))`,
+      `done`,
+    ].join("\n");
+    const delegateId = "subagent_mode_delegate";
+    const childShellId = "subagent_mode_shell";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+      if (!body.includes('"name":"subagent"')) {
+        if (body.includes(childShellId)) return finalText("CHILD_DONE");
+        return fakeShellRun(childShellId, command);
+      }
+      if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+      if (body.includes(delegateId)) return finalText("MAIN_IDLE");
+      return fakeGatewayToolCall(delegateId, "subagent", {
+        request: { action: "message", agent: "worker", message: "Run the bridge call sequence." },
+      });
+    }, { classifierDecision: "clear" });
+    let acp: AcpClient | null = null;
+    try {
+      ({ acp } = await startMcpCallSession(root, gateway, "full-access", { FX_TRACE_SCOPES: "acp,mcp,mcp-call,subagent" }));
+      acp.setPermissionOption("reject_once");
+      const promptId = 8100;
+      let nextId = 8101;
+      let permCount = 0;
+      const pending = new Map<number, (msg: any) => void>();
+      const pump = (async () => {
+        while (true) {
+          const message = await acp!.readLine(TIMEOUT * 3) as any;
+          if (message.method === "session/request_permission") permCount += 1;
+          if (typeof message.id === "number") {
+            const resolve = pending.get(message.id);
+            if (resolve) {
+              pending.delete(message.id);
+              resolve(message);
+            }
+          }
+          if (message.id === promptId) return message;
+        }
+      })();
+      pump.catch(() => {});
+      const setMode = (modeId: "full-access" | "ask" | "auto") =>
+        new Promise<any>((resolve) => {
+          const id = nextId++;
+          pending.set(id, resolve);
+          acp!.send({ jsonrpc: "2.0", id, method: "session/set_mode", params: { modeId } });
+        });
+
+      sendPrompt(acp, promptId, "Delegate the bridge call sequence.");
+      expect(await waitForValue(join(root.workspace, "ready"), TIMEOUT), `child shell never started; trace=${root.trace}`).toBe("ready");
+
+      for (let i = 0; i < modes.length; i++) {
+        const mode = modes[i]!;
+        const switched = await setMode(mode);
+        expect(switched.error).toBeUndefined();
+        const permsBefore = permCount;
+        writeFileSync(join(root.workspace, `step-${i}.go`), "");
+        const code = await waitForValue(join(root.workspace, `code-${i}`), TIMEOUT);
+        const out = fileValue(join(root.workspace, `out-${i}.json`));
+        const err = fileValue(join(root.workspace, `err-${i}.txt`));
+        const detail = `step=${i} mode=${mode} code=${code} permsBefore=${permsBefore} permCount=${permCount} out=${JSON.stringify(out)} err=${JSON.stringify(err)} trace=${root.trace}`;
+        if (mode === "full-access") {
+          expect(code, detail).toBe("0");
+          expect(out, detail).toContain("MODERN_MCP_TOOL_RESULT");
+          expect(permCount, detail).toBe(permsBefore);
+        } else {
+          expect(code, detail).not.toBe("0");
+          expect(out, detail).not.toContain("MODERN_MCP_TOOL_RESULT");
+          expect(permCount, detail).toBeGreaterThan(permsBefore);
+        }
+      }
+
+      const promptResult = await pump;
+      expect(promptResult.result.stopReason).toBe("end_turn");
+      expect(acp.stderr).toBe("");
+    } finally {
+      writeFileSync(join(root.workspace, "stop"), "");
+      await acp?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  };
+
+  test(
+    "ACP: a subagent's fx mcp call follows mid-turn session/set_mode changes between full-access, ask, and auto",
+    async () => {
+      await runSubagentBridgeModeSequence("deterministic", ["full-access", "ask", "auto", "full-access"]);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "ACP: a subagent's fx mcp call follows randomized mid-turn session/set_mode changes across 20 seeds",
+    async () => {
+      const palette = ["full-access", "ask", "auto"] as const;
+      const modes: Array<"full-access" | "ask" | "auto"> = [];
+      for (let i = 0; i < 20; i++) {
+        let state = (0x20261229 + i * 0x9e3779b9) >>> 0;
+        state = Math.imul(state ^ (state >>> 16), 0x85ebca6b) >>> 0;
+        state = Math.imul(state ^ (state >>> 13), 0xc2b2ae35) >>> 0;
+        state = (state ^ (state >>> 16)) >>> 0;
+        modes.push(palette[state % palette.length]!);
+      }
+      await runSubagentBridgeModeSequence("seeded-20", modes);
+    },
+    TIMEOUT * 6,
+  );
+
   // After a server is dropped or changed, the view a working subagent was given
   // holds no longer: its call on that server ends cancelled, and its later MCP
   // calls are refused, on every server, with the cause: the servers changed.

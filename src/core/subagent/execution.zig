@@ -542,7 +542,7 @@ pub const TurnContext = struct {
         return self.hosted_worker orelse &self.worker;
     }
 
-    fn resolveLiveAuthority(
+    pub fn resolveLiveAuthority(
         self: *TurnContext,
         alloc: Allocator,
     ) authority_mod.Error!authority_mod.Snapshot {

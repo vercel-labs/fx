@@ -231,20 +231,34 @@ const McpCallRun = struct {
     }
 };
 
-/// Runs on a bridge thread: one request's check and call, built from the
-/// run's context now, with its own copy of the sign-in.
-fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
-    var ctx = blk: {
+fn mcpCallStopped(context: *const Context, cancel: ?*std.atomic.Value(bool)) bool {
+    return context.mcp_call.ended.load(.seq_cst) or
+        context.cancel.load(.seq_cst) or
+        (cancel != null and cancel.?.load(.acquire));
+}
+
+fn buildMcpCallContext(context: *Context, arena: Allocator, cancel: ?*std.atomic.Value(bool), ctx: *tool_runtime.Context) anyerror!void {
+    if (mcpCallStopped(context, cancel)) return error.AgentEnded;
+    {
         context.credential_mutex.lockUncancelable(io_mod.getIo());
         defer context.credential_mutex.unlock(io_mod.getIo());
-        var ctx = context.toolContext();
+        ctx.* = context.toolContext();
         ctx.api_key = try arena.dupe(u8, ctx.api_key);
         ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
         ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
-        break :blk ctx;
-    };
+    }
+    const snap = context.turn.resolveLiveAuthority(arena) catch |err|
+        return if (err == error.ChildNotAttached) error.AgentEnded else err;
+    if (mcpCallStopped(context, cancel)) return error.AgentEnded;
+    ctx.permission_mode = snap.permission_mode;
+    ctx.permission_rules = snap.rules;
+    ctx.permission_grants = snap.grants;
+    ctx.session_grants = snap.grants;
+    const state = try arena.create(@TypeOf(snap.permission_state));
+    state.* = snap.permission_state;
+    ctx.permission_state_override = state;
+    ctx.advertised_dynamic_tool_names = snap.integrations;
+    if (snap.mcp_view == null) ctx.mcp_access = .disabled;
     // Its prompts go to the parent, as the child's own direct calls' do.
     const asker = try arena.create(RunAsker);
     asker.* = .{ .context = context };
@@ -252,7 +266,15 @@ fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.O
     // No command of its own, and no part of the run's cancel.
     ctx.mcp_call_agent = null;
     ctx.cancel_flag = null;
-    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+}
+
+/// Runs on a bridge thread: one request's check and call, built from the
+/// run's context now, with its own copy of the sign-in and live authority.
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    var bridge: tool_runtime.BridgeContext = .{ .ctx = undefined };
+    try buildMcpCallContext(context, arena, opening.cancel, &bridge.ctx);
+    return tool_runtime.openBridgeRequest(arena, bridge, opening);
 }
 
 /// The child's prompter, which a run's end can stop (`McpCallRun.end`).
@@ -3306,6 +3328,372 @@ test "subagent runtimeDeps explicit cancel and detached command isolation fuzz" 
             if (!ok) {
                 std.debug.print("seed=0x{x} live_trial={d} slot={d} expect_stop={} mode={t}\n", .{ seed, trial, i, expect_stop[i], mode });
                 return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+const McpCallLiveAuthTest = struct {
+    const session_permission_state = @import("../permissions/session_permission_state.zig");
+    const child_id = "child-live-auth";
+
+    const Host = struct {
+        mode: ?types.PermissionMode = .yolo,
+        integrations: []const []const u8 = &.{},
+        rules: types.PermissionRuleSet = .{},
+        grants: []const types.PermissionGrant = &.{},
+        permission_state: session_permission_state.State = .{},
+        mcp_view: ?mcp_access.View = null,
+        fail_unavailable: bool = false,
+        resolve_calls: usize = 0,
+        mutex_held_during_resolve: bool = false,
+        credential_mutex: ?*std.Io.Mutex = null,
+        flip_ended: ?*std.atomic.Value(bool) = null,
+        flip_ctx_cancel: ?*std.atomic.Value(bool) = null,
+        flip_open_cancel: ?*std.atomic.Value(bool) = null,
+
+        fn resolve(raw: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.resolve_calls += 1;
+            if (self.credential_mutex) |mutex| {
+                if (mutex.tryLock()) mutex.unlock(io_mod.getIo()) else self.mutex_held_during_resolve = true;
+            }
+            if (self.flip_ended) |flag| flag.store(true, .seq_cst);
+            if (self.flip_ctx_cancel) |flag| flag.store(true, .seq_cst);
+            if (self.flip_open_cancel) |flag| flag.store(true, .release);
+            if (self.fail_unavailable) return error.HostAuthorityUnavailable;
+            return authority_mod.HostAuthority.captureWithPermissionStateAndMcpView(
+                alloc,
+                &.{},
+                self.integrations,
+                self.rules,
+                self.grants,
+                self.permission_state,
+                if (self.mcp_view) |*view| view else null,
+            );
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.mode;
+        }
+    };
+
+    base: DetachedCancelTest = undefined,
+    host_state: Host = .{},
+    resolver: authority_mod.Resolver = undefined,
+    admitted_view: mcp_access.View = undefined,
+    live_view: mcp_access.View = undefined,
+    saved_admitted_view: ?mcp_access.View = null,
+
+    fn makeView(alloc: Allocator, gen: u64, owner: []const u8, parent: []const u8, server_names: []const []const u8) !mcp_access.View {
+        const servers = try alloc.alloc(mcp_access.ServerIdentity, server_names.len);
+        var count: usize = 0;
+        errdefer {
+            for (servers[0..count]) |*s| s.deinit(alloc);
+            alloc.free(servers);
+        }
+        for (server_names, 0..) |name, i| {
+            servers[i] = .{ .name = try alloc.dupe(u8, name) };
+            count += 1;
+        }
+        const owned_owner = try alloc.dupe(u8, owner);
+        errdefer alloc.free(owned_owner);
+        const owned_parent = try alloc.dupe(u8, parent);
+        errdefer alloc.free(owned_parent);
+        return .{
+            .runtime_generation = gen,
+            .owner_id = owned_owner,
+            .parent_id = owned_parent,
+            .servers = servers,
+            .tools = try alloc.alloc(mcp_access.ToolIdentity, 0),
+        };
+    }
+
+    fn init(self: *McpCallLiveAuthTest, alloc: Allocator) !void {
+        self.* = .{};
+        try self.base.init(alloc);
+        errdefer self.base.deinit(alloc);
+
+        var registry = try child_state.Registry.init(alloc, self.base.parent.parent.id());
+        defer registry.deinit(alloc);
+        var work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "work-1"),
+            .message = try alloc.dupe(u8, "run"),
+            .permission_mode = .yolo,
+            .created_at_ms = 1,
+        };
+        defer work.deinit(alloc);
+        try registry.appendOneOff(alloc, child_id, work);
+        try self.base.parent.stateStore().save(alloc, registry);
+
+        self.admitted_view = try makeView(alloc, 1, child_id, self.base.parent.parent.id(), &.{"admitted"});
+        errdefer self.admitted_view.deinit(alloc);
+        self.live_view = try makeView(alloc, 2, child_id, self.base.parent.parent.id(), &.{ "admitted", "extra" });
+        errdefer self.live_view.deinit(alloc);
+
+        self.base.admission.deinit(alloc);
+        self.base.admission = try domain.captureAdmission(alloc, .{
+            .parent_id = self.base.parent.parent.id(),
+            .source_id = self.base.parent.parent.id(),
+            .model = "parent-model",
+            .effort = .auto,
+            .permission_mode = .yolo,
+            .mcp_view = self.admitted_view,
+        });
+        self.base.context.admission = self.base.admission;
+        self.base.context.config.tool_context.api_key = "initial-key";
+        self.base.context.config.tool_context.gateway_team = "team-a";
+        self.base.context.config.tool_context.account_id = "acct-1";
+
+        self.host_state = .{
+            .mode = .yolo,
+            .mcp_view = self.live_view,
+            .credential_mutex = &self.base.context.credential_mutex,
+        };
+        self.resolver = .{
+            .children = &self.base.parent.children,
+            .root_id = self.base.parent.parent.id(),
+            .host = .{
+                .context = &self.host_state,
+                .resolve_fn = Host.resolve,
+                .parent_permission_mode_fn = Host.parentMode,
+            },
+        };
+        self.base.turn.child_id = child_id;
+        self.base.turn.live_authority = &self.resolver;
+    }
+
+    fn setAdmittedViewPresent(self: *McpCallLiveAuthTest, present: bool) void {
+        if (present) {
+            if (self.base.context.admission.mcp_view == null) {
+                self.base.context.admission.mcp_view = self.saved_admitted_view;
+                self.saved_admitted_view = null;
+            }
+        } else {
+            if (self.base.context.admission.mcp_view) |view| {
+                self.saved_admitted_view = view;
+                self.base.context.admission.mcp_view = null;
+            }
+        }
+    }
+
+    fn deinit(self: *McpCallLiveAuthTest, alloc: Allocator) void {
+        self.setAdmittedViewPresent(true);
+        self.base.admission = self.base.context.admission;
+        self.live_view.deinit(alloc);
+        self.admitted_view.deinit(alloc);
+        self.base.deinit(alloc);
+    }
+
+    fn build(self: *McpCallLiveAuthTest, arena: Allocator, cancel: ?*std.atomic.Value(bool)) anyerror!tool_runtime.Context {
+        var ctx: tool_runtime.Context = undefined;
+        try buildMcpCallContext(&self.base.context, arena, cancel, &ctx);
+        return ctx;
+    }
+
+    fn makeDenyState(alloc: Allocator, canonical: []const u8) !session_permission_state.State {
+        const key = try session_permission_state.RuleKey.init(.command, canonical);
+        var applied = try session_permission_state.apply(alloc, .{}, .{ .set = .{
+            .key = key,
+            .display_identity = canonical,
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        return applied.takeApplied() orelse error.TestUnexpectedResult;
+    }
+};
+
+test "openMcpCall resolves live authority, updates fields, drops null mcp_view, and fails closed" {
+    const alloc = std.testing.allocator;
+    var f: McpCallLiveAuthTest = undefined;
+    try f.init(alloc);
+    defer f.deinit(alloc);
+
+    var live_state = try McpCallLiveAuthTest.makeDenyState(alloc, "rm -rf /tmp/test");
+    defer live_state.deinit(alloc);
+    var live_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("run_command"),
+        .pattern = @constCast("echo denied"),
+        .action = .deny,
+    }};
+    var live_grants = [_]types.PermissionGrant{.{
+        .tool_name = @constCast("mcp_fixture_echo"),
+        .target_path = @constCast("fixture"),
+        .shell_epoch = 7,
+    }};
+    const live_integrations = [_][]const u8{"mcp_fixture_echo"};
+    f.host_state.rules = .{ .rules = &live_rules };
+    f.host_state.grants = &live_grants;
+    f.host_state.permission_state = live_state;
+    f.host_state.integrations = &live_integrations;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+
+    // Mid-turn downgrade from .yolo to .ask applies live fields and keeps the admitted MCP view without holding credential_mutex.
+    f.host_state.mode = .ask;
+    const ask_ctx = try f.build(arena_state.allocator(), null);
+    try std.testing.expect(!f.host_state.mutex_held_during_resolve);
+    try std.testing.expectEqual(types.PermissionMode.ask, ask_ctx.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), ask_ctx.permission_rules.rules.len);
+    try std.testing.expectEqualStrings("echo denied", ask_ctx.permission_rules.rules[0].pattern);
+    try std.testing.expectEqual(@as(usize, 1), ask_ctx.permission_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), ask_ctx.session_grants.len);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", ask_ctx.session_grants[0].tool_name);
+    try std.testing.expectEqual(@as(usize, 1), ask_ctx.advertised_dynamic_tool_names.len);
+    try std.testing.expectEqualStrings("mcp_fixture_echo", ask_ctx.advertised_dynamic_tool_names[0]);
+    const override = ask_ctx.permission_state_override orelse return error.TestExpectedPermissionState;
+    try std.testing.expect(override != &f.base.context.admission.permission_state);
+    try std.testing.expectEqual(@as(usize, 1), override.rules.items.len);
+    try std.testing.expectEqualStrings("rm -rf /tmp/test", override.rules.items[0].key.canonical);
+    try std.testing.expect(ask_ctx.mcp_access == .scoped);
+    try std.testing.expectEqual(@as(*const mcp_access.View, &f.base.context.admission.mcp_view.?), ask_ctx.mcp_access.scoped.captured);
+    try std.testing.expect(ask_ctx.permission_prompter != null);
+    try std.testing.expect(ask_ctx.mcp_call_agent == null);
+    try std.testing.expect(ask_ctx.cancel_flag == null);
+    try std.testing.expectEqualStrings("initial-key", ask_ctx.api_key);
+    try std.testing.expectEqualStrings("team-a", ask_ctx.gateway_team.?);
+    try std.testing.expectEqualStrings("acct-1", ask_ctx.account_id.?);
+
+    // openMcpCall with null opening.cancel succeeds without crashing.
+    _ = try openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1, .cancel = null });
+
+    // Downgrade to .auto also applies, and null snap.mcp_view disables mcp_access.
+    _ = arena_state.reset(.retain_capacity);
+    f.host_state.mode = .auto;
+    f.host_state.mcp_view = null;
+    const auto_ctx = try f.build(arena_state.allocator(), null);
+    try std.testing.expectEqual(types.PermissionMode.auto, auto_ctx.permission_mode);
+    try std.testing.expect(auto_ctx.mcp_access == .disabled);
+
+    // When admission had no MCP view, a non-null live view does not widen access.
+    _ = arena_state.reset(.retain_capacity);
+    f.setAdmittedViewPresent(false);
+    f.host_state.mcp_view = f.live_view;
+    const no_admitted_ctx = try f.build(arena_state.allocator(), null);
+    try std.testing.expect(no_admitted_ctx.mcp_access == .disabled);
+    f.setAdmittedViewPresent(true);
+
+    // Null live_authority fails closed with error.HostAuthorityUnavailable.
+    f.base.turn.live_authority = null;
+    try std.testing.expectError(error.HostAuthorityUnavailable, f.build(arena_state.allocator(), null));
+    try std.testing.expectError(error.HostAuthorityUnavailable, openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1 }));
+    f.base.turn.live_authority = &f.resolver;
+
+    // Missing or null child_id maps error.ChildNotAttached to error.AgentEnded.
+    f.base.turn.child_id = null;
+    try std.testing.expectError(error.AgentEnded, f.build(arena_state.allocator(), null));
+    f.base.turn.child_id = "missing-child";
+    try std.testing.expectError(error.AgentEnded, openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1 }));
+    f.base.turn.child_id = McpCallLiveAuthTest.child_id;
+
+    // Pre-resolve ended, context.cancel, and opening.cancel return error.AgentEnded without resolving.
+    var open_cancel = std.atomic.Value(bool).init(false);
+    const calls_before = f.host_state.resolve_calls;
+    f.base.context.mcp_call.ended.store(true, .seq_cst);
+    try std.testing.expectError(error.AgentEnded, openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1, .cancel = &open_cancel }));
+    f.base.context.mcp_call.ended.store(false, .seq_cst);
+    f.base.cancel.store(true, .seq_cst);
+    try std.testing.expectError(error.AgentEnded, openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1, .cancel = &open_cancel }));
+    f.base.cancel.store(false, .seq_cst);
+    open_cancel.store(true, .release);
+    try std.testing.expectError(error.AgentEnded, openMcpCall(@ptrCast(&f.base.context), arena_state.allocator(), .{ .agent_id = 1, .cancel = &open_cancel }));
+    open_cancel.store(false, .release);
+    try std.testing.expectEqual(calls_before, f.host_state.resolve_calls);
+
+    // Mid-resolve ended, context.cancel, and opening.cancel also return error.AgentEnded.
+    f.host_state.flip_ended = &f.base.context.mcp_call.ended;
+    try std.testing.expectError(error.AgentEnded, f.build(arena_state.allocator(), &open_cancel));
+    f.host_state.flip_ended = null;
+    f.base.context.mcp_call.ended.store(false, .seq_cst);
+
+    f.host_state.flip_ctx_cancel = &f.base.cancel;
+    try std.testing.expectError(error.AgentEnded, f.build(arena_state.allocator(), &open_cancel));
+    f.host_state.flip_ctx_cancel = null;
+    f.base.cancel.store(false, .seq_cst);
+
+    f.host_state.flip_open_cancel = &open_cancel;
+    try std.testing.expectError(error.AgentEnded, f.build(arena_state.allocator(), &open_cancel));
+    f.host_state.flip_open_cancel = null;
+    open_cancel.store(false, .release);
+    try std.testing.expectEqual(calls_before + 3, f.host_state.resolve_calls);
+
+    // Host resolver errors propagate directly.
+    f.host_state.fail_unavailable = true;
+    try std.testing.expectError(error.HostAuthorityUnavailable, f.build(arena_state.allocator(), null));
+}
+
+test "openMcpCall live authority randomized transitions fuzz" {
+    const alloc = std.testing.allocator;
+    const seed: u64 = 0x2026_1229;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    const modes = [_]types.PermissionMode{ .yolo, .auto, .ask };
+
+    var f: McpCallLiveAuthTest = undefined;
+    try f.init(alloc);
+    defer f.deinit(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+
+    for (0..256) |trial| {
+        _ = arena_state.reset(.retain_capacity);
+        const mode = modes[rand.uintLessThan(usize, modes.len)];
+        const live_has_view = rand.boolean();
+        const admitted_has_view = rand.boolean();
+        const resolver_kind = rand.uintLessThan(u8, 6);
+        const stop_kind = rand.uintLessThan(u8, 7);
+        const use_null_cancel = stop_kind != 3 and stop_kind != 6 and rand.boolean();
+
+        var open_cancel = std.atomic.Value(bool).init(stop_kind == 3);
+        const cancel_ptr: ?*std.atomic.Value(bool) = if (use_null_cancel) null else &open_cancel;
+        f.base.context.mcp_call.ended.store(stop_kind == 1, .seq_cst);
+        f.base.cancel.store(stop_kind == 2, .seq_cst);
+        f.host_state.mode = mode;
+        f.host_state.mcp_view = if (live_has_view) f.live_view else null;
+        f.host_state.fail_unavailable = resolver_kind == 4;
+        f.host_state.mutex_held_during_resolve = false;
+        f.host_state.flip_ended = if (stop_kind == 4) &f.base.context.mcp_call.ended else null;
+        f.host_state.flip_ctx_cancel = if (stop_kind == 5) &f.base.cancel else null;
+        f.host_state.flip_open_cancel = if (stop_kind == 6) &open_cancel else null;
+        f.setAdmittedViewPresent(admitted_has_view);
+        f.base.turn.live_authority = if (resolver_kind == 1) null else &f.resolver;
+        f.base.turn.child_id = switch (resolver_kind) {
+            2 => null,
+            3 => "missing-child",
+            else => McpCallLiveAuthTest.child_id,
+        };
+
+        const stopped_before = stop_kind == 1 or stop_kind == 2 or stop_kind == 3;
+        const stopped_mid = stop_kind == 4 or stop_kind == 5 or stop_kind == 6;
+        const calls_before = f.host_state.resolve_calls;
+        const result = f.build(arena_state.allocator(), cancel_ptr);
+        try std.testing.expect(!f.host_state.mutex_held_during_resolve);
+
+        if (stopped_before) {
+            try std.testing.expectError(error.AgentEnded, result);
+            try std.testing.expectEqual(calls_before, f.host_state.resolve_calls);
+        } else if (resolver_kind == 1) {
+            try std.testing.expectError(error.HostAuthorityUnavailable, result);
+        } else if (resolver_kind == 2 or resolver_kind == 3) {
+            try std.testing.expectError(error.AgentEnded, result);
+        } else if (resolver_kind == 4) {
+            try std.testing.expectError(error.HostAuthorityUnavailable, result);
+        } else if (stopped_mid) {
+            try std.testing.expectError(error.AgentEnded, result);
+        } else {
+            const ctx = try result;
+            if (ctx.permission_mode != mode or (mode != .yolo and ctx.permission_mode == .yolo)) {
+                std.debug.print("seed=0x{x} trial={d} want_mode={t} got_mode={t}\n", .{ seed, trial, mode, ctx.permission_mode });
+                return error.TestUnexpectedResult;
+            }
+            if (live_has_view and admitted_has_view) {
+                try std.testing.expect(ctx.mcp_access == .scoped);
+                try std.testing.expectEqual(@as(*const mcp_access.View, &f.base.context.admission.mcp_view.?), ctx.mcp_access.scoped.captured);
+            } else {
+                try std.testing.expect(ctx.mcp_access == .disabled);
             }
         }
     }
