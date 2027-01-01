@@ -2313,8 +2313,8 @@ function makeRsaPrivateCa(dir: string) {
   writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
   writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign,cRLSign"));
   run(["req", "-x509", "-sha256", "-newkey", "rsa:2048", "-nodes", "-config", "ca.cnf", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-out", "ca.pem"]);
-  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
-  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  run(["req", "-sha256", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve", "-nodes", "-config", "ca.cnf", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-sha256", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
 }
 
@@ -2534,6 +2534,39 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60000);
+
+  test("makeRsaPrivateCa emits a SHA-256 named-curve P-256 leaf and single-constraint RSA CA", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-fmt-"));
+    try {
+      makeRsaPrivateCa(dir);
+      const ossl = (args: string[]) => {
+        const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout;
+      };
+      const ca = ossl(["x509", "-in", "ca.pem", "-noout", "-text"]);
+      const csr = ossl(["req", "-in", "server.csr", "-noout", "-text"]);
+      const leaf = ossl(["x509", "-in", "server.pem", "-noout", "-text"]);
+      const key = ossl(["pkey", "-in", "server.key", "-noout", "-text"]);
+      expect(ca.match(/X509v3 Basic Constraints:/g)).toHaveLength(1);
+      expect(ca).toContain("CA:TRUE");
+      expect(ca).toContain("Signature Algorithm: sha256WithRSAEncryption");
+      expect(csr).toContain("Signature Algorithm: ecdsa-with-SHA256");
+      expect(csr).not.toContain("X509v3 Basic Constraints:");
+      expect(csr).not.toContain("Field Type: prime-field");
+      expect(leaf.match(/X509v3 Basic Constraints:/g)).toHaveLength(1);
+      expect(leaf).toContain("CA:FALSE");
+      expect(leaf).toContain("IP Address:127.0.0.1");
+      expect(leaf).toContain("Signature Algorithm: sha256WithRSAEncryption");
+      expect(leaf).toContain("ASN1 OID: prime256v1");
+      expect(leaf).not.toContain("Field Type: prime-field");
+      expect(key).toContain("ASN1 OID: prime256v1");
+      expect(key).not.toContain("Field Type: prime-field");
+      expect(ossl(["verify", "-CAfile", "ca.pem", "server.pem"])).toContain("OK");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
   test("an SSL_CERT_FILE whose RSA root has a damaged modulus fails the request once with its message", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-"));
