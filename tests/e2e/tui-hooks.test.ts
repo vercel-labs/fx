@@ -2625,6 +2625,157 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+type PlainExitShell = {
+  session: TmuxSession;
+  fixture: Fixture;
+  gateway: ReturnType<typeof startFakeGateway>;
+  tracePath: string;
+  stderrPath: string;
+  statusPath: string;
+  ttyPath: string;
+  fxPid: number;
+};
+
+// Launches fx inside a thin shell wrapper that captures stty flags and the exit status atomically right after fx ends,
+// without enabling experimental hooks so the check runs identically on dev and stable builds.
+async function startPlainExitShell(
+  reply: string,
+  extraEnv: Record<string, string>,
+): Promise<PlainExitShell> {
+  const home = createIsolatedTestHome();
+  let root: string | undefined;
+  let fixture: Fixture;
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    root = realpathSync(makeSkillFixtureRoot());
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    fixture = { home, workspace: realpathSync(workspace), root };
+    fixtures.push(fixture);
+  } catch (err) {
+    runTeardownSync(
+      [
+        ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(home)],
+        ["rmSync(root)", () => { if (root) rmSync(root, { recursive: true, force: true }); }],
+      ],
+      true,
+    );
+    throw err;
+  }
+  const tracePath = join(fixture.root, "watchdog-trace.log");
+  const stderrPath = join(fixture.root, "watchdog-stderr.log");
+  const statusPath = join(fixture.root, "watchdog-status.txt");
+  const ttyPath = join(fixture.root, "watchdog-tty.txt");
+  const wrapperPath = join(fixture.root, "run-fx.sh");
+  const ttyTmp = `${ttyPath}.tmp`;
+  const statusTmp = `${statusPath}.tmp`;
+  writeFileSync(
+    wrapperPath,
+    [
+      "#!/bin/sh",
+      `${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`,
+      "status=$?",
+      `stty -a > ${shellQuote(ttyTmp)}`,
+      `mv ${shellQuote(ttyTmp)} ${shellQuote(ttyPath)}`,
+      `printf '%s\\n' "$status" > ${shellQuote(statusTmp)}`,
+      `mv ${shellQuote(statusTmp)} ${shellQuote(statusPath)}`,
+      'exit "$status"',
+      "",
+    ].join("\n"),
+  );
+  const gateway = startDynamicFakeGateway(
+    (body) => fakeGatewayFinalText(body.includes("CONFIRM_RESUME") ? "RESUMED_OK" : reply),
+    { models: () => catalog },
+  );
+  const session = await TmuxSession.create({
+    cmd: `/bin/sh ${shellQuote(wrapperPath)}`,
+    cwd: fixture.workspace,
+    isolated: true,
+    remainOnExit: true,
+    width: 120,
+    height: 40,
+    env: fxEnv(fixture, gateway, {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "shutdown,app",
+      ...extraEnv,
+    }),
+  });
+  shell = { session, gateway, fixture };
+  await session.waitForComposer(TIMEOUT);
+  const fxPid = onlyChild(session.processPid());
+  if (fxPid === null) throw new Error("fx is not running under the pane wrapper");
+  await session.sendText("first turn");
+  await session.waitForReplyAndTurnEnd(reply, TIMEOUT);
+  return { session, fixture, gateway, tracePath, stderrPath, statusPath, ttyPath, fxPid };
+}
+
+function expectCookedTty(tty: string, ctx: string): void {
+  const flags = tty
+    .split(/[\s;]+/)
+    .filter((tok) => tok === "icanon" || tok === "-icanon" || tok === "echo" || tok === "-echo")
+    .sort();
+  expect(flags, ctx).toEqual(["echo", "icanon"]);
+}
+
+function releaseAndStop(fxPid: number | undefined, releasePaths: string[]): void {
+  for (const path of releasePaths) {
+    try {
+      writeFileSync(path, "");
+    } catch {}
+  }
+  if (fxPid !== undefined && processAlive(fxPid)) {
+    try {
+      process.kill(fxPid, "SIGKILL");
+    } catch {}
+  }
+}
+
+for (const firstSignal of ["SIGTERM", "SIGINT"] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `a second SIGINT force-exits a wedged close started by ${firstSignal}`,
+    async () => {
+      const scratch = realpathSync(makeSkillFixtureRoot());
+      const closerHeld = join(scratch, "closer.held");
+      const closerRelease = join(scratch, "closer.release");
+      let run: PlainExitShell | undefined;
+      try {
+        run = await startPlainExitShell("WEDGED_CLOSE_REPLY", {
+          FX_TEST_CLOSER_FINISH_HELD: closerHeld,
+          FX_TEST_CLOSER_FINISH_RELEASE: closerRelease,
+        });
+        const ctx = `firstSignal=${firstSignal} trace=${run.tracePath}`;
+        process.kill(run.fxPid, firstSignal);
+        expect(await waitForCondition(() => existsSync(closerHeld), TIMEOUT, 10), `closer held marker missing (${ctx})`).toBe(true);
+
+        if (firstSignal === "SIGTERM") {
+          // First SIGINT after SIGTERM arms the second-SIGINT escape hatch without immediately cutting the close.
+          process.kill(run.fxPid, "SIGINT");
+          await Bun.sleep(300);
+          expect(processAlive(run.fxPid), `fx exited on the first SIGINT after SIGTERM (${ctx})`).toBe(true);
+        }
+
+        const secondIntAt = Date.now();
+        process.kill(run.fxPid, "SIGINT");
+        const exited = await exitedAt(run.fxPid, 3_000);
+        expect(exited, `fx stayed alive past 3 s after the second SIGINT (${ctx})`).not.toBeNull();
+        expect(exited! - secondIntAt, ctx).toBeLessThan(3_000);
+
+        expect(
+          await waitForCondition(() => existsSync(run!.statusPath) && existsSync(run!.ttyPath), 5_000, 10),
+          `wrapper status/tty files missing (${ctx})`,
+        ).toBe(true);
+        expect(Number(readFileSync(run.statusPath, "utf8").trim()), ctx).toBe(130);
+        expectCookedTty(readFileSync(run.ttyPath, "utf8"), ctx);
+        expect(readFileSync(run.stderrPath, "utf8"), ctx).not.toMatch(/panic|Segmentation fault|reached unreachable/);
+      } finally {
+        releaseAndStop(run?.fxPid, [closerRelease]);
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    },
+    TEST_TIMEOUT,
+  );
+}
+
 test.skipIf(!tmuxAvailable())(
   "/statusline waits for a ConfigChange hook: the working line shows, typing still works, and the item changes when the hook allows",
   async () => {

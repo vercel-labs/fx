@@ -159,7 +159,7 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     process_group.killLive();
     // The exit already gave the terminal back, as a third Ctrl+C during the
     // exit finds it: the restore again would move the shell's cursor.
-    if (!terminal_given_back.load(.acquire)) {
+    if (!terminal_given_back.swap(true, .acq_rel)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Signal context cannot recover from a failed async-signal-safe write.
         _ = std.c.write(
@@ -640,12 +640,10 @@ pub fn emitCloseSignalResumeLine(resume_line: ?[]const u8) void {
 /// Runs after the winning close saved and stopped the children. A signal is
 /// a request to close, even when it interrupted an upgrade.
 fn exitCutFinish(cause: closer.ExitCut) u8 {
-    if (!terminal_given_back.load(.acquire)) {
+    if (!terminal_given_back.swap(true, .acq_rel)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Nothing is left to tell when this write fails.
         writeExitScreen(cut_restore);
-        // The signal's own handler then leaves the terminal as it is.
-        terminal_given_back.store(true, .release);
     }
     if (cause == .signal or deadline_restart == .none) {
         clearKeptStatusRecordForCut();
