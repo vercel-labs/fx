@@ -270,6 +270,11 @@ fn secretLineStart(text: []const u8) ?usize {
     if (std.mem.findScalar(u8, text, '\\') != null) {
         earliest = earlierStart(earliest, secretLineStartBothWays(text, .any_run).start);
     }
+    if (text_utils.findPemPrivateKeyTag(text, "-----BEGIN ")) |m| {
+        var breaks: LineBreaks = .init(text);
+        _ = breaks.passTo(m.start);
+        earliest = earlierStart(earliest, breaks.line_start);
+    }
     return earliest;
 }
 
@@ -873,6 +878,59 @@ test "free text is cut on its own words before the display mask runs, so a mask 
         return err;
     };
     try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+}
+
+test "holdsSecretWord and free text cut before PEM private key headers while keeping certificates" {
+    const alloc = std.testing.allocator;
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    try std.testing.expect(holdsSecretWord(beg ++ "RSA " ++ "PRIVATE KEY-----\n"));
+    try std.testing.expect(holdsSecretWord("  " ++ beg ++ "OPENSSH " ++ "PRIVATE KEY-----\n"));
+    try std.testing.expect(!holdsSecretWord(beg ++ "CERTIFICATE-----\n"));
+    try std.testing.expect(!holdsSecretWord(beg ++ "PUBLIC KEY-----\n"));
+    const preview = try previewResult(alloc, "ok: line1\n" ++ beg ++ "PRIVATE KEY-----\nMIIFakeBody111\n" ++ end_tag ++ "PRIVATE KEY-----\n");
+    defer preview.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, preview.text, "MIIFakeBody111") == null);
+    try std.testing.expect(std.mem.startsWith(u8, preview.text, "ok: line1\n" ++ secret_cut_marker));
+}
+
+test "PEM marker cuts use escape-aware line breaks in JSON tool results" {
+    const alloc = std.testing.allocator;
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+
+    const code_json = "{\"status\":\"ok\",\"stdout\":\"line_before_KEEP1\\nline_before_KEEP2\\nsrc/x.ts:3: if (s.startsWith(\\\"" ++ beg ++ "PRIVATE KEY-----\\\")) return;\\nafter_KEEP3\"}";
+    const code_preview = try previewResult(alloc, code_json);
+    defer code_preview.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, code_preview.text, "{\"status\":\"ok\",\"stdout\":\"line_before_KEEP1\\nline_before_KEEP2\\n" ++ secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, code_preview.text, beg ++ "PRIVATE KEY-----") == null);
+    try std.testing.expect(std.mem.find(u8, code_preview.text, "after_KEEP3") == null);
+
+    const pem_json = "{\"status\":\"ok\",\"stdout\":\"line_before_KEEP1\\r\\nline_before_KEEP2\\n" ++ beg ++ "RSA PRIVATE KEY-----\\nMIIFakeBody1\\n" ++ end_tag ++ "RSA PRIVATE KEY-----\\n\"}";
+    const pem_preview = try previewResult(alloc, pem_json);
+    defer pem_preview.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, pem_preview.text, "{\"status\":\"ok\",\"stdout\":\"line_before_KEEP1\\r\\nline_before_KEEP2\\n" ++ secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, pem_preview.text, "MIIFakeBody1") == null);
+
+    const crlf_json = "{\"out\":\"keep_crlf\\r\\n" ++ beg ++ "PRIVATE KEY-----\\nMIIFakeCrlf\"}";
+    const crlf_preview = try previewResult(alloc, crlf_json);
+    defer crlf_preview.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, crlf_preview.text, "{\"out\":\"keep_crlf\\r\\n" ++ secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, crlf_preview.text, "MIIFakeCrlf") == null);
+
+    // An even backslash run before `n` is a literal backslash, not a line break.
+    const even_slash = "{\"p\":\"C:\\\\new\",\"v\":\"" ++ beg ++ "PRIVATE KEY-----\\nMIIFakeEven\"}";
+    const even_preview = try previewResult(alloc, even_slash);
+    defer even_preview.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, even_preview.text, secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, even_preview.text, "C:\\\\new") == null);
+    try std.testing.expect(std.mem.find(u8, even_preview.text, "MIIFakeEven") == null);
+
+    const raw_lf = "keep_raw_lf\n" ++ beg ++ "PRIVATE KEY-----\nMIIFakeRawLf";
+    try std.testing.expectEqual(@as(?usize, "keep_raw_lf\n".len), secretLineStart(raw_lf));
+    const raw_crlf = "keep_raw_crlf\r\n" ++ beg ++ "PRIVATE KEY-----\r\nMIIFakeRawCrlf";
+    try std.testing.expectEqual(@as(?usize, "keep_raw_crlf\r\n".len), secretLineStart(raw_crlf));
+    try std.testing.expectEqual(@as(?usize, 0), secretLineStart(beg ++ "PRIVATE KEY-----\nMIIFakeZero"));
 }
 
 test "a length cut before the first secret-named line ends without the secret marker" {

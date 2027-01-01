@@ -702,7 +702,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         for (turn.tools) |tool| {
             const text = try toolFile(scratch, tool);
             if (store) |saved| try saveRecord(scratch, saved, .{ .kind = .tool, .number = tool.number }, text);
-            const failed = if (tool.result) |result| result.failed or (exitCode(result.output) orelse 0) != 0 else false;
+            const failed = if (tool.result) |result| result.failed or (exitCode(tool.name, result.output) orelse 0) != 0 else false;
             try tool_records.append(scratch, .{ .number = tool.number, .text = text, .failed = failed });
         }
         const text = if (turn.number > 0) try turnFile(scratch, turn) else turn.text;
@@ -1023,7 +1023,7 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
     };
     try line.appendSlice(alloc, " (");
     if (result.failed) try line.appendSlice(alloc, "failed, ");
-    if (exitCode(result.output)) |code| try fmt_rt.appendPrint(&line, alloc, "exit {d}, ", .{code});
+    if (exitCode(tool.name, result.output)) |code| try fmt_rt.appendPrint(&line, alloc, "exit {d}, ", .{code});
     const lines = std.mem.count(u8, result.output, "\n") + @intFromBool(result.output.len > 0 and result.output[result.output.len - 1] != '\n');
     if (lines > 1) {
         try fmt_rt.appendPrint(&line, alloc, "{d} lines)", .{lines});
@@ -1034,7 +1034,8 @@ fn codeLine(alloc: Allocator, tool: PendingTool) Allocator.Error![]const u8 {
 }
 
 /// The `exit_code` a command's JSON result reports, if any.
-fn exitCode(output: []const u8) ?i64 {
+fn exitCode(tool_name: []const u8, output: []const u8) ?i64 {
+    if (std.mem.eql(u8, tool_name, "shell") and std.mem.startsWith(u8, output, "state=")) return if (text_utils.shell_result.parse(output)) |r| r.exit_code else null;
     if (output.len == 0 or output[0] != '{') return null;
     const key = "\"exit_code\":";
     const at = (std.mem.find(u8, output, key) orelse return null) + key.len;
@@ -2677,8 +2678,8 @@ test "the tool line says what code knows: the call, how it ended and its size" {
     const long = try codeLine(arena, .{ .number = 4, .name = "write_file", .call = .{ .id = "w", .name = "write_file", .arguments = "{\"content\":\"" ++ text_utils.repeat("é", 200) ++ "\"}" } });
     try testing.expect(std.mem.endsWith(u8, long, "… (no result)"));
     try testing.expect(std.unicode.utf8ValidateSlice(long));
-    try testing.expectEqual(@as(?i64, -1), exitCode("{\"exit_code\":-1}"));
-    try testing.expectEqual(@as(?i64, null), exitCode("exit_code: 3"));
+    try testing.expectEqual(@as(?i64, -1), exitCode("shell", "{\"exit_code\":-1}"));
+    try testing.expectEqual(@as(?i64, null), exitCode("shell", "exit_code: 3"));
 }
 
 test "the model reads the new turns as they are and is asked only for their notes" {
@@ -4942,4 +4943,13 @@ test "the earlier summary is clipped only when the turns alone cannot make the r
     try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, previous) != null);
     try testing.expectEqualStrings(previous, result.compacted.earlier);
     try testing.expect(std.mem.find(u8, result.text, "In short:\n" ++ previous ++ "\n") != null);
+}
+
+test "summarize exitCode reads plain shell headers and ignores non-shell plain-header text" {
+    try testing.expectEqual(@as(?i64, 1), exitCode("shell", "state=completed exit_code=1 duration_ms=5\noutput:\nfail"));
+    try testing.expectEqual(@as(?i64, 0), exitCode("shell", "state=completed exit_code=0"));
+    try testing.expectEqual(@as(?i64, null), exitCode("shell", "state=running"));
+    try testing.expectEqual(@as(?i64, null), exitCode("read_file", "state=completed exit_code=1"));
+    try testing.expectEqual(@as(?i64, null), exitCode("shell", "state=completed exit_code=01"));
+    try testing.expectEqual(@as(?i64, 7), exitCode("shell", "{\"state\":\"completed\",\"exit_code\":7}"));
 }

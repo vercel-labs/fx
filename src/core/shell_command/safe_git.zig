@@ -86,6 +86,10 @@ pub const Ready = struct {
     /// The git directory fx's discovery found for the directory, without
     /// running git; null when no repository holds it.
     git_dir: ?[]const u8 = null,
+    /// Whether `requiresReview` routes auto-mode git reads to review (repo or
+    /// active global filter, submodule, outside `core.worktree`, custom object
+    /// format, or unverifiable index/probe).
+    has_filter: bool = false,
 };
 
 pub const Prepared = union(enum) {
@@ -247,7 +251,21 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
     }
     ready.filter_names = config_names.filter_names;
     ready.hook_names = config_names.hook_names;
+    ready.has_filter = try requiresReview(arena, executable, cwd, dirs.git_dir, config_names, checks);
     return .{ .ready = ready };
+}
+
+/// Fast path is only for a repository where plain git without any program gives
+/// the same answer; when unsure, review.
+fn requiresReview(arena: Allocator, executable: []const u8, cwd: []const u8, git_dir: ?[]const u8, cfg: anytype, checks: CheckRunner) CheckError!bool {
+    if (cfg.filter_names.len > 0 or cfg.review.object_format) return true;
+    var it = std.mem.splitScalar(u8, if (try indexer.indexHasGitlink(arena, git_dir orelse return false)) |has_link| (if (has_link) return true else (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff-index", "--cached", "--diff-filter=DT", "--raw", "-z", "HEAD" }, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) orelse return true) else "", 0);
+    while (it.next()) |meta| if (std.mem.startsWith(u8, meta, ":160000 ") or (it.next() == null and meta.len > 0)) return true;
+    if ((cfg.review.global_filters orelse return true).len == 0) return false;
+    if (cfg.review.core_worktree and !std.mem.eql(u8, (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--is-inside-work-tree" }, cwd, 16) catch |e| if (e == error.TimeoutExpired) null else return e) orelse "", "true\n")) return true;
+    var argv: std.ArrayList([]const u8) = .fromOwnedSlice(try arena.dupe([]const u8, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-z", "--" }));
+    for (cfg.review.global_filters.?) |name| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,attr:filter={s})", .{name}));
+    return if (checks.runOk(arena, argv.items, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) |o| o.len > 0 else true;
 }
 
 fn refuse(reason: Refusal, cwd: []const u8) Prepared {
@@ -607,6 +625,20 @@ fn extractFilterName(key: []const u8) ExtractedName {
         return .{ .name = name };
     }
     return .none;
+}
+
+/// Tracks `core.worktree`, `extensions.objectformat`, and (outside repo scopes)
+/// up to 8 unique pathspec-safe filter names (Git rejects `.` and other
+/// punctuation in `:(attr:filter=<value>)`); sets `cfg.filters` to null on any
+/// `.unsupported`, unsafe, or 9th unique name so the caller fails safe.
+fn recordConfigKey(arena: Allocator, key: []const u8, is_repo: bool, cfg: anytype) Allocator.Error!void {
+    if (std.ascii.eqlIgnoreCase(key, "core.worktree")) cfg.core_worktree = true else if (std.ascii.eqlIgnoreCase(key, "extensions.objectformat")) cfg.object_format = true;
+    const list = if (is_repo) return else if (cfg.filters) |*l| l else return;
+    const ext = extractFilterName(key);
+    const name = if (ext == .none) return else if (ext == .name) ext.name else "";
+    var safe = name.len > 0 and (containsString(list.items, name) or list.items.len < 8);
+    for (name) |c| safe = safe and (std.ascii.isAlphanumeric(c) or c == '_' or c == '-');
+    if (safe) try appendUnique(arena, list, name) else cfg.filters = null;
 }
 
 /// Hook names that config defines with `hook.<name>.command`, read from
@@ -1065,6 +1097,9 @@ const ConfigNames = union(enum) {
         filter_names: []const []const u8,
         hook_names: []const []const u8,
         saw_include: bool = false,
+        /// Global/system filter names (up to 8 unique pathspec-safe names, or
+        /// null on unsafe/excess) plus `core.worktree` and `extensions.objectformat`.
+        review: struct { global_filters: ?[]const []const u8 = &.{}, core_worktree: bool = false, object_format: bool = false } = .{},
     },
     refused: Refusal,
 };
@@ -1080,6 +1115,7 @@ fn collectConfigNames(
     var filter_names: std.ArrayList([]const u8) = .empty;
     var hook_names: std.ArrayList([]const u8) = .empty;
     var saw_include = false;
+    var cfg: struct { filters: ?std.ArrayList([]const u8) = .empty, core_worktree: bool = false, object_format: bool = false } = .{};
     var origins = try OriginChecker.init(arena, dirs);
 
     if (use_show_scope) {
@@ -1110,9 +1146,10 @@ fn collectConfigNames(
                     .unsupported => return .{ .refused = .unsupported_filter_name },
                     .name => |name| try appendUnique(arena, &filter_names, name),
                 }
-            }
+                try recordConfigKey(arena, key, true, &cfg);
+            } else try recordConfigKey(arena, key, false, &cfg);
         }
-        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items, .saw_include = saw_include } };
+        return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = hook_names.items, .saw_include = saw_include, .review = .{ .global_filters = if (cfg.filters) |g| g.items else null, .core_worktree = cfg.core_worktree, .object_format = cfg.object_format } } };
     }
 
     // Git 2.25.x lacks `--show-scope`: query all hooks first, then `--local`
@@ -1125,16 +1162,18 @@ fn collectConfigNames(
         max_config_output,
     ) orelse return .{ .refused = .hook_config_unavailable };
     if (all_listing.len > 0 and all_listing[all_listing.len - 1] != 0) return .{ .refused = .hook_config_unavailable };
+    var all_it = std.mem.splitScalar(u8, all_listing, 0);
+    while (all_it.next()) |key| try recordConfigKey(arena, key, false, &cfg);
     const parsed_hooks = switch (try parseHookNames(arena, all_listing)) {
         .names => |names| names,
         .unsupported => return .{ .refused = .unsupported_hook_name },
     };
 
-    const git_dir = dirs.git_dir orelse return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks } };
+    const git_dir = dirs.git_dir orelse return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks, .review = .{ .global_filters = if (cfg.filters) |g| g.items else null, .core_worktree = cfg.core_worktree, .object_format = cfg.object_format } } };
     const common_dir = dirs.common_dir orelse git_dir;
     const local_config = try std.Io.Dir.path.join(arena, &.{ common_dir, "config" });
     switch (statRegularNoFollow(local_config)) {
-        .missing => return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks } },
+        .missing => return .{ .ok = .{ .filter_names = &.{}, .hook_names = parsed_hooks, .review = .{ .global_filters = if (cfg.filters) |g| g.items else null, .core_worktree = cfg.core_worktree, .object_format = cfg.object_format } } },
         .unsafe => return .{ .refused = .repo_config_unavailable },
         .regular => {},
     }
@@ -1180,7 +1219,7 @@ fn collectConfigNames(
             return .{ .refused = .repo_config_unavailable };
         }
     }
-    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks, .saw_include = saw_include } };
+    return .{ .ok = .{ .filter_names = filter_names.items, .hook_names = parsed_hooks, .saw_include = saw_include, .review = .{ .global_filters = if (cfg.filters) |g| g.items else null, .core_worktree = cfg.core_worktree, .object_format = cfg.object_format } } };
 }
 
 /// Appends `-c hook.<name>.enabled=false` for each of `names`.
@@ -4787,12 +4826,13 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
         try std.testing.expect(!try validateIncludeGraph(arena, repo.git, dirs, repo.home, .{ .context = &over_rr, .run = ReplyRunner.run }));
     }
 
-    // Non-NUL repos run 0 extra probes when there are no includes, and validate when an include exists.
+    // Non-NUL repos run 0 extra include probes when there are no includes, and validate when an include exists.
     _ = try versionCheck(arena, repo.git, boundedChecks(&init_limits));
     try writeCfg(arena, base_cfg, cfg_path, "");
     var clean_counter: CountingRunner = .{ .inner = boundedChecks(&init_limits) };
     try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &clean_counter, .run = CountingRunner.run })) == .ready);
-    try writeCfg(arena, base_cfg, cfg_path, "\n[include]\n\tpath = sub/b.inc\n");
+    try repo.write("repo/.git/sub/plain.inc", "[core]\n\tbare = false\n");
+    try writeCfg(arena, base_cfg, cfg_path, "\n[include]\n\tpath = sub/plain.inc\n");
     var inc_counter: CountingRunner = .{ .inner = boundedChecks(&init_limits) };
     try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &inc_counter, .run = CountingRunner.run })) == .ready);
     try std.testing.expectEqual(clean_counter.calls + 2, inc_counter.calls);
@@ -4825,4 +4865,429 @@ test "safe git prepare refuses non-regular, nested, cyclic, and tilde includes b
     const past: std.Io.Clock.Timestamp = .fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(-1) });
     try std.testing.expectEqual(Refusal.timed_out, (try prepareWithin(arena, repo.repo, .{ .deadline = past })).refused);
     try std.testing.expect(default_prepare_timeout_ms > 0);
+}
+
+test "safe git global filter active attribute check across scopes and git 2.25" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const git_dir = try repo.path("repo/.git");
+    const dirs: RepoDirs = .{ .worktree_root = repo.repo, .git_dir = git_dir, .common_dir = git_dir };
+
+    const Runner = struct {
+        repo: *const SentinelRepo,
+        xdg: ?[]const u8 = null,
+        fake_version: ?[]const u8 = null,
+        ls_files_reply: ?CheckError!CheckOutput = null,
+        diff_index_reply: ?CheckError!CheckOutput = null,
+        inside_wt_reply: ?CheckError!CheckOutput = null,
+        ls_files_calls: usize = 0,
+        diff_index_calls: usize = 0,
+        last_ls_files_argv: []const []const u8 = &.{},
+
+        fn hasArg(argv: []const []const u8, needle: []const u8) bool {
+            for (argv) |arg| if (std.mem.eql(u8, arg, needle)) return true;
+            return false;
+        }
+
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) CheckError!CheckOutput {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            if (self.fake_version) |ver| {
+                if (argv.len == 2 and std.mem.eql(u8, argv[1], "--version")) return .{ .exited = .{ .code = 0, .stdout = ver } };
+            }
+            if (hasArg(argv, "diff-index")) {
+                self.diff_index_calls += 1;
+                if (self.diff_index_reply) |reply| return reply;
+            }
+            if (hasArg(argv, "--is-inside-work-tree")) {
+                if (self.inside_wt_reply) |reply| return reply;
+            }
+            if (hasArg(argv, "ls-files")) {
+                self.ls_files_calls += 1;
+                self.last_ls_files_argv = try self.repo.arena.dupe([]const u8, argv);
+                if (self.ls_files_reply) |reply| return reply;
+            }
+            var real_argv = try alloc.dupe([]const u8, argv);
+            real_argv[0] = self.repo.git;
+            var env = try self.repo.childEnvironment(.{ .safe = null });
+            if (self.xdg) |xdg| try env.put("XDG_CONFIG_HOME", xdg);
+            try env.put("GIT_CEILING_DIRECTORIES", std.Io.Dir.path.dirname(self.repo.repo).?);
+            const res = std.process.run(alloc, std.testing.io, .{
+                .argv = real_argv,
+                .cwd = .{ .path = cwd },
+                .environ_map = &env,
+                .stdout_limit = .limited(output_limit),
+                .stderr_limit = .limited(output_limit),
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed,
+            };
+            return switch (res.term) {
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
+            };
+        }
+    };
+
+    const runWithVersion = struct {
+        fn call(alloc: Allocator, cwd: []const u8, runner: *Runner) !Prepared {
+            const io = io_mod.getIo();
+            version_lock.lockUncancelable(io);
+            const saved = cached_version;
+            if (runner.fake_version != null) cached_version = null;
+            version_lock.unlock(io);
+            defer if (runner.fake_version != null) {
+                version_lock.lockUncancelable(io);
+                cached_version = saved;
+                version_lock.unlock(io);
+            };
+            return prepareWith(alloc, cwd, .{ .context = runner, .run = Runner.run });
+        }
+    }.call;
+
+    const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try repo.path("repo/.git/config"), arena, .limited(64 * 1024));
+
+    // `environment` keeps HOME and XDG_CONFIG_HOME (so `$XDG_CONFIG_HOME/git/attributes`
+    // is read by `ls-files`) and strips GIT_ATTR_NOSYSTEM (fail-safe).
+    {
+        var env_in = std.process.Environ.Map.init(arena);
+        try env_in.put("HOME", repo.home);
+        try env_in.put("XDG_CONFIG_HOME", try repo.path("xdg"));
+        try env_in.put("GIT_ATTR_NOSYSTEM", "1");
+        io_mod.setEnvironMap(&env_in);
+        defer io_mod.resetEnvironForTest();
+        const safe_env = try environment(arena);
+        try std.testing.expectEqualStrings(repo.home, safe_env.get("HOME").?);
+        try std.testing.expectEqualStrings(try repo.path("xdg"), safe_env.get("XDG_CONFIG_HOME").?);
+        try std.testing.expect(safe_env.get("GIT_ATTR_NOSYSTEM") == null);
+    }
+
+    // 1. Config-only cases: global filter unused in repo -> false (1 ls-files call); local filter -> true (0 ls-files calls).
+    const cases = [_]struct {
+        global: []const u8,
+        local: []const u8,
+        ls_reply: CheckOutput = .{ .exited = .{ .code = 0, .stdout = "" } },
+        want_has_filter: bool,
+        want_ls_calls: usize,
+        want_globals_scoped: []const []const u8,
+    }{
+        .{ .global = "", .local = "", .want_has_filter = false, .want_ls_calls = 0, .want_globals_scoped = &.{} },
+        .{ .global = "[filter \"lfs\"]\n\trequired = true\n", .local = "", .want_has_filter = false, .want_ls_calls = 0, .want_globals_scoped = &.{} },
+        .{ .global = "", .local = "[filter \"x\"]\n\tclean = cat\n", .want_has_filter = true, .want_ls_calls = 0, .want_globals_scoped = &.{} },
+        .{ .global = "[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n", .local = "[filter \"x\"]\n\tclean = cat\n", .want_has_filter = true, .want_ls_calls = 0, .want_globals_scoped = &.{"lfs"} },
+        .{ .global = "[filter \"lfs\"]\n\tclean = cat\n\tsmudge = cat\n\tprocess = git-lfs filter-process\n", .local = "", .want_has_filter = false, .want_ls_calls = 1, .want_globals_scoped = &.{"lfs"} },
+        .{ .global = "[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n", .local = "", .ls_reply = .{ .exited = .{ .code = 0, .stdout = "a.bin\x00" } }, .want_has_filter = true, .want_ls_calls = 1, .want_globals_scoped = &.{"lfs"} },
+        .{ .global = "[filter \"x\"]\n\tsmudge = cat\n", .local = "", .ls_reply = .{ .exited = .{ .code = 128, .stdout = "" } }, .want_has_filter = true, .want_ls_calls = 1, .want_globals_scoped = &.{"x"} },
+        .{ .global = "[filter \"x\"]\n\tsmudge = cat\n", .local = "", .ls_reply = .failed, .want_has_filter = true, .want_ls_calls = 1, .want_globals_scoped = &.{"x"} },
+    };
+    for (cases) |c| {
+        try repo.write("home/.gitconfig", c.global);
+        try repo.write("repo/.git/config", try std.mem.concat(arena, u8, &.{ base_cfg, c.local }));
+        for ([_]?[]const u8{ null, "git version 2.25.1\n" }) |fake_ver| {
+            const use_scope = fake_ver == null;
+            var runner: Runner = .{ .repo = &repo, .fake_version = fake_ver, .ls_files_reply = c.ls_reply };
+            const checks: CheckRunner = .{ .context = &runner, .run = Runner.run };
+            const collected = try collectConfigNames(arena, repo.git, repo.repo, dirs, use_scope, checks);
+            if (use_scope) try expectStringSet(collected.ok.review.global_filters.?, c.want_globals_scoped);
+            const ready = (try runWithVersion(arena, repo.repo, &runner)).ready;
+            try std.testing.expectEqual(c.want_has_filter, ready.has_filter);
+            try std.testing.expectEqual(c.want_ls_calls, runner.ls_files_calls);
+        }
+    }
+
+    // Verify exact hardened argv for `ls-files`.
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n\tsmudge = cat\n");
+    try repo.write("repo/.git/config", base_cfg);
+    {
+        var runner: Runner = .{ .repo = &repo, .ls_files_reply = .{ .exited = .{ .code = 0, .stdout = "" } } };
+        const ready = (try prepareWith(arena, repo.repo, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expectEqualStrings("--no-pager", runner.last_ls_files_argv[1]);
+        try std.testing.expectEqualStrings("core.fsmonitor=false", runner.last_ls_files_argv[3]);
+        try std.testing.expectEqualStrings("core.hooksPath=/dev/null", runner.last_ls_files_argv[5]);
+        try std.testing.expectEqualStrings("ls-files", runner.last_ls_files_argv[6]);
+        try std.testing.expectEqualStrings("-z", runner.last_ls_files_argv[7]);
+        try std.testing.expectEqualStrings("--", runner.last_ls_files_argv[8]);
+        try std.testing.expectEqualStrings(":(top,attr:filter=lfs)", runner.last_ls_files_argv[9]);
+        try std.testing.expectEqual(@as(usize, 10), runner.last_ls_files_argv.len);
+    }
+
+    // 2. Unsafe global filter names (including `.`, which Git rejects with exit 128) fail safe with 0 `ls-files` calls.
+    try repo.write("repo/.git/config", base_cfg);
+    for ([_][]const u8{ "", "a=b", "a.b", "a,b", "a*b", "a b", "a)b", "a/b" }) |bad| {
+        try repo.write("home/.gitconfig", try arena.print("[filter \"{s}\"]\n\tclean = cat\n", .{bad}));
+        for ([_]bool{ true, false }) |use_scope| {
+            var runner: Runner = .{ .repo = &repo };
+            const collected = try collectConfigNames(arena, repo.git, repo.repo, dirs, use_scope, .{ .context = &runner, .run = Runner.run });
+            try std.testing.expect(collected.ok.review.global_filters == null);
+            try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+        }
+        var runner: Runner = .{ .repo = &repo };
+        const ready = (try prepareWith(arena, repo.repo, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+    }
+
+    // 3. Exactly 8 unique global filter names (with duplicates) run 1 `ls-files`; 9th fails safe with 0 calls.
+    {
+        var eight: std.ArrayList(u8) = .empty;
+        for (0..8) |i| try eight.print(arena, "[filter \"f_{d}-x\"]\n\tclean = cat\n\tsmudge = cat\n", .{i});
+        try repo.write("home/.gitconfig", eight.items);
+        var runner: Runner = .{ .repo = &repo, .ls_files_reply = .{ .exited = .{ .code = 0, .stdout = "" } } };
+        const ready8 = (try prepareWith(arena, repo.repo, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(!ready8.has_filter);
+        try std.testing.expectEqual(@as(usize, 1), runner.ls_files_calls);
+        try std.testing.expectEqual(@as(usize, 9 + 8), runner.last_ls_files_argv.len);
+
+        try eight.print(arena, "[filter \"f_8-x\"]\n\tclean = cat\n", .{});
+        try repo.write("home/.gitconfig", eight.items);
+        var runner9: Runner = .{ .repo = &repo };
+        const ready9 = (try prepareWith(arena, repo.repo, .{ .context = &runner9, .run = Runner.run })).ready;
+        try std.testing.expect(ready9.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), runner9.ls_files_calls);
+    }
+
+    // 4. Outside a repository (git_dir == null), global filter yields has_filter = false with 0 `ls-files` calls.
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n");
+    const tmp_root = try io_mod.realpathAlloc(arena, "/tmp");
+    const non_repo = try arena.print("{s}/fx-nonrepo-{s}", .{ tmp_root, std.Io.Dir.path.basename(&tmp.sub_path) });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, non_repo);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, non_repo) catch {};
+    for ([_]?[]const u8{ null, "git version 2.25.1\n" }) |fake_ver| {
+        const use_scope = fake_ver == null;
+        var runner: Runner = .{ .repo = &repo, .fake_version = fake_ver };
+        const collected = try collectConfigNames(arena, repo.git, non_repo, .{}, use_scope, .{ .context = &runner, .run = Runner.run });
+        try expectStringSet(collected.ok.review.global_filters.?, &.{"lfs"});
+        const ready = (try runWithVersion(arena, non_repo, &runner)).ready;
+        try std.testing.expect(ready.git_dir == null);
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+    }
+
+    // 4b. Outside a repository (git_dir == null), even 9+ global filters yield has_filter = false.
+    {
+        var nine: std.ArrayList(u8) = .empty;
+        for (0..9) |i| try nine.print(arena, "[filter \"g{d}\"]\n\tclean = cat\n", .{i});
+        try repo.write("home/.gitconfig", nine.items);
+        var runner: Runner = .{ .repo = &repo };
+        const ready = (try prepareWith(arena, non_repo, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+    }
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n");
+
+    // 5. Real `git ls-files`: unused -> false; `$XDG_CONFIG_HOME/git/attributes` -> true; subdir -> true; fsmonitor blocked.
+    const xdg_dir = try repo.path("xdg");
+    try repo.write("repo/a.bin", "payload\n");
+    try repo.plain(repo.repo, &.{ "add", "a.bin" });
+    try repo.commit(repo.repo);
+    try repo.write("repo/.gitattributes", "* text=auto\n");
+    try repo.write("repo/.git/config", try arena.print("{s}\n[core]\n\tfsmonitor = {s}\n", .{ base_cfg, repo.sentinel }));
+    {
+        var runner: Runner = .{ .repo = &repo, .xdg = xdg_dir };
+        const ready = (try prepareWith(arena, repo.repo, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 1), runner.ls_files_calls);
+        try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+    }
+    try repo.write("xdg/git/attributes", "*.bin filter=lfs\n");
+    const sub_dir = try repo.path("repo/sub");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, sub_dir);
+    {
+        var runner: Runner = .{ .repo = &repo, .xdg = xdg_dir };
+        const ready = (try prepareWith(arena, sub_dir, .{ .context = &runner, .run = Runner.run })).ready;
+        try std.testing.expect(ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 1), runner.ls_files_calls);
+        try std.testing.expectEqual(@as(usize, 0), try repo.runs());
+    }
+
+    // 6. Local `.unsupported` filter on 2.25 still refuses `.unsupported_filter_name`.
+    try repo.write("repo/.git/config", try arena.print("{s}\n[filter \"a=b\"]\n\tclean = cat\n", .{base_cfg}));
+    {
+        var runner: Runner = .{ .repo = &repo, .fake_version = "git version 2.25.1\n" };
+        try std.testing.expectEqual(Refusal.unsupported_filter_name, (try runWithVersion(arena, repo.repo, &runner)).refused);
+        try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+    }
+
+    // 7. Symlinked local config and symlinked include are refused before running `ls-files`.
+    try repo.write("outside/ext.cfg", base_cfg);
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("outside/ext.cfg"), try repo.path("repo/.git/inc.cfg"), .{});
+    try repo.write("repo/.git/config", try arena.print("{s}\n[include]\n\tpath = inc.cfg\n", .{base_cfg}));
+    {
+        var runner: Runner = .{ .repo = &repo };
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try prepareWith(arena, repo.repo, .{ .context = &runner, .run = Runner.run })).refused);
+        try std.testing.expectEqual(@as(usize, 0), runner.ls_files_calls);
+    }
+    try tmp.dir.deleteFile(std.testing.io, "repo/.git/config");
+    try std.Io.Dir.cwd().symLink(std.testing.io, try repo.path("outside/ext.cfg"), try repo.path("repo/.git/config"), .{});
+    for ([_]bool{ true, false }) |use_scope| {
+        var runner: Runner = .{ .repo = &repo };
+        try std.testing.expectEqual(Refusal.repo_config_unavailable, (try collectConfigNames(arena, repo.git, repo.repo, dirs, use_scope, .{ .context = &runner, .run = Runner.run })).refused);
+    }
+
+    // 8. Direct `recordConfigKey` checks for NUL/backslash, flags, and allocation failures.
+    const CfgState = struct { filters: ?std.ArrayList([]const u8) = .empty, core_worktree: bool = false, object_format: bool = false };
+    for ([_][]const u8{ "filter.a\x00b.clean", "filter.a\\b.clean" }) |raw_key| {
+        var st: CfgState = .{};
+        try recordConfigKey(arena, raw_key, false, &st);
+        try std.testing.expect(st.filters == null);
+    }
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn check(alloc: Allocator) !void {
+            var local_arena = std.heap.ArenaAllocator.init(alloc);
+            defer local_arena.deinit();
+            var st: CfgState = .{};
+            try recordConfigKey(local_arena.allocator(), "filter.lfs.clean", false, &st);
+            try std.testing.expectEqual(@as(usize, 1), st.filters.?.items.len);
+        }
+    }.check, .{});
+}
+
+test "safe git requiresReview routes submodules, core.worktree, objectformat, and probe timeouts to review" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try repo.path("repo/.git/config"), arena, .limited(64 * 1024));
+
+    const Mock = struct {
+        repo: *const SentinelRepo,
+        ls_reply: ?CheckError!CheckOutput = null,
+        wt_reply: ?CheckError!CheckOutput = null,
+        diff_reply: ?CheckError!CheckOutput = null,
+        ls_calls: usize = 0,
+        diff_calls: usize = 0,
+
+        fn has(argv: []const []const u8, arg: []const u8) bool {
+            for (argv) |a| if (std.mem.eql(u8, a, arg)) return true;
+            return false;
+        }
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, limit: usize) CheckError!CheckOutput {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            if (has(argv, "diff-index")) {
+                self.diff_calls += 1;
+                if (self.diff_reply) |r| return r;
+            }
+            if (has(argv, "--is-inside-work-tree")) {
+                if (self.wt_reply) |r| return r;
+            }
+            if (has(argv, "ls-files")) {
+                self.ls_calls += 1;
+                if (self.ls_reply) |r| return r;
+            }
+            var real_argv = try alloc.dupe([]const u8, argv);
+            real_argv[0] = self.repo.git;
+            var env = try self.repo.childEnvironment(.{ .safe = null });
+            const res = std.process.run(alloc, std.testing.io, .{ .argv = real_argv, .cwd = .{ .path = cwd }, .environ_map = &env, .stdout_limit = .limited(limit), .stderr_limit = .limited(limit) }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed,
+            };
+            return switch (res.term) {
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
+            };
+        }
+    };
+
+    // Missing `.git/index` (empty unborn repo) skips `diff-index` and yields has_filter = false.
+    const empty_repo = try repo.path("empty");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, empty_repo);
+    try repo.plain(empty_repo, &.{ "init", "-q", "-b", "main" });
+    try repo.write("empty/.gitmodules", "[submodule \"x\"]\n\tpath = x\n");
+    {
+        var m: Mock = .{ .repo = &repo };
+        const ready = (try prepareWith(arena, empty_repo, .{ .context = &m, .run = Mock.run })).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m.diff_calls);
+    }
+
+    // `.gitmodules` alone (no mode-160000 gitlink) stays has_filter = false.
+    try repo.write("repo/.gitmodules", "[submodule \"x\"]\n\tpath = x\n");
+    {
+        var m: Mock = .{ .repo = &repo };
+        const ready = (try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready;
+        try std.testing.expect(!ready.has_filter);
+    }
+
+    // `ls-files` timeout and `diff-index` timeout yield `.ready` with `has_filter = true` (not `.refused(.timed_out)`).
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n");
+    {
+        var m: Mock = .{ .repo = &repo, .ls_reply = error.TimeoutExpired };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+    {
+        var m: Mock = .{ .repo = &repo, .diff_reply = error.TimeoutExpired };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+
+    // `diff-index` scanning: `:160000 ` metadata triggers review; filename containing `:160000 ` does not; unterminated record fails safe.
+    {
+        var m_hit: Mock = .{ .repo = &repo, .ls_reply = .{ .exited = .{ .code = 0, .stdout = "" } }, .diff_reply = .{ .exited = .{ .code = 0, .stdout = ":160000 000000 0000000 0000000 D\x00lib\x00" } } };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_hit, .run = Mock.run })).ready.has_filter);
+
+        var m_name: Mock = .{ .repo = &repo, .ls_reply = .{ .exited = .{ .code = 0, .stdout = "" } }, .diff_reply = .{ .exited = .{ .code = 0, .stdout = ":100644 000000 0000000 0000000 D\x00:160000 fake\x00" } } };
+        try std.testing.expect(!(try prepareWith(arena, repo.repo, .{ .context = &m_name, .run = Mock.run })).ready.has_filter);
+
+        var m_trunc: Mock = .{ .repo = &repo, .ls_reply = .{ .exited = .{ .code = 0, .stdout = "" } }, .diff_reply = .{ .exited = .{ .code = 0, .stdout = ":100644 000000 0000000 0000000 D" } } };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_trunc, .run = Mock.run })).ready.has_filter);
+    }
+
+    // `core.worktree`: outside (`false\n`) or timeout -> review without calling `ls-files`; inside (`true\n`) -> proceeds to `ls-files`.
+    const wt_sub = try repo.path("repo/sub");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, wt_sub);
+    try repo.write("repo/.git/config", try arena.print("{s}\n[core]\n\tworktree = ../sub\n", .{base_cfg}));
+    {
+        var m_out: Mock = .{ .repo = &repo, .wt_reply = .{ .exited = .{ .code = 0, .stdout = "false\n" } } };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_out, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m_out.ls_calls);
+
+        var m_to: Mock = .{ .repo = &repo, .wt_reply = error.TimeoutExpired };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_to, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m_to.ls_calls);
+
+        var m_in: Mock = .{ .repo = &repo, .wt_reply = .{ .exited = .{ .code = 0, .stdout = "true\n" } }, .ls_reply = .{ .exited = .{ .code = 0, .stdout = "" } } };
+        try std.testing.expect(!(try prepareWith(arena, repo.repo, .{ .context = &m_in, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 1), m_in.ls_calls);
+    }
+
+    // `extensions.objectformat` (e.g. sha256) routes to review.
+    try repo.write("home/.gitconfig", "");
+    const sha256_repo = try repo.path("sha256");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, sha256_repo);
+    try repo.plain(sha256_repo, &.{ "init", "-q", "-b", "main", "--object-format=sha256" });
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, sha256_repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m.diff_calls);
+    }
+
+    // Real mode-160000 gitlink in `.git/index` and staged `git rm lib` both yield has_filter = true.
+    try repo.write("repo/.git/config", base_cfg);
+    const sub_src = try repo.path("sub_src");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, sub_src);
+    try repo.plain(sub_src, &.{ "init", "-q", "-b", "main" });
+    try repo.write("sub_src/s.txt", "s\n");
+    try repo.plain(sub_src, &.{ "add", "s.txt" });
+    try repo.commit(sub_src);
+    try repo.plain(repo.repo, &.{ "-c", "protocol.file.allow=always", "submodule", "-q", "add", sub_src, "lib" });
+    try repo.commit(repo.repo);
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m.diff_calls);
+    }
+    try repo.plain(repo.repo, &.{ "rm", "-q", "-f", "lib" });
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 1), m.diff_calls);
+    }
 }

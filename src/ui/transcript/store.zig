@@ -640,7 +640,7 @@ fn committedFlowPrefix(self: anytype, bytes: []const u8) bool {
 }
 
 fn statusGeometryUnchanged(cols: u16, previous: []const u8, next: []const u8) bool {
-    if (cols == 0) return false;
+    if (cols == 0 or (previous.len == 0) != (next.len == 0)) return false;
     const measure = @import("../render_engine/transcript_measure.zig");
     var previous_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, previous, "\r\n"), '\n');
     var next_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, next, "\r\n"), '\n');

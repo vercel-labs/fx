@@ -23,15 +23,17 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 # A run whose metadata job will skip (the same condition as its `if`) gets a
 # group of its own, so it cannot replace the real run that waits in its
 # channel's group, such as one held for npm approval.
 # Every channel queues (queue: max): a Release run with no new version cannot
 # replace a stable publish that waits, and since CI runs on main can end out
-# of order, an older commit's dev publish cannot replace a newer one's. Dev
-# publishes from CI need no approval (npm-dev). A manual dev dispatch uses the
-# npm environment, which does, and CI's dev publishes wait behind it until it
-# is approved or rejected.
+# of order, an older commit's dev publish cannot replace a newer one's. Both
+# npm-dev (dev publishes from CI) and npm (manual dispatches and stable)
+# require reviewer approval and accept only main; CI's dev publishes wait
+# behind an earlier run in the dev group until it is approved or rejected.
 concurrency:
   group: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)) && format('publish-libfx-{0}', (github.event.workflow_run.name == 'Release' || inputs.channel == 'stable') && 'stable' || 'dev') || format('publish-libfx-skip-{0}', github.run_id) }}
   cancel-in-progress: false
@@ -95,6 +97,14 @@ jobs:
             fi
             if [ "$REQUESTED_TAG" != "v${BASE_VERSION}" ]; then
               echo "::error::Tag ${REQUESTED_TAG} does not match ${VERSION_FILE} version ${BASE_VERSION}"
+              exit 1
+            fi
+            if ! git fetch --no-tags --quiet origin refs/heads/main; then
+              echo "::error::Could not fetch origin/main to verify tag ${REQUESTED_TAG}"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$SHA" FETCH_HEAD; then
+              echo "::error::Tag ${REQUESTED_TAG} (${SHA}) is not on origin/main"
               exit 1
             fi
           fi
@@ -162,9 +172,11 @@ jobs:
           # limit there.
           - runner: macos-15-intel
             package_platform: darwin-x64
+            target_flags: -Dtarget=x86_64-macos -Dcpu=baseline
             profile: false
           - runner: macos-15
             package_platform: darwin-arm64
+            target_flags: -Dtarget=aarch64-macos -Dcpu=baseline
             profile: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -172,11 +184,10 @@ jobs:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: publish-libfx-native-${{ matrix.package_platform }}
+          use-cache: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -203,12 +214,6 @@ jobs:
       - name: Build ReleaseSafe addon
         if: ${{ !matrix.profile }}
         run: zig build libfx-napi -Dnapi-surface=core -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
-
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -271,11 +276,10 @@ jobs:
           ref: ${{ needs.metadata.outputs.sha }}
 
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: publish-libfx-wasm
+          use-cache: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -287,19 +291,13 @@ jobs:
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
           zig build -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
 
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
-
       - name: Shrink WebAssembly surfaces with wasm-opt
         run: |
-          npm ci --prefix sdk/tools
+          npm ci --ignore-scripts --prefix sdk/tools
           node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
 
       - name: Install terminal test dependencies
-        run: npm ci --prefix sdk/node
+        run: npm ci --ignore-scripts --prefix sdk/node
 
       - name: Test Node and WebAssembly
         run: npm run --prefix sdk test:node-wasm
@@ -330,6 +328,7 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.2"
+          no-cache: true
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -343,7 +342,7 @@ jobs:
           path: wasm-artifacts
 
       - name: Install the durable Worlds
-        run: npm ci --prefix sdk/durable
+        run: npm ci --ignore-scripts --prefix sdk/durable
 
       - name: Assemble package
         env:
@@ -356,6 +355,8 @@ jobs:
           jq -e '
             .name == "libfx" and
             .type == "module" and
+            .publishConfig == {"access":"public","registry":"https://registry.npmjs.org/"} and
+            .tag == null and
             .scripts != null and
             (.scripts | keys | all(startswith("test:"))) and
             (.dependencies == null) and
@@ -435,7 +436,7 @@ jobs:
     needs: [metadata, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    # Only a dev publish that a passing CI run on main starts runs in npm-dev, which has no reviewer; manual runs and stable wait for approval in npm.
+    # Both npm-dev (dev publishes from a passing CI run on main) and npm (manual runs and stable) require reviewer approval and accept only main.
     environment: ${{ github.event_name == 'workflow_run' && needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}
     permissions:
       contents: read
@@ -496,7 +497,107 @@ jobs:
             echo "::error::a run on the ${CHANNEL:-unknown} channel may publish only the dev tag, not '$NPM_TAG'"
             exit 1
           fi
+          unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy NODE_TLS_REJECT_UNAUTHORIZED NODE_EXTRA_CA_CERTS
           cd "$RUNNER_TEMP/artifacts"
+          if [ -e .npmrc ] || [ -L .npmrc ]; then
+            echo "::error::unexpected .npmrc in $RUNNER_TEMP/artifacts"
+            exit 1
+          fi
+          shopt -s nullglob
+          native_archives=(libfx-native/*.tgz)
+          shopt -u nullglob
+          if [ ! -f libfx-package.tgz ] || [ "${#native_archives[@]}" -ne 4 ]; then
+            echo "::error::expected libfx-package.tgz and 4 archives in libfx-native/, found ${#native_archives[@]}"
+            exit 1
+          fi
+          verify_manifest() {
+            local archive=$1 extra=$2
+            local common='length == 1 and (.[0] | $v != "" and .version == $v and .tag == null and .publishConfig == {"access":"public","registry":"https://registry.npmjs.org/"} and .dependencies == null and .devDependencies == null and .peerDependencies == null and .bin == null)'
+            if ! python3 -I - "$archive" <<'PY' | jq -se --arg v "$LIBFX_VERSION" "${common} and (.[0] | ${extra})" >/dev/null
+          import json, os, re, stat, sys, zlib
+          cap, zblk, path = 128 * 1024 * 1024, b"\x00" * 512, sys.argv[1]
+          oct8 = re.compile(rb"[0-7]{1,7}(?:\x00[ \x00]*| \x00+)")
+          oct12 = re.compile(rb"[0-7]{1,11}(?:\x00[ \x00]*| \x00+)")
+          name_re = re.compile(rb"package/[A-Za-z0-9._/@-]+")
+          def fail(msg): raise SystemExit(f"{path}: {msg}")
+          try:
+              flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+              with os.fdopen(os.open(path, flags), "rb") as fh:
+                  st = os.fstat(fh.fileno())
+                  if not stat.S_ISREG(st.st_mode) or st.st_size > cap: fail("not a regular file")
+                  raw = fh.read(cap + 1)
+          except OSError: fail("cannot open archive")
+          if len(raw) > cap: fail("archive too large")
+          try:
+              dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              data = dec.decompress(raw, cap + 1)
+          except zlib.error: fail("invalid gzip stream")
+          if len(data) > cap or not dec.eof or dec.unconsumed_tail or dec.unused_data: fail("invalid gzip framing")
+          if len(data) < 1024 or len(data) % 512: fail("invalid tar length")
+          pos, eof, seen, manifest = 0, False, set(), None
+          while pos < len(data):
+              blk = data[pos : pos + 512]
+              if blk == zblk:
+                  rem = len(data) - pos
+                  if rem < 1024 or data.count(0, pos) != rem: fail("invalid end-of-archive blocks")
+                  eof = True; break
+              if max(blk) >= 128 or blk[257:265] != b"ustar\x0000" or blk[156:157] != b"0": fail("unsupported header")
+              if blk.count(0, 157, 257) != 100 or blk.count(0, 345, 512) != 167: fail("unexpected header fields")
+              chk_f, sz_f = blk[148:156], blk[124:136]
+              if not oct8.fullmatch(chk_f) or not oct12.fullmatch(sz_f): fail("invalid octal field")
+              if int(chk_f.split(b"\x00", 1)[0].strip(), 8) != sum(blk[:148]) + 256 + sum(blk[156:]): fail("bad checksum")
+              if b"\x00" not in blk[:100]: fail("unterminated name")
+              raw_name, tail = blk[:100].split(b"\x00", 1)
+              if tail.count(0) != len(tail) or not name_re.fullmatch(raw_name): fail("invalid entry name")
+              name = raw_name.decode("ascii")
+              parts = name.split("/")
+              if any(p in ("", ".", "..") for p in parts): fail("invalid path segment")
+              size = int(sz_f.split(b"\x00", 1)[0].strip(), 8)
+              end, padded = pos + 512 + size, pos + 512 + ((size + 511) // 512) * 512
+              if padded > len(data) or data.count(0, end, padded) != padded - end: fail("invalid entry padding")
+              low = name.lower()
+              if low in seen: fail("duplicate entry")
+              seen.add(low)
+              if "package.json" in low.split("/"):
+                  if name != "package/package.json" or manifest is not None or size > 65536: fail("unexpected package.json")
+                  manifest = data[pos + 512 : end]
+              pos = padded
+          if not eof or manifest is None or manifest.startswith(b"\xef\xbb\xbf"): fail("missing manifest or eof")
+          def no_dups(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj: fail("duplicate JSON key")
+                  obj[k] = v
+              return obj
+          try:
+              obj = json.loads(manifest.decode("utf-8"), object_pairs_hook=no_dups, parse_constant=lambda _: fail("invalid JSON constant"))
+              if not isinstance(obj, dict): fail("manifest must be an object")
+              sys.stdout.write(json.dumps(obj, allow_nan=False))
+          except (UnicodeDecodeError, ValueError, RecursionError): fail("invalid manifest JSON")
+          PY
+            then
+              echo "::error::${archive} archive or manifest failed validation"
+              return 1
+            fi
+          }
+          verify_manifest libfx-package.tgz '
+            .name == "libfx" and
+            (.scripts == null or ((.scripts | type == "object") and (.scripts | keys | all(startswith("test:"))))) and
+            .optionalDependencies == {"@libfx/libfx-darwin-arm64":$v,"@libfx/libfx-darwin-x64":$v,"@libfx/libfx-linux-arm64-gnu":$v,"@libfx/libfx-linux-x64-gnu":$v}
+          '
+          expected_native=$'@libfx/libfx-darwin-arm64\n@libfx/libfx-darwin-x64\n@libfx/libfx-linux-arm64-gnu\n@libfx/libfx-linux-x64-gnu'
+          native_names=""
+          for archive in "${native_archives[@]}"; do
+            verify_manifest "$archive" '
+              (.name == "@libfx/libfx-darwin-arm64" or .name == "@libfx/libfx-darwin-x64" or .name == "@libfx/libfx-linux-arm64-gnu" or .name == "@libfx/libfx-linux-x64-gnu") and
+              .scripts == null and .optionalDependencies == null
+            '
+            native_names+="$(tar -xzOf "$archive" package/package.json | jq -r .name)"$'\n'
+          done
+          if [ "$(printf '%s' "$native_names" | LC_ALL=C sort)" != "$expected_native" ]; then
+            echo "::error::libfx-native archives must contain each of the 4 platform packages once"
+            exit 1
+          fi
           if npm view "libfx@${LIBFX_VERSION}" version --registry=https://registry.npmjs.org/ >/dev/null 2>&1; then
             echo "libfx@${LIBFX_VERSION} is already published; leaving ${NPM_TAG} unchanged"
             exit 0
@@ -518,12 +619,12 @@ jobs:
               echo "${package}@${LIBFX_VERSION} is already published"
               continue
             fi
-            if ! npm publish "./$archive" --ignore-scripts --access public --tag "$NPM_TAG" --provenance; then
+            if ! npm publish "./$archive" --ignore-scripts --access public --tag "$NPM_TAG" --provenance --registry=https://registry.npmjs.org/ --strict-ssl=true --proxy=null --https-proxy=null --scope= --@libfx:registry=https://registry.npmjs.org/; then
               echo "::error::publishing ${package} failed. A new package needs its first version published by hand and a trusted publisher for this workflow; see sdk/NAPI.md"
               exit 1
             fi
           done
-          npm publish ./libfx-package.tgz --ignore-scripts --access public --tag "$NPM_TAG" --provenance
+          npm publish ./libfx-package.tgz --ignore-scripts --access public --tag "$NPM_TAG" --provenance --registry=https://registry.npmjs.org/ --strict-ssl=true --proxy=null --https-proxy=null --scope= --@libfx:registry=https://registry.npmjs.org/
 
   verify-published:
     needs: [metadata, publish]

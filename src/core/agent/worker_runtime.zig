@@ -1395,6 +1395,11 @@ pub const WorkerRuntime = struct {
     /// commit with no queued prompt adds nothing, so nothing reads a stale
     /// count.
     queued_history_owed: u32 = 0,
+    /// True from a non-compaction `propagateHistoryTurn` until the matching
+    /// `finish_prompt` push (or `finishProcessing`), so a prompt starting an
+    /// empty queue in that gap still counts the turn as owed. Guarded by
+    /// `worker_mutex`.
+    propagated_unpushed_finish: bool = false,
     /// Independent of a pending submission's turn-start hold; protects queued
     /// work until a fresh-session scrollback handoff succeeds or is cancelled.
     session_transition_held: bool = false,
@@ -2025,6 +2030,7 @@ pub const WorkerRuntime = struct {
     fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
         self.active_turn_id = turn_id;
         self.last_begun_turn_id = turn_id;
+        self.propagated_unpushed_finish = false;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -3012,7 +3018,7 @@ pub const WorkerRuntime = struct {
             self.steering_cancel_turn_id != self.active_turn_id;
         const older_waits = self.olderMailWaitsLocked();
         if (steer_if_active and self.worker_processing and self.active_turn_id != 0 and
-            !explicitly_cancelled and !older_waits)
+            !self.direct_steering_closed and !explicitly_cancelled and !older_waits)
         {
             queued.delivery = .{ .active_turn = self.active_turn_id };
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
@@ -3193,7 +3199,7 @@ pub const WorkerRuntime = struct {
             // turn's finish gives it the turn (`propagateHistoryTurn`). Steering
             // that starts the queue after that finish, and before the loop
             // committed the turn, misses it.
-            self.queued_history_owed = if (queued.delivery.activeTurnId() == null) self.unacknowledged_finishes else 0;
+            self.queued_history_owed = if (queued.delivery.activeTurnId() == null) self.unacknowledged_finishes +| @intFromBool(self.propagated_unpushed_finish) else 0;
         } else {
             types.freeHistoryTurnSlice(alloc, supplied_history);
         }
@@ -3688,6 +3694,7 @@ pub const WorkerRuntime = struct {
     }
 
     fn noteFinishPushedLocked(self: *WorkerRuntime) void {
+        self.propagated_unpushed_finish = false;
         self.unacknowledged_finishes +|= 1;
     }
 
@@ -3709,7 +3716,7 @@ pub const WorkerRuntime = struct {
         if (!self.commit_gate or self.unacknowledged_finishes == 0) return null;
         if (self.queued_context_compaction != null or self.queued_prompts.items.len == 0) return null;
         const head = &self.queued_prompts.items[0];
-        if (!head.delivery.isContinuation() and self.queued_history_owed == 0) return null;
+        if (head.delivery.activeTurnId() != null) return null;
         return head;
     }
 
@@ -4397,6 +4404,10 @@ pub const WorkerRuntime = struct {
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         self.active_context_compaction = false;
+        if (self.propagated_unpushed_finish) {
+            self.propagated_unpushed_finish = false;
+            self.queued_history_owed = @min(self.queued_history_owed, self.unacknowledged_finishes);
+        }
         self.worker_cond.broadcast(io_mod.getIo());
         self.worker_mutex.unlock(io_mod.getIo());
     }
@@ -5276,6 +5287,10 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
 
+        if (self.worker_processing and turn != .compacted_summary) {
+            self.direct_steering_closed = true;
+            if (self.commit_gate) self.propagated_unpushed_finish = true;
+        }
         try self.propagateHistoryTurnLocked(alloc, turn, null);
     }
 
@@ -16348,6 +16363,869 @@ test "steering that joins a running turn owes no finished turn and is not held" 
     try std.testing.expectEqual(@as(?u64, 9), runtime.queued_prompts.items[0].delivery.activeTurnId());
     try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
     try std.testing.expect(!runtime.commitGateWaitsForCommit());
+}
+
+fn testPromptWithEarlierHistory(alloc: std.mem.Allocator, text: []const u8) !QueuedPrompt {
+    var prompt = try makePrompt(alloc, text, "model");
+    errdefer freeQueuedPrompt(alloc, prompt);
+    const history = try earlierTurns(alloc);
+    types.freeHistoryTurnSlice(alloc, prompt.history);
+    prompt.history = history;
+    return prompt;
+}
+
+fn expectGateHolds(alloc: std.mem.Allocator, runtime: *WorkerRuntime) !void {
+    if (try runtime.tryTakeNextWork(alloc)) |work| {
+        freeWorkItem(alloc, work);
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a prompt admitted after cancel between history propagation and finish push waits for and receives the cancelled turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 3;
+    runtime.worker_cancel_requested.store(true, .seq_cst);
+
+    const interrupted: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("the cancelled prompt") },
+        .assistant = @constCast("partial before cancel"),
+    } };
+    try runtime.propagateHistoryTurn(alloc, interrupted);
+    try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "ok"));
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = interrupted } });
+    runtime.finishProcessing();
+
+    try expectGateHolds(alloc, &runtime);
+    runtime.acknowledgeFinishCommittedTurn(alloc, interrupted, null);
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "partial before cancel" });
+    try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+    try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+}
+
+test "a prompt or closed-turn mail queued between history propagation and finish push receives the finished turn" {
+    const alloc = std.testing.allocator;
+
+    var queued = WorkerRuntime{};
+    defer queued.deinit(alloc);
+    queued.enableCommitGate();
+    queued.worker_processing = true;
+    queued.active_turn_id = 3;
+    queued.direct_steering_closed = true;
+    try queued.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try queued.enqueuePrompt(alloc, try testPromptWithEarlierHistory(alloc, "typed"));
+    try pushTestFinish(alloc, &queued);
+    queued.finishProcessing();
+
+    try expectGateHolds(alloc, &queued);
+    queued.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&queued, &.{ "earlier answer", "the finished answer" });
+    const queued_work = (try queued.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, queued_work);
+    try std.testing.expectEqual(@as(usize, 2), queued_work.prompt.history.len);
+
+    var mail = WorkerRuntime{};
+    defer mail.deinit(alloc);
+    mail.enableCommitGate();
+    mail.worker_processing = true;
+    mail.active_turn_id = 3;
+    mail.direct_steering_closed = true;
+    try mail.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try postMailWithEarlierHistory(alloc, &mail, "follow-up message", .message);
+    try std.testing.expect(mail.queued_prompts.items[0].delivery.isContinuation());
+    try pushTestFinish(alloc, &mail);
+    mail.finishProcessing();
+
+    try expectGateHolds(alloc, &mail);
+    mail.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&mail, &.{ "earlier answer", "the finished answer" });
+    const mail_work = (try mail.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, mail_work);
+    try std.testing.expectEqual(@as(usize, 2), mail_work.prompt.history.len);
+}
+
+test "a prompt admitted interactively while a closed turn is finishing waits for and receives the finished turn" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |after_finish_push| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 3;
+        runtime.direct_steering_closed = true;
+
+        try runtime.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+        if (after_finish_push) try pushTestFinish(alloc, &runtime);
+        try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "next"));
+        if (!after_finish_push) try pushTestFinish(alloc, &runtime);
+        runtime.finishProcessing();
+
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+        try expectQueuedAnswers(&runtime, &.{ "earlier answer", "the finished answer" });
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+    }
+}
+
+test "a prompt admitted interactively after propagation without a finalizing boundary still receives the finished turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 3;
+
+    try runtime.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try pushTestFinish(alloc, &runtime);
+    try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "next"));
+    runtime.finishProcessing();
+
+    try expectGateHolds(alloc, &runtime);
+    runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "the finished answer" });
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+}
+
+test "a prompt admitted interactively while a closed turn finishes behind an earlier unacknowledged finish receives both turns" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    try pushTestFinish(alloc, &runtime);
+
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 3;
+    runtime.direct_steering_closed = true;
+    try runtime.propagateHistoryTurn(alloc, finishedTurn("third answer"));
+    try pushTestFinish(alloc, &runtime);
+    try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "next"));
+    runtime.finishProcessing();
+
+    try expectGateHolds(alloc, &runtime);
+    runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("second answer"), null);
+    try expectGateHolds(alloc, &runtime);
+    runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("third answer"), null);
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "second answer", "third answer" });
+    try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+    try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(usize, 3), work.prompt.history.len);
+}
+
+test "a prompt admitted after emptying the queue between propagation and finish push still receives the finished turn" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 3;
+    runtime.worker_cancel_requested.store(true, .seq_cst);
+
+    try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "first"));
+    try runtime.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "the finished answer" });
+    const first_turn_id = runtime.queued_prompts.items[0].turn_id;
+    try std.testing.expect(runtime.removeQueuedPrompt(alloc, first_turn_id, &.{}));
+    try runtime.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "second"));
+    try pushTestFinish(alloc, &runtime);
+    runtime.finishProcessing();
+
+    try expectGateHolds(alloc, &runtime);
+    runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "the finished answer" });
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+}
+
+test "a prompt admitted before propagation or after finishProcessing receives the finished turn once" {
+    const alloc = std.testing.allocator;
+
+    var before = WorkerRuntime{};
+    defer before.deinit(alloc);
+    before.enableCommitGate();
+    before.worker_processing = true;
+    before.active_turn_id = 3;
+    try before.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "before"));
+    try before.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try pushTestFinish(alloc, &before);
+    before.finishProcessing();
+    try expectQueuedAnswers(&before, &.{ "earlier answer", "the finished answer" });
+    before.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&before, &.{ "earlier answer", "the finished answer" });
+    const before_work = (try before.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, before_work);
+    try std.testing.expectEqual(@as(usize, 2), before_work.prompt.history.len);
+
+    var after = WorkerRuntime{};
+    defer after.deinit(alloc);
+    after.enableCommitGate();
+    after.worker_processing = true;
+    after.active_turn_id = 3;
+    after.direct_steering_closed = true;
+    try after.propagateHistoryTurn(alloc, finishedTurn("the finished answer"));
+    try pushTestFinish(alloc, &after);
+    after.finishProcessing();
+    try after.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "after"));
+    try expectGateHolds(alloc, &after);
+    after.acknowledgeFinishCommittedTurn(alloc, finishedTurn("the finished answer"), null);
+    try expectQueuedAnswers(&after, &.{ "earlier answer", "the finished answer" });
+    const after_work = (try after.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, after_work);
+    try std.testing.expectEqual(@as(usize, 2), after_work.prompt.history.len);
+}
+
+test "an ordinary prompt queued behind mail waits for the mail turn commit and receives it once" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+
+    try postMailWithEarlierHistory(alloc, &runtime, "mail message", .message);
+    try runtime.enqueuePrompt(alloc, try testPromptWithEarlierHistory(alloc, "user follow-up"));
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[1].delivery == .ordinary);
+
+    const mail_work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, mail_work);
+    runtime.direct_steering_closed = true;
+    try runtime.propagateHistoryTurn(alloc, finishedTurn("mail reply"));
+    try pushTestFinish(alloc, &runtime);
+    runtime.finishProcessing();
+
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+    try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
+    try std.testing.expect(runtime.commitGateWaitsForCommit());
+    try expectGateHolds(alloc, &runtime);
+
+    runtime.acknowledgeFinishCommittedTurn(alloc, finishedTurn("mail reply"), null);
+    try std.testing.expect(!runtime.commitGateWaitsForCommit());
+    try expectQueuedAnswers(&runtime, &.{ "earlier answer", "mail reply" });
+
+    const user_work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, user_work);
+    try std.testing.expectEqualStrings("user follow-up", user_work.prompt.prompt);
+    try std.testing.expectEqual(@as(usize, 2), user_work.prompt.history.len);
+}
+
+test "an ordinary prompt in the cancel gap or behind mail cannot start before the open turn commits" {
+    const alloc = std.testing.allocator;
+
+    // A prompt admitted in the cancel gap must stay held while the cancelled
+    // turn's finish is unacknowledged, so it cannot start and supersede an open
+    // streaming turn before the commit lands.
+    var cancelled = WorkerRuntime{};
+    defer cancelled.deinit(alloc);
+    cancelled.enableCommitGate();
+    cancelled.worker_processing = true;
+    cancelled.active_turn_id = 3;
+    cancelled.worker_cancel_requested.store(true, .seq_cst);
+    const interrupted: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("the cancelled prompt") },
+        .assistant = @constCast("partial before cancel"),
+    } };
+    try cancelled.propagateHistoryTurn(alloc, interrupted);
+    try cancelled.admitInteractivePrompt(alloc, try testPromptWithEarlierHistory(alloc, "ok"));
+    try std.testing.expect(cancelled.queued_prompts.items[0].delivery == .ordinary);
+    try cancelled.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = interrupted } });
+    cancelled.finishProcessing();
+    try std.testing.expect(cancelled.hasPendingEvents());
+    try std.testing.expectEqual(@as(u32, 1), cancelled.unacknowledged_finishes);
+    try std.testing.expect(cancelled.commitGateWaitsForCommit());
+    try expectGateHolds(alloc, &cancelled);
+    var cancel_events = cancelled.takeEvents();
+    defer freeEventList(alloc, &cancel_events);
+    cancelled.acknowledgeFinishCommittedTurn(alloc, interrupted, null);
+    const after_cancel = (try cancelled.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, after_cancel);
+    try std.testing.expectEqual(@as(usize, 2), after_cancel.prompt.history.len);
+
+    // An image prompt admitted interactively behind queued mail stays ordinary
+    // and must likewise wait until the mail turn commits.
+    var behind_mail = WorkerRuntime{};
+    defer behind_mail.deinit(alloc);
+    behind_mail.enableCommitGate();
+    try postMailWithEarlierHistory(alloc, &behind_mail, "mail message", .message);
+    const rich = blk: {
+        var p = try makeImagePrompt(alloc, "look", "model");
+        errdefer freeQueuedPrompt(alloc, p);
+        const h = try earlierTurns(alloc);
+        types.freeHistoryTurnSlice(alloc, p.history);
+        p.history = h;
+        break :blk p;
+    };
+    var rich_owned = true;
+    errdefer if (rich_owned) freeQueuedPrompt(alloc, rich);
+    try behind_mail.admitInteractivePrompt(alloc, rich);
+    rich_owned = false;
+    try std.testing.expect(behind_mail.queued_prompts.items[1].delivery == .ordinary);
+    const mail_work = (try behind_mail.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, mail_work);
+    behind_mail.direct_steering_closed = true;
+    try behind_mail.propagateHistoryTurn(alloc, finishedTurn("mail reply"));
+    try pushTestFinish(alloc, &behind_mail);
+    behind_mail.finishProcessing();
+    try std.testing.expect(behind_mail.commitGateWaitsForCommit());
+    try expectGateHolds(alloc, &behind_mail);
+    behind_mail.acknowledgeFinishCommittedTurn(alloc, finishedTurn("mail reply"), null);
+    const after_mail = (try behind_mail.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, after_mail);
+    try std.testing.expectEqual(@as(usize, 2), after_mail.prompt.history.len);
+}
+
+test "a turn admitted in the cancel gap carries all committed turns and the cancelled turn for compaction" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.enableCommitGate();
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 3;
+    runtime.worker_cancel_requested.store(true, .seq_cst);
+
+    const interrupted: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("third prompt") },
+        .assistant = @constCast("partial before cancel"),
+    } };
+    try runtime.propagateHistoryTurn(alloc, interrupted);
+
+    const prompt = blk: {
+        var p = try makePrompt(alloc, "fourth prompt", "model");
+        errdefer freeQueuedPrompt(alloc, p);
+        const two = try alloc.alloc(types.HistoryTurn, 2);
+        errdefer alloc.free(two);
+        two[0] = try types.dupeHistoryTurn(alloc, finishedTurn("first answer"));
+        errdefer types.freeHistoryTurn(alloc, two[0]);
+        two[1] = try types.dupeHistoryTurn(alloc, finishedTurn("second answer"));
+        types.freeHistoryTurnSlice(alloc, p.history);
+        p.history = two;
+        break :blk p;
+    };
+    var prompt_owned = true;
+    errdefer if (prompt_owned) freeQueuedPrompt(alloc, prompt);
+    try runtime.admitInteractivePrompt(alloc, prompt);
+    prompt_owned = false;
+    try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = interrupted } });
+    runtime.finishProcessing();
+
+    // Even when the cancelled turn commits before the next turn starts, the
+    // next turn must carry all three turns so compaction does not summarize or
+    // cut an outdated two-turn prefix against three committed turns.
+    runtime.acknowledgeFinishCommittedTurn(alloc, interrupted, null);
+    const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+    defer freeWorkItem(alloc, work);
+    try std.testing.expectEqual(@as(usize, 3), work.prompt.history.len);
+    try std.testing.expectEqualStrings("first answer", work.prompt.history[0].assistant.assistant);
+    try std.testing.expectEqualStrings("second answer", work.prompt.history[1].assistant.assistant);
+    try std.testing.expectEqualStrings("partial before cancel", work.prompt.history[2].interrupted.assistant.?);
+
+    const committed = [_]types.HistoryTurn{
+        finishedTurn("first answer"),
+        finishedTurn("second answer"),
+        interrupted,
+    };
+    const compacted = try session_runtime.prepareCompactedHistory(
+        alloc,
+        &committed,
+        .{ .summary = @constCast("summary of three"), .removed_turn_count = 3, .compaction_count = 1 },
+        .{ .turns = work.prompt.history.len },
+    );
+    defer types.freeHistoryTurnSlice(alloc, compacted);
+    try std.testing.expectEqual(@as(usize, 1), compacted.len);
+}
+
+test "a prompt admitted between propagateHistoryTurn and finish_prompt keeps the interrupted turn images and snapshot ownership" {
+    const alloc = std.testing.allocator;
+    var images = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = @constCast("/tmp/cancelled-turn.png"),
+        .media_type = @constCast("image/png"),
+    }};
+    const interrupted: types.HistoryTurn = .{ .interrupted = .{
+        .user = .{ .text = @constCast("Hold this response."), .images = &images },
+        .assistant = null,
+    } };
+
+    inline for (.{ false, true }) |as_mail| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        runtime.direct_steering_closed = as_mail;
+        if (!as_mail) try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+
+        // Turn 1 runs propagateHistoryTurn while the queue is still empty.
+        try runtime.propagateHistoryTurn(alloc, interrupted);
+
+        // Follow-up is admitted before pushEvent(.finish_prompt), carrying empty history.
+        var follow = try makePrompt(alloc, "ok", "model");
+        if (as_mail) {
+            follow.author = .child;
+            follow.mail = .report;
+            try runtime.postMail(alloc, follow);
+        } else {
+            try runtime.admitInteractivePrompt(alloc, follow);
+        }
+        try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+        try std.testing.expect(runtime.queued_history_owed <= 1);
+
+        // Turn 1 finishes pushing .finish_prompt with its snapshot ownership.
+        const state = try SnapshotFileOwnershipState.create(alloc, &images);
+        const ownership = state.handle();
+        ownership.transfer();
+        defer ownership.release();
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{
+            .turn = interrupted,
+            .turn_id = 1,
+            .terminal_outcome = .interrupted,
+            .snapshot_file_ownership = ownership,
+        } });
+        runtime.finishProcessing();
+
+        try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 1), runtime.queued_history_owed);
+        try expectGateHolds(alloc, &runtime);
+
+        runtime.acknowledgeFinishCommittedTurn(alloc, interrupted, ownership);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        try std.testing.expectEqual(@as(usize, 1), work.prompt.history.len);
+        try std.testing.expectEqualStrings("Hold this response.", work.prompt.history[0].interrupted.user.text);
+        try std.testing.expectEqual(@as(usize, 1), work.prompt.authorized_image_catalog.len);
+        try std.testing.expectEqual(@as(usize, 1), work.prompt.snapshot_file_ownerships.len);
+        // Queue ownership plus our handle (and the queued finish event, released on deinit).
+        try std.testing.expect(state.references.load(.seq_cst) >= 2);
+    }
+}
+
+test "compacted summary, given-back finish, and unpropagated older finishes preserve queued_history_owed invariants" {
+    const alloc = std.testing.allocator;
+    const summary: types.HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("summary"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+        .kept_turns = 0,
+    } };
+    const t0: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("turn 0") }, .assistant = null } };
+    const t1: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("turn 1") }, .assistant = null } };
+
+    // 1a. Mid-turn .compacted_summary on a non-empty queue does not close direct steering or inflate owed.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "ok", "model"));
+        try runtime.propagateHistoryTurn(alloc, summary);
+        try std.testing.expect(!runtime.direct_steering_closed);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try runtime.propagateHistoryTurn(alloc, t1);
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = 1, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+        try std.testing.expect(work.prompt.history[0] == .compacted_summary);
+        try std.testing.expectEqualStrings("turn 1", work.prompt.history[1].interrupted.user.text);
+    }
+
+    // 1b. Mid-turn .compacted_summary on an empty queue does not arm an unpushed finish or duplicate the terminal turn.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        try runtime.propagateHistoryTurn(alloc, summary);
+        try std.testing.expect(!runtime.direct_steering_closed);
+        try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "ok", "model"));
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try runtime.propagateHistoryTurn(alloc, t1);
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = 1, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        try std.testing.expectEqual(@as(usize, 1), work.prompt.history.len);
+        try std.testing.expectEqualStrings("turn 1", work.prompt.history[0].interrupted.user.text);
+    }
+
+    // 2a. propagateHistoryTurn without pushEvent(.finish_prompt) (e.g. given_back) clears state at finishProcessing.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "next", "model"));
+        try runtime.propagateHistoryTurn(alloc, t0);
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+
+        const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, next);
+        try std.testing.expect(runtime.cancelTurnOnScreen(next.prompt.turn_id, .kept_in_log, .ask));
+        try runtime.propagateHistoryTurn(alloc, t1);
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after", "model"));
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = next.prompt.turn_id, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 1), runtime.queued_history_owed);
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const after = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, after);
+        try std.testing.expectEqual(@as(usize, 1), after.prompt.history.len);
+        try std.testing.expectEqualStrings("turn 1", after.prompt.history[0].interrupted.user.text);
+    }
+
+    // 2b. Two prompts queued after propagateHistoryTurn with no finish push do not keep a stale owed count into the next turn.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+        try runtime.propagateHistoryTurn(alloc, t0);
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "first", "model"));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "second", "model"));
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+
+        const first = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, first);
+        try std.testing.expect(runtime.cancelTurnOnScreen(first.prompt.turn_id, .kept_in_log, .ask));
+        try runtime.propagateHistoryTurn(alloc, t1);
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = first.prompt.turn_id, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const second = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, second);
+        try std.testing.expectEqual(@as(usize, 1), second.prompt.history.len);
+        try std.testing.expectEqualStrings("turn 1", second.prompt.history[0].interrupted.user.text);
+    }
+
+    // 3. When unack=1 and a prompt arrives in turn 1's gap, it reaches owed=2 after push and receives [T0, T1] in FIFO order.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t0, .turn_id = 1, .terminal_outcome = .interrupted } });
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(2);
+        try std.testing.expect(runtime.cancelTurnOnScreen(2, .kept_in_log, .ask));
+        try runtime.propagateHistoryTurn(alloc, t1);
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "ok", "model"));
+        try std.testing.expect(runtime.queued_history_owed <= runtime.unacknowledged_finishes + 1);
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = 2, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 2), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 2), runtime.queued_history_owed);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t0, null);
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        try std.testing.expectEqual(@as(usize, 2), work.prompt.history.len);
+        try std.testing.expectEqualStrings("turn 0", work.prompt.history[0].interrupted.user.text);
+        try std.testing.expectEqualStrings("turn 1", work.prompt.history[1].interrupted.user.text);
+    }
+
+    // 4. An ordinary head with unack=1 and owed=0 stays held until T0 commits, and an unpropagated T1 keeps owed=0 without duplicating T0.
+    {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(1);
+        try std.testing.expect(runtime.cancelTurnOnScreen(1, .kept_in_log, .ask));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "first", "model"));
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "second", "model"));
+        try runtime.propagateHistoryTurn(alloc, t0);
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t0, .turn_id = 1, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try std.testing.expect(runtime.commitGateWaitsForCommit());
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t0, null);
+
+        const first = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, first);
+        // Simulate propagateHistoryTurn OOM on turn 1 before pushing its finish.
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = first.prompt.turn_id, .terminal_outcome = .interrupted } });
+        runtime.finishProcessing();
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+        try expectGateHolds(alloc, &runtime);
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        const second = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, second);
+        try std.testing.expectEqual(@as(usize, 1), second.prompt.history.len);
+        try std.testing.expectEqualStrings("turn 0", second.prompt.history[0].interrupted.user.text);
+    }
+}
+
+const CommitGateHistoryTest = struct {
+    const buffer_bytes: usize = 64;
+    const TurnMode = enum { cancelled, closed, propagate_only };
+    const EmptyInGap = enum { none, remove, clear };
+
+    fn admitOne(
+        alloc: std.mem.Allocator,
+        runtime: *WorkerRuntime,
+        committed: []const types.HistoryTurn,
+        as_mail: bool,
+        text: []const u8,
+    ) !void {
+        var prompt = try makePrompt(alloc, text, "model");
+        errdefer freeQueuedPrompt(alloc, prompt);
+        const history = try session_runtime.snapshotOwnedContextHistory(alloc, committed, 0, 0);
+        types.freeHistoryTurnSlice(alloc, prompt.history);
+        prompt.history = history;
+        if (as_mail) {
+            prompt.author = .child;
+            prompt.mail = .report;
+            try runtime.postMail(alloc, prompt);
+        } else {
+            try runtime.admitInteractivePrompt(alloc, prompt);
+        }
+    }
+
+    fn expectOwedBounded(runtime: *const WorkerRuntime, in_gap: bool) !void {
+        const slack: u32 = if (in_gap) 1 else 0;
+        try std.testing.expect(runtime.queued_history_owed <= runtime.unacknowledged_finishes + slack);
+    }
+
+    fn runScenario(bits: u16) !void {
+        const alloc = std.testing.allocator;
+        const summary: types.HistoryTurn = .{ .compacted_summary = .{
+            .summary = @constCast("summary"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+            .kept_turns = 0,
+        } };
+        const t0: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("turn 0") }, .assistant = null } };
+        const t1: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("turn 1") }, .assistant = null } };
+
+        const has_t0 = (bits & (1 << 0)) != 0;
+        const t0_committed_early = has_t0 and (bits & (1 << 1)) != 0;
+        const as_mail = (bits & (1 << 2)) != 0;
+        const empty_in_gap: EmptyInGap = switch (@as(u2, @truncate(bits >> 3)) % 3) {
+            0 => .none,
+            1 => .remove,
+            else => .clear,
+        };
+        const add_second = (bits & (1 << 5)) != 0;
+        const finish_before_commit = (bits & (1 << 6)) != 0;
+        // 0: before propagate, 1: between propagate and push, 2: between push and commit, 3: after commit.
+        const admit_point: u8 = if (empty_in_gap != .none) 1 else @as(u8, @as(u2, @truncate(bits >> 7)));
+        const raw_mode: TurnMode = switch (@as(u2, @truncate(bits >> 9)) % 3) {
+            0 => .cancelled,
+            1 => .closed,
+            else => .propagate_only,
+        };
+        const mode: TurnMode = if (raw_mode == .propagate_only and admit_point == 0) .cancelled else raw_mode;
+        const ack_t0_in_gap = has_t0 and !t0_committed_early and (bits & (1 << 11)) != 0;
+        const include_summary = (bits & (1 << 12)) != 0;
+
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.enableCommitGate();
+
+        var session_committed: [2]types.HistoryTurn = undefined;
+        var session_len: usize = 0;
+
+        if (has_t0) {
+            try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t0, .turn_id = 1, .terminal_outcome = .interrupted } });
+            if (t0_committed_early) {
+                session_committed[session_len] = t0;
+                session_len += 1;
+                runtime.acknowledgeFinishCommittedTurn(alloc, t0, null);
+            }
+        }
+        try expectOwedBounded(&runtime, false);
+
+        runtime.worker_processing = true;
+        runtime.beginActiveTurnLocked(2);
+        switch (mode) {
+            .cancelled => try std.testing.expect(runtime.cancelTurnOnScreen(2, .kept_in_log, .ask)),
+            .closed => runtime.direct_steering_closed = true,
+            .propagate_only => {},
+        }
+
+        if (empty_in_gap != .none) {
+            try admitOne(alloc, &runtime, session_committed[0..session_len], false, "temp");
+        }
+        if (admit_point == 0) {
+            try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok");
+            if (add_second) try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok2");
+        }
+        if (include_summary) {
+            try runtime.propagateHistoryTurn(alloc, summary);
+            if (mode != .closed) try std.testing.expect(!runtime.direct_steering_closed);
+        }
+        try expectOwedBounded(&runtime, false);
+
+        try runtime.propagateHistoryTurn(alloc, t1);
+        switch (empty_in_gap) {
+            .none => {},
+            .remove => try std.testing.expect(runtime.removeQueuedPrompt(alloc, runtime.queued_prompts.items[0].turn_id, &.{})),
+            .clear => runtime.clearQueuedPrompts(alloc, &.{}),
+        }
+        if (admit_point == 1) {
+            try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok");
+            if (add_second) try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok2");
+        }
+        try expectOwedBounded(&runtime, true);
+
+        if (ack_t0_in_gap) {
+            session_committed[session_len] = t0;
+            session_len += 1;
+            runtime.acknowledgeFinishCommittedTurn(alloc, t0, null);
+            try expectOwedBounded(&runtime, true);
+        }
+
+        try runtime.pushEvent(alloc, .{ .finish_prompt = &.{ .turn = t1, .turn_id = 2, .terminal_outcome = .interrupted } });
+        try expectOwedBounded(&runtime, false);
+        if (finish_before_commit) runtime.finishProcessing();
+
+        if (admit_point == 2) {
+            try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok");
+            if (add_second) try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok2");
+        }
+        try expectOwedBounded(&runtime, false);
+
+        if (finish_before_commit and runtime.queuedPromptCount() > 0) {
+            try std.testing.expect(runtime.commitGateWaitsForCommit());
+            try expectGateHolds(alloc, &runtime);
+        }
+
+        if (has_t0 and !t0_committed_early and !ack_t0_in_gap) {
+            session_committed[session_len] = t0;
+            session_len += 1;
+            runtime.acknowledgeFinishCommittedTurn(alloc, t0, null);
+        }
+        session_committed[session_len] = t1;
+        session_len += 1;
+        runtime.acknowledgeFinishCommittedTurn(alloc, t1, null);
+        if (!finish_before_commit) runtime.finishProcessing();
+
+        if (admit_point == 3) {
+            try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok");
+            if (add_second) try admitOne(alloc, &runtime, session_committed[0..session_len], as_mail, "ok2");
+        }
+        try std.testing.expectEqual(@as(u32, 0), runtime.unacknowledged_finishes);
+        try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
+
+        const work = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedPromptToStart;
+        defer freeWorkItem(alloc, work);
+        const expects_summary = include_summary and admit_point == 0;
+        const expected_len: usize = if (has_t0) 2 else 1;
+        var turns_buf: [2]types.HistoryTurn = undefined;
+        var turns_len: usize = 0;
+        if (expects_summary) {
+            try std.testing.expectEqual(expected_len + 1, work.prompt.history.len);
+            // `propagateHistoryTurn` without a cut appends the summary after any already-snapshotted `t0`.
+            const summary_idx: usize = if (t0_committed_early) 1 else 0;
+            try std.testing.expect(work.prompt.history[summary_idx] == .compacted_summary);
+            for (work.prompt.history, 0..) |entry, idx| {
+                if (idx == summary_idx) continue;
+                turns_buf[turns_len] = entry;
+                turns_len += 1;
+            }
+        } else {
+            try std.testing.expectEqual(expected_len, work.prompt.history.len);
+            for (work.prompt.history) |entry| {
+                turns_buf[turns_len] = entry;
+                turns_len += 1;
+            }
+        }
+        const turns = turns_buf[0..turns_len];
+        if (has_t0) {
+            if (!t0_committed_early and admit_point == 0) {
+                // Pre-existing ordering when a queued prompt receives T1 via propagateHistoryTurn before T0's commit lands.
+                const a = turns[0].interrupted.user.text;
+                const b = turns[1].interrupted.user.text;
+                try std.testing.expect((std.mem.eql(u8, a, "turn 0") and std.mem.eql(u8, b, "turn 1")) or
+                    (std.mem.eql(u8, a, "turn 1") and std.mem.eql(u8, b, "turn 0")));
+            } else {
+                try std.testing.expectEqualStrings("turn 0", turns[0].interrupted.user.text);
+                try std.testing.expectEqualStrings("turn 1", turns[1].interrupted.user.text);
+            }
+        } else {
+            try std.testing.expectEqualStrings("turn 1", turns[0].interrupted.user.text);
+        }
+    }
+
+    fn run(_: void, smith: *std.testing.Smith) !void {
+        var buf: [buffer_bytes]u8 = undefined;
+        const len: usize = @intCast(smith.slice(&buf));
+        const lo: u16 = if (len > 0) buf[0] else 0;
+        const hi: u16 = if (len > 1) buf[1] else 0;
+        try runScenario(lo | (hi << 8));
+    }
+};
+
+test "commit_gate_history saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").commit_gate_history, CommitGateHistoryTest.buffer_bytes);
+}
+
+test "commit_gate_history keeps history and owed invariants across fuzzed turn interleavings" {
+    try std.testing.fuzz({}, CommitGateHistoryTest.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            &.{ 0x80, 0x00 },
+            &.{ 0x84, 0x00 },
+            &.{ 0x08, 0x00 },
+            &.{ 0x10, 0x00 },
+            &.{ 0x00, 0x03 },
+            &.{ 0x00, 0x05 },
+            &.{ 0x81, 0x08 },
+            &.{ 0x80, 0x10 },
+            &.{ 0x03, 0x10 },
+            &.{ 0x40, 0x00 },
+        }) ++ @import("fuzz_corpus").commit_gate_history.*),
+    });
+}
+
+test "commit_gate_history seeded fuzz preserves history across turn interruption and commit" {
+    var prng = std.Random.DefaultPrng.init(0x5031_3061);
+    const rand = prng.random();
+    for (0..200) |_| {
+        try CommitGateHistoryTest.runScenario(rand.int(u16));
+    }
 }
 
 test "a committed turn's snapshot files stay with the mail queued behind it" {

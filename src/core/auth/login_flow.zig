@@ -1677,7 +1677,8 @@ pub const SignInRuntime = struct {
         // hold, and the attempt's cancel ends that wait
         // (`tests/tla/gemini_auth/GoogleSignInCancel.tla` InputNeverWaitsOnStore,
         // CancelStopsLockWait).
-        var gate: AttemptSaveGate = .{ .runtime = self, .attempt = attempt };
+        const digest = if (completionAccessToken(&completion)) |access_token| tokenDigest(access_token) else null;
+        var gate: AttemptSaveGate = .{ .runtime = self, .attempt = attempt, .token_digest = digest };
         attempt.deps.save(attempt.deps.ctx, alloc, completion, gate.saveGate()) catch |err| {
             self.endFailedSave(attempt, &completion, err);
             return;
@@ -1687,7 +1688,6 @@ pub const SignInRuntime = struct {
         // Every save passes its gate before it writes, which set `.saving`, and
         // a cancel after the gate leaves the attempt current.
         std.debug.assert(self.state == .saving and self.attempt == attempt);
-        if (completionAccessToken(&completion)) |access_token| self.saved_token_digest = tokenDigest(access_token);
         attempt.saved = true;
         self.completion = completion.take();
         self.state = .succeeded;
@@ -1699,6 +1699,7 @@ pub const SignInRuntime = struct {
     const AttemptSaveGate = struct {
         runtime: *Self,
         attempt: *Attempt,
+        token_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
 
         fn saveGate(self: *AttemptSaveGate) save_gate.SaveGate {
             return .{ .context = self, .enter_fn = enter, .cancel_flag = &self.attempt.cancel };
@@ -1716,6 +1717,7 @@ pub const SignInRuntime = struct {
             defer runtime.mutex.unlock(io_mod.getIo());
             if (!runtime.currentLocked(self.attempt)) return false;
             runtime.state = .saving;
+            runtime.saved_token_digest = self.token_digest;
             return true;
         }
     };
@@ -1736,6 +1738,7 @@ pub const SignInRuntime = struct {
             },
             .failed => {
                 debug_trace.logf("auth", "sign-in session save failed err={t}", .{err});
+                self.saved_token_digest = null;
                 self.failure = signInPersistenceError(err);
                 self.state = .failed;
                 self.state_changed.broadcast(io_mod.getIo());
@@ -2501,7 +2504,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
     const delete_result = blk: {
         var mutation = (oauth_session.beginExistingMutation(alloc) catch {
             return LogoutError.SessionDeleteFailed;
-        }) orelse return .{};
+        }) orelse break :blk oauth_session.DeleteResult{};
         defer mutation.deinit();
         session = mutation.load(alloc) catch |err| switch (err) {
             error.InvalidAuthSession => null,
@@ -2524,7 +2527,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         }
         break :blk deleted;
     };
-    if (delete_result.session_deleted) session_presence.bumpAuthStamp(true);
+    session_presence.bumpAuthStamp(null);
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
     if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
@@ -2534,6 +2537,12 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         // The login is still saved, so its tokens must not be revoked later.
         pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
         kept = null;
+    }
+    if (!delete_result.session_deleted and !delete_result.local_cleanup_failed) {
+        if (session) |*gone| {
+            gone.deinit(alloc);
+            session = null;
+        }
     }
     return .{
         .result = .{
@@ -4672,6 +4681,164 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         // Finishing the sign-in clears it so later waiters can read the login.
         runtime.clearSavedToken();
         try std.testing.expect(!runtime.savedToken("access"));
+    }
+}
+
+test "savedToken is true inside save immediately after gate.enter, false before, and cleared on save failure" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        runtime: *SignInRuntime,
+        poll: LoginPollTestState,
+        fail_save: bool,
+        before_gate: ?bool = null,
+        after_gate: ?bool = null,
+        entered: ?bool = null,
+
+        fn complete(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+            return .{ .vercel = .{ .session = try take_login_session(a, issuer_url, client_id, token, null, 0) } };
+        }
+
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.before_gate = self.runtime.savedToken("access");
+            const ok = gate.enter();
+            self.entered = ok;
+            if (!ok) return error.Cancelled;
+            self.after_gate = self.runtime.savedToken("access");
+            if (self.fail_save) return error.TestStoreCommitFailed;
+        }
+    };
+
+    for ([_]bool{ false, true }) |fail_save| {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        var probe: Probe = .{
+            .runtime = &runtime,
+            .poll = LoginPollTestState.init(alloc, &.{.success}),
+            .fail_save = fail_save,
+        };
+        defer probe.poll.deinit();
+        try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = &probe,
+            .poll = probe.poll.deps(),
+            .complete = Probe.complete,
+            .save = Probe.save,
+        }, true));
+        runtime.pulseCooperative(alloc);
+        try std.testing.expectEqual(@as(?bool, true), probe.entered);
+        try std.testing.expectEqual(@as(?bool, false), probe.before_gate);
+        try std.testing.expectEqual(@as(?bool, true), probe.after_gate);
+        try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
+        var transition = runtime.pollTransition(alloc);
+        switch (transition) {
+            .succeeded => |*completion| completion.deinit(alloc),
+            .failed => try std.testing.expect(fail_save),
+            else => return error.TestExpectedTerminalSignIn,
+        }
+    }
+
+    // Cancelling before the gate prevents entry and leaves savedToken false.
+    var cancel_rt: SignInRuntime = .{};
+    defer cancel_rt.deinit(alloc);
+    var cancel_probe: Probe = .{
+        .runtime = &cancel_rt,
+        .poll = LoginPollTestState.init(alloc, &.{.success}),
+        .fail_save = false,
+    };
+    defer cancel_probe.poll.deinit();
+    try std.testing.expect(try cancel_rt.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{
+        .ctx = &cancel_probe,
+        .poll = cancel_probe.poll.deps(),
+        .complete = Probe.complete,
+        .save = Probe.save,
+    }, true));
+    try std.testing.expect(cancel_rt.cancel(alloc));
+    try std.testing.expect(!cancel_rt.savedToken("access"));
+    if (cancel_rt.takeDiscarded()) |d| {
+        var owned = d;
+        owned.deinit(alloc);
+    }
+}
+
+test "sign-in save gate state machine keeps digest aligned with write and failure" {
+    const alloc = std.testing.allocator;
+    const FuzzSave = struct {
+        runtime: *SignInRuntime,
+        poll: LoginPollTestState,
+        cancel_before_gate: bool,
+        fail_save: bool,
+        written: bool = false,
+        save_failed: bool = false,
+        peeked_while_written: bool = false,
+        saw_digest_on_peek: bool = false,
+
+        fn complete(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+            return .{ .vercel = .{ .session = try take_login_session(a, issuer_url, client_id, token, null, 0) } };
+        }
+
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.cancel_before_gate) self.runtime.attempt.?.cancel.store(true, .seq_cst);
+            if (!gate.enter()) return error.Cancelled;
+            if (self.fail_save) {
+                self.save_failed = true;
+                return error.TestStoreCommitFailed;
+            }
+            self.written = true;
+            // Concurrent worker peeks stored token immediately after disk write, before save returns.
+            self.peeked_while_written = true;
+            self.saw_digest_on_peek = self.runtime.savedToken("access");
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5a1e_9a7e_1234_5678);
+    const rng = prng.random();
+    for (0..200) |_| {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        const cancel_before_gate = rng.boolean();
+        const fail_save = rng.boolean();
+        const cancel_after_pulse = rng.boolean();
+        var ctx: FuzzSave = .{
+            .runtime = &runtime,
+            .poll = LoginPollTestState.init(alloc, &.{.success}),
+            .cancel_before_gate = cancel_before_gate,
+            .fail_save = fail_save,
+        };
+        defer ctx.poll.deinit();
+        try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = &ctx,
+            .poll = ctx.poll.deps(),
+            .complete = FuzzSave.complete,
+            .save = FuzzSave.save,
+        }, true));
+        runtime.pulseCooperative(alloc);
+        if (cancel_before_gate or cancel_after_pulse) _ = runtime.cancel(alloc);
+        if (ctx.peeked_while_written) try std.testing.expect(ctx.saw_digest_on_peek);
+        if (ctx.written) try std.testing.expect(runtime.savedToken("access"));
+        if (ctx.save_failed) try std.testing.expect(!runtime.savedToken("access"));
+        if (cancel_before_gate) {
+            try std.testing.expect(!ctx.written);
+            try std.testing.expect(!runtime.savedToken("access"));
+        }
+        var transition = runtime.pollTransition(alloc);
+        switch (transition) {
+            .succeeded => |*completion| {
+                try std.testing.expect(ctx.written);
+                try std.testing.expect(runtime.savedToken("access"));
+                completion.deinit(alloc);
+                if (rng.boolean()) {
+                    runtime.clearSavedToken();
+                    try std.testing.expect(!runtime.savedToken("access"));
+                }
+            },
+            .failed => {
+                try std.testing.expect(ctx.save_failed);
+                try std.testing.expect(!runtime.savedToken("access"));
+            },
+            .cancelled => try std.testing.expect(cancel_before_gate),
+            .none => return error.TestExpectedTerminalSignIn,
+        }
     }
 }
 
@@ -7172,4 +7339,20 @@ test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
+}
+
+test "logoutLocally clears fx-refresh-retired even when no login remains" {
+    const t = std.testing;
+    const slt = @import("stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
+    session_presence.bumpAuthStamp("tok-logout-clear");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
+    var out = try logoutLocally(t.allocator);
+    if (out.session) |*s| s.deinit(t.allocator);
+    try t.expect(!out.result.session_deleted);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
 }

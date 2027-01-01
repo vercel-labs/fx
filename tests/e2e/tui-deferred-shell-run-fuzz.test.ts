@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { FX_BIN } from "../evals/eval-helpers";
 import {
-  cleanupFixture, createFixture, fastCmd, gatedCmd, parseTrace, readCount, readPid, readStderr,
-  releaseGates, runAsk, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, type Fixture,
+  assertPendingCardFrameStability, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, parseTrace, readCount, readPid, readStderr,
+  releaseGates, replayTapeStdoutFrames, runAsk, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, type Fixture,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { processAlive } from "./process-alive";
 import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolResults, waitForRootTurnCommitted } from "./saved-sessions";
-import { fakeGatewayFinalText, heldFakeGatewayFinalText, startFakeGateway, tmuxAvailable, type TmuxSession } from "./tmux-helpers";
-import { parseToolResultJson } from "./tool-result-json";
+import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
+import { parseShellResult } from "./tool-result-json";
 
 function parseSeed(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -21,12 +22,12 @@ function parseSeed(raw: string | undefined, fallback: number): number {
   return parsed >>> 0;
 }
 
-function parseCount(raw: string | undefined, fallback: number): number {
+function parseCount(raw: string | undefined, fallback: number, name = "FX_DEFERRED_SHELL_FUZZ_COUNT"): number {
   if (raw === undefined || raw.trim() === "") return fallback;
   const trimmed = raw.trim();
-  if (!/^[0-9]+$/.test(trimmed)) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_COUNT: ${JSON.stringify(raw)} (expected integer >= 1)`);
+  if (!/^[0-9]+$/.test(trimmed)) throw new Error(`Invalid ${name}: ${JSON.stringify(raw)} (expected integer >= 1)`);
   const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Invalid FX_DEFERRED_SHELL_FUZZ_COUNT: ${JSON.stringify(raw)} (expected integer >= 1)`);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`Invalid ${name}: ${JSON.stringify(raw)} (expected integer >= 1)`);
   return parsed;
 }
 
@@ -86,7 +87,7 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
           const g = b.gwMap.get(x.id)!;
           if (x.deny) { expect(g.outputType, desc).toBe("execution-denied"); expect(readCount(f, x.id), desc).toBe(0); continue; }
           expect(g.outputType, `${desc} ${x.id}`).not.toBe("execution-denied");
-          const p = parseToolResultJson(g.rawOutput);
+          const p = parseShellResult(g.rawOutput);
           expect(["running", "completed"], desc).toContain(p.state);
           if (p.state === "running") { expect(typeof p.session_id, desc).toBe("string"); if (act === "steer" || act === "mix_steer") expect(typeof p.steering_notice, desc).toBe("string"); } else if (x.kind === "fail") expect(p.exit_code, `${desc} ${x.id} exit`).toBe(x.code);
           if (p.state === "running" && x.kind === "never") expect(readCount(f, x.id), desc).toBeLessThanOrEqual(1); else expect(readCount(f, x.id), `${desc} count ${x.id}`).toBe(1);
@@ -118,7 +119,7 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
           }
           if (act === "esc2" || act === "steer_esc2") {
             let det = 0;
-            if (act === "steer_esc2") { expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), desc).toBe(true); const r2 = gw.requests[1]!.body; expect(r2, desc).toContain("<user_steering>"); expect(r2, desc).not.toMatch(/not executed/i); det = shells.filter((x) => parseToolResultJson((JSON.parse(r2).prompt ?? []).flatMap((m: any) => m?.role === "tool" ? m.content : []).find((p: any) => p?.toolCallId === x.id)?.output).state === "running").length; }
+            if (act === "steer_esc2") { expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), desc).toBe(true); const r2 = gw.requests[1]!.body; expect(r2, desc).toContain("<user_steering>"); expect(r2, desc).not.toMatch(/not executed/i); det = shells.filter((x) => parseShellResult((JSON.parse(r2).prompt ?? []).flatMap((m: any) => m?.role === "tool" ? m.content : []).find((p: any) => p?.toolCallId === x.id)?.output).state === "running").length; }
             await s.sendInterruptEscapePair(TIMEOUT); await s.waitForPane((p) => p.includes("Cancelled"), TIMEOUT); pane = await s.capturePane();
             expect(await waitForCondition(() => alive(f).length === 0, 5_000), `${desc} alive=${alive(f)}`).toBe(true);
             const ev = parseTrace(f.tracePath), sid = rootSessionIds(f.home)[0] ?? onlySessionId(f.home);
@@ -140,6 +141,152 @@ describe(`deferred shell execution fixed-seed fuzz (seed=0x${SEED.toString(16)})
         expect(await waitForCondition(() => alive(f).length === 0, 2_000), `${desc} leaked=${alive(f)}`).toBe(true);
       } catch (err) { if (s) try { pane = await s.capturePane(); } catch {} const msg = err instanceof Error ? err.message : String(err); throw new Error(`${msg.includes(desc) ? "" : `${desc}\n`}${msg}\n${traceTail(f.tracePath)}\nPANE:\n${pane}`); }
       finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+    }
+  }, 180_000);
+
+  const PAINT_COUNT = parseCount(process.env.FX_PENDING_STEER_PAINT_FUZZ_COUNT, 20, "FX_PENDING_STEER_PAINT_FUZZ_COUNT");
+  tTui(`${PAINT_COUNT} fixed seeds verify pending card frame stability across widths, pastes, and flows`, async () => {
+    const fixedWidths = [27, 40, 98, 160];
+    const flows = ["steer", "perm_deny_feedback", "perm_allow", "esc_queued", "finished_prompt"] as const;
+    for (let i = 0; i < PAINT_COUNT; i += 1) {
+      const seed = (0x5a17_c001 + i * 131) >>> 0;
+      const rng = mulberry32(seed);
+      const width = i < fixedWidths.length ? fixedWidths[i]! : 27 + Math.floor(rng() * (160 - 27 + 1));
+      const height = 20 + Math.floor(rng() * 11);
+      const flow = flows[i % flows.length]!;
+      const pasteLines = 1 + Math.floor(rng() * 20);
+      const trailingNl = rng() < 0.5;
+      const enterDelayMs = Math.floor(rng() * 120);
+      const tag = `pf${i}`;
+      const label = `${tag} seed=0x${seed.toString(16)} flow=${flow} ${width}x${height} lines=${pasteLines} nl=${trailingNl}`;
+      const f = createFixture(tag);
+      const tapePath = join(f.home, "session.fxtape");
+      const marker0 = `STEER_LINE_01`;
+      const pasteBody = Array.from({ length: pasteLines }, (_, j) => `STEER_LINE_${String(j + 1).padStart(2, "0")}`).join("\n") + (trailingNl ? "\n" : "");
+      const assistantMarker = `AST_${tag.toUpperCase()}`;
+      const rel = `rel_${tag}`;
+      const held = flow === "esc_queued" ? heldFakeGatewayFinalText() : null;
+      let s: TmuxSession | undefined;
+      const gw = (() => {
+        if (flow === "steer") {
+          const n = 2 + Math.floor(rng() * 5);
+          const calls = Array.from({ length: n }, (_, k) => ({
+            id: `${tag}_c${k}`,
+            name: "shell",
+            input: { action: "run", command: `seq 1 20; ${gatedCmd(f, `${tag}_c${k}`, rel, `OK_${k}`, 500)}`, yield_time_ms: 30_000 },
+          }));
+          return startFakeGateway([sseCalls(calls, `${assistantMarker}_1\n${assistantMarker}_2`), fakeGatewayFinalText(`ACK_${tag}`)]);
+        }
+        if (flow === "perm_deny_feedback" || flow === "perm_allow") {
+          const calls = [{
+            id: `${tag}_p0`,
+            name: "shell",
+            input: { action: "run", command: fastCmd(f, `${tag}_p0`, `P0_${tag}`), yield_time_ms: 30_000 },
+          }];
+          return startFakeGateway([sseCalls(calls, `${assistantMarker}_1`), fakeGatewayFinalText(`ACK_${tag}`)]);
+        }
+        if (flow === "esc_queued") {
+          const calls = [{
+            id: `${tag}_e0`,
+            name: "shell",
+            input: { action: "run", command: gatedCmd(f, `${tag}_e0`, rel, `E0_${tag}`, 500), yield_time_ms: 30_000 },
+          }];
+          return startFakeGateway([sseCalls(calls, `${assistantMarker}_1`), () => held!.response]);
+        }
+        const calls = [{
+          id: `${tag}_f0`,
+          name: "shell",
+          input: { action: "run", command: fastCmd(f, `${tag}_f0`, `F0_${tag}`), yield_time_ms: 30_000 },
+        }];
+        return startFakeGateway([
+          sseCalls(calls, `${assistantMarker}_1`),
+          fakeGatewayFinalText(`FIRST_${tag}`),
+          fakeGatewayFinalText(`ACK_${tag}`),
+        ]);
+      })();
+      try {
+        s = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: f.workspace,
+          width,
+          height,
+          isolated: true,
+          remainOnExit: true,
+          stderrPath: f.stderrPath,
+          env: fxEnv(f, gw, {
+            FX_PERMISSION_MODE: flow === "perm_deny_feedback" || flow === "perm_allow" ? "ask" : "full-access",
+            FX_RECORD: tapePath,
+            FX_DEBUG_RECORD_SILENT_BANNER: "1",
+            FX_TEST_STEER_YIELD_GRACE_MS: "0",
+            FX_TRACE_SCOPES: "scroll,render,frame_commit,tool,worker,mailbox,agent,input",
+          }),
+        });
+        await s.waitForComposer(TIMEOUT);
+        await s.sendText(`Go ${tag}.`);
+        if (flow === "steer") {
+          await waitForPath(join(f.markers, `${tag}_c0.ready`), TIMEOUT);
+          await s.pasteText(pasteBody);
+          if (enterDelayMs > 0) await Bun.sleep(enterDelayMs);
+          await s.sendKeys("Enter");
+          await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT);
+        } else if (flow === "perm_deny_feedback") {
+          await s.waitForPane((p) => p.includes("Permission"), TIMEOUT);
+          await s.sendKeys("Down");
+          await s.sendKeys("Down");
+          await s.sendKeys("Tab");
+          await s.sendLiteralText("STEER_LINE_01 feedback");
+          if (enterDelayMs > 0) await Bun.sleep(enterDelayMs);
+          await s.sendKeys("Enter");
+          await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT);
+        } else if (flow === "perm_allow") {
+          await s.waitForPane((p) => p.includes("Permission"), TIMEOUT);
+          await s.sendKeys("Tab");
+          await s.sendLiteralText("STEER_LINE_01 allow");
+          if (enterDelayMs > 0) await Bun.sleep(enterDelayMs);
+          await s.sendKeys("Enter");
+          await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT);
+        } else if (flow === "esc_queued") {
+          await waitForPath(join(f.markers, `${tag}_e0.ready`), TIMEOUT);
+          await s.pasteText(pasteBody);
+          if (enterDelayMs > 0) await Bun.sleep(enterDelayMs);
+          await s.sendKeys("Enter");
+          if (width < 48) {
+            await s.sendKeys("Escape");
+            await Bun.sleep(150);
+            await s.sendKeys("Escape");
+          } else {
+            await s.sendInterruptEscapePair(TIMEOUT);
+          }
+          await s.waitForPane((p) => p.includes("Cancelled") || p.includes("Interrupted"), TIMEOUT);
+        } else {
+          await s.waitForReplyAndTurnEnd(`FIRST_${tag}`, TIMEOUT);
+          await s.pasteText(pasteBody);
+          if (enterDelayMs > 0) await Bun.sleep(enterDelayMs);
+          await s.sendKeys("Enter");
+          await s.waitForReplyAndTurnEnd(`ACK_${tag}`, TIMEOUT);
+        }
+        releaseGates(f);
+        await s.sendKeys("C-d");
+        await waitForCondition(() => !s!.isPaneAlive(), 5_000);
+        expect(readStderr(f), `${label} stderr`).toBe("");
+
+        const frames = replayTapeStdoutFrames(f, tapePath, label);
+        assertPendingCardFrameStability({
+          frames,
+          cardMarker: marker0,
+          label,
+          tracePath: f.tracePath,
+          requireCardSeen: flow === "steer" || flow === "finished_prompt",
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`${msg.includes(label) ? "" : `${label}\n`}${msg}\n${traceTail(f.tracePath)}`);
+      } finally {
+        releaseGates(f);
+        gw.stop();
+        if (s) await s.kill();
+        cleanupFixture(f);
+      }
     }
   }, 180_000);
 });

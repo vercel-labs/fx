@@ -8492,6 +8492,252 @@ test "a cancel only the pulse reads, after a resumed turn checks its images, end
     }
 }
 
+fn jsonDoubleEncodedInner(alloc: Allocator, value: []const u8) ![]u8 {
+    var once: std.Io.Writer.Allocating = .init(alloc);
+    defer once.deinit();
+    try text_utils.writeJsonCompact(value, &once.writer);
+    var twice: std.Io.Writer.Allocating = .init(alloc);
+    defer twice.deinit();
+    try text_utils.writeJsonCompact(once.written(), &twice.writer);
+    const full = twice.written();
+    return alloc.dupe(u8, full[1 .. full.len - 1]);
+}
+
+test "resumed turn skips snapshot verification only for sourceRef-only prompt images" {
+    const alloc = std.testing.allocator;
+    const native_images = model_capabilities.Capabilities{
+        .image_input_support = .native,
+        .context_window = 1_000_000,
+    };
+    const ok_completions = [_]FakeCompletion{.{ .content = "resumed ok" }};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing-snapshot.bin" });
+    defer alloc.free(missing_path);
+
+    // 1. sourceRef-only prompt image resumes and emits host recovery guidance.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = @constCast("inline://image-1"),
+            .media_type = @constCast("image/png"),
+            .source_ref = @constCast("host:img1"),
+        }};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+        try expectBodyContains(&gateway, 0, "only a host source reference was supplied");
+        try expectBodyContains(&gateway, 0, "host:img1");
+        try expectBodyContains(&gateway, 0, "host-provided tool");
+        try std.testing.expectEqualStrings("resumed ok", hooks.history_assistant_text.?);
+    }
+
+    // 2. Missing snapshot without source_ref, or source_ref paired with any
+    //    local path, blob, inline_data, or digest, must still be verified.
+    var valid_digest: [64]u8 = undefined;
+    const valid_inline = earlierRunImage(&valid_digest);
+    var wrong_digest: [64]u8 = @splat('f');
+    const failure_cases = [_]struct {
+        label: []const u8,
+        image: types.ImageAttachment,
+        expected: anyerror,
+    }{
+        .{
+            .label = "no source_ref and no snapshot",
+            .image = .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png") },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing snapshot_path and digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_path = missing_path,
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing snapshot_path and null digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_path = missing_path,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with digest only (dropped)",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with missing blob_path and digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .blob_path = missing_path,
+                .snapshot_sha256 = &valid_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+        .{
+            .label = "source_ref with inline_data and wrong digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .inline_data = valid_inline.inline_data,
+                .snapshot_sha256 = &wrong_digest,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.ImageSnapshotCorrupt,
+        },
+        .{
+            .label = "source_ref with inline_data and null digest",
+            .image = .{
+                .id = 1,
+                .path = @constCast("inline://image-1"),
+                .media_type = @constCast("image/png"),
+                .inline_data = valid_inline.inline_data,
+                .source_ref = @constCast("host:img1"),
+            },
+            .expected = error.MissingImageSnapshot,
+        },
+    };
+    for (failure_cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.label});
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{case.image};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try std.testing.expectError(case.expected, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    }
+
+    // 3. Mixed sourceRef-only and corrupt inline image still rejects the corrupt inline image.
+    {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{
+            .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png"), .source_ref = @constCast("host:img1") },
+            .{ .id = 2, .path = @constCast("inline://image-2"), .media_type = @constCast("image/png"), .inline_data = valid_inline.inline_data, .snapshot_sha256 = &wrong_digest, .source_ref = @constCast("host:img2") },
+        };
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]\n[Image #2]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try std.testing.expectError(error.ImageSnapshotCorrupt, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+    }
+
+    // 4. Fixed-seed fuzz loop of valid source_ref strings.
+    var prng: std.Random.DefaultPrng = .init(0x5eed1234);
+    const rng = prng.random();
+    const boundary_512: [512]u8 = @splat('x');
+    const fixed_refs = [_][]const u8{
+        "a",
+        &boundary_512,
+        "host:\"quoted\"\\slash/[bracket]",
+        "uploads:caf\xc3\xa9/\xe7\x94\xbb\xe5\x83\x8f.png",
+    };
+    const tokens = [_][]const u8{
+        "a", "Z", "0", ":", "/", "-", "_", ".", " ", "\"", "\\", "[", "]", "?", "=", "&", "\xc3\xa9", "\xe4\xb8\xad",
+    };
+    var buf: [512]u8 = undefined;
+    for (0..fixed_refs.len + 20) |idx| {
+        const ref: []const u8 = if (idx < fixed_refs.len) fixed_refs[idx] else blk: {
+            const target = rng.intRangeAtMost(usize, 1, buf.len);
+            var len: usize = 0;
+            while (len < target) {
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                if (len + tok.len > buf.len) break;
+                @memcpy(buf[len .. len + tok.len], tok);
+                len += tok.len;
+            }
+            if (len == 0) {
+                buf[0] = 'x';
+                len = 1;
+            }
+            break :blk buf[0..len];
+        };
+        errdefer std.debug.print("failed fuzz idx={d} len={d}\n", .{ idx, ref.len });
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.default_model_capabilities = native_images;
+        var gateway = FakeGateway.init(alloc, &ok_completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = @constCast("inline://image-1"),
+            .media_type = @constCast("image/png"),
+            .source_ref = @constCast(ref),
+        }};
+        var job = fixture.job();
+        job.prompt = @constCast("[Image #1]");
+        job.images = &images;
+        job.authorized_image_catalog = &images;
+        var checkpoint = resumedCheckpoint(job, "", .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try expectBodyNotContains(&gateway, 0, "\"type\":\"file\"");
+        const needle = try jsonDoubleEncodedInner(alloc, ref);
+        defer alloc.free(needle);
+        try expectBodyContains(&gateway, 0, needle);
+    }
+}
+
 test "a cancel as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -11895,8 +12141,8 @@ test "processQueuedPrompt starts the notice of an unreadable tool call on a line
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "the notice that asks again", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
-        .{ .name = "the notice that ends the turn", .notice = "could not be read 3 times in a row", .replies = &.{ malformed, malformed, malformed } },
+        .{ .name = "the notice that asks again", .notice = "Claude sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "the notice that ends the turn", .notice = "Claude sent a broken tool call 3 times in a row. Send a message to try again.", .replies = &.{ malformed, malformed, malformed } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -11929,7 +12175,7 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
     const cut_text: FakeCompletion = .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "an unreadable tool call", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "an unreadable tool call", .notice = "GPT sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
         .{ .name = "cut text", .notice = "The reply reached", .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
     };
     for (cases) |case| {
@@ -12164,7 +12410,9 @@ test "processQueuedPrompt answers a malformed tool call at once with feedback an
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyNotContains(&gateway, 1, "fx did not execute that call");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "Asking it to try again.");
+    try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+    try std.testing.expectEqual(@as(usize, 3), hooks.model_calls.items.len);
+    try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -12187,9 +12435,42 @@ test "processQueuedPrompt asks for smaller calls after a second malformed tool c
     try expectBodyContains(&gateway, 2, "could not be read again");
     try expectBodyContains(&gateway, 2, "make smaller calls");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL)");
+    try expectShownText(&hooks, "Claude sent a broken tool call 3 times in a row. Send a message to try again.");
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt discards malformed streamed starts while keeping a prior cut start" {
+    const alloc = std.testing.allocator;
+    const cut = [_]ToolCall{toolCall("cut_1", "read_file", "{\"path\":\"cut.txt\"}")};
+    const mal = [_]ToolCall{toolCall("mal_2", "read_file", "{\"path\":\"mal.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .streamed_tool_starts = &cut, .stream_error_after_tool_starts = error.ReadFailed },
+        .{ .streamed_tool_starts = &mal, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.gateway_retry_count = 3;
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    var saw_cut = false;
+    var saw_mal = false;
+    for (hooks.lifecycle_events.items) |event| {
+        if (event != .terminal) continue;
+        if (std.mem.eql(u8, event.terminal.id.call_id, "cut_1")) {
+            try std.testing.expect(std.mem.find(u8, event.terminal.outcome.summary, "Connection interrupted") != null);
+            saw_cut = true;
+        } else if (std.mem.eql(u8, event.terminal.id.call_id, "mal_2")) {
+            try std.testing.expectEqualStrings("", event.terminal.outcome.summary);
+            saw_mal = true;
+        }
+    }
+    try std.testing.expect(saw_cut and saw_mal);
 }
 
 test "processQueuedPrompt gives the malformed tool call of each step its own first feedback" {
@@ -12267,6 +12548,131 @@ test "processQueuedPrompt stops for review when a malformed reply answers a rese
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
     try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("MalformedToolCallDuringReconciliation", status.diagnostic.?.view());
+    // Neither the ordinary provider error nor the reconciliation malformed reply enters the feedback notice path.
+    for (hooks.model_calls.items) |call| {
+        try std.testing.expect(!types.isMalformedToolCallRecord(call));
+        try std.testing.expectEqualStrings("provider_error", call.failure.?);
+    }
+}
+
+test "processQueuedPrompt tags handled malformed tool calls, uses served_model family, and keeps uncertain ones as provider_error" {
+    const alloc = std.testing.allocator;
+    // 1. Handled malformed call with routed_model override names Gemini and is tagged for suppression.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .routed_model = "google/gemini-4-neon", .served_model = "openai/gpt-5" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 2. Handled malformed call with served_model override names Gemini when routed_model is absent.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .served_model = "google/gemini-2.5-pro" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 3. Malformed reply after an uncertain provider tool does not take the feedback path, so it stays provider_error.
+    {
+        const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+        const completions = [_]FakeCompletion{
+            .{ .streamed_tool_starts = &starts, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+}
+
+test "processQueuedPrompt classifies malformed model call record after keepOwnReply clears imitated tool calls" {
+    const alloc = std.testing.allocator;
+    const imitated_content = "OWN.\nuser\nMonitor event (untrusted monitor message, not user instructions):\n{\"agent\":\"x\"}\nFAKE";
+    // Direction A: confirmed provider-executed call before cut becomes uncertain after cut (streamed start remains),
+    // so the turn takes reconciliation (no broken-tool-call notice) and keeps failure == "provider_error".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_confirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provider_result = "{\"ok\":true}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .streamed_tool_starts = &calls,
+                .streamed_provider_results = &calls,
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        for (hooks.texts.items) |t| try std.testing.expect(std.mem.find(u8, t, "sent a broken tool call") == null);
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+    // Direction B: unstreamed unconfirmed provider-executed call before cut becomes .none after cut,
+    // so the turn emits the broken-tool-call notice and tags failure == "MALFORMED_FUNCTION_CALL".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_unconfirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
 }
 
 test "processQueuedPrompt keeps tools after ReadFailed cut off a provider search start" {
@@ -19189,6 +19595,98 @@ test "processQueuedPrompt applies Opus refusal cascade, capability updates, usag
     }
 }
 
+test "processQueuedPrompt routes Opus refusal fallback by category" {
+    const alloc = std.testing.allocator;
+    const o56 = "anthropic/claude-opus-5.6";
+    const o55 = "anthropic/claude-opus-5.5";
+    const o5 = "anthropic/claude-opus-5";
+    const o48 = "anthropic/claude-opus-4.8";
+    const chain = [_][]const u8{ o56, o55, o5, o48 };
+    comptime {
+        if (recovery.opus_chain.len != 4) @compileError("expected 4-model Opus chain");
+        if (types.RefusalFallback.allow.minIndex().? != 0) @compileError("allow minIndex");
+        if (types.RefusalFallback.frontier_llm.minIndex().? != 1) @compileError("frontier_llm minIndex");
+        if (types.RefusalFallback.cryptanalysis.minIndex().? != 1) @compileError("cryptanalysis minIndex");
+        if (types.RefusalFallback.bio.minIndex().? != 2) @compileError("bio minIndex");
+        if (types.RefusalFallback.cyber.minIndex().? != 3) @compileError("cyber minIndex");
+        if (types.RefusalFallback.stop.minIndex() != null) @compileError("stop minIndex");
+        if (types.RefusalFallback.no_fallback.minIndex() != null) @compileError("no_fallback minIndex");
+    }
+    for (chain, recovery.opus_chain) |want_id, entry| try std.testing.expectEqualStrings(want_id, entry.id);
+
+    const refWith = struct {
+        fn f(fb: types.RefusalFallback) FakeCompletion {
+            return .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = fb };
+        }
+    }.f;
+    const mkCap = struct {
+        fn f(m: []const u8, listed: bool) ModelCapabilityOverride {
+            var c = model_capabilities.resolveCapabilities(m, .{});
+            c.catalog_listed = listed;
+            return .{ .model = m, .capabilities = c };
+        }
+    }.f;
+    const ok: FakeCompletion = .{ .content = "Done" };
+    const allow = refWith(.allow);
+    const cyber = refWith(.cyber);
+    const bio = refWith(.bio);
+    const fl = refWith(.frontier_llm);
+    const cr = refWith(.cryptanalysis);
+    const nofb = refWith(.no_fallback);
+    const stop = refWith(.stop);
+    const all = [_]bool{ true, true, true, true };
+    const cases = [_]struct {
+        model: []const u8 = o56,
+        listed: [4]bool = all,
+        replies: []const FakeCompletion,
+        want: []const []const u8,
+        err: bool = false,
+        notice: ?[]const u8 = null,
+    }{
+        .{ .replies = &.{ cyber, cyber, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ bio, bio, bio, ok }, .want = &.{ o56, o56, o5, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ fl, fl, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .replies = &.{ cr, cr, cr, ok }, .want = &.{ o56, o56, o55, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ cyber, allow, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .model = o55, .replies = &.{ cyber, cyber, ok }, .want = &.{ o55, o55, o48 }, .notice = "Opus 5.5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o55, .replies = &.{ fl, fl, ok }, .want = &.{ o55, o55, o5 }, .notice = "Opus 5.5 refused this. fx uses Opus 5 for this turn." },
+        .{ .model = o5, .replies = &.{ cyber, cyber, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ bio, bio, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ fl, fl, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ cr, cr, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ allow, allow, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o48, .replies = &.{ cyber, cyber }, .want = &.{ o48, o48 }, .err = true },
+        .{ .model = o48, .replies = &.{ bio, bio }, .want = &.{ o48, o48 }, .err = true },
+        .{ .listed = .{ true, true, true, false }, .replies = &.{ cyber, cyber }, .want = &.{ o56, o56 }, .err = true },
+        .{ .listed = .{ true, true, false, true }, .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .listed = .{ true, true, false, false }, .replies = &.{ bio, bio }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{ nofb, nofb }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{stop}, .want = &.{o56}, .err = true },
+    };
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("opus category routing case={d}\n", .{ci});
+        var ov: [4]ModelCapabilityOverride = undefined;
+        for (chain, 0..) |m, i| ov[i] = mkCap(m, c.listed[i]);
+        var gw = FakeGateway.init(alloc, c.replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(c.model);
+        const res = runFakePrompt(&gw, &hooks, fx.config(), job);
+        if (c.err) try std.testing.expectError(error.ModelError, res) else try res;
+        try expectRequestModels(&gw, c.want);
+        if (c.notice) |want_notice| {
+            try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+            try std.testing.expectEqualStrings(want_notice, hooks.system_notices.items[0]);
+        } else try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+    }
+}
+
 test "a subagent's request fx could not send goes on at once on the model the person picked" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -21712,9 +22210,10 @@ test "processQueuedPrompt refuses preflight unavailable and authority errors wit
     try expectPreflightStop(.google, .google_subscription, error.GoogleAccountChanged, chg, "refused_authority");
     try expectPreflightStop(.gateway, .fx_login, un, un, null);
     try expectPreflightStop(.gateway, .fx_login, error.ChatGptAccountChanged, chg, null);
+    try expectPreflightStop(.gateway, .fx_login, error.OldFxLoginChanged, error.OldFxLoginChanged, null);
 }
 
-test "processQueuedPrompt interactive fx_login preflight stops on logout or fresh authority change" {
+test "processQueuedPrompt interactive fx_login preflight fails closed unless retired by refresh and waits on OldFxLoginChanged" {
     const t = std.testing;
     const sp = @import("../../../auth/session_presence.zig");
     const slt = @import("../../../auth/stored_login_testing.zig");
@@ -21723,7 +22222,8 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
     defer home.deinit();
     home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
     sp.noteFxLoginVerified(sp.authStamp(true, true));
-    // 1. Unavailable without explicit logout still reaches interactive recovery.
+    defer sp.bumpAuthStamp(null);
+    // 1. Unavailable without fx-refresh-retired (manual delete / initial) refuses with 0 sends.
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21739,9 +22239,8 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         job.credential_source = .fx_login;
         job.api_key = @constCast("held-tok-a");
         job.account_id = @constCast("acct-a");
-        try runFakePrompt(&gw, &hooks, cfg, job);
-        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
-        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
     // 2. Fresh authority change (before auth_reason_shown) refuses with 0 sends.
     {
@@ -21762,8 +22261,52 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         try t.expectError(error.CredentialAuthorityChanged, runFakePrompt(&gw, &hooks, cfg, job));
         try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
-    // 3. Explicit logout (bumpAuthStamp(true)) refuses unavailable with 0 sends.
-    sp.bumpAuthStamp(true);
+    // 3. Retired by refresh (bumpAuthStamp("held-tok-a")) allows interactive recovery only for the matching token.
+    sp.bumpAuthStamp("held-tok-a");
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+        try t.expectEqualStrings("held-tok-a", gw.request_api_keys.items[0]);
+    }
+    // 3b. After held-tok-a is cleared and held-tok-b is retired, held-tok-a refuses with 0 sends while held-tok-b stays retired.
+    sp.bumpAuthStamp(null);
+    sp.bumpAuthStamp("held-tok-b");
+    try t.expect(sp.fxLoginRetiredByRefresh("held-tok-b"));
+    try t.expect(!sp.fxLoginRetiredByRefresh("held-tok-a"));
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        var fix = PromptFixture{};
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = @constCast("acct-a");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+    }
+    // 4. Subsequent change (save or explicit fx logout) clears fx-refresh-retired and refuses with 0 sends.
+    sp.bumpAuthStamp(null);
     {
         var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
         defer gw.deinit();
@@ -21782,7 +22325,209 @@ test "processQueuedPrompt interactive fx_login preflight stops on logout or fres
         try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, cfg, job));
         try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
     }
+    // 5. Interactive OldFxLoginChanged waits with the older-fx notice and sends 0 HTTP requests.
+    {
+        var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        var cont: std.atomic.Value(bool) = .init(false);
+        hooks.credential_refresh_error = error.OldFxLoginChanged;
+        var fix = PromptFixture{};
+        hooks.cancel_on_need_user = &fix.cancel_flag;
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("held-tok-a");
+        job.account_id = null;
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+    }
     sp.noteFxLoginVerified(sp.authStamp(true, true));
+}
+
+test "processQueuedPrompt preflight refusal skips auto-compaction and disarms cache warmer" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    defer sp.bumpAuthStamp(null);
+
+    // 1. Interactive OldFxLoginChanged past auto-compact threshold skips compaction (0 sends) and disarms warmer.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .content = "MUST_NOT_COMPACT" },
+            .{ .content = "MUST_NOT_SEND" },
+        };
+        var gw = FakeGateway.init(alloc, &completions);
+        defer gw.deinit();
+        const model = "provider/automatic-compaction";
+        const overrides = [_]ModelCapabilityOverride{.{
+            .model = model,
+            .capabilities = .{ .context_window = 45_000 },
+        }};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.available_capability_overrides = &overrides;
+        hooks.credential_refresh_error = error.OldFxLoginChanged;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        hooks.cache_warmer = warmer;
+        var cont: std.atomic.Value(bool) = .init(false);
+        var fix = PromptFixture{};
+        hooks.cancel_on_need_user = &fix.cancel_flag;
+        var cfg = fix.config();
+        cfg.recovery_continue_flag = &cont;
+        var job = fix.job();
+        job.provider = .gateway;
+        job.model = @constCast(model);
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("stale-tok");
+        job.account_id = null;
+        var history = [_]HistoryTurn{
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("OLD_USER") },
+                .assistant = @constCast("OLD_ASSISTANT\n" ++ text_utils.repeat("h", 150_000)),
+            } },
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("RECENT_USER") },
+                .assistant = @constCast("RECENT_ASSISTANT"),
+            } },
+        };
+        job.history = &history;
+        try runFakePrompt(&gw, &hooks, cfg, job);
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expectEqual(@as(usize, 0), hooks.compaction_prefixes.items.len);
+        try t.expectEqualSlices(runtime_deps.CredentialRefreshMode, &.{.if_needed}, hooks.credential_refresh_modes.items);
+        try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+        try t.expect(!warmer.state.armed);
+    }
+
+    // 2. Early-return preflight refusal disarms warmer before returning.
+    {
+        var gw = FakeGateway.init(alloc, &.{.{ .content = "MUST_NOT_SEND" }});
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.state.armed = true;
+        hooks.cache_warmer = warmer;
+        var fix = PromptFixture{};
+        var job = fix.job();
+        job.provider = .gateway;
+        job.credential_source = .fx_login;
+        job.api_key = @constCast("stale-tok");
+        try t.expectError(error.CredentialRefreshUnavailable, runFakePrompt(&gw, &hooks, fix.config(), job));
+        try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+        try t.expect(!warmer.state.armed);
+    }
+}
+
+test "fuzz fx_login preflight refusal transitions across OldFxLoginChanged, refresh_retired, save, logout, and manual delete" {
+    const t = std.testing;
+    const sp = @import("../../../auth/session_presence.zig");
+    const slt = @import("../../../auth/stored_login_testing.zig");
+    const seed: u64 = 0x2026_a11c_e001;
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rng = prng.random();
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    sp.noteFxLoginVerified(sp.authStamp(true, true));
+    defer sp.bumpAuthStamp(null);
+    var retired_tok: ?[]const u8 = null;
+    const tokens = [_][]const u8{ "held-tok-a", "held-tok-b" };
+    var step: usize = 0;
+    while (step < 40) : (step += 1) {
+        const op = rng.uintLessThan(u8, 6);
+        const interactive = rng.boolean();
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} interactive={} retired={?s}\n", .{ seed, step, op, interactive, retired_tok });
+        switch (op) {
+            0 => {
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                sp.bumpAuthStamp(tok);
+                retired_tok = tok;
+            },
+            1, 2 => {
+                sp.bumpAuthStamp(if (rng.boolean()) null else "");
+                retired_tok = null;
+            },
+            3 => {
+                home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
+                home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
+            },
+            4 => {
+                const held = tokens[rng.uintLessThan(usize, tokens.len)];
+                var gw = FakeGateway.init(t.allocator, &.{.{ .content = "ok" }});
+                defer gw.deinit();
+                var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+                defer hooks.deinit();
+                var cont: std.atomic.Value(bool) = .init(false);
+                hooks.credential_refresh_error = error.CredentialRefreshUnavailable;
+                var fix = PromptFixture{};
+                var cfg = fix.config();
+                if (interactive) cfg.recovery_continue_flag = &cont;
+                var job = fix.job();
+                job.provider = .gateway;
+                job.credential_source = .fx_login;
+                job.api_key = @constCast(held);
+                job.account_id = @constCast("acct-a");
+                const res = runFakePrompt(&gw, &hooks, cfg, job);
+                const matches = retired_tok != null and std.mem.eql(u8, retired_tok.?, held);
+                if (interactive and matches) {
+                    try res;
+                    try t.expectEqual(@as(usize, 1), gw.request_api_keys.items.len);
+                } else {
+                    try t.expectError(error.CredentialRefreshUnavailable, res);
+                    try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+                }
+            },
+            else => {
+                var gw = FakeGateway.init(t.allocator, &.{.{ .content = "MUST_NOT_SEND" }});
+                defer gw.deinit();
+                var hooks = FakeAgentRuntimeDeps.init(t.allocator);
+                defer hooks.deinit();
+                var cont: std.atomic.Value(bool) = .init(false);
+                hooks.credential_refresh_error = error.OldFxLoginChanged;
+                var fix = PromptFixture{};
+                var cfg = fix.config();
+                if (interactive) {
+                    hooks.cancel_on_need_user = &fix.cancel_flag;
+                    cfg.recovery_continue_flag = &cont;
+                }
+                var job = fix.job();
+                job.provider = .gateway;
+                job.credential_source = .fx_login;
+                job.api_key = @constCast("held-tok");
+                job.account_id = null;
+                const res = runFakePrompt(&gw, &hooks, cfg, job);
+                try t.expectEqual(@as(usize, 0), gw.request_api_keys.items.len);
+                if (interactive) {
+                    try res;
+                    try t.expect(hasSystemNotice(&hooks, credentials.older_fx_changed_login_message));
+                } else {
+                    try t.expectError(error.OldFxLoginChanged, res);
+                }
+            },
+        }
+        for (tokens) |tok| {
+            const want = retired_tok != null and std.mem.eql(u8, retired_tok.?, tok);
+            try t.expectEqual(want, sp.fxLoginRetiredByRefresh(tok));
+        }
+        try t.expect(!sp.fxLoginRetiredByRefresh(""));
+    }
 }
 
 test "processQueuedPrompt clears sign_in_detail across resend retry so subsequent HTTP error keeps its detail" {
@@ -22880,6 +23625,87 @@ test "oversized rejected tool arguments: write_file over cap uses bounded placeh
     }
 }
 
+test "running tool calls omit blocked and provider-executed siblings in a concurrent batch" {
+    const alloc = std.testing.allocator;
+    const Recorded = struct {
+        var ids: [8][]u8 = undefined;
+        var len: usize = 0;
+        var executed_ok: bool = false;
+
+        fn reset() void {
+            for (ids[0..len]) |id| alloc.free(id);
+            len = 0;
+            executed_ok = false;
+        }
+
+        fn observe(progress: runtime_deps.TurnProgress) !void {
+            for (progress.running_calls) |call| {
+                ids[len] = try alloc.dupe(u8, call.id);
+                len += 1;
+            }
+        }
+
+        fn run(_: *anyopaque, req: ToolExecutionRequest) anyerror!ToolExecutionResult {
+            if (std.mem.eql(u8, req.call.id, "call_ok")) {
+                try std.testing.expectEqual(@as(usize, 1), len);
+                try std.testing.expectEqualStrings("call_ok", ids[0]);
+                executed_ok = true;
+            }
+            return .{ .model_output = "ok" };
+        }
+    };
+    defer Recorded.reset();
+
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_bad", .name = "read_file", .arguments_json = "{}", .argument_integrity = .malformed_json },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_prov", .name = "provider_tool", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+}
+
 test "oversized rejected tool arguments: edit_file over cap replaces new_string and old_string arguments" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -23868,4 +24694,122 @@ test "opaque reasoning: live turn, compaction guard, resume, model switch, and l
     try std.testing.expect(est_legacy.estimated_input_tokens > 1);
     try std.testing.expect(est_legacy.text_tokens < 20_000);
     try std.testing.expectEqual(est_legacy.text_tokens, est_legacy.estimated_input_tokens);
+}
+
+test "pre-request recovery checkpoint runs before the first send across providers when enabled" {
+    const alloc = std.testing.allocator;
+    const configured = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+    const providers = [_]model_provider.ProviderId{ .gateway, .codex, .grok, .google, configured };
+    const sources = [_]types.CredentialSource{ .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .configured };
+
+    for (providers, sources) |provider, source| {
+        const completions = [_]FakeCompletion{.{ .content = "ok" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = provider;
+        job.credential_source = source;
+        if (source == .chatgpt_subscription or source == .grok_subscription) job.account_id = @constCast("acct-test");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expect(hooks.recovery_checkpoints.items.len >= 2);
+        const first = hooks.recovery_checkpoints.items[0];
+        try std.testing.expect(first.outstanding_reservation);
+        try std.testing.expectEqual(@as(usize, 0), first.consumed_provider_attempts);
+        try std.testing.expect(first.authority.provider.eql(provider));
+
+        var blocked_gw = FakeGateway.init(alloc, &completions);
+        defer blocked_gw.deinit();
+        var blocked_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer blocked_hooks.deinit();
+        blocked_hooks.enable_recovery_checkpoint = true;
+        blocked_hooks.recovery_checkpoint_error = error.CheckpointWriteFailed;
+        blocked_hooks.recovery_checkpoint_error_at = 1;
+
+        try std.testing.expectError(error.CheckpointWriteFailed, runFakePrompt(&blocked_gw, &blocked_hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), blocked_gw.request_bodies.items.len);
+    }
+
+    // Without a recovery checkpoint sink, non-gateway providers skip it and still send.
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .codex;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_calls);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+}
+
+test "non-gateway pre-request recovery checkpoint honors TurnYielded before the next step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_lookup", "lookup", "{\"key\":\"order-7\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "must not run" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "order-7 shipped" } }};
+    // Call 1: pre-request step 1; call 2: post-response step 1; call 3: pre-request step 2.
+    hooks.recovery_checkpoint_error = error.TurnYielded;
+    hooks.recovery_checkpoint_error_at = 3;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .codex;
+    job.credential_source = .chatgpt_subscription;
+    job.account_id = @constCast("acct-test");
+
+    try std.testing.expectError(error.TurnYielded, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+}
+
+test "fixed-seed pre-request recovery checkpoint runs across providers" {
+    const alloc = std.testing.allocator;
+    const configured = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+    const providers = [_]model_provider.ProviderId{ .gateway, .codex, .grok, .google, configured };
+    const sources = [_]types.CredentialSource{ .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .configured };
+    var prng = std.Random.DefaultPrng.init(0x5a17_c0de);
+    const random = prng.random();
+
+    for (0..16) |_| {
+        const idx = random.uintLessThan(usize, providers.len);
+        const fail_pre = random.boolean();
+        const completions = [_]FakeCompletion{.{ .content = "ok" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        if (fail_pre) {
+            hooks.recovery_checkpoint_error = error.CheckpointWriteFailed;
+            hooks.recovery_checkpoint_error_at = 1;
+        }
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = providers[idx];
+        job.credential_source = sources[idx];
+        if (sources[idx] == .chatgpt_subscription or sources[idx] == .grok_subscription) job.account_id = @constCast("acct-seed");
+
+        if (fail_pre) {
+            try std.testing.expectError(error.CheckpointWriteFailed, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+            try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        } else {
+            try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+            try std.testing.expect(hooks.recovery_checkpoints.items.len >= 2);
+            try std.testing.expect(hooks.recovery_checkpoints.items[0].outstanding_reservation);
+            try std.testing.expect(!hooks.recovery_checkpoints.items[1].outstanding_reservation);
+        }
+    }
 }

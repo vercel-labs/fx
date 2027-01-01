@@ -26,7 +26,7 @@ import {
 } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { rootSessionIds } from "./saved-sessions";
-import { contentText, parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
+import { contentText, parseShellResult, parseToolResultJson, stripCarriedContextNotes, tryParseShellResult } from "./tool-result-json";
 import {
   buildChannel,
   FAKE_GATEWAY_MODEL,
@@ -126,7 +126,7 @@ function findSessionId(value: unknown): string | null {
   if (typeof value === "string") {
     if (!value.includes("session_id")) return null;
     try {
-      return findSessionId(parseToolResultJson(value));
+      return findSessionId(tryParseShellResult(value) ?? parseToolResultJson(value));
     } catch {
       return null;
     }
@@ -322,8 +322,8 @@ test.skipIf(!tmuxAvailable())(
       "shell_interact",
     );
     expect(runResult).not.toContain('\\"next_action\\"');
-    expect(runResult).toContain(`\\"session_id\\":\\"${sessionId}\\"`);
-    expect(interactResult).toContain('\\"state\\":\\"completed\\"');
+    expect(runResult).toContain(`session_id=${sessionId}`);
+    expect(interactResult).toContain("state=completed");
     expect(interactResult).toContain("CAPTURED_DONE");
     const scrollback = await active.captureFullScrollback();
     // The run returned before the command ended, and its session's input
@@ -410,7 +410,7 @@ test.skipIf(!tmuxAvailable())(
     const deadline = Date.now() + TIMEOUT * 2;
     while (gateway.requests.length < 3 && Date.now() < deadline) await Bun.sleep(25);
     expect(gateway.requests).toHaveLength(3);
-    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_check_wait")).toContain('\\"state\\":\\"running\\"');
+    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_check_wait")).toContain("state=running");
     await session.waitForText("● Waiting for python3 · 2 calls", TIMEOUT);
     expect(await row("● Waiting for ")).toBe("● Waiting for python3 · 2 calls");
     const running = (await session.capturePaneGrid()).join("\n");
@@ -489,7 +489,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendText("Run the command and keep checking it.");
     await session.waitForText("RECHECK_DONE", TIMEOUT);
     expect(gateway.requests).toHaveLength(rechecks + 3);
-    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_recheck_end")).toContain('\\"state\\":\\"completed\\"');
+    expect(toolResultEnvelope(gateway.requests[2]!.body, "shell_recheck_end")).toContain("state=completed");
     await session.waitForText(`● Ran sleep, printf · ${rechecks + 2} calls ✓`, TIMEOUT);
 
     // Every frame the terminal drew: once the row says the command ran, it
@@ -568,7 +568,7 @@ test.skipIf(!tmuxAvailable())(
     expect(toolResultEnvelope(
       gateway.requests[3]!.body,
       "shell_cross_turn_stop",
-    )).toContain('\\"state\\":\\"stopped\\"');
+    )).toContain("state=stopped");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT,
@@ -637,7 +637,7 @@ test.skipIf(!tmuxAvailable())(
       gateway.requests[2]!.body,
       "shell_stubborn_stop",
     );
-    expect(stopResult).toContain('\\"state\\":\\"stopped\\"');
+    expect(stopResult).toContain("state=stopped");
     expect(stopResult).not.toContain("termination_indeterminate");
     expect(toolResultEnvelope(
       gateway.requests[3]!.body,
@@ -817,8 +817,8 @@ test.skipIf(!tmuxAvailable())(
       "shell_tty_interact",
     );
     expect(writeResult).toContain("TTY_ECHO:violet comet");
-    expect(writeResult).toContain('\\"state\\":\\"completed\\"');
-    expect(writeResult).toContain('\\"exit_code\\":0');
+    expect(writeResult).toContain("state=completed");
+    expect(writeResult).toContain("exit_code=0");
     const records = terminalRecords(fixture.home);
     expect(records.some((record) =>
       record.session_id === sessionId && record.lifecycle === "closed"
@@ -1220,7 +1220,7 @@ test.skipIf(!tmuxAvailable())(
       "shell_tty_control_interact",
     );
     expect(result).toContain("TTY_INTERRUPT_SEEN");
-    expect(result).toContain('\\"state\\":\\"completed\\"');
+    expect(result).toContain("state=completed");
     expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
   },
   TIMEOUT,
@@ -1265,8 +1265,8 @@ test.skipIf(!tmuxAvailable())(
       gateway.requests[2]!.body,
       "shell_tty_timeout_wait",
     );
-    expect(waitResult).toContain('\\"state\\":\\"completed\\"');
-    expect(waitResult).toContain('\\"error\\":\\"TimeoutExpired\\"');
+    expect(waitResult).toContain("state=completed");
+    expect(waitResult).toContain("error=TimeoutExpired");
     expect(waitResult).not.toContain("termination_indeterminate");
     const record = terminalRecords(fixture.home).find((candidate) =>
       candidate.session_id === sessionId
@@ -1301,7 +1301,7 @@ test("shell TTY timeout stops a nested interactive shell before its next command
   });
   expect(result.code).toBe(0);
   const runResult = toolResultEnvelope(gateway.requests[1]!.body, "shell_tty_tree_timeout_run");
-  expect(runResult).toContain('\\"error\\":\\"TimeoutExpired\\"');
+  expect(runResult).toContain("error=TimeoutExpired");
   await waitUntilGone([Number(readFileSync(pidFile, "utf8"))], 1_000);
   expect(existsSync(marker)).toBe(false);
 }, TIMEOUT);
@@ -1436,8 +1436,8 @@ test("TTY runs in the requested cwd on a real PTY and reports the exact exit", a
   expect(envelope).toContain(`CWD:${nested}`);
   expect(envelope).toContain("PTY:yes");
   expect(envelope).toContain("SIZE:24 80");
-  expect(envelope).toContain('\\"exit_code\\":7');
-  expect(envelope).toContain('\\"backend\\":\\"tty\\"');
+  expect(envelope).toContain("exit_code=7");
+  expect(envelope).toContain("backend=tty");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())(
@@ -1520,7 +1520,7 @@ test("TTY stop reaches a background job the terminal started", async () => {
   });
   expect(result.code).toBe(0);
   const stopResult = toolResultEnvelope(gateway.requests[2]!.body, "shell_tty_signal_stop");
-  expect(stopResult).toContain('\\"state\\":\\"stopped\\"');
+  expect(stopResult).toContain("state=stopped");
   const backgroundPid = Number(readFileSync(pidFile, "utf8"));
   await waitUntilGone([backgroundPid], 1_000);
   expect(terminalRecord(fixture.home, sessionId).lifecycle).toBe("closed");
@@ -2045,7 +2045,7 @@ describe("shell pre-launch failure errors", () => {
           finalCallIdByIndex[reqIndex - 1] = lastCallId;
           return fakeGatewayToolCall(lastCallId, "shell", currentReq.input);
         }
-        const parsed = tryParseJsonObject(stripped);
+        const parsed = (tryParseShellResult(stripped) ?? tryParseJsonObject(stripped)) as Record<string, unknown> | null;
         const runningSessionId =
           parsed !== null && parsed.state === "running" && typeof parsed.session_id === "string"
             ? parsed.session_id
@@ -2795,7 +2795,7 @@ describe("shell PTY partial write error", () => {
           });
         }
         if (step === 2) {
-          const started = parseToolResultJson<{ session_id?: string }>(readToolOutputText(body, "pty_run"));
+          const started = parseShellResult(readToolOutputText(body, "pty_run"));
           sessionId = started.session_id ?? "";
           if (!/^shell-/.test(sessionId)) throw new Error(`unexpected session_id: ${sessionId}`);
           await waitForPath(readyFile, 10_000, 10, teardownAbort.signal);
@@ -2812,7 +2812,8 @@ describe("shell PTY partial write error", () => {
             );
           }
         })();
-        const parsed = tryParseJsonObject(stripCarriedContextNotes(raw).trim());
+        const strippedWrite = stripCarriedContextNotes(raw).trim();
+        const parsed = (tryParseShellResult(strippedWrite) ?? tryParseJsonObject(strippedWrite)) as Record<string, unknown> | null;
         const failed =
           parsed === null ||
           isJsonRecord(parsed.failure) ||

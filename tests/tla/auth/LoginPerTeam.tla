@@ -174,6 +174,7 @@ CONSTANTS
     Hold,           \* B: fx at 2d74228a: one process key, a resumed chat held off it
     WithAccountCheck, \* B: old fx signs in to any account and switches teams; chats check the account
     StartOnOld,     \* B: the first chat's key starts on the old record in place
+    WithSignInGate, \* B: model the per-process sign-in save gate digest and team picker window
     \* planted bugs
     ReplaceWholeStore,  \* A: a sign-in writes only its own entry as the item
     KeyLockSharedItem,  \* A: a lock per key around the one shared item
@@ -204,7 +205,9 @@ CONSTANTS
     TrustProcessCheck,  \* B: a turn's pick trusts a read matched with the process's account
     KeepUnboundTurnToken, \* B: a turn's pick keeps the turn's token when its account is unknown
     KeepWhenProcessDiffers, \* B: a turn's pick keeps the turn's token when the process's account is another
-    MarkRecordFromTurn  \* B: a turn's pick saves the turn token's account as the record's fx_account
+    MarkRecordFromTurn, \* B: a turn's pick saves the turn token's account as the record's fx_account
+    DigestAfterWrite,   \* B, WithSignInGate: record saved_token_digest only after save() returns
+    KeepPickerInactive  \* B, WithSignInGate: openSignedInTeamPicker leaves picker_active unchanged
 
 None == "none"
 Shell == "shell"
@@ -281,10 +284,14 @@ VARIABLES
     teamSwitch, \* a chat sent under a team it did not choose (ghost)
     keptSend,   \* a chat sent under its own team while the record named another (ghost)
     turn,       \* B: chat -> the token family its turn sends [on, fam], on FALSE before its first send
-    boundAcct   \* chat -> the account of the token a model pick kept for its turn, or None (ghost)
+    boundAcct,  \* chat -> the account of the token a model pick kept for its turn, or None (ghost)
+    signInGate, \* B, WithSignInGate: proc -> [fam, digest, phase, picker] for an in-flight sign-in save
+    earlyResend \* B, WithSignInGate: a waiting chat mistook its own process's pre-pick login for another fx (ghost)
+
+NoGate == [fam |-> 0, digest |-> FALSE, phase |-> "idle", picker |-> FALSE]
 
 checkVars == <<oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch, teamSwitch, keptSend,
-               turn, boundAcct>>
+               turn, boundAcct, signInGate, earlyResend>>
 
 vars == <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
           chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
@@ -361,6 +368,8 @@ TypeOK ==
     /\ acctSwitch \in BOOLEAN /\ teamSwitch \in BOOLEAN /\ keptSend \in BOOLEAN
     /\ turn \in [Chats -> [on : BOOLEAN, fam : Fams]]
     /\ boundAcct \in [Chats -> Accounts \cup {None}]
+    /\ signInGate \in [Procs -> [fam : Fams, digest : BOOLEAN, phase : {"idle", "saving", "pick"}, picker : BOOLEAN]]
+    /\ earlyResend \in BOOLEAN
     /\ cred \in [CredIds -> [st : {"absent", "live", "ended"}, fam : Fams, gen : Gens]]
     /\ index \subseteq Keys
     /\ lock \in [Locks -> Writers \cup {None}]
@@ -445,6 +454,8 @@ Init ==
     /\ keptSend = FALSE
     /\ turn = [c \in Chats |-> [on |-> FALSE, fam |-> 0]]
     /\ boundAcct = [c \in Chats |-> None]
+    /\ signInGate = [p \in Procs |-> NoGate]
+    /\ earlyResend = FALSE
 
 \* ---------------------------------------------------------------- writers
 
@@ -902,7 +913,10 @@ CommitChecks(w) ==
        \* A sign-in in the process gives its chats the person's login: a kept
        \* turn token is bound to the old record's account no longer.
        /\ boundAcct' = IF forget THEN [c \in Chats |-> IF ProcOf[c] = p THEN None ELSE boundAcct[c]] ELSE boundAcct
-       /\ UNCHANGED <<acctSwitch, teamSwitch, keptSend, turn>>
+       /\ signInGate' = IF WithSignInGate /\ Design = "B" /\ w \in Procs /\ op.kind = "signin" /\ op.by \in Chats
+                          THEN [signInGate EXCEPT ![w] = [fam |-> nextFam, digest |-> ~DigestAfterWrite, phase |-> "saving", picker |-> FALSE]]
+                          ELSE signInGate
+       /\ UNCHANGED <<acctSwitch, teamSwitch, keptSend, turn, earlyResend>>
 
 Commit(w) ==
     /\ wop[w].kind # "none"
@@ -1142,7 +1156,7 @@ SendStep(c, midTurn) ==
                /\ boundAcct' = IF midTurn /\ sends THEN boundAcct ELSE [boundAcct EXCEPT ![c] = None]
     /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
                    lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
-                   envUsed, entryAcct, pickAcct>>
+                   envUsed, entryAcct, pickAcct, signInGate, earlyResend>>
 
 Send(c) == SendStep(c, FALSE)
 
@@ -1240,7 +1254,7 @@ TurnPick(c) ==
                                     \/ (adopt /\ (actual # turnAcct \/ onEntry)))
     /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
                    lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
-                   envUsed, entryAcct, pickAcct, paused, teamSwitch, keptSend, oldTeam, spent, reused>>
+                   envUsed, entryAcct, pickAcct, paused, teamSwitch, keptSend, oldTeam, spent, reused, signInGate, earlyResend>>
 
 \* Person, "B": pick another team of the same account on a working login
 \* (`fx teams`, the picker after a sign-in). The new entry points at the
@@ -1355,7 +1369,7 @@ TeamPick(c, k) ==
     /\ envUsed' = envUsed + 1
     /\ UNCHANGED <<store, famAcct, lock, wop, snap, snapIndex, busy, nextFam,
                    needs, acts, falseEnded, held,
-                   oldTeam, sentAcct, acctSwitch, teamSwitch, keptSend, turn, boundAcct>>
+                   oldTeam, sentAcct, acctSwitch, teamSwitch, keptSend, turn, boundAcct, signInGate, earlyResend>>
 
 \* Person, "B": resume in chat c a session saved on key k (the picker, or
 \* /resume): only c moves to k. With the planted bug every chat of its
@@ -1438,11 +1452,44 @@ KeychainBack(i) ==
                    chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded,
                    envUsed, pkey, last, held, endKey>>
 
+\* "B", WithSignInGate: another waiting chat in the same process peeks the
+\* stored login after Commit released the lock, before the team picker opens.
+PeekOwnSignIn(p) ==
+    /\ WithSignInGate /\ Design = "B"
+    /\ signInGate[p].phase = "saving" /\ ~signInGate[p].digest /\ ~earlyResend
+    /\ \E c \in ChatsOf(p) : cst[c] = "wait_ended" /\ Visible(ckey[c]) /\ View(ckey[c]).fam = signInGate[p].fam
+    /\ earlyResend' = TRUE
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
+                   chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
+                   falseEnded, envUsed, oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch,
+                   teamSwitch, keptSend, turn, boundAcct, signInGate>>
+
+\* "B", WithSignInGate: save() returns and collectSignInFacts opens the team
+\* picker (activating it unless KeepPickerInactive).
+PublishSignIn(p) ==
+    /\ WithSignInGate /\ Design = "B"
+    /\ signInGate[p].phase = "saving"
+    /\ signInGate' = [signInGate EXCEPT ![p] = [@ EXCEPT !.digest = TRUE, !.phase = "pick", !.picker = ~KeepPickerInactive]]
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
+                   chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
+                   falseEnded, envUsed, oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch,
+                   teamSwitch, keptSend, turn, boundAcct, earlyResend>>
+
+\* "B", WithSignInGate: choosing a team finishes the sign-in and clears the digest.
+FinishSignInPick(p) ==
+    /\ WithSignInGate /\ Design = "B"
+    /\ signInGate[p].phase = "pick"
+    /\ signInGate' = [signInGate EXCEPT ![p] = NoGate]
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
+                   chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
+                   falseEnded, envUsed, oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch,
+                   teamSwitch, keptSend, turn, boundAcct, earlyResend>>
+
 Next ==
     \/ \E k \in Keys, by \in Chats \cup {Shell} : PersonSignInAction(k, by)
     \/ \E p \in Procs, k \in Keys : StartRenew(p, k) \/ StartRefusedRenewAction(p, k) \/ StartLimit(p, k)
     \/ \E w \in Procs \cup {Shell}, k \in Keys : PersonLogout(w, k)
-    \/ \E p \in Procs : StartMigrate(p) \/ StartLegacyRenew(p) \/ Watch(p)
+    \/ \E p \in Procs : StartMigrate(p) \/ StartLegacyRenew(p) \/ Watch(p) \/ PeekOwnSignIn(p) \/ PublishSignIn(p) \/ FinishSignInPick(p)
     \/ \E k \in Keys : StartOld("oldsignin", k) \/ StartOldTeam(k) \/ Reset(k)
     \/ StartOld("oldrefresh", None)
     \/ \E w \in Writers : Commit(w)
@@ -1521,6 +1568,10 @@ NoLostLogin == \A k \in wanted : Visible(k) /\ OwnLogin(k)
 NoSpentRefresh == ~reused
 
 NoFalseEnded == ~falseEnded
+
+NoEarlyOwnResend == ~earlyResend
+
+GateTeamPickerVisible == \A p \in Procs : signInGate[p].phase = "pick" => signInGate[p].picker
 
 \* In "B" a new fx reads and renews the old record in place, and takes it
 \* away only by a person's sign-out of a key on it: the commit of a logout

@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const experiment_build = @import("../config/experiment_build.zig");
 const toolbox = @import("../tooling/toolbox.zig");
@@ -23,6 +25,7 @@ const oauth_transport = @import("../auth/oauth_transport.zig");
 const terminal_client_runtime = @import("../terminal/client.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const managed_execution_contract = @import("../execution/managed_execution_contract.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const workspace_diagnostics = @import("../workspace/diagnostics.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -620,6 +623,7 @@ const ToolCallRecord = struct {
     /// key the runtime's budget cut away stays masked. `result` shows it
     /// only when no PostToolUse hook replaced the output.
     own_result_preview: ?ask_tool_call_json.ResultPreview = null,
+    result_cut_latched: bool = false,
     action: ?ShellAction = null,
     error_category: ?workspace_diagnostics.ToolCallOutcome = null,
     error_code: ?[]u8 = null,
@@ -643,6 +647,7 @@ const ToolCallClock = struct {
 const FinalToolResult = struct {
     call_id: []u8,
     hook_replaced: bool,
+    failed: bool = false,
     preview: ?ask_tool_call_json.ResultPreview,
 
     fn deinit(self: FinalToolResult, alloc: Allocator) void {
@@ -1039,10 +1044,15 @@ const AskContext = struct {
     /// the command's worker task writes its output while the agent thread
     /// ends commands.
     command_output_line_open: bool = false,
+    /// Streaming SGR/control/CR/UTF-8 filter for command output on stderr. Guarded by `command_output_mutex`.
+    command_output_filter: StderrOutputFilter = .{},
     command_output_mutex: std.Io.Mutex = .init,
     /// In the JSON modes, the part of each command's output on stderr not
     /// shown yet (`writeHeldCommandOutput`). Guarded by `command_output_mutex`.
     held_command_output: std.ArrayList(HeldCommandOutput) = .empty,
+    /// Guarded by `command_output_mutex`.
+    cut_shell_sessions: std.ArrayList([]u8) = .empty,
+    cut_all_shell_sessions: bool = false,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_output_raw: std.ArrayList(u8) = .empty,
@@ -1190,8 +1200,11 @@ const AskContext = struct {
         self.raw_pending_blank_tail.deinit(self.alloc);
         self.final_output.deinit(self.alloc);
         self.final_output_raw.deinit(self.alloc);
+        for (self.held_command_output.items) |*held| if (!held.cut and !self.cut_all_shell_sessions and held.pending.items.len > 0) writeHeldCommandOutputLine(self, held, held.pending.items) catch {}; // best-effort flush in deinit
+        self.command_output_filter.feed(self, "", true) catch {}; // best-effort flush in deinit
         for (self.held_command_output.items) |*held| held.deinit(self.alloc);
         self.held_command_output.deinit(self.alloc);
+        if (self.output_mode.capturesJson() and self.command_output_line_open) self.writeStderr("\n") catch {}; // best-effort trailing newline in deinit
         self.final_source.deinit(self.alloc);
         self.notice_log.deinit(self.alloc);
         for (self.pending_tool_progress.items) |progress| progress.deinit(self.alloc);
@@ -1202,6 +1215,8 @@ const AskContext = struct {
             freeToolCallRecord(self.alloc, record);
         }
         self.tool_call_records.deinit(self.alloc);
+        for (self.cut_shell_sessions.items) |sid| mem_utils.free(self.alloc, sid);
+        self.cut_shell_sessions.deinit(self.alloc);
         for (self.tool_call_clocks.items) |clock| mem_utils.free(self.alloc, clock.call_id);
         self.tool_call_clocks.deinit(self.alloc);
         for (self.final_tool_results.items) |final| final.deinit(self.alloc);
@@ -3505,13 +3520,18 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
         for (ctx.final_tool_results.items, 0..) |*final, index| {
             if (used.isSet(index) or !std.mem.eql(u8, final.call_id, record.call_id)) continue;
             used.set(index);
-            if (final.hook_replaced) {
+            if (final.hook_replaced and !record.result_cut_latched) {
                 record.result_preview = final.preview;
                 final.preview = null;
             } else {
                 record.result_preview = own;
                 own_shown = true;
             }
+            if (final.failed and !std.mem.eql(u8, record.status, "error")) if (ctx.alloc.dupe(u8, "error")) |err_status| {
+                mem_utils.free(ctx.alloc, record.status);
+                record.status = err_status;
+                if (std.mem.eql(u8, record.name, "shell")) record.error_category = .tool_failed;
+            } else |_| {}; // Keep prior status on OOM; result preview already holds the replacement.
             break;
         }
         if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
@@ -3538,7 +3558,7 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
         .tool_result => |value| value,
         else => return,
     };
-    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced) catch |err| {
+    appendFinalToolResult(ctx, result.call.id, result.output, result.hook_replaced, result.status == .failure) catch |err| {
         // The record then has no `result`, never the tool's own output.
         debug_trace.logf("cli_ask", "tool-call final result dropped name={s} err={t}", .{ result.call.name, err });
     };
@@ -3547,14 +3567,14 @@ fn observeToolResult(raw_ctx: *anyopaque, _: usize, event: observation.Event) vo
 /// Notes that the runtime settled `call_id`. A hook's replacement is masked
 /// here, on its own; the tool's own output was masked whole when its record
 /// was made, before the runtime's budget could cut a secret from its key.
-fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool) Allocator.Error!void {
+fn appendFinalToolResult(ctx: *AskContext, call_id: []const u8, output: []const u8, hook_replaced: bool, failed: bool) Allocator.Error!void {
     const preview = if (hook_replaced) try ask_tool_call_json.previewResult(ctx.alloc, output) else null;
     errdefer if (preview) |value| value.deinit(ctx.alloc);
     const owned_id = try ctx.alloc.dupe(u8, call_id);
     errdefer mem_utils.free(ctx.alloc, owned_id);
     ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .preview = preview });
+    try ctx.final_tool_results.append(ctx.alloc, .{ .call_id = owned_id, .hook_replaced = hook_replaced, .failed = failed, .preview = preview });
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
@@ -3875,6 +3895,7 @@ fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
     if (finished.outcome == .failed or finished.outcome == .paused) {
         ctx.failed = true;
     }
+    if (finished.outcome == .failed and finished.failure != null and std.mem.eql(u8, finished.failure.?.view(), "malformed_tool_call")) ctx.typed_error_code = types.malformed_function_call_reason;
     if (finished.outcome == .completed or finished.refusal_fallback.active) ctx.refusal_fallback = finished.refusal_fallback;
     if (finished.outcome == .completed) discard_restarted_json_preview(ctx);
 }
@@ -4542,6 +4563,7 @@ fn appendToolCallRecordBestEffort(
         error_category,
         error_code,
     ) catch |err| {
+        _ = resolveShellCutLatch(ctx, "", "", null);
         debug_trace.logf(
             "cli_ask",
             "tool-call capture dropped name={s} status={s} err={t}",
@@ -4558,9 +4580,6 @@ fn appendToolCallRecord(
     error_category: ?workspace_diagnostics.ToolCallOutcome,
     explicit_error_code: ?[]const u8,
 ) !void {
-    ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.tool_call_records_mutex.unlock(io_mod.getIo());
-
     var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
     defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
@@ -4573,11 +4592,15 @@ fn appendToolCallRecord(
         effective.arguments_json = carried.arguments_json;
         break :ran effective;
     } else call;
+    const is_shell = std.mem.eql(u8, ran.name, "shell");
+    const latched = if (is_shell and result != null) resolveShellCutLatch(ctx, call.id, try jsonShellSessionId(scratch, result.?.model_output, false) orelse try jsonShellSessionId(scratch, ran.arguments_json, true) orelse "", result.?.model_output) else false;
+    const io = io_mod.getIo();
+    ctx.tool_call_records_mutex.lockUncancelable(io);
+    defer ctx.tool_call_records_mutex.unlock(io);
     const name = try ctx.alloc.dupe(u8, ran.name);
     errdefer mem_utils.free(ctx.alloc, name);
     const owned_status = try ctx.alloc.dupe(u8, status);
     errdefer mem_utils.free(ctx.alloc, owned_status);
-    const is_shell = std.mem.eql(u8, ran.name, "shell");
     const action = if (is_shell and error_category != null)
         shell_action_for_call(scratch, ran)
     else
@@ -4609,7 +4632,7 @@ fn appendToolCallRecord(
     const call_id = try ctx.alloc.dupe(u8, call.id);
     errdefer mem_utils.free(ctx.alloc, call_id);
     const own_result_preview = if (result) |execution|
-        try ask_tool_call_json.previewResult(ctx.alloc, execution.model_output)
+        if (latched) ask_tool_call_json.ResultPreview{ .text = try fmt_rt.allocPrint(ctx.alloc, ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{execution.model_output.len}), .bytes = execution.model_output.len, .truncated = true } else try ask_tool_call_json.previewResult(ctx.alloc, (if (call.executionProvenance() == .fx_local and (call.carried_by == null or toolbox.isCall(call.carried_by.?)) and call.toolbox_lookup == null and call.mcp_permission == null and is_shell) try text_utils.shell_result.toLegacyJson(scratch, execution.model_output) else null) orelse execution.model_output)
     else
         null;
     errdefer if (own_result_preview) |preview| preview.deinit(ctx.alloc);
@@ -4625,6 +4648,7 @@ fn appendToolCallRecord(
         .status = owned_status,
         .call_id = call_id,
         .own_result_preview = own_result_preview,
+        .result_cut_latched = latched,
         .arguments_json = arguments_json,
         .times = times,
         .action = action,
@@ -4938,7 +4962,10 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| mem_utils.free(ctx.alloc, old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
-        .model_call => |record| try noteServedModel(ctx, record.served_model),
+        .model_call => |record| {
+            try noteServedModel(ctx, record.served_model);
+            if (types.isMalformedToolCallRecord(record.*)) recordNotice(ctx, "model", "warning", types.malformed_function_call_reason);
+        },
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.showTurnPhase(update.phase) catch |err| {
@@ -4999,13 +5026,11 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
 
     const presentation = @import("../agent/runtime/assistant_stream.zig");
     const text = finished.presentation_text orelse turn.assistant;
-    const normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, text);
-    defer mem_utils.free(ctx.alloc, normalized);
-    const rendered = presentation.textForCompletedPresentation(text, normalized);
-    if (!hasNonWhitespaceByte(rendered)) {
+    if (!try presentation.hasVisibleCompletedPresentation(ctx.alloc, text)) {
         traceFinalOutputUpdate(ctx, finished, "skipped_empty", prev_bytes, 0);
         return;
     }
+    const rendered = presentation.textForCompletedPresentation(text, text_utils.sanitizeAssistantText(text));
 
     const is_synthetic_all = finished.synthetic_empty == .all;
     if (is_synthetic_all and prev_bytes > 0) {
@@ -5038,9 +5063,7 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
         errdefer next_raw.deinit(ctx.alloc);
         try next_raw.appendSlice(ctx.alloc, ctx.final_output_raw.items);
         try presentation.appendParagraphSegment(ctx.alloc, &next_raw, text);
-        const combined_normalized = try presentation.normalizeAssistantTextForDisplay(ctx.alloc, next_raw.items);
-        defer mem_utils.free(ctx.alloc, combined_normalized);
-        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, combined_normalized);
+        const combined_rendered = presentation.textForCompletedPresentation(next_raw.items, text_utils.sanitizeAssistantText(next_raw.items));
         try ctx.final_output.ensureTotalCapacity(ctx.alloc, combined_rendered.len);
         if (next_source) |src| try ctx.final_source.ensureTotalCapacity(ctx.alloc, src.len);
         ctx.final_output.clearRetainingCapacity();
@@ -5700,7 +5723,11 @@ fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []c
 /// buffer so callers without an allocator stay allocation-free (RULES S8,
 /// RULES A8), preserving the exact error returned by `write_fn`.
 fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void {
-    if (text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
+    return writeTerminalSafeWith(ctx, write_fn, raw, false);
+}
+
+fn writeTerminalSafeWith(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8, comptime keep_layout: bool) !void {
+    if (if (keep_layout) text_utils.isTerminalSafeText(raw) else text_utils.isTerminalSafe(raw)) return write_fn(ctx, raw);
     var buf: [256]u8 = undefined;
     var sink: WriteFnWriter = .{
         .ctx = ctx,
@@ -5708,9 +5735,38 @@ fn writeTerminalSafe(ctx: ?*anyopaque, write_fn: WriteFn, raw: []const u8) !void
         .cancel = null,
         .interface = .{ .vtable = &.{ .drain = WriteFnWriter.drain }, .buffer = &buf },
     };
-    text_utils.terminalSafe(raw).format(&sink.interface) catch return sink.err orelse error.WriteFailed;
+    (if (keep_layout) text_utils.terminalSafeText(raw).format(&sink.interface) else text_utils.terminalSafe(raw).format(&sink.interface)) catch return sink.err orelse error.WriteFailed;
     sink.interface.flush() catch return sink.err orelse error.WriteFailed;
 }
+
+/// Streams untrusted command output to stderr across arbitrary chunk splits
+/// (RULES S8): strips bounded plain SGR (`ESC [ [0-9;]* m`, max 64 bytes),
+/// keeps `\r\n` verbatim, turns lone/trailing `\r` into `\n`, preserves valid
+/// UTF-8 (including `\n`/`\t`), and escapes all other controls and invalid
+/// bytes through `writeTerminalSafeWith(..., true)`.
+const StderrOutputFilter = struct {
+    s: struct { buf: [64]u8 = undefined, len: u8 = 0, mode: enum { none, sgr, utf8, cr } = .none } = .{},
+
+    noinline fn feed(self: *StderrOutputFilter, ctx: *AskContext, raw: []const u8, final: bool) !void {
+        var out: [256]u8 = undefined;
+        var n, var i, const m = .{ @as(usize, 0), @as(usize, 0), &self.s };
+        while (i <= raw.len) {
+            const b = if (i < raw.len) raw[i] else 0;
+            const end_sgr, const keep, const lead = .{ i < raw.len and m.mode == .sgr and m.len >= 2 and b == 'm', i < raw.len and ((m.mode == .sgr and m.len < 64 and (if (m.len == 1) b == '[' else std.ascii.isDigit(b) or b == ';')) or (m.mode == .utf8 and m.len < 4 and b & 0xc0 == 0x80)), i < raw.len and b >= 0x80 and (std.unicode.utf8ByteSequenceLength(b) catch 0) > 1 };
+            const emit_m = (m.mode != .none and !end_sgr and !keep and (i < raw.len or final)) or (keep and m.mode == .utf8 and m.len + 1 >= (std.unicode.utf8ByteSequenceLength(m.buf[0]) catch 1));
+            if (keep) m.buf[m.len], m.len = .{ b, m.len + 1 };
+            const chunk: []const u8, const ok: bool = if (emit_m) .{ if (m.mode == .cr) (if (b == '\n') "\r\n" else "\n") else m.buf[0..m.len], m.mode == .cr } else if (i < raw.len and m.mode == .none and !lead and b != 0x1b and b != '\r') .{ raw[i .. i + 1], b == '\n' or b == '\t' or (b >= 0x20 and b < 0x7f) } else .{ "", false };
+            const direct = i < raw.len and chunk.len > 0 and (ok or text_utils.isTerminalSafeText(chunk));
+            const flush = n > 0 and ((chunk.len > 0 and (!direct or n + chunk.len > out.len)) or i == raw.len);
+            if (flush) try ctx.writeStderr(out[0..n]);
+            if (flush) ctx.command_output_line_open, n = .{ out[n - 1] != '\n', 0 };
+            if (direct) @memcpy(out[n..][0..chunk.len], chunk) else if (chunk.len > 0) try writeTerminalSafeWith(ctx, writeAskStderr, chunk, true);
+            if (direct) n += chunk.len else if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n' or !ok;
+            i += @intFromBool(i == raw.len or end_sgr or keep or m.mode == .none or (m.mode == .cr and b == '\n'));
+            if (end_sgr or emit_m) m.mode = .none else if (m.mode == .none and (lead or b == 0x1b)) m.buf[0], m.len, m.mode = .{ b, 1, if (b == 0x1b) .sgr else .utf8 } else if (m.mode == .none and b == '\r') m.mode = .cr;
+        }
+    }
+};
 
 fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
@@ -5799,15 +5855,19 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
+    const call_id = if (id) |value| value.call_id else "";
+    if (ctx.output_mode.capturesJson() and call_id.len > 0 and ctx.managed_executions.commandRunningForOutputContext(@ptrCast(ctx), call_id)) return debug_trace.logf("cli_ask", "event=held_command_output_retained", .{});
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
     if (ctx.output_mode.capturesJson()) {
-        if (heldCommandOutputIndex(ctx, if (id) |value| value.call_id else "")) |index| {
+        if (heldCommandOutputIndex(ctx, call_id)) |index| {
             var held = ctx.held_command_output.swapRemove(index);
             defer held.deinit(ctx.alloc);
-            if (!held.cut and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
+            defer if (held.cut) if (held.session_id) |sid| recordCutShellSessionLocked(ctx, sid);
+            if (!held.cut and !ctx.cut_all_shell_sessions and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
         }
     }
+    try ctx.command_output_filter.feed(ctx, "", true);
     if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
     ctx.command_output_line_open = false;
@@ -5868,8 +5928,7 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, _: comm
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
     if (ctx.output_mode.capturesJson()) return writeHeldCommandOutput(ctx, if (id) |value| value.call_id else "", chunk);
-    try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+    try ctx.command_output_filter.feed(ctx, chunk, false);
 }
 
 /// One command's output that the JSON modes hold back from stderr: the line
@@ -5877,14 +5936,73 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, _: comm
 /// rest shows.
 const HeldCommandOutput = struct {
     call_id: []u8,
+    session_id: ?[]u8 = null,
     pending: std.ArrayList(u8) = .empty,
     cut: bool = false,
 
     fn deinit(self: *HeldCommandOutput, alloc: Allocator) void {
         mem_utils.free(alloc, self.call_id);
+        if (self.session_id) |sid| mem_utils.free(alloc, sid);
         self.pending.deinit(alloc);
     }
 };
+
+noinline fn jsonShellSessionId(scratch: Allocator, raw: []const u8, unwrap: bool) Allocator.Error!?[]const u8 {
+    if (!unwrap and std.mem.startsWith(u8, raw, "state=")) return if (text_utils.shell_result.leadingSessionId(raw)) |s| (if (s.len <= 255 and !tool_args.isNullPlaceholderText(s)) s else null) else null;
+    const parsed = if (raw.len == 0) return null else if (json_depth.exceeds(raw)) return error.OutOfMemory else std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    const obj = if (parsed != .object) return null else if (unwrap) (try tool_args.unwrapRequest(scratch, parsed.object)) orelse return null else parsed.object;
+    const sid = tool_args.nullablePlaceholderStringArg(obj, "session_id") orelse return null;
+    // Reject empty, placeholder-null, and oversized (>255-byte) session identifiers.
+    return if (sid.len > 0 and sid.len <= 255) sid else null;
+}
+
+fn appendHeldShellSlot(ctx: *AskContext, call_id: []const u8, sid: []const u8, cut: bool) Allocator.Error!void {
+    try ctx.held_command_output.ensureUnusedCapacity(ctx.alloc, 1);
+    const owned_id = try ctx.alloc.dupe(u8, call_id);
+    errdefer mem_utils.free(ctx.alloc, owned_id);
+    ctx.held_command_output.appendAssumeCapacity(.{ .call_id = owned_id, .session_id = try ctx.alloc.dupe(u8, sid), .cut = cut });
+}
+
+noinline fn resolveShellCutLatch(ctx: *AskContext, call_id: []const u8, sid: []const u8, maybe_output: ?[]const u8) bool {
+    const has_secret, const running = .{ if (maybe_output) |o| ask_tool_call_json.holdsSecretWord(o) else false, sid.len > 0 and call_id.len > 0 and ctx.managed_executions.commandRunningForOutputContext(@ptrCast(ctx), call_id) };
+    const io = io_mod.getIo();
+    ctx.command_output_mutex.lockUncancelable(io);
+    defer ctx.command_output_mutex.unlock(io);
+    ctx.cut_all_shell_sessions = ctx.cut_all_shell_sessions or maybe_output == null;
+    const output = maybe_output orelse return true;
+    var already_cut, var was_same_cut, var found_call = .{ ctx.cut_all_shell_sessions, false, false };
+    for (ctx.cut_shell_sessions.items) |seen| already_cut = already_cut or (sid.len > 0 and std.mem.eql(u8, seen, sid));
+    for (ctx.held_command_output.items) |*held| {
+        const same_call = call_id.len > 0 and std.mem.eql(u8, held.call_id, call_id);
+        if (!same_call and !(sid.len > 0 and held.session_id != null and std.mem.eql(u8, held.session_id.?, sid))) continue;
+        found_call = found_call or same_call;
+        if (!held.cut and held.pending.items.len > 0 and ask_tool_call_json.holdsSecretWord(held.pending.items)) held.cut = true;
+        if (same_call and held.session_id == null) {
+            was_same_cut = was_same_cut or held.cut;
+            if (sid.len > 0) held.session_id = ctx.alloc.dupe(u8, sid) catch null;
+            if (sid.len > 0 and held.session_id == null) ctx.cut_all_shell_sessions = true;
+        } else if (same_call and !std.mem.eql(u8, held.session_id.?, sid)) ctx.cut_all_shell_sessions = true else if (held.cut) already_cut = true;
+        held.cut = held.cut or has_secret or already_cut or ctx.cut_all_shell_sessions;
+        if (held.cut) held.pending.clearRetainingCapacity();
+    }
+    if (running and !found_call) ctx.cut_all_shell_sessions = (if (appendHeldShellSlot(ctx, call_id, sid, has_secret or already_cut or ctx.cut_all_shell_sessions)) false else |_| true) or ctx.cut_all_shell_sessions;
+    already_cut = already_cut or ctx.cut_all_shell_sessions or (was_same_cut and !has_secret);
+    if (sid.len > 0 and (already_cut or has_secret)) recordCutShellSessionLocked(ctx, sid);
+    if (already_cut) debug_trace.logf("cli_ask", "event=shell_result_cut_latched bytes={d} count={d}", .{ output.len, ctx.cut_shell_sessions.items.len });
+    return already_cut;
+}
+
+noinline fn recordCutShellSessionLocked(ctx: *AskContext, sid: []const u8) void {
+    if (ctx.cut_all_shell_sessions) return;
+    for (ctx.cut_shell_sessions.items) |seen| if (std.mem.eql(u8, seen, sid)) return;
+    // Cap at managed execution capacity and fail closed on overflow or OOM.
+    ctx.cut_all_shell_sessions = ctx.cut_shell_sessions.items.len >= managed_execution_contract.max_live_entries + managed_execution_contract.max_tombstones or blk: {
+        ctx.cut_shell_sessions.ensureUnusedCapacity(ctx.alloc, 1) catch break :blk true;
+        ctx.cut_shell_sessions.appendAssumeCapacity(ctx.alloc.dupe(u8, sid) catch break :blk true);
+        break :blk false;
+    };
+    debug_trace.logf("cli_ask", "event=shell_result_cut_recorded count={d} overflow={}", .{ ctx.cut_shell_sessions.items.len, ctx.cut_all_shell_sessions });
+}
 
 /// The longest line the JSON modes hold back; a longer one shows in parts,
 /// each cut as free text.
@@ -5903,7 +6021,8 @@ fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
 /// line that names a secret, which a marker line replaces. A chunk can end
 /// inside a word, so a line shows only once it ends. Caller holds
 /// `command_output_mutex`.
-fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const u8) !void {
+noinline fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const u8) !void {
+    if (ctx.cut_all_shell_sessions) return;
     const index = heldCommandOutputIndex(ctx, call_id) orelse blk: {
         const owned_id = try ctx.alloc.dupe(u8, call_id);
         errdefer mem_utils.free(ctx.alloc, owned_id);
@@ -5924,10 +6043,11 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const 
     }
 }
 
-fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: []const u8) !void {
+noinline fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: []const u8) !void {
     if (ask_tool_call_json.holdsSecretWord(line)) {
         held.cut = true;
         held.pending.clearRetainingCapacity();
+        try ctx.command_output_filter.feed(ctx, "", true);
         if (ctx.command_output_line_open) try ctx.writeStderr("\n");
         try ctx.writeStderr(ask_tool_call_json.secret_cut_marker ++ "]\n");
         ctx.command_output_line_open = false;
@@ -5935,8 +6055,7 @@ fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: 
     }
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, line);
     defer mem_utils.free(ctx.alloc, shown);
-    try ctx.writeStderr(shown);
-    if (shown.len > 0) ctx.command_output_line_open = shown[shown.len - 1] != '\n';
+    try ctx.command_output_filter.feed(ctx, shown, false);
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -14024,6 +14143,35 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
     try std.testing.expectEqualStrings("final answer", parsed.value.object.get("final_output").?.string);
 }
 
+test "cli ask JSON keeps MALFORMED_FUNCTION_CALL in notices and terminal error, ignoring ordinary provider_error" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+    const deps = agentRuntimeDeps(&ctx);
+
+    const ordinary: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "google/gemini-4-neon", .failure = "provider_error" };
+    const malformed: types.ModelCallRecord = .{ .at_ms = 2, .outcome = .failed, .provider = "gateway", .model = "google/gemini-4-neon", .failure = types.malformed_function_call_reason };
+    try deps.push_event(deps.ctx, .{ .model_call = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, ordinary)) });
+    try deps.push_event(deps.ctx, .{ .model_call = try worker_runtime.box(std.heap.c_allocator, try types.dupeModelCallRecord(std.heap.c_allocator, malformed)) });
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 1, .outcome = .failed, .failure = types.ModelFailureDiagnostic.init("malformed_tool_call") });
+
+    const result = try takePromptRunResult(&ctx, alloc);
+    defer result.deinit(alloc);
+    const rendered = try renderResultObject(alloc, result, false);
+    defer alloc.free(rendered);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(types.malformed_function_call_reason, parsed.value.object.get("error").?.string);
+    const notices = parsed.value.object.get("notices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), notices.len);
+    try std.testing.expectEqualStrings(types.malformed_function_call_reason, notices[0].object.get("text").?.string);
+}
+
 test "a question starts a new paragraph in raw and JSON output, as a tool does" {
     const alloc = std.testing.allocator;
     const question = "{\"questions\":[{\"question\":\"Choose next step?\",\"options\":[{\"label\":\"Run tests\"},{\"label\":\"Stop\"}]}]}";
@@ -14279,10 +14427,10 @@ test "CLI final output joins completed turns and preserves prior answer on failu
         } },
         .terminal_outcome = .completed,
     });
-    try std.testing.expectEqualStrings("Main answer.", ctx.final_output.items);
+    try std.testing.expectEqualStrings("Main **answer**.", ctx.final_output.items);
     try std.testing.expectEqualStrings("Main **answer**.", ctx.final_source.items);
 
-    const expected_output = "Main answer.\n\nLate addendum.";
+    const expected_output = "Main **answer**.\n\nLate addendum.";
     const expected_source = "Late addendum.";
     ctx.active_turn_id = 2;
     try Helper.pushFinished(deps, .{
@@ -14426,7 +14574,7 @@ test "CLI final source keeps only the completed response with its Markdown" {
     defer result.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, result.assistant_output, "Let me check the note first."));
     try std.testing.expectEqualStrings(draft, result.final_source);
-    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses bold and inline code.", result.final_output);
+    try std.testing.expectEqualStrings("Add note probe\n\n## Summary\n\n- Uses **bold** and `inline code`.", result.final_output);
 
     var display_ctx = AskContext.init(
         alloc,
@@ -14558,7 +14706,7 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
         var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture);
         defer ctx.deinit();
         try Helper.pushCompleted(&ctx, "See **bold**.", null, .none);
-        try std.testing.expectEqualStrings("See bold.", ctx.final_output.items);
+        try std.testing.expectEqualStrings("See **bold**.", ctx.final_output.items);
         try Helper.pushCompleted(&ctx, "```\ncode\n```\n\n", null, .none);
         try std.testing.expectEqualStrings("See **bold**.\n\n```\ncode\n```\n\n", ctx.final_output.items);
     }
@@ -14621,6 +14769,437 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
     }
 }
 
+test "CLI final output preserves raw trimmed inline Markdown across JSON and stream-events" {
+    const Helper = struct {
+        fn initCtx(
+            alloc: Allocator,
+            stdout_capture: *TestCapture,
+            stderr_capture: *TestCapture,
+            mode: OutputMode,
+        ) AskContext {
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            ctx.output_mode = mode;
+            return ctx;
+        }
+
+        fn pushCompleted(
+            ctx: *AskContext,
+            turn_id: u64,
+            assistant: []const u8,
+            presentation_text: ?[]const u8,
+            synthetic_empty: types.SyntheticEmpty,
+        ) !void {
+            ctx.active_turn_id = turn_id;
+            const deps = agentRuntimeDeps(ctx);
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(assistant),
+                } },
+                .presentation_text = presentation_text,
+                .terminal_outcome = .completed,
+                .synthetic_empty = synthetic_empty,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+        }
+
+        fn expectRenderedJson(
+            alloc: Allocator,
+            result: PromptRunResult,
+            stream_events: bool,
+            expected_output: []const u8,
+            expected_final: []const u8,
+        ) !void {
+            const rendered = try renderResultObject(alloc, result, stream_events);
+            defer alloc.free(rendered);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+            defer parsed.deinit();
+            if (stream_events) {
+                try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+            }
+            try std.testing.expectEqualStrings(expected_output, parsed.value.object.get("output").?.string);
+            try std.testing.expectEqualStrings(expected_final, parsed.value.object.get("final_output").?.string);
+        }
+
+        fn recordTrace(
+            arena: Allocator,
+            list: *std.ArrayList([]const u8),
+            turn_id: u64,
+            reason: []const u8,
+            prev_bytes: usize,
+            segment_bytes: usize,
+            next_bytes: usize,
+            synthetic: []const u8,
+            source_bytes: usize,
+        ) !void {
+            const line = try arena.print(
+                "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason={s} prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic={s} source_bytes={d}",
+                .{ turn_id, reason, prev_bytes, segment_bytes, next_bytes, synthetic, source_bytes },
+            );
+            try list.append(arena, line);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+
+    // Single-turn unfenced reply preserves paired inline Markdown and escaped stars while trimming whitespace.
+    const single_raw = "\n\tUse `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.\r\n ";
+    const single_expected = "Use `src/main.zig`, **bold**, *italic*, ***both***, and **p\\***.";
+    try std.testing.expect(single_raw.len > single_expected.len);
+
+    var json_final: []u8 = &.{};
+    defer alloc.free(json_final);
+    var json_output: []u8 = &.{};
+    defer alloc.free(json_output);
+
+    for ([_]OutputMode{ .json, .stream_events }, 0..) |mode, idx| {
+        const turn_id: u64 = idx + 1;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, mode);
+        defer ctx.deinit();
+        const deps = agentRuntimeDeps(&ctx);
+        try deps.push_text(deps.ctx, .{ .assistant_source = single_raw });
+        try Helper.pushCompleted(&ctx, turn_id, single_raw, null, .none);
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(single_expected, result.final_output);
+        try std.testing.expectEqualStrings(single_raw, result.assistant_output);
+        try std.testing.expectEqualStrings(single_raw, result.final_source);
+        try Helper.expectRenderedJson(alloc, result, mode == .stream_events, single_raw, single_expected);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, single_expected.len, single_expected.len, "none", single_raw.len);
+
+        if (mode == .json) {
+            json_final = try alloc.dupe(u8, result.final_output);
+            json_output = try alloc.dupe(u8, result.assistant_output);
+        } else {
+            try std.testing.expectEqualStrings(json_final, result.final_output);
+            try std.testing.expectEqualStrings(json_output, result.assistant_output);
+        }
+    }
+
+    // Multi-turn join of two unfenced Markdown replies preserves Markdown in both segments.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const seg1 = "First **one**.\n";
+        const seg1_trimmed = "First **one**.";
+        const seg2 = "\nSecond `two`.\n";
+        const seg2_trimmed = "Second `two`.";
+        const joined = "First **one**.\n\nSecond `two`.";
+
+        try Helper.pushCompleted(&ctx, 10, seg1, null, .none);
+        try std.testing.expectEqualStrings(seg1_trimmed, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg1, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 10, "appended", 0, seg1_trimmed.len, seg1_trimmed.len, "none", seg1.len);
+
+        try Helper.pushCompleted(&ctx, 11, seg2, null, .none);
+        try std.testing.expectEqualStrings(joined, ctx.final_output.items);
+        try std.testing.expectEqualStrings(seg2, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 11, "appended", seg1_trimmed.len, seg2_trimmed.len, joined.len, "none", seg2.len);
+    }
+
+    // Fenced replies stay verbatim untrimmed, including trailing blank lines.
+    for ([_][]const u8{
+        "  ```zig\nconst x = 1;\n```\n\n",
+        "\t~~~\nconst y = 2;\n~~~\n\n",
+    }, 0..) |fenced_raw, idx| {
+        const turn_id: u64 = 20 + idx;
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        try Helper.pushCompleted(&ctx, turn_id, fenced_raw, null, .none);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_output.items);
+        try std.testing.expectEqualStrings(fenced_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, turn_id, "appended", 0, fenced_raw.len, fenced_raw.len, "none", fenced_raw.len);
+    }
+
+    // Leading assistant intro line is stripped while preserving inline Markdown.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const intro_raw = "I'm fx\n**hi**";
+        const intro_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 30, intro_raw, null, .none);
+        try std.testing.expectEqualStrings(intro_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(intro_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 30, "appended", 0, intro_expected.len, intro_expected.len, "none", intro_raw.len);
+    }
+
+    // Invisible segments remain skipped_empty and never overwrite final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const keep_raw = " Keep **me** ";
+        const keep_expected = "Keep **me**";
+        try Helper.pushCompleted(&ctx, 40, keep_raw, null, .none);
+        try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 40, "appended", 0, keep_expected.len, keep_expected.len, "none", keep_raw.len);
+
+        const invisible = [_][]const u8{ "` `", "`` ``", "**` `**", "I'm fx\n` `" };
+        for (invisible, 0..) |blank, idx| {
+            const turn_id: u64 = 41 + idx;
+            try Helper.pushCompleted(&ctx, turn_id, blank, null, .none);
+            try std.testing.expectEqualStrings(keep_expected, ctx.final_output.items);
+            try std.testing.expectEqualStrings(keep_raw, ctx.final_source.items);
+            try Helper.recordTrace(arena, &expected_traces, turn_id, "skipped_empty", keep_expected.len, 0, keep_expected.len, "none", keep_raw.len);
+        }
+    }
+
+    // Replacing a synthetic fallback preserves trimmed inline Markdown and emits replaced_synthetic.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const done = "Done.";
+        const reply_raw = " **hi** ";
+        const reply_expected = "**hi**";
+        try Helper.pushCompleted(&ctx, 50, done, null, .all);
+        try std.testing.expectEqualStrings(done, ctx.final_output.items);
+        try std.testing.expectEqualStrings(done, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 50, "appended", 0, done.len, done.len, "all", done.len);
+
+        try Helper.pushCompleted(&ctx, 51, reply_raw, null, .none);
+        try std.testing.expectEqualStrings(reply_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(reply_raw, ctx.final_source.items);
+        try std.testing.expect(!ctx.final_output_is_synthetic);
+        try Helper.recordTrace(arena, &expected_traces, 51, "replaced_synthetic", done.len, reply_expected.len, reply_expected.len, "none", reply_raw.len);
+    }
+
+    // Distinct presentation_text updates final_output while preserving untrimmed turn.assistant in final_source.
+    {
+        var ctx = Helper.initCtx(alloc, &stdout_capture, &stderr_capture, .json);
+        defer ctx.deinit();
+        const assistant_raw = "  Source **text**  ";
+        const presentation_raw = "\nShown `text`\n";
+        const presentation_expected = "Shown `text`";
+        try Helper.pushCompleted(&ctx, 60, assistant_raw, presentation_raw, .none);
+        try std.testing.expectEqualStrings(presentation_expected, ctx.final_output.items);
+        try std.testing.expectEqualStrings(assistant_raw, ctx.final_source.items);
+        try Helper.recordTrace(arena, &expected_traces, 60, "appended", 0, presentation_expected.len, presentation_expected.len, "none", assistant_raw.len);
+    }
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
+test "CLI final output fuzz matches reference model across Markdown and fences" {
+    const presentation = @import("../agent/runtime/assistant_stream.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "fuzz-trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    const tokens = [_][]const u8{
+        "*",
+        "**",
+        "`",
+        "``",
+        "~",
+        "\\",
+        "_",
+        "[",
+        "]",
+        " ",
+        "\t",
+        "\r",
+        "\n",
+        "a",
+        "b",
+        "p",
+        "x",
+        "Z",
+        "0",
+        "9",
+        "é",
+        "—",
+        "中",
+    };
+    const fence_lines = [_][]const u8{
+        "```\n",
+        "  ```zig\n",
+        "~~~\n",
+        "\t~~~\n",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x9e37_79b9_7f4a_7c15);
+    const rand = prng.random();
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var expected_traces: std.ArrayList([]const u8) = .empty;
+    var trace_turn_id: u64 = 0;
+
+    const traced_iterations: usize = 25;
+    for (0..1000) |iter| {
+        const mode: OutputMode = if (iter % 2 == 0) .json else .stream_events;
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+        const deps = agentRuntimeDeps(&ctx);
+
+        var model_raw: std.ArrayList(u8) = .empty;
+        defer model_raw.deinit(alloc);
+        var model_final: std.ArrayList(u8) = .empty;
+        defer model_final.deinit(alloc);
+        var model_source: std.ArrayList(u8) = .empty;
+        defer model_source.deinit(alloc);
+
+        const seg_count = rand.intRangeAtMost(usize, 1, 4);
+        var seg: std.ArrayList(u8) = .empty;
+        defer seg.deinit(alloc);
+
+        for (0..seg_count) |_| {
+            seg.clearRetainingCapacity();
+            const target_len = rand.intRangeAtMost(usize, 0, 128);
+            if (target_len >= 7 and rand.uintLessThan(u8, 8) == 0) {
+                try seg.appendSlice(alloc, "I'm fx\n");
+            }
+            if (target_len > seg.items.len and rand.uintLessThan(u8, 12) == 0) {
+                const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                if (seg.items.len + fence.len <= target_len) {
+                    try seg.appendSlice(alloc, fence);
+                }
+            }
+            while (seg.items.len < target_len) {
+                const tok = tokens[rand.uintLessThan(usize, tokens.len)];
+                if (seg.items.len + tok.len > target_len) {
+                    try seg.append(alloc, 'a');
+                    continue;
+                }
+                try seg.appendSlice(alloc, tok);
+                if (rand.uintLessThan(u8, 24) == 0) {
+                    const fence = fence_lines[rand.uintLessThan(usize, fence_lines.len)];
+                    if (seg.items.len + fence.len <= target_len) {
+                        try seg.appendSlice(alloc, fence);
+                    }
+                }
+            }
+
+            const raw = seg.items;
+            const prev_bytes = model_final.items.len;
+            const record_trace = iter < traced_iterations;
+            if (record_trace) {
+                trace_turn_id += 1;
+                ctx.active_turn_id = trace_turn_id;
+            }
+
+            const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
+                .turn = .{ .assistant = .{
+                    .user = .{ .text = @constCast("prompt") },
+                    .assistant = @constCast(raw),
+                } },
+                .terminal_outcome = .completed,
+            });
+            try deps.push_event(deps.ctx, .{ .finish_prompt = try worker_runtime.box(std.heap.c_allocator, owned) });
+
+            if (!try presentation.hasVisibleCompletedPresentation(alloc, raw)) {
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=skipped_empty prev_bytes={d} segment_bytes=0 next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            } else {
+                const rendered = presentation.textForCompletedPresentation(raw, text_utils.sanitizeAssistantText(raw));
+                try presentation.appendParagraphSegment(alloc, &model_raw, raw);
+                const combined = presentation.textForCompletedPresentation(model_raw.items, text_utils.sanitizeAssistantText(model_raw.items));
+                model_final.clearRetainingCapacity();
+                try model_final.appendSlice(alloc, combined);
+                model_source.clearRetainingCapacity();
+                try model_source.appendSlice(alloc, raw);
+                if (record_trace) {
+                    try expected_traces.append(arena, try arena.print(
+                        "[cli_ask] event=final_output_update turn_id={d} outcome=completed reason=appended prev_bytes={d} segment_bytes={d} next_bytes={d} synthetic=none source_bytes={d}",
+                        .{ trace_turn_id, prev_bytes, rendered.len, model_final.items.len, model_source.items.len },
+                    ));
+                }
+            }
+
+            try std.testing.expectEqualStrings(model_final.items, ctx.final_output.items);
+            try std.testing.expectEqualStrings(model_source.items, ctx.final_source.items);
+        }
+
+        const result = try takePromptRunResult(&ctx, alloc);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings(model_final.items, result.final_output);
+        try std.testing.expectEqualStrings(model_source.items, result.final_source);
+
+        const rendered_json = try renderResultObject(alloc, result, mode == .stream_events);
+        defer alloc.free(rendered_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered_json, .{});
+        defer parsed.deinit();
+        if (mode == .stream_events) {
+            try std.testing.expectEqualStrings("result", parsed.value.object.get("type").?.string);
+        }
+        try std.testing.expectEqualStrings(model_final.items, parsed.value.object.get("final_output").?.string);
+
+        if (iter == traced_iterations - 1) {
+            debug_trace.shutdown();
+        }
+    }
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "fuzz-trace.log", arena, .limited(1 << 20));
+    var actual_traces: std.ArrayList([]const u8) = .empty;
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "[cli_ask] event=final_output_update ")) |pos| {
+            try actual_traces.append(arena, line[pos..]);
+        }
+    }
+    try std.testing.expectEqual(expected_traces.items.len, actual_traces.items.len);
+    for (expected_traces.items, actual_traces.items) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+}
+
 test "CLI command output completion terminates only an open display line" {
     const alloc = std.testing.allocator;
     var stdout_capture: TestCapture = .{};
@@ -14647,6 +15226,1194 @@ test "CLI command output completion terminates only an open display line" {
         "no-final\nwith-final\n",
         stderr_capture.bytes.items,
     );
+}
+
+test "CLI ask held command output keeps secret cut across yield and flushes tail on deinit" {
+    if (comptime std_builtin.target.os.tag == .wasi or std_builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const HeldOutputTestGate = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+        path_z: [:0]u8,
+        fd: std.c.fd_t,
+        released: std.atomic.Value(bool) = .init(false),
+
+        fn create(alloc: Allocator, dir_path: []const u8, name: []const u8) !@This() {
+            const path_z = try std.Io.Dir.path.joinZ(alloc, &.{ dir_path, name });
+            errdefer alloc.free(path_z);
+            if (mkfifo(path_z.ptr, 0o600) != 0) return error.FifoCreateFailed;
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (fd < 0) return error.FifoOpenFailed;
+            return .{ .path_z = path_z, .fd = fd };
+        }
+
+        fn release(self: *@This()) void {
+            if (self.released.swap(true, .seq_cst)) return;
+            const msg = "go\n";
+            _ = std.c.write(self.fd, msg.ptr, msg.len);
+        }
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.release();
+            _ = std.c.close(self.fd);
+            alloc.free(self.path_z);
+        }
+
+        fn start(
+            alloc: Allocator,
+            ctx: *AskContext,
+            exec_id: []const u8,
+            call_id: []const u8,
+            gate_path: []const u8,
+        ) !void {
+            const command = try alloc.print("IFS= read -r _ < '{s}' || true", .{gate_path});
+            defer alloc.free(command);
+            var started = try ctx.managed_executions.startCaptured(alloc, .{
+                .execution_id = exec_id,
+                .command = command,
+                .cwd = "/tmp",
+                .environment = .legacy,
+                .authority = .{ .shell_allowed = .{
+                    .fingerprint = .init(command_admission.CommandContext{
+                        .command = command,
+                        .resolved_cwd = "/tmp",
+                        .target_os = std_builtin.target.os.tag,
+                        .environment = .legacy,
+                    }),
+                    .source = .yolo,
+                } },
+                .max_output_bytes = 4096,
+                .timeout_ms = 5_000,
+                .command_artifact_dir = null,
+                .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = call_id },
+                .output_chunk_ctx = @ptrCast(ctx),
+                .on_output_chunk = onCommandOutputChunk,
+                .yield_time_ms = 0,
+            });
+            defer started.deinit(alloc);
+            try ctx.managed_executions.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+        }
+    };
+    const startGatedCapturedExecutionForTest = HeldOutputTestGate.start;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const modes = [_]OutputMode{ .json, .stream_events };
+    for (modes, 0..) |mode, mode_idx| {
+        // Secret cut persists across pushCommandOutputComplete while the command is still running.
+        {
+            const trace_name = try arena.print("trace-cut-{d}.log", .{mode_idx});
+            const trace_path = try std.Io.Dir.path.join(arena, &.{ root, trace_name });
+            debug_trace.resetForTest();
+            defer debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            var ctx_active = true;
+            defer if (ctx_active) ctx.deinit();
+            ctx.output_mode = mode;
+
+            const gate_name = try arena.print("gate-cut-{d}", .{mode_idx});
+            var gate = try HeldOutputTestGate.create(alloc, root, gate_name);
+            defer gate.deinit(alloc);
+
+            const call_id = "call_live_cut";
+            const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+            try startGatedCapturedExecutionForTest(alloc, &ctx, "exec-live-cut", call_id, gate.path_z);
+            try std.testing.expect(ctx.managed_executions.commandRunningForOutputContext(@ptrCast(&ctx), call_id));
+
+            try onCommandOutputChunk(&ctx, id, .stdout, "ok\nAPI_KEY=synth-val\n");
+            try pushCommandOutputComplete(&ctx, id);
+            try onCommandOutputChunk(&ctx, id, .stdout, "after-yield\n");
+            try onCommandOutputChunk(&ctx, id, .stdout, "TOKEN=synth-dup\n");
+            try onCommandOutputChunk(&ctx, id, .stdout, "after-yield-tail");
+
+            gate.release();
+            var done = try ctx.managed_executions.wait(alloc, "exec-live-cut", 5_000, null);
+            done.deinit(alloc);
+            try std.testing.expect(!ctx.managed_executions.commandRunningForOutputContext(@ptrCast(&ctx), call_id));
+
+            ctx.deinit();
+            ctx_active = false;
+
+            const expected = "ok\n" ++ ask_tool_call_json.secret_cut_marker ++ "]\n";
+            try std.testing.expectEqualStrings(expected, stderr_capture.bytes.items);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr_capture.bytes.items, ask_tool_call_json.secret_cut_marker));
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "after-yield") == null);
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "synth-val") == null);
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "synth-dup") == null);
+
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), trace_name, arena, .limited(1 << 20));
+            try std.testing.expect(std.mem.find(u8, trace, "event=held_command_output_retained") != null);
+            try std.testing.expect(std.mem.find(u8, trace, "synth-val") == null);
+            try std.testing.expect(std.mem.find(u8, trace, "synth-dup") == null);
+        }
+
+        // Partial line at or above 4 KiB split across yield stays held until completed and then cuts.
+        {
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            var ctx_active = true;
+            defer if (ctx_active) ctx.deinit();
+            ctx.output_mode = mode;
+
+            const gate_name = try arena.print("gate-split-{d}", .{mode_idx});
+            var gate = try HeldOutputTestGate.create(alloc, root, gate_name);
+            defer gate.deinit(alloc);
+
+            const call_id = "call_live_split";
+            const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+            try startGatedCapturedExecutionForTest(alloc, &ctx, "exec-live-split", call_id, gate.path_z);
+
+            var prefix: std.ArrayList(u8) = .empty;
+            defer prefix.deinit(alloc);
+            try prefix.appendNTimes(alloc, 'a', 4096);
+            try prefix.appendSlice(alloc, "API_");
+
+            try onCommandOutputChunk(&ctx, id, .stdout, prefix.items);
+            try pushCommandOutputComplete(&ctx, id);
+            try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+
+            try onCommandOutputChunk(&ctx, id, .stdout, "KEY=synth-split\n");
+
+            gate.release();
+            var done = try ctx.managed_executions.wait(alloc, "exec-live-split", 5_000, null);
+            done.deinit(alloc);
+
+            ctx.deinit();
+            ctx_active = false;
+
+            try std.testing.expectEqualStrings(ask_tool_call_json.secret_cut_marker ++ "]\n", stderr_capture.bytes.items);
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "synth-split") == null);
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "aaaa") == null);
+        }
+
+        // Post-yield unterminated non-secret tail flushes cleanly with a trailing newline on deinit.
+        {
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            var ctx_active = true;
+            defer if (ctx_active) ctx.deinit();
+            ctx.output_mode = mode;
+
+            const gate_name = try arena.print("gate-tail-{d}", .{mode_idx});
+            var gate = try HeldOutputTestGate.create(alloc, root, gate_name);
+            defer gate.deinit(alloc);
+
+            const call_id = "call_live_tail";
+            const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+            try startGatedCapturedExecutionForTest(alloc, &ctx, "exec-live-tail", call_id, gate.path_z);
+
+            try onCommandOutputChunk(&ctx, id, .stdout, "head\n");
+            try pushCommandOutputComplete(&ctx, id);
+            try onCommandOutputChunk(&ctx, id, .stdout, "tail-no-nl");
+
+            gate.release();
+            var done = try ctx.managed_executions.wait(alloc, "exec-live-tail", 5_000, null);
+            done.deinit(alloc);
+
+            ctx.deinit();
+            ctx_active = false;
+
+            try std.testing.expectEqualStrings("head\ntail-no-nl\n", stderr_capture.bytes.items);
+        }
+
+        // Non-yielded commands (null id and non-running call_id) flush immediately on completion.
+        {
+            var stdout_capture: TestCapture = .{};
+            defer stdout_capture.deinit(alloc);
+            var stderr_capture: TestCapture = .{};
+            defer stderr_capture.deinit(alloc);
+            var ctx = AskContext.init(
+                alloc,
+                testConfig(),
+                testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            defer ctx.deinit();
+            ctx.output_mode = mode;
+
+            try onCommandOutputChunk(&ctx, null, .stdout, "anon-tail");
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqualStrings("anon-tail\n", stderr_capture.bytes.items);
+
+            const idle_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_idle_done" };
+            try onCommandOutputChunk(&ctx, idle_id, .stdout, "idle-tail");
+            try pushCommandOutputComplete(&ctx, idle_id);
+            try std.testing.expectEqualStrings("anon-tail\nidle-tail\n", stderr_capture.bytes.items);
+        }
+    }
+}
+
+test "CLI ask latches shell result secret cut per session across interact and stop" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena_state);
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "latch-trace.log" });
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const expectLatched = struct {
+        fn check(scratch: Allocator, preview: ask_tool_call_json.ResultPreview, raw_len: usize) !void {
+            const expected = try scratch.print(ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{raw_len});
+            try std.testing.expectEqualStrings(expected, preview.text);
+            try std.testing.expect(preview.truncated);
+            try std.testing.expectEqual(raw_len, preview.bytes);
+        }
+    }.check;
+
+    // 1. Line-1 secret in run latches subsequent interact (success) and stop (error, including request-wrapped fallback).
+    const run1_raw = "{\"session_id\":\"shell-1\",\"state\":\"running\",\"output_delta\":\"API_KEY=synth1\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_r1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = run1_raw },
+        null,
+        null,
+    );
+    const r1_preview = ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?;
+    try std.testing.expect(std.mem.find(u8, r1_preview.text, "synth1") == null);
+
+    const interact1_raw = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"output_delta\":\"after-one\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_i1", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" },
+        "success",
+        .{ .model_output = interact1_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, interact1_raw.len);
+
+    const stop1_raw = "{\"session_id\":\"shell-1\",\"state\":\"stopped\",\"output_delta\":\"after-stop\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_s1", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" },
+        "error",
+        .{ .status = .failure, .model_output = stop1_raw },
+        .command_failed,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, stop1_raw.len);
+
+    const stop1_fallback_raw = "{\"state\":\"stopped\",\"output_delta\":\"after-stop-fallback\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_s1_fb", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"stop\",\"session_id\":\"shell-1\"}}" },
+        "error",
+        .{ .status = .failure, .model_output = stop1_fallback_raw },
+        .command_failed,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, stop1_fallback_raw.len);
+
+    // 2. Length cut before secret still records the session as cut for subsequent interact.
+    var len_raw: std.ArrayList(u8) = .empty;
+    defer len_raw.deinit(alloc);
+    try len_raw.appendSlice(alloc, "{\"session_id\":\"shell-len\",\"state\":\"running\",\"output_delta\":\"");
+    try len_raw.appendNTimes(alloc, 'x', 4500);
+    try len_raw.appendSlice(alloc, "API_KEY=synth2\"}");
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_r_len", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = len_raw.items },
+        null,
+        null,
+    );
+    const interact_len_raw = "{\"session_id\":\"shell-len\",\"state\":\"completed\",\"output_delta\":\"after-len\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_i_len", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-len\"}" },
+        "success",
+        .{ .model_output = interact_len_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, interact_len_raw.len);
+
+    // 3. Distinct session_id stays uncut.
+    const clean2_raw = "{\"session_id\":\"shell-2\",\"state\":\"completed\",\"output_delta\":\"clean-two\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_r2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = clean2_raw },
+        null,
+        null,
+    );
+    const r2_preview = ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?;
+    try std.testing.expect(!r2_preview.truncated);
+    try std.testing.expectEqualStrings(clean2_raw, r2_preview.text);
+
+    // 4. Empty session_id on a secret run does not latch an unrelated empty session_id or shell-3.
+    const empty_sec_raw = "{\"session_id\":\"\",\"state\":\"running\",\"output_delta\":\"API_KEY=synth-empty\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_empty_sec", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = empty_sec_raw },
+        null,
+        null,
+    );
+    const empty_clean_raw = "{\"session_id\":\"\",\"state\":\"completed\",\"output_delta\":\"clean-empty\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_empty_ok", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"\"}" },
+        "success",
+        .{ .model_output = empty_clean_raw },
+        null,
+        null,
+    );
+    const empty_ok_preview = ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?;
+    try std.testing.expect(!empty_ok_preview.truncated);
+    try std.testing.expectEqualStrings(empty_clean_raw, empty_ok_preview.text);
+
+    const clean3_raw = "{\"session_id\":\"shell-3\",\"state\":\"completed\",\"output_delta\":\"clean-three\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_r3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = clean3_raw },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(clean3_raw, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?.text);
+
+    // 5. Non-yielded shell(run) without session_id stays clean.
+    const sync_raw = "{\"state\":\"completed\",\"output_delta\":\"clean-sync\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_sync", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = sync_raw },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(sync_raw, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?.text);
+
+    // 6. Post-record exit TOCTOU: held output cut after run record and before completion still latches the session.
+    const toctou_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_toctou" };
+    try onCommandOutputChunk(&ctx, toctou_id, .stdout, "ok\n");
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_toctou", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = "{\"session_id\":\"shell-toctou\",\"state\":\"running\",\"output_delta\":\"ok\\n\"}" },
+        null,
+        null,
+    );
+    try onCommandOutputChunk(&ctx, toctou_id, .stdout, "API_KEY=synth-toctou\n");
+    try pushCommandOutputComplete(&ctx, toctou_id);
+    const toctou_after_raw = "{\"session_id\":\"shell-toctou\",\"state\":\"completed\",\"output_delta\":\"after-toctou\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_toctou_i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-toctou\"}" },
+        "success",
+        .{ .model_output = toctou_after_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, toctou_after_raw.len);
+
+    // 6a. Reused call_id after run fails closed on interact, even with a different session_id (isolated so cut-all does not mask later cases).
+    {
+        var reuse_stdout: TestCapture = .{};
+        defer reuse_stdout.deinit(alloc);
+        var reuse_stderr: TestCapture = .{};
+        defer reuse_stderr.deinit(alloc);
+        var reuse_ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&reuse_stdout, &reuse_stderr, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer reuse_ctx.deinit();
+        reuse_ctx.output_mode = .json;
+        const reuse_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_reuse" };
+        try onCommandOutputChunk(&reuse_ctx, reuse_id, .stdout, "ok\n");
+        try appendToolCallRecord(
+            &reuse_ctx,
+            .{ .id = "call_reuse", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = "{\"session_id\":\"shell-reuse\",\"state\":\"running\",\"output_delta\":\"ok\\n\"}" },
+            null,
+            null,
+        );
+        try onCommandOutputChunk(&reuse_ctx, reuse_id, .stdout, "API_KEY=synth-reuse\n");
+        const reuse_after_raw = "{\"session_id\":\"shell-reuse-other\",\"state\":\"completed\",\"output_delta\":\"after-reuse\\n\"}";
+        try appendToolCallRecord(
+            &reuse_ctx,
+            .{ .id = "call_reuse", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-reuse-other\"}" },
+            "success",
+            .{ .model_output = reuse_after_raw },
+            null,
+            null,
+        );
+        try expectLatched(arena, reuse_ctx.tool_call_records.items[reuse_ctx.tool_call_records.items.len - 1].own_result_preview.?, reuse_after_raw.len);
+        try pushCommandOutputComplete(&reuse_ctx, reuse_id);
+    }
+
+    // 6b. Secret on run without newline propagates held.cut so subsequent stderr line is dropped.
+    const nonl_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_nonl" };
+    try onCommandOutputChunk(&ctx, nonl_id, .stdout, "API_KEY=synth-nonl");
+    const before_nonl_len = stderr_capture.bytes.items.len;
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_nonl", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = "{\"session_id\":\"shell-nonl\",\"state\":\"running\",\"output_delta\":\"API_KEY=synth-nonl\"}" },
+        null,
+        null,
+    );
+    try onCommandOutputChunk(&ctx, nonl_id, .stdout, "post-yield-nonl-leak\n");
+    try pushCommandOutputComplete(&ctx, nonl_id);
+    try std.testing.expectEqual(before_nonl_len, stderr_capture.bytes.items.len);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "post-yield-nonl-leak") == null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "synth-nonl") == null);
+
+    // 6c. PostToolUse hook_replaced does not unmask a latched preview.
+    const hook_raw = "{\"session_id\":\"shell-1\",\"state\":\"completed\",\"output_delta\":\"after-hook\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_hook_latched", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" },
+        "success",
+        .{ .model_output = hook_raw },
+        null,
+        null,
+    );
+    try appendFinalToolResult(&ctx, "call_hook_latched", "HOOK-UNMASKED", true, false);
+    ctx.tool_call_records_mutex.lockUncancelable(io_mod.getIo());
+    attachFinalResultsLocked(&ctx);
+    ctx.tool_call_records_mutex.unlock(io_mod.getIo());
+    const hook_preview = ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].result_preview.?;
+    try expectLatched(arena, hook_preview, hook_raw.len);
+    try std.testing.expect(std.mem.find(u8, hook_preview.text, "HOOK-UNMASKED") == null);
+
+    // 6d. OOM inside appendToolCallRecordBestEffort fails closed for subsequent shell calls and stderr (including buffered pending output).
+    {
+        var oom_stdout: TestCapture = .{};
+        defer oom_stdout.deinit(alloc);
+        var oom_stderr: TestCapture = .{};
+        defer oom_stderr.deinit(alloc);
+        var oom_ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&oom_stdout, &oom_stderr, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        var oom_ctx_active = true;
+        defer if (oom_ctx_active) oom_ctx.deinit();
+        oom_ctx.output_mode = .json;
+        const pre_oom_done: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_oom_pre_done" };
+        const pre_oom_deinit: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_oom_pre_deinit" };
+        try onCommandOutputChunk(&oom_ctx, pre_oom_done, .stdout, "pre-oom-pending");
+        try onCommandOutputChunk(&oom_ctx, pre_oom_deinit, .stdout, "pre-oom-deinit-pending");
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        oom_ctx.alloc = failing.allocator();
+        appendToolCallRecordBestEffort(
+            &oom_ctx,
+            .{ .id = "call_oom_r", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = "{\"session_id\":\"shell-oom\",\"state\":\"running\",\"output_delta\":\"API_KEY=synth-oom\\n\"}" },
+            null,
+            null,
+        );
+        oom_ctx.alloc = alloc;
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(@as(usize, 0), oom_ctx.tool_call_records.items.len);
+        const post_oom_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_oom_post_stderr" };
+        try onCommandOutputChunk(&oom_ctx, post_oom_id, .stdout, "post-oom-stderr\n");
+        try onCommandOutputChunk(&oom_ctx, pre_oom_done, .stdout, "more-after-oom\n");
+        try pushCommandOutputComplete(&oom_ctx, pre_oom_done);
+        const oom_after_raw = "{\"session_id\":\"shell-oom\",\"state\":\"completed\",\"output_delta\":\"after-oom\\n\"}";
+        try appendToolCallRecord(
+            &oom_ctx,
+            .{ .id = "call_oom_i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-oom\"}" },
+            "success",
+            .{ .model_output = oom_after_raw },
+            null,
+            null,
+        );
+        try expectLatched(arena, oom_ctx.tool_call_records.items[0].own_result_preview.?, oom_after_raw.len);
+        const oom_nosid_raw = "{\"state\":\"completed\",\"output_delta\":\"after-oom-nosid\\n\"}";
+        try appendToolCallRecord(
+            &oom_ctx,
+            .{ .id = "call_oom_nosid", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = oom_nosid_raw },
+            null,
+            null,
+        );
+        try expectLatched(arena, oom_ctx.tool_call_records.items[1].own_result_preview.?, oom_nosid_raw.len);
+        oom_ctx.deinit();
+        oom_ctx_active = false;
+        try std.testing.expectEqual(@as(usize, 0), oom_stderr.bytes.items.len);
+    }
+
+    // 6e. Reusing call_id with a different session_id while uncut fails closed for subsequent shell calls and stderr.
+    {
+        var col_stdout: TestCapture = .{};
+        defer col_stdout.deinit(alloc);
+        var col_stderr: TestCapture = .{};
+        defer col_stderr.deinit(alloc);
+        var col_ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&col_stdout, &col_stderr, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer col_ctx.deinit();
+        col_ctx.output_mode = .json;
+        const col_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_col" };
+        try onCommandOutputChunk(&col_ctx, col_id, .stdout, "ok\n");
+        try appendToolCallRecord(
+            &col_ctx,
+            .{ .id = "call_col", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = "{\"session_id\":\"shell-col-a\",\"state\":\"running\",\"output_delta\":\"ok\\n\"}" },
+            null,
+            null,
+        );
+        const col_other_raw = "{\"session_id\":\"shell-col-b\",\"state\":\"completed\",\"output_delta\":\"col-b\\n\"}";
+        try appendToolCallRecord(
+            &col_ctx,
+            .{ .id = "call_col", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-col-b\"}" },
+            "success",
+            .{ .model_output = col_other_raw },
+            null,
+            null,
+        );
+        try expectLatched(arena, col_ctx.tool_call_records.items[1].own_result_preview.?, col_other_raw.len);
+        try std.testing.expect(col_ctx.cut_all_shell_sessions);
+        const col_next_raw = "{\"session_id\":\"shell-col-c\",\"state\":\"completed\",\"output_delta\":\"col-c\\n\"}";
+        try appendToolCallRecord(
+            &col_ctx,
+            .{ .id = "call_col_next", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = col_next_raw },
+            null,
+            null,
+        );
+        try expectLatched(arena, col_ctx.tool_call_records.items[2].own_result_preview.?, col_next_raw.len);
+        const before_col_len = col_stderr.bytes.items.len;
+        try onCommandOutputChunk(&col_ctx, .{ .turn_id = 1, .call_id = "call_col_next" }, .stdout, "after-col-stderr\n");
+        try std.testing.expectEqual(before_col_len, col_stderr.bytes.items.len);
+    }
+
+    // 6f. Unterminated held.pending secret absent from model_output still cuts run and latches interact.
+    const pend_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_pend" };
+    try onCommandOutputChunk(&ctx, pend_id, .stdout, "API_KEY=synth-pending");
+    const before_pend_len = stderr_capture.bytes.items.len;
+    const pend_run_raw = "{\"session_id\":\"shell-pend\",\"state\":\"running\",\"output_delta\":\"clean-tail\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_pend", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = pend_run_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, pend_run_raw.len);
+    const pend_i_raw = "{\"session_id\":\"shell-pend\",\"state\":\"completed\",\"output_delta\":\"after-pend\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_pend_i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-pend\"}" },
+        "success",
+        .{ .model_output = pend_i_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, pend_i_raw.len);
+    try pushCommandOutputComplete(&ctx, pend_id);
+    try std.testing.expectEqual(before_pend_len, stderr_capture.bytes.items.len);
+
+    // 6g. Truncated middle secret on run (held.cut true, model_output clean) cuts run's own preview.
+    const mid_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_mid" };
+    try onCommandOutputChunk(&ctx, mid_id, .stdout, "ok\nAPI_KEY=synth-mid\npost-mid-tail\n");
+    const mid_run_raw = "{\"session_id\":\"shell-mid\",\"state\":\"running\",\"output_delta\":\"post-mid-tail\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_mid", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .model_output = mid_run_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, mid_run_raw.len);
+    try pushCommandOutputComplete(&ctx, mid_id);
+
+    try std.testing.expect(!ctx.cut_all_shell_sessions);
+
+    // 7. Overflow fail-closed past the 96-session cap.
+    for (0..100) |idx| {
+        const call_id = try arena.print("call_ov_{d}", .{idx});
+        const raw = try arena.print("{{\"session_id\":\"shell-ov-{d}\",\"state\":\"running\",\"output_delta\":\"API_KEY=synth-ov-{d}\\n\"}}", .{ idx, idx });
+        try appendToolCallRecord(
+            &ctx,
+            .{ .id = call_id, .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+            "success",
+            .{ .model_output = raw },
+            null,
+            null,
+        );
+    }
+    const ov_clean_raw = "{\"session_id\":\"shell-ov-100\",\"state\":\"completed\",\"output_delta\":\"clean-after-ov\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "call_ov_100", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-ov-100\"}" },
+        "success",
+        .{ .model_output = ov_clean_raw },
+        null,
+        null,
+    );
+    try expectLatched(arena, ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?, ov_clean_raw.len);
+
+    // 8. Dual white-box trace check: expected events logged without secret values or raw session ids.
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "latch-trace.log", arena, .limited(1 << 20));
+    try std.testing.expect(std.mem.find(u8, trace, "event=shell_result_cut_recorded") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=shell_result_cut_latched") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "synth1") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "synth2") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "synth-toctou") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "shell-1") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "shell-len") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "shell-toctou") == null);
+}
+
+test "CLI ask held output and session cut latch fuzz preserves fail-closed invariants" {
+    if (comptime std_builtin.target.os.tag == .wasi or std_builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const HeldOutputTestGate = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+        path_z: [:0]u8,
+        fd: std.c.fd_t,
+        released: std.atomic.Value(bool) = .init(false),
+
+        fn create(alloc: Allocator, dir_path: []const u8, name: []const u8) !@This() {
+            const path_z = try std.Io.Dir.path.joinZ(alloc, &.{ dir_path, name });
+            errdefer alloc.free(path_z);
+            if (mkfifo(path_z.ptr, 0o600) != 0) return error.FifoCreateFailed;
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .NONBLOCK = true, .CLOEXEC = true }, @as(std.c.mode_t, 0));
+            if (fd < 0) return error.FifoOpenFailed;
+            return .{ .path_z = path_z, .fd = fd };
+        }
+
+        fn release(self: *@This()) void {
+            if (self.released.swap(true, .seq_cst)) return;
+            const msg = "go\n";
+            _ = std.c.write(self.fd, msg.ptr, msg.len);
+        }
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.release();
+            _ = std.c.close(self.fd);
+            alloc.free(self.path_z);
+        }
+
+        fn start(
+            alloc: Allocator,
+            ctx: *AskContext,
+            exec_id: []const u8,
+            call_id: []const u8,
+            gate_path: []const u8,
+        ) !void {
+            const command = try alloc.print("IFS= read -r _ < '{s}' || true", .{gate_path});
+            defer alloc.free(command);
+            var started = try ctx.managed_executions.startCaptured(alloc, .{
+                .execution_id = exec_id,
+                .command = command,
+                .cwd = "/tmp",
+                .environment = .legacy,
+                .authority = .{ .shell_allowed = .{
+                    .fingerprint = .init(command_admission.CommandContext{
+                        .command = command,
+                        .resolved_cwd = "/tmp",
+                        .target_os = std_builtin.target.os.tag,
+                        .environment = .legacy,
+                    }),
+                    .source = .yolo,
+                } },
+                .max_output_bytes = 4096,
+                .timeout_ms = 5_000,
+                .command_artifact_dir = null,
+                .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = call_id },
+                .output_chunk_ctx = @ptrCast(ctx),
+                .on_output_chunk = onCommandOutputChunk,
+                .yield_time_ms = 0,
+            });
+            defer started.deinit(alloc);
+            try ctx.managed_executions.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+        }
+    };
+    const startGatedCapturedExecutionForTest = HeldOutputTestGate.start;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    var prng = std.Random.DefaultPrng.init(0x5e1f_0042);
+    const rng = prng.random();
+    const actions = [_][]const u8{ "run", "interact", "stop" };
+    const long_sid: [260]u8 = @splat('s');
+
+    for (0..500) |iter| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer mem_utils.deinit_arena_ref(&arena_state);
+        const scratch = arena_state.allocator();
+
+        var stdout_capture: TestCapture = .{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        var ctx_active = true;
+        defer if (ctx_active) ctx.deinit();
+        ctx.output_mode = if (rng.boolean()) .json else .stream_events;
+
+        const has_live = (iter % 25 == 0);
+        var live_gate: ?HeldOutputTestGate = null;
+        defer if (live_gate) |*gate| gate.deinit(alloc);
+        if (has_live) {
+            const gate_name = try scratch.print("fuzz-gate-{d}", .{iter});
+            live_gate = try HeldOutputTestGate.create(alloc, root, gate_name);
+            try startGatedCapturedExecutionForTest(alloc, &ctx, "fuzz-live", "sc-0-0", live_gate.?.path_z);
+        }
+
+        var session_cut: [6]bool = @splat(false);
+        var stream_gen: [4]u32 = @splat(0);
+        var stream_cut: [4]bool = @splat(false);
+        var stream_split_armed: [4]bool = @splat(false);
+        var stream_open: [4]bool = @splat(false);
+        var stream_pending_len: [4]usize = @splat(0);
+        var stream_session: [4]?u8 = @splat(null);
+        var forbidden_stderr: std.ArrayList([]const u8) = .empty;
+        var forbidden_preview: std.ArrayList([]const u8) = .empty;
+
+        const steps = rng.intRangeAtMost(usize, 8, 16);
+        for (0..steps) |step| {
+            const op = rng.intRangeLessThan(u8, 0, 6);
+            if (op < 4) {
+                const action = actions[rng.intRangeLessThan(usize, 0, actions.len)];
+                const is_error = rng.boolean();
+                const sid_kind = rng.intRangeLessThan(u8, 0, 10);
+                const valid_sid: ?u8 = if (sid_kind < 6) sid_kind else null;
+                const sid_text: ?[]const u8 = switch (sid_kind) {
+                    0...5 => try scratch.print("sess-{d}", .{sid_kind}),
+                    6 => "",
+                    7 => "null",
+                    8 => &long_sid,
+                    else => null,
+                };
+                const wrap_request = rng.boolean();
+                const sid_where: u8 = if (sid_text == null) 3 else rng.intRangeLessThan(u8, 0, 3);
+                const in_output = sid_where == 0 or sid_where == 1;
+                const in_args = sid_where == 0 or sid_where == 2;
+
+                var link_slot: ?usize = null;
+                if (valid_sid != null) {
+                    if (rng.boolean()) {
+                        const cand = rng.intRangeLessThan(usize, 0, 4);
+                        if (stream_session[cand] == null and stream_open[cand]) {
+                            link_slot = cand;
+                        }
+                    }
+                }
+                const call_id = if (link_slot) |slot|
+                    try scratch.print("sc-{d}-{d}", .{ slot, stream_gen[slot] })
+                else
+                    try scratch.print("rc-{d}-{d}", .{ iter, step });
+
+                const args_json = if (in_args) blk: {
+                    if (wrap_request) {
+                        break :blk try scratch.print("{{\"request\":{{\"action\":\"{s}\",\"session_id\":\"{s}\"}}}}", .{ action, sid_text.? });
+                    }
+                    break :blk try scratch.print("{{\"action\":\"{s}\",\"session_id\":\"{s}\"}}", .{ action, sid_text.? });
+                } else blk: {
+                    if (wrap_request) {
+                        break :blk try scratch.print("{{\"request\":{{\"action\":\"{s}\",\"command\":\"probe\"}}}}", .{action});
+                    }
+                    break :blk try scratch.print("{{\"action\":\"{s}\",\"command\":\"probe\"}}", .{action});
+                };
+
+                const has_secret = rng.intRangeLessThan(u8, 0, 4) == 0;
+                const pad_len: usize = switch (rng.intRangeLessThan(u8, 0, 4)) {
+                    0 => 0,
+                    1 => rng.intRangeAtMost(usize, 1, 64),
+                    2 => rng.intRangeAtMost(usize, 65, 512),
+                    else => rng.intRangeAtMost(usize, 4096, 5000),
+                };
+                const token = try scratch.print("PLAINR{d}X{d}E", .{ iter, step });
+                const sec_val = try scratch.print("SECR{d}X{d}E", .{ iter, step });
+
+                var out_buf: std.ArrayList(u8) = .empty;
+                if (in_output) {
+                    try out_buf.appendSlice(scratch, try scratch.print("{{\"session_id\":\"{s}\",\"state\":\"running\",\"output_delta\":\"", .{sid_text.?}));
+                } else {
+                    try out_buf.appendSlice(scratch, "{\"state\":\"running\",\"output_delta\":\"");
+                }
+                if (has_secret) {
+                    if (pad_len >= 4096) {
+                        try out_buf.appendNTimes(scratch, 'p', pad_len);
+                        try out_buf.appendSlice(scratch, try scratch.print("API_KEY={s} {s}", .{ sec_val, token }));
+                    } else {
+                        try out_buf.appendSlice(scratch, try scratch.print("API_KEY={s} {s}", .{ sec_val, token }));
+                        try out_buf.appendNTimes(scratch, 'p', pad_len);
+                    }
+                } else {
+                    try out_buf.appendSlice(scratch, token);
+                    try out_buf.appendNTimes(scratch, 'p', pad_len);
+                }
+                try out_buf.appendSlice(scratch, "\"}");
+                const model_output = out_buf.items;
+
+                const own_held_cut = if (link_slot) |slot| stream_cut[slot] else false;
+                const already_cut = (if (valid_sid) |s| session_cut[s] else false) or (own_held_cut and !has_secret);
+                try appendToolCallRecord(
+                    &ctx,
+                    .{ .id = call_id, .name = "shell", .arguments_json = args_json },
+                    if (is_error) "error" else "success",
+                    .{ .status = if (is_error) .failure else .success, .model_output = model_output },
+                    if (is_error) .command_failed else null,
+                    null,
+                );
+                const preview = ctx.tool_call_records.items[ctx.tool_call_records.items.len - 1].own_result_preview.?;
+
+                if (already_cut) {
+                    try std.testing.expect(std.mem.startsWith(u8, preview.text, ask_tool_call_json.secret_cut_marker));
+                    try std.testing.expect(preview.truncated);
+                    try std.testing.expectEqual(model_output.len, preview.bytes);
+                    try std.testing.expect(std.mem.find(u8, preview.text, token) == null);
+                    try std.testing.expect(std.mem.find(u8, preview.text, sec_val) == null);
+                    try forbidden_preview.append(scratch, token);
+                } else if (has_secret) {
+                    try std.testing.expect(std.mem.find(u8, preview.text, sec_val) == null);
+                    if (valid_sid) |s| session_cut[s] = true;
+                } else {
+                    try std.testing.expect(std.mem.find(u8, preview.text, ask_tool_call_json.secret_cut_marker) == null);
+                    if (model_output.len <= 4096) {
+                        try std.testing.expect(!preview.truncated);
+                        try std.testing.expect(std.mem.find(u8, preview.text, token) != null);
+                    }
+                }
+
+                if (valid_sid) |s| {
+                    if (link_slot) |slot| {
+                        if (stream_open[slot]) {
+                            stream_session[slot] = s;
+                            if (stream_cut[slot]) session_cut[s] = true;
+                        }
+                    }
+                }
+            } else if (op == 4) {
+                const slot = rng.intRangeLessThan(usize, 0, 4);
+                const call_id = try scratch.print("sc-{d}-{d}", .{ slot, stream_gen[slot] });
+                const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+                const before_len = stderr_capture.bytes.items.len;
+                const was_cut = stream_cut[slot];
+                const token = try scratch.print("PLAINS{d}X{d}E", .{ iter, step });
+                const sec_val = try scratch.print("SECS{d}X{d}E", .{ iter, step });
+
+                var chunk: []const u8 = undefined;
+                if (stream_split_armed[slot]) {
+                    chunk = try scratch.print("KEY={s}\n", .{sec_val});
+                    stream_split_armed[slot] = false;
+                    stream_pending_len[slot] = 0;
+                    stream_cut[slot] = true;
+                    if (stream_session[slot]) |s| session_cut[s] = true;
+                    try forbidden_stderr.append(scratch, sec_val);
+                } else {
+                    const kind = rng.intRangeLessThan(u8, 0, 4);
+                    if (kind == 0) {
+                        chunk = try scratch.print("API_KEY={s} {s}\n", .{ sec_val, token });
+                        stream_pending_len[slot] = 0;
+                        stream_cut[slot] = true;
+                        if (stream_session[slot]) |s| session_cut[s] = true;
+                        try forbidden_stderr.append(scratch, sec_val);
+                        try forbidden_stderr.append(scratch, token);
+                    } else if (kind == 1 and stream_pending_len[slot] < 16 * 1024) {
+                        const pad: usize = if (rng.boolean()) 4096 else 16;
+                        var buf: std.ArrayList(u8) = .empty;
+                        try buf.appendNTimes(scratch, 'a', pad);
+                        try buf.appendSlice(scratch, "API_");
+                        chunk = buf.items;
+                        stream_pending_len[slot] += chunk.len;
+                        stream_split_armed[slot] = true;
+                    } else if (kind == 2) {
+                        chunk = try scratch.print("{s}\n", .{token});
+                        stream_pending_len[slot] = 0;
+                    } else {
+                        chunk = token;
+                        if (stream_pending_len[slot] + chunk.len > 32 * 1024) {
+                            chunk = try scratch.print("{s}\n", .{token});
+                            stream_pending_len[slot] = 0;
+                        } else {
+                            stream_pending_len[slot] += chunk.len;
+                        }
+                    }
+                }
+
+                stream_open[slot] = true;
+                try onCommandOutputChunk(&ctx, id, .stdout, chunk);
+                if (was_cut) {
+                    try std.testing.expectEqual(before_len, stderr_capture.bytes.items.len);
+                    try forbidden_stderr.append(scratch, token);
+                }
+            } else {
+                const slot = rng.intRangeLessThan(usize, 0, 4);
+                const call_id = try scratch.print("sc-{d}-{d}", .{ slot, stream_gen[slot] });
+                const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = call_id };
+                const before_len = stderr_capture.bytes.items.len;
+                try pushCommandOutputComplete(&ctx, id);
+                if (slot == 0 and has_live) {
+                    if (stream_split_armed[0] or stream_cut[0]) {
+                        try std.testing.expectEqual(before_len, stderr_capture.bytes.items.len);
+                    }
+                } else {
+                    stream_gen[slot] += 1;
+                    stream_cut[slot] = false;
+                    stream_split_armed[slot] = false;
+                    stream_open[slot] = false;
+                    stream_pending_len[slot] = 0;
+                    stream_session[slot] = null;
+                }
+            }
+        }
+
+        if (live_gate) |*gate| {
+            gate.release();
+            var done = try ctx.managed_executions.wait(alloc, "fuzz-live", 5_000, null);
+            done.deinit(alloc);
+        }
+        for (ctx.tool_call_records.items) |record| {
+            if (record.own_result_preview) |preview| {
+                for (forbidden_preview.items) |needle| {
+                    try std.testing.expect(std.mem.find(u8, preview.text, needle) == null);
+                }
+            }
+        }
+        ctx.deinit();
+        ctx_active = false;
+
+        for (forbidden_stderr.items) |needle| {
+            try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, needle) == null);
+        }
+    }
+}
+
+test "jsonShellSessionId parses plain-header shell snapshots and skips json_depth on stdout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "shell-42",
+        (try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session\noutput:\nok", false)).?,
+    );
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=null backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=" ++ text_utils.repeat("a", 256) ++ " backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=completed exit_code=0 duration_ms=1\noutput:\n" ++ text_utils.repeat("[", 200), false)) == null);
+    // Arguments (unwrap=true) remain JSON-only; legacy JSON outputs still parse when unwrap=false.
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session", true)) == null);
+    try std.testing.expectEqualStrings("shell-9", (try jsonShellSessionId(scratch, "{\"session_id\":\"shell-9\"}", false)).?);
+    try std.testing.expectEqualStrings("shell-7", (try jsonShellSessionId(scratch, "{\"request\":{\"session_id\":\"shell-7\"}}", true)).?);
+}
+
+test "appendToolCallRecord emits legacy JSON for local shell plain snapshots only when unlatched" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup),
+        "/tmp/workspace",
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    const plain = "state=completed exit_code=0 duration_ms=5\noutput:\nline \"q\"\n";
+    const want_json = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":5,\"output_delta\":\"line \\\"q\\\"\\n\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "local_sh", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo\"}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    const local_preview = ctx.tool_call_records.items[0].own_result_preview.?;
+    try std.testing.expectEqualStrings(want_json, local_preview.text);
+    try std.testing.expectEqual(want_json.len, local_preview.bytes);
+
+    // Non-shell and carried calls stay plain text even when output starts with state=.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "other", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[1].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "carried", .name = "shell", .arguments_json = "{}", .carried_by = "toolbox" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[2].own_result_preview.?.text);
+
+    // Non-plain local shell output falls back unchanged.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "raw_err", .name = "shell", .arguments_json = "{}" },
+        "error",
+        .{ .status = .failure, .model_output = "plain failure" },
+        .tool_failed,
+        null,
+    );
+    try std.testing.expectEqualStrings("plain failure", ctx.tool_call_records.items[3].own_result_preview.?.text);
+
+    // Latched local shell keeps the secret-cut marker sized from execution.model_output.len.
+    const sec_plain = "state=running session_id=shell-99 backend=captured persistence=session\noutput:\nAPI_KEY=synth1\n";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "sec_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"probe\"}" },
+        "success",
+        .{ .status = .success, .model_output = sec_plain },
+        null,
+        null,
+    );
+    const after_plain = "state=completed session_id=shell-99 backend=captured persistence=session exit_code=0\noutput:\ntail\n";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "sec_int", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-99\"}" },
+        "success",
+        .{ .status = .success, .model_output = after_plain },
+        null,
+        null,
+    );
+    const latched_preview = ctx.tool_call_records.items[5].own_result_preview.?;
+    try std.testing.expect(std.mem.startsWith(u8, latched_preview.text, ask_tool_call_json.secret_cut_marker));
+    try std.testing.expectEqual(after_plain.len, latched_preview.bytes);
+    try std.testing.expect(latched_preview.truncated);
+
+    // Unwrapped toolbox call carrying shell gets legacy JSON; non-toolbox carrier, provider-executed, and MCP stay plain.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_wrap", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{}}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[6].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "other_carrier", .name = "shell", .arguments_json = "{}", .carried_by = "other" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[7].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "prov_sh", .name = "shell", .arguments_json = "{}", .provenance = .provider_executed },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[8].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "mcp_sh", .name = "shell", .arguments_json = "{}", .mcp_permission = .{ .name = "mcp_srv_shell" } },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[9].own_result_preview.?.text);
+
+    // Toolbox-carried shell stop action gets legacy JSON.
+    const stop_plain = "state=stopped session_id=shell-77 backend=captured persistence=session duration_ms=2";
+    const stop_want = "{\"session_id\":\"shell-77\",\"state\":\"stopped\",\"backend\":\"captured\",\"persistence\":\"session\",\"duration_ms\":2,\"output_delta\":\"\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_stop", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"stop\",\"session_id\":\"shell-77\"}}" },
+        "success",
+        .{ .status = .success, .model_output = stop_plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(stop_want, ctx.tool_call_records.items[10].own_result_preview.?.text);
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {
@@ -17408,6 +19175,122 @@ test "ask-safe-labels: writeTerminalSafe streams past buffer and preserves write
     defer capture.deinit(alloc);
     try writeTerminalSafe(@ptrCast(&capture), TestCapture.write, long_raw);
     try std.testing.expectEqualStrings(text_utils.repeat("a\\x1b", 200), capture.bytes.items);
+}
+
+test "cli_ask onCommandOutputChunk filters SGR, controls, CR, and split UTF-8 across chunks" {
+    const alloc = std.testing.allocator;
+    const Runner = struct {
+        fn run(a: Allocator, chunks: []const []const u8, close_line: bool) ![]u8 {
+            var out: TestCapture = .{};
+            defer out.deinit(a);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(a);
+            var ctx = AskContext.init(a, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = .raw;
+            for (chunks) |c| try onCommandOutputChunk(&ctx, null, .stdout, c);
+            if (close_line) try pushCommandOutputComplete(&ctx, null) else try ctx.command_output_filter.feed(&ctx, "", true);
+            return a.dupe(u8, err_cap.bytes.items);
+        }
+    };
+    const cases = [_]struct { chunks: []const []const u8, expected: []const u8 }{
+        .{ .chunks = &.{"\x1b[m\x1b[32mhi\x1b[1;32m \x1b[38;5;208mok\x1b[0m\n"}, .expected = "hi ok\n" },
+        .{ .chunks = &.{ "\x1b", "[32mA\x1b[1;", "32mB\n" }, .expected = "AB\n" },
+        .{ .chunks = &.{"\x1b]0;TITLE\x07\x1b]52;c;ZGF0YQ==\x07\n"}, .expected = "\\x1b]0;TITLE\\x07\\x1b]52;c;ZGF0YQ==\\x07\n" },
+        .{ .chunks = &.{"\x1b[2J\x1b[H\x1b[?25l\x1bPdcs\x1b\\\x1b_apc\x1b\\\x1b[38:5:1m\x1bm\n"}, .expected = "\\x1b[2J\\x1b[H\\x1b[?25l\\x1bPdcs\\x1b\\\\x1b_apc\\x1b\\\\x1b[38:5:1m\\x1bm\n" },
+        .{ .chunks = &.{"\x1b[" ++ text_utils.repeat("1", 66) ++ "m\n"}, .expected = "\\x1b[" ++ text_utils.repeat("1", 66) ++ "m\n" },
+        .{ .chunks = &.{"\x1b\x1b[32mok\n"}, .expected = "\\x1bok\n" },
+        .{ .chunks = &.{"tail\x1b[32"}, .expected = "tail\\x1b[32\n" },
+        .{ .chunks = &.{ "step 1\rstep 2\r", "done\r\n" }, .expected = "step 1\nstep 2\ndone\r\n" },
+        .{ .chunks = &.{ "crlf\r", "\n\r\r\nend\r" }, .expected = "crlf\r\n\n\r\nend\n" },
+        .{ .chunks = &.{ "\xc3", "\xa9 ", "\xe6", "\x97", "\xa5 ", "\xf0", "\x9f", "\x98", "\x80 ", "عربي \u{1f469}\u{200d}\u{1f4bb}\u{061c}\n" }, .expected = "é 日 😀 عربي \u{1f469}\u{200d}\u{1f4bb}\u{061c}\n" },
+        .{ .chunks = &.{ "\xc2", "\x9b31m ", "\x9b32m ", "\xe2\x80", "\xaeX\n" }, .expected = "\\u{009b}31m \\x9b32m \\u{202e}X\n" },
+        .{ .chunks = &.{"\x00\x07\x08\x7fa\xffb\xc3A\xc0\xaf\xe0\x80\xaf\n"}, .expected = "\\x00\\x07\\x08\\x7fa\\xffb\\xc3A\\xc0\\xaf\\xe0\\x80\\xaf\n" },
+        .{ .chunks = &.{"a\xc3"}, .expected = "a\\xc3\n" },
+        .{ .chunks = &.{text_utils.repeat("café\t日本\n", 40)}, .expected = text_utils.repeat("café\t日本\n", 40) },
+    };
+    for (cases) |case| {
+        const got = try Runner.run(alloc, case.chunks, true);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case.expected, got);
+    }
+    // Trailing incomplete UTF-8 flushes cleanly on deinit without pushCommandOutputComplete.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+        ctx.output_mode = .raw;
+        try onCommandOutputChunk(&ctx, null, .stdout, "z\xc3");
+        ctx.deinit();
+        try std.testing.expectEqualStrings("z\\xc3", err_cap.bytes.items);
+    }
+    // JSON held command output filters lines and flushes pending filter bytes before secret-cut marker.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .json;
+        const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c1" };
+        try onCommandOutputChunk(&ctx, id, .stdout, "\x1b]0;T\x07\x1b[32mok\t\x1b[0m\r\n");
+        try ctx.command_output_filter.feed(&ctx, "p\xc3", false);
+        try onCommandOutputChunk(&ctx, id, .stdout, "API_KEY=synth-secret\n");
+        try pushCommandOutputComplete(&ctx, id);
+        try std.testing.expectEqualStrings("\\x1b]0;T\\x07ok\t\r\np\\xc3\n" ++ ask_tool_call_json.secret_cut_marker ++ "]\n", err_cap.bytes.items);
+    }
+}
+
+test "cli_ask onCommandOutputChunk seeded fuzz preserves chunk invariance and terminal safety" {
+    const alloc = std.testing.allocator;
+    const alphabet = "ab019;m[]P_\\:\r\n\t\x1b\x00\x07\x08\x7f\x80\x9b\xa9\xae\xc2\xc3\xe2\xe6\xf0\xff";
+    var prng = std.Random.DefaultPrng.init(0x5294_a5c1);
+    const rng = prng.random();
+    const Run = struct {
+        fn feedAll(a: Allocator, data: []const u8, r: ?std.Random) ![]u8 {
+            var out: TestCapture = .{};
+            defer out.deinit(a);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(a);
+            var ctx = AskContext.init(a, testConfig(), testPromptRunDeps(&out, &err_cap, testPresentKeyStartup), "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = .raw;
+            if (r) |rand| {
+                var pos: usize = 0;
+                while (pos < data.len) {
+                    const step = rand.intRangeAtMost(usize, 1, @min(7, data.len - pos));
+                    try onCommandOutputChunk(&ctx, null, .stdout, data[pos .. pos + step]);
+                    pos += step;
+                }
+            } else try onCommandOutputChunk(&ctx, null, .stdout, data);
+            try ctx.command_output_filter.feed(&ctx, "", true);
+            return a.dupe(u8, err_cap.bytes.items);
+        }
+    };
+    var buf: [96]u8 = undefined;
+    for (0..400) |_| {
+        const len = rng.uintAtMost(usize, buf.len);
+        for (buf[0..len]) |*slot| slot.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        const whole = try Run.feedAll(alloc, buf[0..len], null);
+        defer alloc.free(whole);
+        const split = try Run.feedAll(alloc, buf[0..len], rng);
+        defer alloc.free(split);
+        try std.testing.expectEqualStrings(whole, split);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(whole));
+        for (whole, 0..) |b, idx| {
+            try std.testing.expect(b != 0x1b and b != 0x7f);
+            if (b == '\r') try std.testing.expect(idx + 1 < whole.len and whole[idx + 1] == '\n') else try std.testing.expect(b >= 0x20 or b == '\n' or b == '\t');
+        }
+        var it = std.unicode.Utf8View.initUnchecked(whole).iterator();
+        while (it.nextCodepoint()) |cp| {
+            try std.testing.expect(!(cp >= 0x80 and cp <= 0x9f));
+            try std.testing.expect(!(cp >= 0x202a and cp <= 0x202e));
+            try std.testing.expect(!(cp >= 0x2066 and cp <= 0x2069));
+        }
+    }
 }
 
 fn expectPromptLinesTerminalSafe(bytes: []const u8) !void {

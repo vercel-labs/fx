@@ -486,6 +486,11 @@ const CheckpointAction = union(enum) {
     },
 };
 
+fn clearRecoveryCheckpoint(alloc: Allocator, slot: *?session_codec.RecoveryCheckpoint) void {
+    if (slot.*) |*checkpoint| checkpoint.deinit(alloc);
+    slot.* = null;
+}
+
 /// The checkpoint for a turn whose prompt and finished steps are `user` and
 /// `execution`, as the agent loop saves them before a model request. Owned by
 /// `alloc`; the caller calls `deinit`.
@@ -2626,8 +2631,6 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
-            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
-            try app.commitStartupResumeReplayAnchor();
             if (resend) {
                 // A reload here reads as a close: this host keeps no session log to count crashes in.
                 agent.session_persistence.pending_request_resume = .{
@@ -2635,11 +2638,16 @@ pub fn Runtime(comptime App: type) type {
                     .continues = false,
                 };
             }
+            errdefer {
+                if (resend) agent.session_persistence.pending_request_resume = null;
+            }
+            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
+            try app.commitStartupResumeReplayAnchor();
         }
 
-        /// Appends the turn a reload stopped, built from the checkpoint, and
-        /// clears the checkpoint, so the turn is history and its request can
-        /// be sent again. The turn copies the checkpoint; the checkpoint is freed.
+        /// Appends the turn a reload stopped, built from the checkpoint, so
+        /// the turn is in history while the checkpoint stays until the resumed
+        /// turn is cleared or replaced. The turn copies the checkpoint.
         fn appendCheckpointInterruptedTurn(app: *App, state: *session_codec.DurableSessionState) !void {
             if (state.recovery_checkpoint == null) return;
             const checkpoint = &state.recovery_checkpoint.?;
@@ -2655,8 +2663,6 @@ pub fn Runtime(comptime App: type) type {
             grown[state.history.len] = turn;
             app.alloc.free(state.history);
             state.history = grown;
-            checkpoint.deinit(app.alloc);
-            state.recovery_checkpoint = null;
         }
 
         /// A resume this host cannot open, or a bare --resume with no picker,
@@ -4265,6 +4271,11 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
             const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
             continueStoppedTurn(app, agent, resumed, stop) catch |err| {
+                {
+                    agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+                    defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+                    if (agent.session_persistence.js_host_session) |*owner| clearRecoveryCheckpoint(app.alloc, &owner.state.recovery_checkpoint);
+                }
                 debug_trace.logf("recovery", "event=resume_dropped reason=continue_failed stop={s} err={t}", .{ @tagName(stop), err });
                 noteResumeDropped(app, err);
             };
@@ -7227,9 +7238,12 @@ pub fn Runtime(comptime App: type) type {
         /// `"session_id"` field when a full parse fails.
         fn historicalSessionIdFromOutput(
             alloc: Allocator,
-            output: []const u8,
+            raw: []const u8,
             buffer: *[128]u8,
         ) ?[]const u8 {
+            const output = result_store.storedPreview(raw) orelse raw;
+            if (std.mem.startsWith(u8, output, "state=")) return if (text_utils.shell_result.leadingSessionId(output)) |id| copyHistoricalSessionId(id, buffer) else null;
+            if (output.len == 0 or output[0] != '{') return null;
             if (copyParsedSessionId(alloc, output, buffer)) |session_id| return session_id;
             const key = "\"session_id\":\"";
             const start = (std.mem.find(u8, output, key) orelse return null) + key.len;
@@ -8140,6 +8154,7 @@ pub fn Runtime(comptime App: type) type {
             const records = if (part == .before) calls.before else calls.after;
             const first = if (part == .before) 0 else calls.before.len;
             for (records, first..) |saved, index| {
+                if (types.isMalformedToolCallRecord(saved)) continue;
                 var record = saved;
                 if (record.next_try == null) {
                     record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);
@@ -8413,8 +8428,7 @@ pub fn Runtime(comptime App: type) type {
                     result.command_output_replay,
                     result.tool_call_id,
                 ) or
-                try writeStoredCommandOutput(app, agent, sink, result) or
-                try writeSavedCommandOutput(sink, result.output);
+                (!(std.mem.eql(u8, result.tool_name, "shell") and std.mem.startsWith(u8, result_store.storedPreview(result.output) orelse result.output, "state=")) and (try writeStoredCommandOutput(app, agent, sink, result) or try writeSavedCommandOutput(sink, result.output)));
             // Attach terminal detail after historical command chunks so typed
             // process presentation joins the existing block instead of
             // synthesizing a second, empty command-output block.
@@ -8437,7 +8451,7 @@ pub fn Runtime(comptime App: type) type {
                 "resume command replay fell back to raw result call_id={s}",
                 .{result.tool_call_id},
             );
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCommandReplay(
@@ -8790,7 +8804,7 @@ pub fn Runtime(comptime App: type) type {
                 .success => .completed,
                 .failure => .failed,
             }, status);
-            try writeReplayResultFallback(sink, result.output);
+            try writeReplayResultFallback(app.alloc, sink, result.output);
         }
 
         fn writeCompletedToolStatus(
@@ -8860,10 +8874,12 @@ pub fn Runtime(comptime App: type) type {
             return body[0..end];
         }
 
-        fn writeReplayResultFallback(sink: anytype, output: []const u8) !void {
+        fn writeReplayResultFallback(alloc: std.mem.Allocator, sink: anytype, output: []const u8) !void {
             if (output.len == 0) return;
-            try sink.appendRaw(output);
-            if (!std.mem.endsWith(u8, output, "\n")) try sink.appendRaw("\n");
+            var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, output, std.math.maxInt(usize));
+            defer encoded.deinit(alloc);
+            try sink.appendRaw(encoded.bytes);
+            if (!std.mem.endsWith(u8, encoded.bytes, "\n")) try sink.appendRaw("\n");
         }
 
         fn AssistantHistoryMarkdownReplay(comptime Sink: type) type {
@@ -9315,9 +9331,13 @@ pub fn Runtime(comptime App: type) type {
                     types.freeHistoryTurnSlice(app.alloc, next.history);
                     next.history = history;
                     next.context_history_start = 0;
-                    const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    owner.replaceCommitted(app.alloc, next, revision);
-                    next_owned = false;
+                    if (agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision)) |revision| {
+                        owner.replaceCommitted(app.alloc, next, revision);
+                        next_owned = false;
+                    } else |err| {
+                        if (err != error.SessionStoreUnavailable or owner.revision != null) return err;
+                        debug_trace.logf("session", "event=js_host_session_commit outcome=dropped boundary=compaction id={s} err={t}", .{ owner.state.id, err });
+                    }
                 }
             }
             agent.session.commitCompactedHistory(app.alloc, prepared);
@@ -9381,8 +9401,12 @@ pub fn Runtime(comptime App: type) type {
                 value
             else
                 return;
-            // A failed turn-end commit must not make the next turn skip its first save.
-            if (std.meta.activeTag(checkpoint) == .clear) owner.saved_turn = null;
+            // A failed turn-end commit must not make the next turn skip its first save
+            // or leave a stale checkpoint for a later .keep snapshot to persist.
+            if (std.meta.activeTag(checkpoint) == .clear) {
+                owner.saved_turn = null;
+                clearRecoveryCheckpoint(app.alloc, &owner.state.recovery_checkpoint);
+            }
             var next = snapshotCurrentState(
                 app,
                 agent,
@@ -9448,7 +9472,14 @@ pub fn Runtime(comptime App: type) type {
                 var value = owned_preferences;
                 value.deinit(app.alloc);
             }
-            const history = try agent.session.snapshotHistory(app.alloc);
+            // While the checkpoint's interrupted turn awaits `startPendingResume`,
+            // exclude that trailing copy when keeping the checkpoint so a reload
+            // does not append it twice.
+            const history = if (checkpoint == .keep and base_state.recovery_checkpoint != null and agent.session_persistence.pending_request_resume != null) blk: {
+                const items = agent.session.agent.history.items;
+                const len = if (items.len > 0 and items[items.len - 1] == .interrupted) items.len - 1 else items.len;
+                break :blk try session_runtime.snapshotOwnedContextHistory(app.alloc, items[0..len], 0, 0);
+            } else try agent.session.snapshotHistory(app.alloc);
             errdefer session_runtime.freeHistoryTurnSlice(app.alloc, history);
             const permission_state = try agent.session.snapshotPermissionState(app.alloc);
             errdefer {
@@ -11190,6 +11221,167 @@ test "js-host compaction store failure preserves live history and revision" {
     try std.testing.expectEqualStrings("revision-next", app.agent().session_persistence.js_host_session.?.revision.?);
     try std.testing.expectEqualStrings("revision-1", fake.expected_revision.?);
     try std.testing.expectEqualStrings(summary.summary, fake.committed_state.?.history[0].compacted_summary.summary);
+}
+
+test "js-host compaction succeeds without a session store and rejects conflicts and saved-session outages" {
+    const alloc = std.testing.allocator;
+    const summary: types.CompactedSummaryHistoryTurn = .{
+        .summary = @constCast("<context_handoff>new summary</context_handoff>"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    };
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("old request") }, .assistant = @constCast("old reply") } });
+    defer session_runtime.freeHistoryTurn(alloc, turn);
+
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+        try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), turn);
+        try Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
+        try std.testing.expect(app.agent().session.agent.history.items[0] == .compacted_summary);
+        try std.testing.expect(app.agent().session_persistence.js_host_session.?.revision == null);
+    }
+
+    {
+        var fake: FakeJsHostSessionStore = .{ .commit_error = error.SessionRevisionConflict };
+        defer fake.deinit(alloc);
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        app.agent().session_persistence.js_host_store = fake.store();
+        try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+        try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), turn);
+        try std.testing.expectError(error.SessionRevisionConflict, Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null));
+        try std.testing.expect(app.agent().session.agent.history.items[0] == .assistant);
+    }
+
+    {
+        var fake: FakeJsHostSessionStore = .{
+            .state = try makeJsHostTestState(alloc, "saved-session", "old request", "old reply"),
+            .commit_error = error.SessionStoreUnavailable,
+        };
+        defer fake.deinit(alloc);
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        app.agent().session_persistence.js_host_store = fake.store();
+        app.requested_resume = .last;
+        try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, app.agent(), .session);
+        try std.testing.expectError(error.SessionStoreUnavailable, Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null));
+        try std.testing.expectEqualStrings("old reply", app.agent().session.agent.history.items[0].assistant.assistant);
+        try std.testing.expectEqualStrings("revision-1", app.agent().session_persistence.js_host_session.?.revision.?);
+    }
+}
+
+test "js-host mid-turn resume keeps checkpoint across early preference save without duplicating history" {
+    const alloc = std.testing.allocator;
+    var fake: FakeJsHostSessionStore = .{
+        .state = try makeJsHostTestState(alloc, "reloaded-session", "old prompt", "old reply"),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    fake.state.?.recovery_checkpoint = try session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("reloaded work") },
+        .{},
+        .gateway,
+        "test/model",
+    ).dupe(alloc);
+
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    app.agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, app.agent(), .session);
+    try std.testing.expect(app.agent().session_persistence.pending_request_resume != null);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    const saved = fake.committed_state orelse return error.TestExpectedCommittedSnapshot;
+    try std.testing.expectEqual(@as(usize, 1), saved.history.len);
+    try std.testing.expectEqualStrings("reloaded work", saved.recovery_checkpoint.?.user.text);
+
+    var fake2: FakeJsHostSessionStore = .{ .state = try saved.dupe(alloc), .updated_at_ms = 100 };
+    defer fake2.deinit(alloc);
+    var app2 = try TestApp.init(alloc, "/workspace");
+    defer app2.deinit();
+    try configureTestPreferences(&app2);
+    app2.agent().session_persistence.js_host_store = fake2.store();
+    app2.requested_resume = .last;
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app2, app2.agent(), .session);
+    Runtime(TestApp).startPendingResume(&app2, app2.agent());
+    try std.testing.expectEqual(@as(usize, 1), app2.continued_count);
+    try std.testing.expectEqualStrings("reloaded work", app2.continued.?.user.text);
+    try std.testing.expectEqual(@as(usize, 1), app2.agent().session.historyLen());
+
+    // A preference save after queueing the continued turn (before its first turn_piece commit) still keeps the checkpoint.
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app2, app2.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 1), fake2.committed_state.?.history.len);
+    try std.testing.expectEqualStrings("reloaded work", fake2.committed_state.?.recovery_checkpoint.?.user.text);
+
+    // Dropping the pending resume on continuation failure clears the checkpoint so later saves keep only the interrupted turn.
+    app.continue_error = error.OutOfMemory;
+    Runtime(TestApp).startPendingResume(&app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint == null);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 2), fake.committed_state.?.history.len);
+    try std.testing.expect(fake.committed_state.?.recovery_checkpoint == null);
+
+    // Failing to commit the replay anchor does not leave a pending resume behind.
+    var app3 = try TestApp.init(alloc, "/workspace");
+    defer app3.deinit();
+    try configureTestPreferences(&app3);
+    app3.agent().session_persistence.js_host_store = fake2.store();
+    app3.requested_resume = .last;
+    app3.fail_startup_resume_anchor = true;
+    try std.testing.expectError(error.TestStartupResumeAnchorFailure, Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app3, app3.agent(), .session));
+    try std.testing.expect(app3.agent().session_persistence.pending_request_resume == null);
+}
+
+test "js-host failed turn-end commit clears recovery checkpoint so later saves stay clean" {
+    const alloc = std.testing.allocator;
+    var fake: FakeJsHostSessionStore = .{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+
+    const checkpoint = session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("in-flight prompt") },
+        .{},
+        .gateway,
+        "test/model",
+    );
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "turn_piece", .{
+        .set = .{ .checkpoint = &checkpoint, .turn = .{ .tool_steps = 0, .steering = 0, .context_notes = 0 } },
+    });
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    // A failed .set must keep the existing checkpoint intact.
+    fake.commit_error = error.SessionStoreUnavailable;
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "turn_piece", .{
+        .set = .{ .checkpoint = &checkpoint, .turn = .{ .tool_steps = 1, .steering = 0, .context_notes = 0 } },
+    });
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    const finished = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("in-flight prompt") }, .assistant = @constCast("done reply") } });
+    defer session_runtime.freeHistoryTurn(alloc, finished);
+    try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), finished);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "history_turn", .clear);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint == null);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.saved_turn == null);
+    try std.testing.expectEqualStrings("revision-next", app.agent().session_persistence.js_host_session.?.revision.?);
+
+    fake.commit_error = null;
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 1), fake.committed_state.?.history.len);
+    try std.testing.expect(fake.committed_state.?.recovery_checkpoint == null);
 }
 
 test "js-host resume store failures and missing records fall back to fresh sessions" {
@@ -22611,4 +22803,124 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     var distinct = base;
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
+}
+
+test "historicalSessionIdFromOutput unwraps preview without fallthrough and writeReplayResultFallback escapes ESC while ignoring shell stdout tags" {
+    const alloc = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    const R = Runtime(TestApp);
+
+    // Plain-header inside <tool_result_preview> unwraps and reads leading session_id.
+    const wrapped_plain =
+        "<tool_result_preview handle=\"h1\" stored_bytes=\"99\">\n" ++
+        "state=running session_id=shell-55 backend=tty persistence=session\noutput:\nbody" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h1</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-55", R.historicalSessionIdFromOutput(alloc, wrapped_plain, &buf).?);
+
+    // Plain-header without leading session_id does NOT fall through to JSON scan in body.
+    const wrapped_no_id =
+        "<tool_result_preview handle=\"h2\" stored_bytes=\"99\">\n" ++
+        "state=completed exit_code=0\noutput:\n{\"session_id\":\"shell-999\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h2</tool_result_handle>";
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, wrapped_no_id, &buf) == null);
+
+    // Non-JSON, non-plain text does NOT fall through to JSON scan either.
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, "plain text \"session_id\":\"shell-999\"", &buf) == null);
+
+    // Legacy JSON inside preview still works.
+    const wrapped_json =
+        "<tool_result_preview handle=\"h3\" stored_bytes=\"40\">\n" ++
+        "{\"session_id\":\"shell-12\",\"state\":\"running\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h3</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-12", R.historicalSessionIdFromOutput(alloc, wrapped_json, &buf).?);
+
+    // writeReplayResultFallback escapes 0x1b and appends trailing newline.
+    const FakeSink = struct {
+        raw: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn appendRaw(self: *@This(), bytes: []const u8) !void {
+            try self.raw.appendSlice(self.alloc, bytes);
+        }
+    };
+    var sink = FakeSink{ .alloc = alloc };
+    defer sink.raw.deinit(alloc);
+    try R.writeReplayResultFallback(alloc, &sink, "hi\x1b[31mred");
+    try std.testing.expect(std.mem.findScalar(u8, sink.raw.items, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, sink.raw.items, "\n"));
+
+    // Execution replay for tool_name="shell" ignores <stdout> tag in plain output (no writeSavedCommandOutput).
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const shell_out = "state=completed exit_code=0\noutput:\n<stdout>\nSHOULD_NOT_PARSE_TAG\n</stdout>\n";
+    var calls = [_]types.ToolCall{.{
+        .id = "call_shell_tag",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_shell_tag"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(shell_out),
+        .output_bytes = shell_out.len,
+        .stored_output_bytes = shell_out.len,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), app.command_stdout.items.len);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "SHOULD_NOT_PARSE_TAG") != null);
+
+    // browser_shell-shaped saved result (tool_name="shell", exit_code=0 header) still parses <stdout>.
+    var browser_app = try TestApp.init(alloc, "/workspace");
+    defer browser_app.deinit();
+    const browser_out = "exit_code=0\n<stdout>\nBROWSER_OK\n</stdout>\n";
+    var browser_calls = [_]types.ToolCall{.{
+        .id = "call_browser_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}",
+    }};
+    var browser_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_browser_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(browser_out),
+        .output_bytes = browser_out.len,
+        .stored_output_bytes = browser_out.len,
+    }};
+    var browser_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = browser_calls[0..],
+        .tool_results = browser_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&browser_app, .{ .tool_steps = browser_steps[0..] });
+    try std.testing.expectEqualStrings("BROWSER_OK", browser_app.command_stdout.items);
+
+    // <tool_result_preview>-wrapped plain shell snapshot does NOT parse <stdout> tag.
+    var wrapped_app = try TestApp.init(alloc, "/workspace");
+    defer wrapped_app.deinit();
+    const wrapped_shell_out =
+        "<tool_result_preview handle=\"h4\" stored_bytes=\"120\">\n" ++
+        "state=completed exit_code=0\noutput:\n<stdout>\nFAKE_WRAPPED\n</stdout>\n" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h4</tool_result_handle>";
+    var wrapped_calls = [_]types.ToolCall{.{
+        .id = "call_wrapped_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var wrapped_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_wrapped_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(wrapped_shell_out),
+        .output_bytes = wrapped_shell_out.len,
+        .stored_output_bytes = wrapped_shell_out.len,
+    }};
+    var wrapped_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = wrapped_calls[0..],
+        .tool_results = wrapped_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&wrapped_app, .{ .tool_steps = wrapped_steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), wrapped_app.command_stdout.items.len);
 }

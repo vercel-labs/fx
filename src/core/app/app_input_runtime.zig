@@ -4047,9 +4047,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return false;
             const picker = app.auth.pickerView();
             if (!picker.active) return false;
-            cancelPromptRetryAfterAuth(app, agent);
             if (picker.stage == .root and picker.include_skip) app.auth.skipOnboarding();
-            return app.auth.popPickerStage(app.alloc);
+            if (app.auth.popPickerStage(app.alloc)) cancelPromptRetryAfterAuth(app, agent);
+            return true;
         }
 
         fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
@@ -33207,5 +33207,89 @@ test "ctrl+d exit decision after cancel matches stream visibility across fixed-s
             const expected_len = if (cursor < draft.len) draft.len - 1 else draft.len;
             try std.testing.expectEqual(expected_len, app.input_runtime.edit_state.input.items.len);
         }
+    }
+}
+
+test "popOrCloseAuthPicker keeps picker open and retry armed while sign-in is saving or succeeded" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const save_gate = @import("../auth/save_gate.zig");
+    const oauth = @import("../auth/oauth.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const login_flow = @import("../auth/login_flow.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const GateHold = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn poll(_: ?*anyopaque, a: std.mem.Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            return .{ .success = .{
+                .access_token = try a.dupe(u8, "esc-access"),
+                .refresh_token = try a.dupe(u8, "esc-refresh"),
+                .expires_in = 3600,
+                .scope = try a.dupe(u8, "openid"),
+                .token_type = try a.dupe(u8, "Bearer"),
+            } };
+        }
+        fn complete(_: ?*anyopaque, a: std.mem.Allocator, _: oauth_transport.Provider, _: []const u8, _: []const u8, _: *oauth.TokenSet) !login_flow.SignInCompletion {
+            var sel: login_flow.TeamSelection = .{};
+            try sel.teams.append(a, .{
+                .id = try a.dupe(u8, "team_123"),
+                .slug = try a.dupe(u8, "vercel-labs"),
+                .name = try a.dupe(u8, "Vercel Labs"),
+            });
+            return .{ .vercel = sel };
+        }
+        fn save(raw: ?*anyopaque, _: std.mem.Allocator, _: login_flow.SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!gate.enter()) return error.Cancelled;
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
+        }
+    };
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var hold: GateHold = .{};
+    defer hold.release.set(io);
+    try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, .{
+        .metadata = .{
+            .issuer = try alloc.dupe(u8, "https://vercel.test"),
+            .device_authorization_endpoint = try alloc.dupe(u8, "https://vercel.test/device"),
+            .token_endpoint = try alloc.dupe(u8, "https://vercel.test/token"),
+        },
+        .device = .{
+            .device_code = try alloc.dupe(u8, "dc"),
+            .user_code = try alloc.dupe(u8, "UC"),
+            .verification_uri = try alloc.dupe(u8, "https://vercel.test/verify"),
+            .expires_in = 300,
+            .interval = 1,
+        },
+        .client_id = try alloc.dupe(u8, "client"),
+    }, .{
+        .ctx = &hold,
+        .poll = .{ .ctx = &hold, .poll_device_token = GateHold.poll },
+        .complete = GateHold.complete,
+        .save = GateHold.save,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    app.auth.sign_in_source = .fx_login;
+    app.prompt_retry_after_auth = true;
+
+    try std.testing.expect(testing_event.setInTime(&hold.entered));
+    try std.testing.expect(Runtime(RoutingFakeApp).popOrCloseAuthPicker(&app, app.agent()));
+    try std.testing.expect(app.auth.signInEntryActive());
+    try std.testing.expect(app.prompt_retry_after_auth);
+
+    hold.release.set(io);
+    try app.auth.sign_in_flow.awaitEndForTest(2_000);
+    try std.testing.expect(Runtime(RoutingFakeApp).popOrCloseAuthPicker(&app, app.agent()));
+    try std.testing.expect(app.auth.signInEntryActive());
+    try std.testing.expect(app.prompt_retry_after_auth);
+
+    var transition = app.auth.pollSignInTransition(alloc);
+    switch (transition) {
+        .succeeded => |*completion| completion.deinit(alloc),
+        else => return error.TestExpectedSucceededSignIn,
     }
 }

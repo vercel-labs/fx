@@ -16,7 +16,7 @@
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, contentText, parseToolResultJson, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, contentText, parseShellResult, targetHelpers, testEnvironment, tryParseShellResult } from "../lib/context";
 import { TLA_ROOT, tlcToolchain } from "../lib/tlc";
 
 const MAIN_MARK = "QRW_MAIN";
@@ -154,14 +154,14 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
     const plan = plans.get(sub)!;
     const shell = (id: string) => {
       const text = currentResult(body, id);
-      return text ? parseToolResultJson(text) as { session_id?: string; output_delta?: string; quiet_notice?: string; state?: string } : null;
+      return text ? parseShellResult(text) as { session_id?: string; output_delta?: string; quiet_notice?: string; state?: string } : null;
     };
     const ran = (id: string) => performance.now() - (sentAt.get(`${sub}:${id}`) ?? 0);
     const send = (id: string, tool: string, request: object) => {
       sentAt.set(`${sub}:${id}`, performance.now());
       return call(id, tool, request);
     };
-    const session = hasResult(body, "run") ? (parseToolResultJson(currentResult(body, "run") ?? "{}") as { session_id?: string }).session_id : undefined;
+    const session = hasResult(body, "run") ? tryParseShellResult(currentResult(body, "run") ?? "")?.session_id : undefined;
     if (currentResult(body, "stop") !== null) return final(`QRW_CHILD_DONE ${sub}`);
     const waited = (id: string, ceilingMs: number, after: string | null) => {
       const result = shell(id);

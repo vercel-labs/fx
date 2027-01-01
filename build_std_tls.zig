@@ -5,8 +5,11 @@
 //! disabled (including `HandshakeCipher` / `ApplicationCipher` union fields in
 //! `std.crypto.tls`) and `logSecrets` stubbed outside tests; `std.http.Client`
 //! basic-auth encoding switched off `{b64}` (so `std.base64.standard` is not
-//! pulled into the binary); and `std.Progress`'s `global_progress.node_freelist`
-//! initialized in `start()` so `global_progress` stays in `.bss`.
+//! pulled into the binary); `std.Progress`'s `global_progress.node_freelist`
+//! initialized in `start()` so `global_progress` stays in `.bss`; and
+//! `std/crypto/ghash_polyval.zig` gated to a single-block loop (`pc_count = 1`)
+//! when the target lacks hardware carryless multiply (leaving `pmull` and
+//! `vpclmulqdq` targets byte-identical).
 //!
 //! Each upstream file is checked against its exact SHA-256 before patching so
 //! a Zig upgrade fails loudly instead of silently changing or skipping checks.
@@ -16,6 +19,7 @@
 const std = @import("std");
 
 const certificate_rel = "std/crypto/Certificate.zig";
+const ghash_polyval_rel = "std/crypto/ghash_polyval.zig";
 const tls_rel = "std/crypto/tls.zig";
 const tls_client_rel = "std/crypto/tls/Client.zig";
 const http_client_rel = "std/http/Client.zig";
@@ -23,6 +27,7 @@ const progress_rel = "std/Progress.zig";
 const chain_check_rel = "std/crypto/Certificate/chain_check.zig";
 
 const expected_certificate_sha256 = "df5db175d5194c460bb1465817a046734b0420528c5cb9778442d8df71061918";
+const expected_ghash_polyval_sha256 = "171d80dc3504a8babb989a76d7c353077314ab7f3d3174ae51a882c6e5c8ea75";
 const expected_tls_sha256 = "62a1b84e1a5ff6d1dc7703ab51aa5faf838b00955a42269810c14d882b3b0e4f";
 const expected_tls_client_sha256 = "c6fbf80138bcf5cf5e46090294e94159815e2e175df56256679ddec87cf64d2c";
 const expected_http_client_sha256 = "37a0da365f6188f7d3fc0c41a020be3cb71293421a4373c8e14e4c72b6845903";
@@ -775,6 +780,21 @@ const progress_replacements = [_]Replacement{
     },
 };
 
+const ghash_polyval_replacements = [_]Replacement{
+    .{
+        .old = "        const pc_count = if (builtin.mode != .small) 16 else 2;\n",
+        .new = "        const has_hw_clmul = builtin.zig_backend != .stage2_c and ((builtin.cpu.arch == .x86_64 and has_pclmul and has_avx) or (builtin.cpu.arch == .aarch64 and has_armaes));\n        const pc_count = if (!has_hw_clmul) 1 else if (builtin.mode != .small) 16 else 2;\n",
+    },
+    .{
+        .old = "            hx[0] = h;\n            hx[1] = reduce(clsq128(hx[0])); // h^2\n",
+        .new = "            hx[0] = h;\n            if (comptime !has_hw_clmul) return Self{ .hx = hx };\n            hx[1] = reduce(clsq128(hx[0])); // h^2\n",
+    },
+    .{
+        .old = "            var i: usize = 0;\n\n            if (builtin.mode != .small and msg.len >= agg_16_threshold",
+        .new = "            var i: usize = 0;\n            if (comptime !has_hw_clmul) {\n                while (i < msg.len) : (i += 16) acc = reduce(clmul128(acc ^ mem.readInt(u128, msg[i..][0..16], endian), st.hx[0]));\n                st.acc = acc;\n                return;\n            }\n\n            if (builtin.mode != .small and msg.len >= agg_16_threshold",
+    },
+};
+
 /// Wires the patched `zig_lib_dir` onto every compile step reachable from any
 /// top-level step except the host overlay tool itself.
 pub fn attach(b: *std.Build) void {
@@ -828,7 +848,7 @@ pub fn main(init: std.process.Init) !void {
 
     try symlinkExcept(gpa, io, src_lib, src, out, "", &.{"std"});
     try symlinkExcept(gpa, io, src_lib, src, out, "std", &.{ "crypto", "http", "Progress.zig" });
-    try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto", &.{ "Certificate.zig", "Certificate", "tls.zig", "tls" });
+    try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto", &.{ "Certificate.zig", "Certificate", "ghash_polyval.zig", "tls.zig", "tls" });
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/Certificate", &.{"chain_check.zig"});
     try symlinkExcept(gpa, io, src_lib, src, out, "std/crypto/tls", &.{"Client.zig"});
     try symlinkExcept(gpa, io, src_lib, src, out, "std/http", &.{"Client.zig"});
@@ -838,6 +858,7 @@ pub fn main(init: std.process.Init) !void {
     try writeFileIfChanged(gpa, io, out, chain_check_rel, checker_bytes);
 
     try patchFile(gpa, io, src, out, certificate_rel, expected_certificate_sha256, &certificate_replacements);
+    try patchFile(gpa, io, src, out, ghash_polyval_rel, expected_ghash_polyval_sha256, &ghash_polyval_replacements);
     try patchFile(gpa, io, src, out, tls_rel, expected_tls_sha256, &tls_replacements);
     try patchFile(gpa, io, src, out, tls_client_rel, expected_tls_client_sha256, &tls_client_replacements);
     try patchFile(gpa, io, src, out, http_client_rel, expected_http_client_sha256, &http_client_replacements);

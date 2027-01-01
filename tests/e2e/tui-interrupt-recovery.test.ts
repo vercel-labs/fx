@@ -1981,7 +1981,386 @@ while :; do sleep 1; done
     }
   }, TIMEOUT * 4);
 
+  test("cancelling streaming subagent calls with a queued prompt and deferred cancel mark shows one Cancelled notice", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-queued-subagent-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+
+    gateway = startFakeGateway([
+      () => heldProvisionalSubagentsResponse(["map-a", "map-b"]),
+      fakeGatewayFinalText("FOLLOWUP_AFTER_CANCEL"),
+    ]);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      isolated: true,
+      width: 140,
+      height: 40,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-cancel-queued-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_CANCEL_MARK_DEFERRED: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,input,interrupt,worker,ui_activity",
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Start two subagents.");
+    await session.waitForText("map-b", TIMEOUT);
+
+    await session.sendText("Use a smaller model instead.");
+    await session.waitForText("Use a smaller model instead.", TIMEOUT);
+
+    await session.sendInterruptEscapePair(TIMEOUT);
+    await session.waitForText("FOLLOWUP_AFTER_CANCEL", TIMEOUT);
+    await waitForCondition(
+      () =>
+        countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 2 &&
+        countOccurrences(readTrace(tracePath), "finish processing queued=") >= 2,
+      `both turns finished (trace: ${tracePath})`,
+    );
+
+    const scrollback = await session.captureFullScrollback();
+    const marks = cancelMarkLines(scrollback);
+    if (marks.length !== 1 || marks[0] !== "▪ Cancelled · What can fx do differently?" || scrollback.includes("Cancelling")) {
+      throw new Error(`expected one Cancelled mark and no Cancelling, got ${JSON.stringify(marks)} (trace: ${tracePath})\n${scrollback}`);
+    }
+    expect(readTrace(tracePath)).not.toContain("cancel notice settled turn_id=1 reason=closed_by_later_turn");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    expect(session.isPaneAlive()).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("fixed-seed fuzz: cancelling an active tool with a queued prompt shows one Cancelled notice across 20 trials", async () => {
+    const SEED = 0x5c3a_719b;
+    const TRIALS = 20;
+    let state = SEED >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const cases = Array.from({ length: TRIALS }, (_, idx) => ({
+      idx,
+      kind: nextRand() < 0.5 ? ("subagent" as const) : ("shell" as const),
+      subagentCount: 1 + Math.floor(nextRand() * 3),
+      deferred: nextRand() < 0.6,
+      mode: nextRand() < 0.5 ? ("auto" as const) : ("full-access" as const),
+      jitterMs: Math.floor(nextRand() * 120),
+    }));
+
+    const runOne = async (c: (typeof cases)[number]) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cn-fuzz-${c.idx}-`)));
+      let gw: ReturnType<typeof startFakeGateway> | undefined;
+      let s: TmuxSession | undefined;
+      try {
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const tracePath = join(dir, "trace.log");
+        const stderrPath = join(dir, "stderr.log");
+        const ready = join(dir, "ready");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+
+        const agents = Array.from({ length: c.subagentCount }, (_, k) => `agent-${k}`);
+        const shellCmd = `touch ${shellQuote(ready)}; sleep 60 & sp=$!; trap 'kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null; exit 143' TERM INT; wait "$sp"`;
+        gw = startFakeGateway([
+          c.kind === "subagent"
+            ? () => heldProvisionalSubagentsResponse(agents)
+            : fakeGatewayToolCall(`sh_${c.idx}`, "shell", { action: "run", command: shellCmd, yield_time_ms: 30_000 }),
+          fakeGatewayFinalText(`FUZZ_OK_${c.idx}`),
+        ]);
+        s = await TmuxSession.create({
+          cwd: workspace,
+          stderrPath,
+          isolated: true,
+          width: 140,
+          height: 40,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: c.mode,
+            FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+            ...(c.deferred ? { FX_TEST_CANCEL_MARK_DEFERRED: "1" } : {}),
+            FX_GATEWAY_BASE_URL: gw.baseUrl,
+            FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,interrupt,worker",
+          },
+        });
+        await s.waitForComposer(TIMEOUT);
+        await s.sendText(`Start ${c.idx}`);
+        if (c.kind === "subagent") {
+          await s.waitForText(agents.at(-1)!, TIMEOUT);
+        } else {
+          await waitForCondition(() => existsSync(ready), `trial ${c.idx} ready`);
+          await s.waitForText("Running", TIMEOUT);
+        }
+        await s.sendText(`Queued ${c.idx}`);
+        await s.waitForText(`Queued ${c.idx}`, TIMEOUT);
+        if (c.jitterMs > 0) await Bun.sleep(c.jitterMs);
+        await s.sendInterruptEscapePair(TIMEOUT);
+        await s.waitForText(`FUZZ_OK_${c.idx}`, TIMEOUT);
+        await waitForCondition(
+          () =>
+            countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 2 &&
+            countOccurrences(readTrace(tracePath), "finish processing queued=") >= 2,
+          `trial ${c.idx} finished`,
+        );
+        const scrollback = await s.captureFullScrollback();
+        const marks = cancelMarkLines(scrollback);
+        const trace = readTrace(tracePath);
+        const expectedMark =
+          c.kind === "subagent" && c.subagentCount === 1
+            ? "▪ Cancelled agent-0 · What can fx do differently?"
+            : "▪ Cancelled · What can fx do differently?";
+        if (
+          marks.length !== 1 ||
+          marks[0] !== expectedMark ||
+          scrollback.includes("Cancelling") ||
+          trace.includes("cancel notice settled turn_id=1 reason=closed_by_later_turn")
+        ) {
+          throw new Error(
+            `seed=0x${SEED.toString(16)} trial=${c.idx} ${JSON.stringify(c)} marks=${JSON.stringify(marks)}\nTRACE:\n${trace}`,
+          );
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        expect(s.isPaneAlive()).toBe(true);
+      } finally {
+        if (s) await s.kill().catch(() => {});
+        if (gw) {
+          try {
+            gw.stop();
+          } catch {}
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    for (let i = 0; i < cases.length; i += 4) {
+      await Promise.all(cases.slice(i, i + 4).map(runOne));
+    }
+  }, TIMEOUT * 4);
+
+  test(
+    "immediate follow-up after C-c keeps cancelled turn and turn_aborted across 20 fixed-seed delay trials",
+    async () => {
+      const SEED = 0x7d2e_4b91;
+      const TRIALS = 20;
+      let state = SEED >>> 0;
+      const nextRand = () => {
+        state = (state + 0x6d2b_79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+      };
+      const cases = Array.from({ length: TRIALS }, (_, idx) => {
+        const hasPriorTurn = idx >= 16;
+        const immediateBurst = idx < 2 || idx === 16;
+        const delayMs = immediateBurst ? 0 : Math.floor(nextRand() * 16);
+        return { idx, hasPriorTurn, immediateBurst, delayMs };
+      });
+
+      const runOne = async (c: (typeof cases)[number]) => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cancel-followup-sweep-${c.idx}-`)));
+        let gw: GatewayHandle | undefined;
+        let s: TmuxSession | undefined;
+        try {
+          const home = join(dir, "home");
+          const fxHome = join(home, ".fx");
+          const workspace = join(dir, "workspace");
+          const stderrPath = join(dir, "stderr.log");
+          const tracePath = join(dir, "trace.log");
+          mkdirSync(fxHome, { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ session_titles: false }));
+
+          const held: HoldState = { started: false, cancelled: false, cancelCount: 0, released: false };
+          const replies = c.hasPriorTurn
+            ? [
+                fakeGatewayFinalText("EARLIER_OK"),
+                () => heldUntilReleasedResponse(held, ""),
+                fakeGatewayFinalText(`DONE_${c.idx}`),
+              ]
+            : [
+                () => heldUntilReleasedResponse(held, ""),
+                fakeGatewayFinalText(`DONE_${c.idx}`),
+              ];
+          gw = startFakeGateway(replies);
+          s = await TmuxSession.create({
+            cwd: workspace,
+            stderrPath,
+            width: 103,
+            height: 29,
+            isolated: true,
+            env: {
+              HOME: home,
+              FX_HOME: fxHome,
+              AI_GATEWAY_API_KEY: "fake-cancel-followup-sweep-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_AUTO_UPGRADE: "0",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gw.baseUrl,
+              FX_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_TRACE_SCOPES: `${TRACE_SCOPES},input`,
+              FX_TRACE_LOG: tracePath,
+            },
+          });
+
+          await s.waitForComposer(TIMEOUT);
+          const earlierPrompt = `Earlier turn ${c.idx}.`;
+          const holdPrompt = `Hold this response ${c.idx}.`;
+          const doneMarker = `DONE_${c.idx}`;
+
+          if (c.hasPriorTurn) {
+            await s.sendText(earlierPrompt);
+            await s.waitForReplyAndTurnEnd("EARLIER_OK", TIMEOUT);
+            await waitForCondition(
+              () =>
+                countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 1 &&
+                countOccurrences(readTrace(tracePath), "finish processing queued=") >= 1,
+              `trial ${c.idx} prior turn finished`,
+            );
+          }
+
+          await s.sendText(holdPrompt);
+          await waitForCondition(() => held.started, `trial ${c.idx} held request start`);
+          await s.waitForText("Working", TIMEOUT);
+
+          if (c.immediateBurst) {
+            s.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
+          } else {
+            // Pace input without sendKeys' built-in 100 ms sleep so the 0..15 ms window is exercised.
+            s.sendKeysImmediate(["C-c"]);
+            if (c.delayMs > 0) await Bun.sleep(c.delayMs);
+            s.sendKeysImmediate(["o", "k", "Enter"]);
+          }
+
+          await s.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
+          const expectedFinishes = c.hasPriorTurn ? 3 : 2;
+          await waitForCondition(
+            () =>
+              countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= expectedFinishes &&
+              countOccurrences(readTrace(tracePath), "finish processing queued=") >= expectedFinishes,
+            `trial ${c.idx} follow-up finished`,
+          );
+
+          const expectedReqIndex = c.hasPriorTurn ? 2 : 1;
+          const body = gw.requests[expectedReqIndex]?.body ?? "";
+          const earlierAt = c.hasPriorTurn ? body.indexOf(earlierPrompt) : -1;
+          const holdAt = body.indexOf(holdPrompt);
+          const abortedAt = holdAt >= 0 ? body.indexOf("<turn_aborted>", holdAt + holdPrompt.length) : -1;
+          const hasSteering = body.includes("<user_steering>");
+          const orderOk = c.hasPriorTurn
+            ? earlierAt >= 0 && holdAt > earlierAt && abortedAt > holdAt
+            : holdAt >= 0 && abortedAt > holdAt;
+
+          if (gw.requests.length !== expectedReqIndex + 1 || held.cancelCount !== 1 || !orderOk || hasSteering) {
+            const trace = readTrace(tracePath);
+            throw new Error(
+              `seed=0x${SEED.toString(16)} trial=${c.idx} ${JSON.stringify(c)} ` +
+                `reqCount=${gw.requests.length} cancelCount=${held.cancelCount} ` +
+                `earlierAt=${earlierAt} holdAt=${holdAt} abortedAt=${abortedAt} hasSteering=${hasSteering}\n` +
+                `TRACE:\n${trace}`,
+            );
+          }
+
+          const scrollback = await s.captureFullScrollback();
+          expect(scrollback).toContain(doneMarker);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          expect(s.isPaneAlive()).toBe(true);
+        } finally {
+          if (s) await s.kill().catch(() => {});
+          if (gw) {
+            try {
+              gw.stop();
+            } catch {}
+          }
+          rmSync(dir, { recursive: true, force: true });
+        }
+      };
+
+      for (let i = 0; i < cases.length; i += 4) {
+        await Promise.all(cases.slice(i, i + 4).map(runOne));
+      }
+    },
+    180_000,
+  );
+
 });
+
+function cancelMarkLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("▪ Cancelled"));
+}
+
+function heldProvisionalSubagentsResponse(agents: string[]): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (obj: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+        send({ type: "text-delta", id: "lead", delta: "Starting agents.\n\n" });
+        for (let i = 0; i < agents.length - 1; i++) {
+          const id = `sub_${i}`;
+          send({ type: "tool-input-start", id, toolName: "subagent" });
+          send({
+            type: "tool-input-delta",
+            id,
+            delta: JSON.stringify({ action: "message", agent: agents[i], message: "Work" }),
+          });
+          send({ type: "tool-input-end", id });
+        }
+        const lastId = `sub_${agents.length - 1}`;
+        send({ type: "tool-input-start", id: lastId, toolName: "subagent" });
+        send({
+          type: "tool-input-delta",
+          id: lastId,
+          delta: `{"action":"message","agent":"${agents.at(-1)}","message":"Work`,
+        });
+        timer = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(": hold-provisional-subagent\n\n"));
+          } catch {
+            closed = true;
+            if (timer) clearInterval(timer);
+          }
+        }, 50);
+      },
+      cancel() {
+        closed = true;
+        if (timer) clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
 
 function heldPartialResponse(state: HoldState): Response {
   const encoder = new TextEncoder();

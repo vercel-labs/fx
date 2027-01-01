@@ -23,8 +23,11 @@ const types = @import("../shared/types.zig");
 const default_budget_ms: u64 = 2 * 60 * 1_000;
 /// The shortest budget `FX_TEST_REVIEW_RETRY_BUDGET_MS` may set.
 const min_test_budget_ms: u64 = 100;
-/// Per-attempt whole-request deadlines for retryable safety-review failures,
-/// indexed by transport retry count (0, 1, 2+).
+/// Whole-request deadline of a review's sends until one of them fails. Most
+/// reviews answer in about a second, so a hung send is given up early.
+const first_attempt_timeout_ms: u32 = 5_000;
+/// Per-attempt whole-request deadlines after that, indexed by transport retry
+/// count (0, 1, 2+). A read round or a confirming review counts from 0 again.
 const attempt_timeout_schedule_ms = [_]u32{ 10_000, 20_000, 30_000 };
 /// Floor when clamping an attempt deadline to the remaining retry budget,
 /// unless the caller's own `max_timeout_ms` is smaller.
@@ -41,9 +44,11 @@ pub fn budgetFromValue(value: ?[]const u8) u64 {
 
 /// Whole-request deadline for transport retry `retry_index`, bounded by
 /// `max_timeout_ms` and clamped to `@max(min_attempt_timeout_ms, remaining)`
-/// once the review's retry budget has started.
+/// once the review's retry budget has started. `remaining_budget_ms` is null
+/// until a send of the review fails; from then on no part of the review, such
+/// as a read round or the confirming review, gets the short first deadline.
 pub fn attemptTimeoutMs(retry_index: usize, remaining_budget_ms: ?u64, max_timeout_ms: u32) u32 {
-    const scheduled = attempt_timeout_schedule_ms[@min(retry_index, attempt_timeout_schedule_ms.len - 1)];
+    const scheduled = if (remaining_budget_ms == null) first_attempt_timeout_ms else attempt_timeout_schedule_ms[@min(retry_index, attempt_timeout_schedule_ms.len - 1)];
     const capped = @min(scheduled, max_timeout_ms);
     const remaining = remaining_budget_ms orelse return capped;
     const floor = @min(@as(u64, min_attempt_timeout_ms), @as(u64, max_timeout_ms));
@@ -557,11 +562,12 @@ test "authentication_rejected distinguishes 401 unauthorized from 403, 400, and 
     }).authentication_rejected);
 }
 
-test "attemptTimeoutMs escalates 10s, 20s, 30s and clamps to remaining budget" {
-    try testing.expectEqual(@as(u32, 10_000), attemptTimeoutMs(0, null, 30_000));
-    try testing.expectEqual(@as(u32, 20_000), attemptTimeoutMs(1, null, 30_000));
-    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(2, null, 30_000));
-    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(5, null, 30_000));
+test "attemptTimeoutMs gives 5s until a send fails, then escalates to 30s, and clamps to remaining budget" {
+    try testing.expectEqual(@as(u32, 5_000), attemptTimeoutMs(0, null, 30_000));
+    try testing.expectEqual(@as(u32, 10_000), attemptTimeoutMs(0, 120_000, 30_000));
+    try testing.expectEqual(@as(u32, 20_000), attemptTimeoutMs(1, 120_000, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(2, 120_000, 30_000));
+    try testing.expectEqual(@as(u32, 30_000), attemptTimeoutMs(9, 120_000, 30_000));
     try testing.expectEqual(@as(u32, 12_000), attemptTimeoutMs(2, 12_000, 30_000));
     try testing.expectEqual(@as(u32, 1_000), attemptTimeoutMs(2, 400, 30_000));
     try testing.expectEqual(@as(u32, 50), attemptTimeoutMs(0, 0, 50));

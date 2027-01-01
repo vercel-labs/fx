@@ -4310,6 +4310,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
+        self.activatePicker();
         self.team_selection = selection.take();
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
@@ -4889,7 +4890,10 @@ pub const Runtime = struct {
 
         if (stage == .sign_in) {
             const returns_to_root = self.sign_in_returns_to_root;
-            self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
+            const cancelled = self.cancelSignIn(alloc);
+            const sign_in_state = self.sign_in_flow.snapshot().state;
+            if (!cancelled and (sign_in_state == .saving or sign_in_state == .succeeded)) return false;
+            self.dropTeamSignIn(alloc, cancelled);
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
             if (!returns_to_root) {
@@ -8981,19 +8985,30 @@ test "request-path fx_login stamp avoids repeated keychain reads until bumpAuthS
     try t.expectEqual(base_loads + 1, keychain.load_calls);
     try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 200)) == null);
     try t.expectEqual(base_loads + 1, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
-    session_presence.bumpAuthStamp(false);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp(null);
     var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 250)).?;
     defer second.deinit(alloc);
     try t.expectEqual(base_loads + 2, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
-    session_presence.bumpAuthStamp(true);
-    try t.expect(session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp("kc-tok-1");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-other"));
     try t.expect(!requestPathCredentialVerifiedRecentlyAt(.fx_login, 260));
+    // A subsequent change (save/logout) clears fx-refresh-retired.
+    session_presence.bumpAuthStamp(null);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    session_presence.bumpAuthStamp("kc-tok-1");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
     var third = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260)).?;
     defer third.deinit(alloc);
     try t.expectEqual(base_loads + 3, keychain.load_calls);
-    try t.expect(!session_presence.fxLoginSignedOutSinceVerified());
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
+    // Direct keychain delete (no bumpAuthStamp) is caught once the 30s window expires, with retired=false.
+    keychain.forgetAll();
+    try t.expect((try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 270)) == null);
+    try t.expectError(error.CredentialRefreshUnavailable, refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 260 + request_path_verified_window_ms));
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("kc-tok-1"));
 }
 
 test "request-path fx_login stamp skips keychain read and refresh across unrelated profile writes" {
@@ -9030,7 +9045,7 @@ test "request-path fx_login stamp skips keychain read and refresh across unrelat
     try t.expectEqual(base_loads + 1, keychain.load_calls);
     try t.expectEqual(@as(usize, 0), tr.calls.load(.seq_cst));
     // An auth stamp bump invalidates immediately and forces one Keychain reload with no refresh.
-    session_presence.bumpAuthStamp(false);
+    session_presence.bumpAuthStamp(null);
     var second = (try refreshRequestPathCredentialAt(tr.provider(), alloc, .fx_login, .if_needed, null, null, 5_200)).?;
     defer second.deinit(alloc);
     try t.expectEqual(base_loads + 2, keychain.load_calls);
@@ -9063,24 +9078,38 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
     var stamped_at: ?u32 = null;
     var gen: u64 = 0;
     var stamped_gen: u64 = 0;
-    var logged_out = false;
+    var retired_tok: ?[]const u8 = null;
+    const tokens = [_][]const u8{ "kc-fuzz-1", "kc-fuzz-2" };
     var expected_loads = keychain.load_calls;
     var step: usize = 0;
     while (step < 120) : (step += 1) {
-        const op = rng.uintLessThan(u8, 5);
-        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} out={}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, logged_out });
+        const op = rng.uintLessThan(u8, 6);
+        errdefer std.debug.print("seed=0x{x} step={d} op={d} gen={d} loads={d}/{d} retired={?s}\n", .{ seed, step, op, gen, keychain.load_calls, expected_loads, retired_tok });
         switch (op) {
             0 => now +%= if (rng.boolean()) 100 else 30_000,
             1 => {
-                session_presence.bumpAuthStamp(false);
+                session_presence.bumpAuthStamp(if (rng.boolean()) null else "");
                 gen += 1;
+                retired_tok = null;
             },
             2 => {
-                session_presence.bumpAuthStamp(true);
+                const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+                session_presence.bumpAuthStamp(tok);
                 gen += 1;
-                logged_out = true;
+                retired_tok = tok;
             },
-            3 => try t.expectEqual(logged_out, session_presence.fxLoginSignedOutSinceVerified()),
+            3, 4 => {
+                if (op == 4) {
+                    // Manual file touch/delete never marks fx-refresh-retired.
+                    home.tmp.dir.writeFile(t.io, .{ .sub_path = ".fx/auth.json", .data = "{}" }) catch {};
+                    home.tmp.dir.deleteFile(t.io, ".fx/auth.json") catch {};
+                }
+                for (tokens) |tok| {
+                    const want = retired_tok != null and std.mem.eql(u8, retired_tok.?, tok);
+                    try t.expectEqual(want, session_presence.fxLoginRetiredByRefresh(tok));
+                }
+                try t.expect(!session_presence.fxLoginRetiredByRefresh(""));
+            },
             else => {
                 const norm: u32 = if (now == 0) 1 else now;
                 const fresh = stamped_at != null and norm -% stamped_at.? < request_path_verified_window_ms and stamped_gen == gen;
@@ -9096,7 +9125,7 @@ test "fuzz cross-process fx_login stamp, logout, and keychain load count" {
                     expected_loads += 1;
                     stamped_at = norm;
                     stamped_gen = gen;
-                    logged_out = false;
+                    retired_tok = null;
                 }
                 try t.expectEqual(expected_loads, keychain.load_calls);
             },
@@ -10610,4 +10639,157 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     const again = classifyCredentialFailure(.fx_login, prepared);
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
     try std.testing.expect(again.account_check_unavailable);
+}
+
+test "openSignedInTeamPicker activates an inactive picker and change_team still pops cleanly" {
+    const alloc = std.testing.allocator;
+    const OpeningSpy = struct {
+        count: usize = 0,
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+        }
+    };
+    var spy: OpeningSpy = .{};
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.picker_opening = .{ .context = &spy, .run = OpeningSpy.run };
+
+    var selection: login_flow.TeamSelection = .{};
+    defer selection.deinit(alloc);
+    try appendTestTeam(&selection, alloc, "team_123", "vercel-labs", "Vercel Labs");
+    try std.testing.expect(!runtime.picker_active);
+
+    runtime.openSignedInTeamPicker(alloc, &selection);
+    try std.testing.expect(runtime.picker_active);
+    try std.testing.expectEqual(PickerStage.change_team, runtime.picker_stage);
+    try std.testing.expect(runtime.signedInTeamPickerActive());
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+
+    // Popping change_team returns to root and a second pop closes the picker.
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expectEqual(PickerStage.root, runtime.picker_stage);
+    try std.testing.expect(!runtime.signedInTeamPickerActive());
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.picker_active);
+}
+
+test "popPickerStage refuses too-late cancel while saving or succeeded, and still cancels polling" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const save_gate = @import("save_gate.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const GateHold = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn poll(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            return .{ .success = .{
+                .access_token = try a.dupe(u8, "gate-access"),
+                .refresh_token = try a.dupe(u8, "gate-refresh"),
+                .expires_in = 3600,
+                .scope = try a.dupe(u8, "openid"),
+                .token_type = try a.dupe(u8, "Bearer"),
+            } };
+        }
+        fn complete(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, _: []const u8, _: []const u8, _: *oauth.TokenSet) !login_flow.SignInCompletion {
+            var sel: login_flow.TeamSelection = .{};
+            try appendTestTeam(&sel, a, "team_123", "vercel-labs", "Vercel Labs");
+            return .{ .vercel = sel };
+        }
+        fn save(raw: ?*anyopaque, _: Allocator, _: login_flow.SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!gate.enter()) return error.Cancelled;
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
+        }
+    };
+
+    var hold: GateHold = .{};
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    defer hold.release.set(io);
+    try std.testing.expect(try runtime.sign_in_flow.startPrepared(alloc, try makeManualCodeTestLogin(alloc), .{
+        .ctx = &hold,
+        .poll = .{ .ctx = &hold, .poll_device_token = GateHold.poll },
+        .complete = GateHold.complete,
+        .save = GateHold.save,
+    }));
+    runtime.picker_active = true;
+    runtime.picker_stage = .sign_in;
+    runtime.sign_in_source = .fx_login;
+    runtime.team_sign_in = try TeamSignInRequest.init(alloc, .{
+        .id = @constCast("team_123"),
+        .slug = @constCast("vercel-labs"),
+        .name = @constCast("Vercel Labs"),
+    }, &.{});
+
+    try std.testing.expect(testing_event.setInTime(&hold.entered));
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .saving);
+    // Too late while saving: stays open and keeps team_sign_in intact.
+    try std.testing.expect(!runtime.popPickerStage(alloc));
+    try std.testing.expect(runtime.signInEntryActive());
+    try std.testing.expect(runtime.team_sign_in != null);
+
+    // Too late while succeeded (before pollSignInTransition): stays open too.
+    hold.release.set(io);
+    try runtime.sign_in_flow.awaitEndForTest(2_000);
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .succeeded);
+    try std.testing.expect(!runtime.popPickerStage(alloc));
+    try std.testing.expect(runtime.signInEntryActive());
+    try std.testing.expect(runtime.team_sign_in != null);
+
+    if (runtime.takeTeamSignIn()) |req| {
+        var owned_req = req;
+        owned_req.deinit(alloc);
+    }
+    var transition = runtime.pollSignInTransition(alloc);
+    switch (transition) {
+        .succeeded => |*completion| completion.deinit(alloc),
+        else => return error.TestExpectedSucceededSignIn,
+    }
+    // Once polled (state is idle), popPickerStage closes cleanly.
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.picker_active);
+
+    // While polling, popPickerStage still cancels and closes.
+    try enterPendingTestSignIn(&runtime, alloc, false);
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .polling);
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.signInEntryActive());
+}
+
+test "auth_runtime sign-in picker interleaving fuzz preserves team picker visibility and cancel safety" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9a7e_f00d_4242_1337);
+    const rng = prng.random();
+    for (0..100) |_| {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        const start_active = rng.boolean();
+        const close_before_open = rng.boolean();
+        const pop_while_open = rng.boolean();
+        const pop_again = rng.boolean();
+        if (start_active) {
+            try enterPendingTestSignIn(&runtime, alloc, false);
+            if (close_before_open) runtime.closePicker(alloc);
+        }
+        var selection: login_flow.TeamSelection = .{};
+        defer selection.deinit(alloc);
+        try appendTestTeam(&selection, alloc, "team_1", "one", "One");
+        runtime.openSignedInTeamPicker(alloc, &selection);
+        try std.testing.expect(runtime.signedInTeamPickerActive());
+        try std.testing.expect(runtime.picker_active);
+        try std.testing.expectEqual(PickerStage.change_team, runtime.picker_stage);
+        if (pop_while_open) {
+            try std.testing.expect(runtime.popPickerStage(alloc));
+            try std.testing.expect(!runtime.signedInTeamPickerActive());
+            try std.testing.expectEqual(PickerStage.root, runtime.picker_stage);
+            if (pop_again) {
+                try std.testing.expect(runtime.popPickerStage(alloc));
+                try std.testing.expect(!runtime.picker_active);
+            }
+        }
+    }
 }

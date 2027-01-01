@@ -82,7 +82,7 @@ jobs:
       # Every build waits for this job, so a stale pin fails the release in
       # minutes. The release job checks again after the build and only warns.
       - name: Check pinned provider client versions
-        if: steps.check.outputs.publish == 'true'
+        if: steps.check.outputs.needed == 'true'
         run: scripts/check-provider-versions.sh
 
   # Builds all four unsigned release binaries via the shared reusable workflow:
@@ -520,6 +520,22 @@ jobs:
             --version "$RELEASE_VERSION" \
             --mode split-opt
           echo "archives_sha256=$(cd "$RUNNER_TEMP/archives" && sha256sum fx-*.tar.gz | LC_ALL=C sort | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  validate-release-key:
+    name: Validate stable release signing key
+    needs: [check-version]
+    if: needs.check-version.outputs.needed == 'true' && github.event_name == 'workflow_dispatch' && inputs.validate_only
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify stable signing key matches pinned public key
+        env:
+          FX_SIGNING_KEY_BASE64: ${{ secrets.FX_RELEASE_SIGNING_KEY_BASE64 }}
+        run: scripts/sign-release.sh --verify-key-only stable
 
   sign-release:
     needs: [check-version, verify-release]

@@ -325,7 +325,7 @@ pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
         .semantic_notice => |notice| !notice.inline_hidden and notice.visibility == .compact_and_full,
         // Normal (compact) view never draws tool output or diff bodies (UI-4.3, UI-4.5, RULES A4);
         // both belong exclusively to Ctrl+O (`full_transcript_screen.zig`).
-        .raw_bytes => |raw| !raw.inline_hidden and raw.class != .command_output and raw.class != .diff_block,
+        .raw_bytes => |raw| !raw.inline_hidden and raw.class != .command_output and raw.class != .diff_block and !(raw.class == .tool_status and raw.bytes.len == 0),
         inline else => |payload| !payload.inline_hidden,
     };
 }

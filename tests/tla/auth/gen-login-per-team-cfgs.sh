@@ -49,7 +49,8 @@ cfg() {
                  EndedReachesOther RenewNoReread PickRewritesLegacy SkipAccountCheck TrustMissingAccount \
                  MismatchDropsRecord SendRecordTeam PickSkipsLearn ProcessAccountFirst \
                  LearnFromRecordToken AdoptOnNoAnswer TrustProcessCheck MarkRecordFromTurn \
-                 KeepUnboundTurnToken KeepWhenProcessDiffers; do
+                 KeepUnboundTurnToken KeepWhenProcessDiffers \
+                 WithSignInGate DigestAfterWrite KeepPickerInactive; do
             case " $mutants " in *" $m "*) v=TRUE ;; *) v=FALSE ;; esac
             echo "    $m = $v"
         done
@@ -157,6 +158,10 @@ cfg mutant-b-trust-process-check B MCStartMixed MCAcctOne none 2 1 FALSE TRUE ch
 cfg mutant-b-mark-record-from-turn B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld MarkRecordFromTurn -- NoSilentAccountSwitch
 cfg mutant-b-keep-unbound-turn-token B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld KeepUnboundTurnToken -- NoSilentAccountSwitch
 cfg mutant-b-keep-when-process-differs B MCStartMixed MCAcctOne none 2 1 FALSE TRUE chat key WithAccountCheck StartOnOld KeepWhenProcessDiffers -- NoSilentAccountSwitch
+# Per-process sign-in save gate digest and team picker activation (WithSignInGate).
+cfg design-b-sign-in-gate B MCStartProc MCAcctOne none 2 0 FALSE FALSE chat key WithSignInGate -- $ALLB NoEarlyOwnResend GateTeamPickerVisible
+cfg mutant-b-digest-after-write B MCStartProc MCAcctOne none 2 0 FALSE FALSE chat key WithSignInGate DigestAfterWrite -- NoEarlyOwnResend
+cfg mutant-b-picker-inactive B MCStartProc MCAcctOne none 2 0 FALSE FALSE chat key WithSignInGate KeepPickerInactive -- GateTeamPickerVisible
 
 # Random runs, longer and with more events than the exhaustive configs.
 cfg simulate-ideal B MCStartMixed MCAcctOne two 4 2 TRUE TRUE chat key WithAccountCheck StartOnOld -- $ALLB NoSilentAccountSwitch

@@ -292,6 +292,7 @@ pub fn writeModelCallNotice(
     record: types.ModelCallRecord,
     of_stopped_turn: bool,
 ) !void {
+    if (types.isMalformedToolCallRecord(record)) return;
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
@@ -727,11 +728,20 @@ fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
 /// notice left to release it.
 pub fn takeCancelNoticeOnScreen(app: anytype, agent: anytype, notice: CancelNotice) !void {
     if (agent.cancel_notice) |earlier| {
-        const kept = earlier.turn != notice.turn and parkEarlierCancelNotice(agent, earlier, notice.turn.id());
+        const kept = earlier.turn != notice.turn and !toolCancelAlreadyShown(app, agent, earlier) and parkEarlierCancelNotice(agent, earlier, notice.turn.id());
         const same_line = earlier.turn == notice.turn and earlier.line == notice.line;
         if (!kept and !same_line) _ = try releaseCancelLine(app, agent, earlier);
     }
     agent.cancel_notice = notice;
+}
+
+/// Whether `notice` is a `.tool_rows` cancel whose turn already says
+/// "Cancelled" on `agent`'s screen, so parking or settling it below a later
+/// turn would write a second notice (`tests/tla/cancel_notice/CancelNotice.tla`
+/// NoDoubleNotice).
+fn toolCancelAlreadyShown(app: anytype, agent: anytype, notice: CancelNotice) bool {
+    if (comptime !@hasDecl(@TypeOf(app.shell), "cancelShown")) return false;
+    return notice.shown_on == .tool_rows and agents.screenAgentOf(app) == agent and app.shell.cancelShown(notice.turn.id());
 }
 
 /// Whether `agent`'s transcript is the one on `app`'s screen. A cancel
@@ -1715,7 +1725,7 @@ pub fn Runtime(comptime App: type) type {
             // The slot keeps a notice that it keeps nowhere else until its
             // line's release succeeds, as every release does.
             if (agent.cancel_notice) |notice| if (agent.worker.laterTurnBegan(notice.turn.id())) {
-                if (parkEarlierCancelNotice(agent, notice, agent.worker.lastBegunTurn()) or try releaseCancelLine(app, agent, notice)) agent.cancel_notice = null;
+                if (toolCancelAlreadyShown(app, agent, notice) or parkEarlierCancelNotice(agent, notice, agent.worker.lastBegunTurn()) or try releaseCancelLine(app, agent, notice)) agent.cancel_notice = null;
             };
             // The turn that began last says it first. Each notice changes its
             // own pinned line wherever it sits, so the order matters only
@@ -1732,6 +1742,10 @@ pub fn Runtime(comptime App: type) type {
                 var index: usize = 0;
                 while (index < agent.closing_cancel_notices.len) {
                     const waiting = agent.closing_cancel_notices.slice()[index];
+                    if (toolCancelAlreadyShown(app, agent, waiting)) {
+                        agent.closing_cancel_notices.remove(index);
+                        continue;
+                    }
                     if (!agent.worker.turnFinal(waiting.turn.id())) {
                         try releaseOnceLaterTurnEnded(app, agent, index);
                         index += 1;
@@ -5212,10 +5226,13 @@ test "a failed call fx sends again shows as a warning in Ctrl+O, and only a fina
     Capture.count = 0;
     var ctx: u8 = 0;
     const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    const malformed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = types.malformed_function_call_reason };
     var retried = failed;
     retried.next_try = 2;
     try writeModelCallNotice(&ctx, Capture.write, retried, false);
+    try writeModelCallNotice(&ctx, Capture.write, malformed, false);
     try writeModelCallNotice(&ctx, Capture.write, failed, false);
+    try std.testing.expectEqual(@as(usize, 2), Capture.count);
     try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
     try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
 }
@@ -9295,6 +9312,329 @@ test "a settle that names no turn writes no line above the turn's later rows" {
     try app.endCall(.completed, "Ran head");
     try app.shell.finishToolCancelling(app.alloc, &app.metrics, 0, .ask);
     try std.testing.expectEqual(@as(usize, 0), try app.cancelNoticeCount());
+}
+
+const ParkedCancelRowsTestApp = struct {
+    alloc: std.mem.Allocator,
+    metrics: types.Metrics = .{},
+    main_agent: AgentSlot = .{},
+    other_agent: AgentSlot = .{},
+    screen_owner: ?*AgentSlot = null,
+    shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+    } },
+
+    const AgentSlot = struct {
+        worker: worker_runtime.WorkerRuntime = .{},
+        cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
+        closing_cancel_notices: @FieldType(agents.Agent, "closing_cancel_notices") = .{},
+    };
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    fn deinit(self: *ParkedCancelRowsTestApp) void {
+        self.shell.deinit(self.alloc);
+        self.main_agent.worker.deinit(std.heap.c_allocator);
+        self.other_agent.worker.deinit(std.heap.c_allocator);
+    }
+
+    fn startCall(self: *ParkedCancelRowsTestApp, turn_id: u64, call_id: []const u8) !void {
+        _ = try self.shell.applyToolLifecycle(self.alloc, .{ .authoritative_started = .{
+            .id = .{ .turn_id = turn_id, .call_id = call_id },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+        } });
+    }
+
+    fn endCall(self: *ParkedCancelRowsTestApp, turn_id: u64, call_id: []const u8, kind: types.ToolOutcomeKind, summary: []const u8) !void {
+        _ = try self.shell.applyToolLifecycle(self.alloc, .{ .terminal = .{
+            .id = .{ .turn_id = turn_id, .call_id = call_id },
+            .outcome = .{ .kind = kind, .summary = summary },
+        } });
+    }
+
+    fn endTurn(self: *ParkedCancelRowsTestApp, turn_id: u64, outcome: types.TurnPresentationOutcome) !void {
+        _ = try self.shell.applyToolLifecycle(self.alloc, .{ .turn_finished = .{ .turn_id = turn_id, .outcome = outcome } });
+        try self.shell.finishLifecycleBatch(self.alloc);
+    }
+
+    fn cancelRows(self: *ParkedCancelRowsTestApp, target: *AgentSlot, turn_id: u64) !void {
+        try std.testing.expect(try self.shell.presentActiveToolCancelling(self.alloc));
+        try takeCancelNoticeOnScreen(self, target, testNotice(turn_id, .tool_rows));
+    }
+
+    fn turnCancellationEntries(self: *const ParkedCancelRowsTestApp) usize {
+        var count: usize = 0;
+        for (self.shell.notebook.entries.items) |entry| {
+            if (entry == .raw_bytes and entry.raw_bytes.class == .turn_cancellation) count += 1;
+        }
+        return count;
+    }
+
+    fn cancelNoticeCount(self: *ParkedCancelRowsTestApp) !usize {
+        var rendered = try self.shell.prepareTranscriptSource(self.alloc, null);
+        defer rendered.deinit(self.alloc);
+        return std.mem.count(u8, rendered.bytes, "▪");
+    }
+
+    fn cancellingCount(self: *ParkedCancelRowsTestApp) !usize {
+        var rendered = try self.shell.prepareTranscriptSource(self.alloc, null);
+        defer rendered.deinit(self.alloc);
+        return std.mem.count(u8, rendered.bytes, "Cancelling");
+    }
+};
+
+test "a parked tool-rows cancel whose rows already ended cancelled writes no second bare Cancelled line" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "map-a");
+    try app.startCall(1, "map-b");
+    try app.cancelRows(a, 1);
+    try app.endTurn(1, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    a.worker.finishProcessing();
+    // Queued turn 2 starts before finishCancelNotice runs for turn 1.
+    try std.testing.expect(a.worker.beginDirectProcessing(2));
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expect(a.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+    try std.testing.expectEqual(@as(usize, 0), app.turnCancellationEntries());
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+    a.worker.finishProcessing();
+}
+
+test "a parked tool-rows cancel already shown is dropped before a later turn's cancel overwrites cancel_shown_turn_id" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "c1");
+    try app.cancelRows(a, 1);
+    try app.endTurn(1, .interrupted);
+    // Turn 1's save failed, so turn 1 is not final yet when turn 2 starts.
+    a.worker.finishProcessing();
+    try std.testing.expect(a.worker.beginDirectProcessing(2));
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expect(a.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+    // Turn 2 is also cancelled and finishes cancelled, overwriting cancel_shown_turn_id.
+    try app.startCall(2, "c2");
+    try app.cancelRows(a, 2);
+    try app.endTurn(2, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 2, true);
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expectEqual(@as(usize, 0), app.turnCancellationEntries());
+    a.worker.finishProcessing();
+}
+
+test "parked tool-rows: takeCancelNoticeOnScreen drops an earlier notice whose cancel already showed" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "c1");
+    try app.cancelRows(a, 1);
+    try app.endTurn(1, .interrupted);
+    a.worker.finishProcessing();
+    try std.testing.expect(a.worker.beginDirectProcessing(2));
+    try app.startCall(2, "c2");
+    // Esc on turn 2 before finishCancelNotice ran for turn 1.
+    try app.cancelRows(a, 2);
+    try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+    try app.endTurn(2, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 2, true);
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expectEqual(@as(usize, 0), app.turnCancellationEntries());
+    a.worker.finishProcessing();
+}
+
+test "a parked tool-rows cancel whose rows all completed still writes one bare Cancelled line below the later turn" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "c1");
+    try app.cancelRows(a, 1);
+    try app.endCall(1, "c1", .completed, "Ran head");
+    try app.endTurn(1, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    a.worker.finishProcessing();
+    try std.testing.expect(a.worker.beginDirectProcessing(2));
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expect(a.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+    try std.testing.expectEqual(@as(usize, 1), app.turnCancellationEntries());
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+    a.worker.finishProcessing();
+}
+
+test "parked tool-rows: one cancelled row and one running row still settles the running row when no later turn began" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "c1");
+    try app.startCall(1, "c2");
+    try app.cancelRows(a, 1);
+    try app.endCall(1, "c1", .cancelled, "Cancelled c1");
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expect(a.cancel_notice != null);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expect(a.cancel_notice == null);
+    // Verify c2 already left "Cancelling…" before endTurn runs.
+    try std.testing.expectEqual(@as(usize, 0), try app.cancellingCount());
+    try app.endTurn(1, .interrupted);
+    try std.testing.expectEqual(@as(usize, 0), app.turnCancellationEntries());
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+    a.worker.finishProcessing();
+}
+
+test "a parked tool-rows cancel does not read another agent's screen state" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    const other = &app.other_agent;
+    // Main agent showed cancel on turn 1; other agent also cancelled turn 1 off-screen.
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "m1");
+    try app.cancelRows(a, 1);
+    try app.endTurn(1, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    a.worker.finishProcessing();
+
+    try std.testing.expect(other.worker.beginDirectProcessing(1));
+    other.cancel_notice = testNotice(1, .tool_rows);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(other, 1, true);
+    other.worker.finishProcessing();
+    try std.testing.expect(other.worker.beginDirectProcessing(2));
+    // Still viewing main_agent: must NOT treat main_agent's cancelShown(1) as other's.
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, other);
+    try std.testing.expect(other.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 1), other.closing_cancel_notices.len);
+    // Switching to other_agent allows its parked notice to be reconciled.
+    app.screen_owner = other;
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, other);
+    try std.testing.expectEqual(@as(usize, 0), other.closing_cancel_notices.len);
+    other.worker.finishProcessing();
+}
+
+test "parked tool-rows: finishCancelNotice prunes an already-parked notice once its turn is shown" {
+    var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const a = &app.main_agent;
+    try std.testing.expect(a.worker.beginDirectProcessing(1));
+    try app.startCall(1, "c1");
+    try app.cancelRows(a, 1);
+    a.worker.finishProcessing();
+    // Parked while turn 1's row had not yet shown Cancelled (e.g. off-screen or before endTurn).
+    try std.testing.expect(a.worker.beginDirectProcessing(2));
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expectEqual(@as(usize, 1), a.closing_cancel_notices.len);
+    // Once turn 1's end shows Cancelled on its row, finishCancelNotice prunes it before settling.
+    try app.endTurn(1, .interrupted);
+    Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, 1, true);
+    try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+    try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+    try std.testing.expectEqual(@as(usize, 0), app.turnCancellationEntries());
+    try std.testing.expectEqual(@as(usize, 1), try app.cancelNoticeCount());
+    a.worker.finishProcessing();
+}
+
+test "fuzz: parked tool-rows cancel notices keep NoDoubleNotice and ShownAfterEnd" {
+    var prng = std.Random.DefaultPrng.init(0x7c91_204d);
+    const rand = prng.random();
+    for (0..200) |_| {
+        var app: ParkedCancelRowsTestApp = .{ .alloc = std.testing.allocator };
+        defer app.deinit();
+        const a = &app.main_agent;
+        var expected_turn_lines: usize = 0;
+        var any_cancelled_turn = false;
+        var pending_final: [5]u64 = .{ 0, 0, 0, 0, 0 };
+        var pending_len: usize = 0;
+        const turns = 1 + rand.uintLessThan(u64, 5);
+        var next_begun = false;
+        for (1..turns + 1) |turn| {
+            if (!next_begun) try std.testing.expect(a.worker.beginDirectProcessing(turn));
+            next_begun = false;
+            const calls = 1 + rand.uintLessThan(usize, 3);
+            var call_bufs: [3][8]u8 = undefined;
+            for (0..calls) |c| {
+                const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                try app.startCall(turn, cid);
+            }
+            const cancelled = rand.boolean();
+            var any_row_cancelled = false;
+            const defer_end_turn = cancelled and turn < turns and rand.uintLessThan(u8, 4) == 0;
+            if (cancelled) {
+                any_cancelled_turn = true;
+                try app.cancelRows(a, turn);
+                for (0..calls) |c| {
+                    const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                    switch (rand.uintLessThan(u8, 3)) {
+                        0 => try app.endCall(turn, cid, .completed, "Ran ok"),
+                        1 => {
+                            try app.endCall(turn, cid, .cancelled, "Cancelled ok");
+                            any_row_cancelled = true;
+                        },
+                        else => {},
+                    }
+                }
+                if (rand.boolean()) try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+                if (!defer_end_turn) {
+                    const had_running = app.shell.activeToolActivityCount() > 0;
+                    try app.endTurn(turn, .interrupted);
+                    if (had_running) any_row_cancelled = true;
+                    if (!any_row_cancelled) expected_turn_lines += 1;
+                }
+            } else {
+                for (0..calls) |c| {
+                    const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                    try app.endCall(turn, cid, .completed, "Ran ok");
+                }
+                try app.endTurn(turn, .completed);
+            }
+            if (!defer_end_turn and rand.boolean()) {
+                Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, turn, true);
+            } else {
+                pending_final[pending_len] = turn;
+                pending_len += 1;
+            }
+            a.worker.finishProcessing();
+            if (rand.boolean()) try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+            if (defer_end_turn) {
+                // Begin the next turn before endTurn so the notice is parked while still unshown, then close it
+                // and run finishCancelNotice for that drain tick before the next turn cancels.
+                try std.testing.expect(a.worker.beginDirectProcessing(turn + 1));
+                next_begun = true;
+                try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+                const had_running = app.shell.activeToolActivityCount() > 0;
+                try app.endTurn(turn, .interrupted);
+                if (had_running) any_row_cancelled = true;
+                if (!any_row_cancelled) expected_turn_lines += 1;
+                try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+            }
+        }
+        for (pending_final[0..pending_len]) |turn| Runtime(ParkedCancelRowsTestApp).noteTurnEnd(a, turn, true);
+        try Runtime(ParkedCancelRowsTestApp).finishCancelNotice(&app, a);
+        try std.testing.expect(a.cancel_notice == null);
+        try std.testing.expectEqual(@as(usize, 0), a.closing_cancel_notices.len);
+        try std.testing.expectEqual(@as(usize, 0), try app.cancellingCount());
+        try std.testing.expectEqual(expected_turn_lines, app.turnCancellationEntries());
+        if (any_cancelled_turn) try std.testing.expect((try app.cancelNoticeCount()) >= @max(@as(usize, 1), expected_turn_lines));
+    }
 }
 
 test "clearing or replacing a deferred presentation in the pacer does not drop or touch the worker commit gate" {

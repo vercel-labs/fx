@@ -175,6 +175,23 @@ describe("prompt cache A/B helpers", () => {
     const ended = run({ action: "run", command: "pgrep sleep" });
     ended.requests[3].responseCalls = [{ id: "c", name: "shell", inputRaw: '{"action":"interact","session_id":"shell-1"}', providerExecuted: false }];
     expect(staleShellReuses(ended)).toBe(1);
+
+    const plainToolResult = {
+      role: "tool",
+      content: [{ type: "tool-result", output: { type: "text", value: "state=running session_id=shell-2 backend=captured persistence=process" } }],
+    };
+    const plainTurn2 = [user("start sleep"), plainToolResult];
+    const plainTurn3 = [...plainTurn2, user("still running?")];
+    const plainRun: ScenarioRun = {
+      ...run({ action: "interact", session_id: "shell-2" }),
+      requests: [
+        { seq: 1, path: "/", body: { prompt: [user("read")], tools: [{}] }, usage: null },
+        { seq: 2, path: "/", body: { prompt: plainTurn2, tools: [{}] }, usage: null },
+        { seq: 3, path: "/", body: { prompt: plainTurn3, tools: [{}] }, usage: null },
+        { seq: 4, path: "/", body: { prompt: [...plainTurn3, call({ action: "interact", session_id: "shell-2" }), plainToolResult], tools: [{}] }, usage: null },
+      ],
+    };
+    expect(staleShellReuses(plainRun)).toBe(1);
   });
 
   test("a summary counts breaks, new tokens and cache reads of agent requests only", () => {

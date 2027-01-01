@@ -1990,6 +1990,7 @@ pub const target_changed_tool_result_output = "Not executed: the target of this 
 pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
 pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
 pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
+pub const stale_concurrent_read_tool_result_output = "File changed while an earlier call in this step was running; call read_file again.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -3483,6 +3484,12 @@ pub fn isMalformedToolCallFinish(
         std.mem.eql(u8, finish_reason_raw.slice(), malformed_function_call_reason);
 }
 
+/// Whether a saved or live model call record represents a handled malformed tool
+/// call whose notice was already emitted separately.
+pub noinline fn isMalformedToolCallRecord(record: ModelCallRecord) bool {
+    return record.outcome == .failed and std.mem.eql(u8, record.failure orelse "", malformed_function_call_reason);
+}
+
 test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool call" {
     const malformed = ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL");
     try std.testing.expect(isMalformedToolCallFinish(.provider_error, malformed));
@@ -3493,6 +3500,11 @@ test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool ca
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("malformed_function_call")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL_X")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("")));
+    try std.testing.expect(isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .completed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .cancelled, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "provider_error" }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = null }));
 }
 
 test "provider finish raw keeps a bounded printable copy" {
@@ -3591,7 +3603,25 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
-pub const RefusalFallback = enum { allow, stop, no_fallback };
+pub const RefusalFallback = enum {
+    allow,
+    cyber,
+    bio,
+    frontier_llm,
+    cryptanalysis,
+    stop,
+    no_fallback,
+
+    pub fn minIndex(self: RefusalFallback) ?u2 {
+        return switch (self) {
+            .allow => 0,
+            .frontier_llm, .cryptanalysis => 1,
+            .bio => 2,
+            .cyber => 3,
+            .stop, .no_fallback => null,
+        };
+    }
+};
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},

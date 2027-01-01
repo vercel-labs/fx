@@ -102,6 +102,12 @@ pub const bring_back = LazyBlob(
     cold_blobs.bring_back_raw_len,
 );
 
+pub const system_prompt = LazyBlob(
+    "system_prompt",
+    cold_blobs.system_prompt_compressed,
+    cold_blobs.system_prompt_raw_len,
+);
+
 pub const shell_capture = LazyPack(
     "shell_capture",
     cold_blobs.shell_capture_compressed,
@@ -143,6 +149,11 @@ test "cold_blob inflates each blob once and stays idempotent" {
     try std.testing.expectEqual(bb_a.ptr, bb_b.ptr);
     try std.testing.expectEqual(cold_blobs.bring_back_raw_len, bb_a.len);
 
+    const sp_a = system_prompt.get();
+    const sp_b = system_prompt.get();
+    try std.testing.expectEqual(sp_a.ptr, sp_b.ptr);
+    try std.testing.expectEqual(cold_blobs.system_prompt_raw_len, sp_a.len);
+
     const zsh_a = shell_capture.slice(0);
     const bash_a = shell_capture.slice(1);
     try std.testing.expectEqual(shell_capture.slice(0).ptr, zsh_a.ptr);
@@ -169,6 +180,7 @@ test "cold_blob inflates each blob once and stays idempotent" {
     const after_first_pass = inflationCount();
     _ = review_policy.get();
     _ = bring_back.get();
+    _ = system_prompt.get();
     _ = shell_capture.slice(0);
     _ = themes.slice(0);
     _ = completion_scripts.slice(0);
