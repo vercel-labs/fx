@@ -839,9 +839,9 @@ const App = struct {
     /// The Enter that answers a card is followed by one more, which must not
     /// submit the draft the card hid. Owned by `app_input_runtime.zig`.
     wait_card_enter_guard: gesture_state.EnterGuard = .{},
-    /// The last permission answer by key on this screen, and the worker it
-    /// went to. Owned by `input_approval_runtime.zig`.
-    last_answer: struct { worker: ?*const WorkerRuntime = null, ms: i64 = 0 } = .{},
+    /// The last permission answer by key on this screen, and the `screen_id`
+    /// of the agent it went to. Owned by `input_approval_runtime.zig`.
+    last_answer: struct { asker: ?u64 = null, ms: i64 = 0 } = .{},
     /// Stamp of the lent `question_prompt` committed on the last frame, or 0.
     /// Blocks `.submit` / `.select_ordinal` until a frame shows the prompt.
     question_committed_stamp: u64 = 0,
