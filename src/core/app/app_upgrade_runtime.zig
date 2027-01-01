@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -52,9 +53,25 @@ const restart_when_idle_notice = "fx restarts for the update when idle; ctrl+g c
 /// starts (`collectUpgradeFacts`).
 const idle_restart_quiet_ms: i64 = 2000;
 const idle_quiet_env_name = "FX_TEST_UPGRADE_IDLE_QUIET_MS";
+var idle_restart_jitter_ms: std.atomic.Value(u32) = .init(std.math.maxInt(u32));
 
 fn idleRestartQuietMs() i64 {
-    return parseIdleRestartQuietMs(io_mod.getenv(idle_quiet_env_name));
+    const text = io_mod.getenv(idle_quiet_env_name);
+    const base = parseIdleRestartQuietMs(text);
+    if (comptime builtin.is_test) return base;
+    if (text) |v| if ((std.fmt.parseInt(u32, v, 10) catch 0) > 0) return base;
+    var jitter = idle_restart_jitter_ms.load(.acquire);
+    if (jitter == std.math.maxInt(u32)) {
+        var raw: u32 = 0;
+        io_mod.getIo().random(std.mem.asBytes(&raw));
+        const picked = jitterFromWord(raw);
+        jitter = idle_restart_jitter_ms.cmpxchgStrong(std.math.maxInt(u32), picked, .acq_rel, .acquire) orelse picked;
+    }
+    return base + jitter;
+}
+
+fn jitterFromWord(raw: u32) u32 {
+    return raw % 30_001;
 }
 
 fn parseIdleRestartQuietMs(text: ?[]const u8) i64 {
@@ -2343,6 +2360,30 @@ test "app_upgrade_runtime parses idle quiet time override" {
     try std.testing.expectEqual(idle_restart_quiet_ms, parseIdleRestartQuietMs("fast"));
     try std.testing.expectEqual(@as(i64, 150), parseIdleRestartQuietMs("150"));
     try std.testing.expectEqual(@as(i64, 3_600_000), parseIdleRestartQuietMs("3600000"));
+}
+
+test "idle restart jitter stays within 0 to 30000 ms and spreads across fixed-seed draws" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_0030_0001_0001);
+    const rng = prng.random();
+    var min_val: u32 = std.math.maxInt(u32);
+    var max_val: u32 = 0;
+    var buckets: [30]u32 = @splat(0);
+    for (0..10_000) |_| {
+        const j = jitterFromWord(rng.int(u32));
+        try std.testing.expect(j <= 30_000);
+        min_val = @min(min_val, j);
+        max_val = @max(max_val, j);
+        buckets[@min(j / 1_000, buckets.len - 1)] += 1;
+    }
+    try std.testing.expect(min_val < 500);
+    try std.testing.expect(max_val > 29_500);
+    for (buckets) |count| try std.testing.expect(count > 100);
+    try std.testing.expectEqual(@as(u32, 0), jitterFromWord(0));
+    try std.testing.expectEqual(@as(u32, 30_000), jitterFromWord(30_000));
+    try std.testing.expectEqual(@as(u32, 0), jitterFromWord(30_001));
+    try std.testing.expect(jitterFromWord(std.math.maxInt(u32)) <= 30_000);
+    try std.testing.expectEqual(@as(i64, 2000), parseIdleRestartQuietMs("2000"));
+    try std.testing.expectEqual(@as(i64, 150), parseIdleRestartQuietMs("150"));
 }
 
 test "app_upgrade_runtime idle auto-restart does not repeat failed relaunch notices" {
