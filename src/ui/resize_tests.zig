@@ -22698,6 +22698,53 @@ test "job-control resume handles saturated u16 preview totals above 65535 withou
     try std.testing.expect(ctx.last_transcript_rows > 1);
 }
 
+test "job-control resume vertical resize after short follow-up does not fail validation" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    for ([_]usize{ 30, 5 }) |initial_lines| {
+        for ([_][2]u16{ .{ 80, 25 }, .{ 80, 30 }, .{ 80, 20 }, .{ 80, 10 }, .{ 80, 5 }, .{ 60, 24 }, .{ 90, 25 } }) |sz| {
+            var h = try Harness.init(alloc, 80, 24, 4);
+            defer h.deinit();
+            var screen = try FillScrollback.init(80, 24);
+            defer screen.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+
+            try h.shell.initViewport(&h.metrics, 1);
+            try appendNumberedReplyLines(alloc, &h, 'V', 0, initial_lines);
+            try fillFrame(&h, &screen, &input, &approval);
+            try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+            var terminal = shell_runtime.TerminalState{};
+            _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+            try capturePhysicalFrameInto(&h, &screen);
+            try screen.feed("B_MK\r\n");
+            try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+            try fillFrame(&h, &screen, &input, &approval);
+
+            // Short follow-up reply leaves owned_top > 1 with a few rows below history_visual_offset.
+            _ = try transcript_store.appendUserTurnOwnedForTest(&h.shell, alloc, .{ .text = try alloc.dupe(u8, "FOLLOWUP_99") });
+            try h.shell.writeTranscript(alloc, &h.metrics, "SHORT_ONE_LINE\n", true);
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "  0s (↑1 ↓5)\n", .turn_summary);
+            try fillFrame(&h, &screen, &input, &approval);
+            try std.testing.expect(h.shell.owned_top_row > 1);
+            try std.testing.expect(h.shell.transcript_commit_state == .stable);
+            try std.testing.expect(h.shell.transcript_commit_state.stable.history_visual_offset > 0);
+
+            // Unsettled (.resize_light, during debounce) and settled (.replay_viewport) must both succeed.
+            try h.vt.resize(sz[0], sz[1]);
+            try screen.grid.resize(sz[0], sz[1]);
+            try resize_runtime.applyResizeWithLayoutResolved(&h.shell, &h.metrics, layoutFor(sz[0], sz[1], 4), false, null);
+            try fillFrame(&h, &screen, &input, &approval);
+            try resize_runtime.applyResizeWithLayoutResolved(&h.shell, &h.metrics, layoutFor(sz[0], sz[1], 4), true, null);
+            try fillFrame(&h, &screen, &input, &approval);
+            try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+        }
+    }
+}
+
 test "job-control resume fuzz keeps owned_top stable and preserves transcript rows" {
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;

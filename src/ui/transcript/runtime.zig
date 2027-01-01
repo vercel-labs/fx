@@ -12205,7 +12205,7 @@ pub const TranscriptRuntime = struct {
                 }
             } else null;
             if (source_bytes) |bytes| floor = if (exact_total) |t| self.resumeCommittedFloor(bytes, t) else 0;
-        } else if (!self.terminal_reset_pending and !self.fullTranscriptActive() and solve_input.owned_top > 1 and self.resize_history_row_delta == null and self.committed_frame_layout.terminal_cols == self.layout.cols and self.committed_frame_layout.terminal_rows == self.layout.rows) floor = if (self.transcript_commit_state != .recovering or self.transcript_commit_state.recovering.attempt_cols == self.layout.cols) self.transcriptCommitDiagnostic().history_visual_offset else 0;
+        } else if (!self.terminal_reset_pending and !self.fullTranscriptActive() and solve_input.owned_top > 1 and self.resize_history_row_delta == null and self.committed_frame_layout.terminal_cols == self.layout.cols) floor = if (self.transcript_commit_state != .recovering or self.transcript_commit_state.recovering.attempt_cols == self.layout.cols) self.transcriptCommitDiagnostic().history_visual_offset else 0;
         if ((exact_total orelse 0) > 0 and floor > 0) {
             const total_rows = exact_total.?;
             solve_input.transcript.natural_visual_rows = @intCast(@min(@max(total_rows -| floor, 1), max_u16));

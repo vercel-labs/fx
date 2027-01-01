@@ -439,12 +439,23 @@ tmuxTest("Ctrl+Z and fg past 65535 visual rows keeps visible rows and expands fo
     await ctx.session.sendLiteral("go");
     await ctx.session.sendKeys("Enter");
     await ctx.session.waitForPane((p) => p.includes("END_66K") && isIdleComposer(p), 30_000);
-    await ctx.session.waitForPane(() => {
-      const t = existsSync(ctx.dirs.trace) ? readFileSync(ctx.dirs.trace, "utf8") : "";
-      const last = t.lastIndexOf("history_catchup");
-      return historySize(ctx.session) >= 100 && (last === -1 || !t.slice(last).includes("pending=true"));
-    }, 30_000).catch(() => {});
-    await Bun.sleep(500);
+    // Wait until background history catch-up finishes draining (scrollback and trace quiet).
+    const drainDeadline = Date.now() + 30_000;
+    let lastHist = historySize(ctx.session);
+    let lastTrace = traceLength(ctx.dirs.trace);
+    let quietSince = Date.now();
+    while (Date.now() < drainDeadline) {
+      await Bun.sleep(40);
+      const curHist = historySize(ctx.session);
+      const curTrace = traceLength(ctx.dirs.trace);
+      if (curHist !== lastHist || curTrace !== lastTrace) {
+        lastHist = curHist;
+        lastTrace = curTrace;
+        quietSince = Date.now();
+      } else if (curHist >= 100 && Date.now() - quietSince >= 250) {
+        break;
+      }
+    }
 
     await ctx.suspendAndResume("echo HELLO_66K", "HELLO_66K");
     const histBefore = historySize(ctx.session);
@@ -466,6 +477,45 @@ tmuxTest("Ctrl+Z and fg past 65535 visual rows keeps visible rows and expands fo
     ctx.gateway.stop();
   }
 }, 60_000);
+
+tmuxTest("vertical and width resizes after Ctrl+Z, fg, and short follow-up keep fx alive", async () => {
+  let turn = 0;
+  const ctx = await startShellFx({
+    cols: 80,
+    rows: 24,
+    shell: "zsh",
+    replyHandler: () => {
+      turn += 1;
+      if (turn === 1) return fakeGatewayFinalText(Array.from({ length: 30 }, (_, i) => `VR_${i + 1}`).join("\n"));
+      return fakeGatewayFinalText("SHORT_ONE_LINE");
+    },
+  });
+  try {
+    await ctx.session.sendLiteral("hi");
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForPane((p) => p.includes("VR_30") && isIdleComposer(p), TIMEOUT_MS);
+
+    await ctx.suspendAndResume("echo B_MK", "B_MK");
+    await ctx.session.sendLiteral("FOLLOWUP_99");
+    await ctx.session.waitForPane((p) => p.includes("FOLLOWUP_99"), TIMEOUT_MS);
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForPane((p) => p.includes("SHORT_ONE_LINE") && isIdleComposer(p), TIMEOUT_MS);
+
+    for (const [cols, rows] of [[80, 25], [80, 30], [80, 20], [60, 24], [90, 25]] as const) {
+      await ctx.session.resizeWindow(cols, rows, 200);
+      const pane = await waitStablePane(ctx.session, 80, 2_000);
+      const stderr = readFileSync(ctx.dirs.stderr, "utf8");
+      expect(stderr, `after resize to ${cols}x${rows}, trace=${ctx.dirs.trace}`).toBe("");
+      expect(isAtPrompt(ctx.promptTag)(pane), `exited to shell after ${cols}x${rows}:\n${pane}`).toBe(false);
+    }
+
+    await ctx.session.sendLiteral("alive");
+    await ctx.session.waitForPane((p) => /┃ alive/.test(p), TIMEOUT_MS);
+    expect(readFileSync(ctx.dirs.stderr, "utf8")).toBe("");
+  } finally {
+    ctx.gateway.stop();
+  }
+}, 45_000);
 
 tmuxTest("fixed-seed outside fuzz across sizes, shells, clear, resize, and submit preserves visible rows", async () => {
   const runSeed = async (seed: number) => {
