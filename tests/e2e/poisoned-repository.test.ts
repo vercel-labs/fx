@@ -17,7 +17,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { commandReplayBlob, endedLogLines, onlySessionId, sessionDir } from "./saved-sessions";
+import { commandReplayBlob, endedLogLines, onlySessionId } from "./saved-sessions";
 import {
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
@@ -2619,8 +2619,7 @@ describe("auto-mode git environment and command regressions", () => {
         output_delta?: string;
       };
       const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
-        expect(handle).toMatch(/^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin$/);
-        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        const blob = readFileSync(commandReplayBlob(home, sessionId, handle));
         expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
         const stdout: Buffer[] = [];
         for (let offset = 8; offset < blob.length; ) {
@@ -2779,7 +2778,7 @@ describe("auto-mode git environment and command regressions", () => {
         output_delta?: string;
       };
       const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
-        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        const blob = readFileSync(commandReplayBlob(home, sessionId, handle));
         expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
         const stdout: Buffer[] = [];
         for (let offset = 8; offset < blob.length; ) {
