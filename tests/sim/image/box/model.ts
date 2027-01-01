@@ -116,6 +116,12 @@ Bun.serve({
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
     if (body.includes("Generate a short title")) return sse(end("stop"));
+    if (body.includes('"fx_vision_evidence"')) {
+      const at = answers.findIndex((a) => a.chat === "vision");
+      const answer: Answer = at < 0 ? { say: JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "ok", visible_text: [], details: [] }] }) } : answers.splice(at, 1)[0]!;
+      seen("vision", { status: answer.status ?? 200, model: req.headers.get("ai-language-model-id") ?? "" });
+      return answer.status ? Response.json(answer.body ?? {}, { status: answer.status }) : sse({ type: "text-delta", id: "v", delta: answer.say }, end("stop"));
+    }
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {
       const of = requests.findLastIndex((r) => r.rest === rest) + 1; // 0 when no request had these bytes

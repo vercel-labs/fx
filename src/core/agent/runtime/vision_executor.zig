@@ -78,6 +78,7 @@ pub fn executeRequest(
 
     var batcher = vision_contracts.VisionBatchIterator.init(image_ids);
     var batch_start: usize = 0;
+    var saw_transport_unavailable = false;
     while (batcher.next()) |ids| {
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
         const pointers = authorized[batch_start .. batch_start + ids.len];
@@ -192,6 +193,7 @@ pub fn executeRequest(
                 config,
             );
         }
+        if (attempt == .unavailable) saw_transport_unavailable = true;
         switch (attempt) {
             .parsed => |*parsed| {
                 defer parsed.deinit(alloc);
@@ -229,7 +231,7 @@ pub fn executeRequest(
     defer merged.deinit(alloc);
     const output = try vision_contracts.stringify_vision_result(alloc, merged);
     const any_success = hasSuccess(merged.images);
-    const unavailable = !any_success and allUnavailable(merged.images);
+    const unavailable = !any_success and saw_transport_unavailable and allUnavailable(merged.images);
     return .{
         .model_output = output,
         .status = if (any_success) .success else .failure,
@@ -703,4 +705,340 @@ test "buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "Vision outage notice requires a transport outage and skips parsed vision_unavailable" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../shared/io.zig");
+    const png_bytes = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9,
+        0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const BatchKind = enum {
+        parsed_ok,
+        parsed_unavailable,
+        invalid_response,
+        transport_unavailable,
+    };
+    const Fake = struct {
+        kinds: []const BatchKind,
+        total_images: usize,
+        batch_index: usize = 0,
+        invalid_retried: bool = false,
+        calls: usize = 0,
+        buf: [1024]u8 = undefined,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (self.batch_index >= self.kinds.len) return error.TestVisionScriptExhausted;
+            const kind = self.kinds[self.batch_index];
+            const start_id = self.batch_index * 8 + 1;
+            const end_id = @min(start_id + 7, self.total_images);
+            self.calls += 1;
+            if (kind == .invalid_response) {
+                if (self.invalid_retried) {
+                    self.invalid_retried = false;
+                    self.batch_index += 1;
+                } else {
+                    self.invalid_retried = true;
+                }
+                return .{ .completed = .{ .completion = .{ .content = "{\"images\":[]}" } } };
+            }
+            self.batch_index += 1;
+            if (kind == .transport_unavailable) {
+                return .{ .failed = .{ .kind = .provider_error } };
+            }
+            var pos: usize = 0;
+            pos += (try std.mem.print(self.buf[pos..], "{{\"images\":[", .{})).len;
+            var id = start_id;
+            while (id <= end_id) : (id += 1) {
+                if (id > start_id) pos += (try std.mem.print(self.buf[pos..], ",", .{})).len;
+                const chunk = switch (kind) {
+                    .parsed_ok => try std.mem.print(
+                        self.buf[pos..],
+                        "{{\"image_id\":{d},\"status\":\"ok\",\"summary\":\"ok\",\"visible_text\":[],\"details\":[]}}",
+                        .{id},
+                    ),
+                    .parsed_unavailable => try std.mem.print(
+                        self.buf[pos..],
+                        "{{\"image_id\":{d},\"status\":\"failed\",\"error\":\"vision_unavailable\"}}",
+                        .{id},
+                    ),
+                    else => unreachable,
+                };
+                pos += chunk.len;
+            }
+            pos += (try std.mem.print(self.buf[pos..], "]}}", .{})).len;
+            return .{ .completed = .{ .completion = .{ .content = self.buf[0..pos] } } };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "fixture.png", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, &png_bytes);
+    }
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const image_path = try std.Io.Dir.path.join(alloc, &.{ root, "fixture.png" });
+    defer alloc.free(image_path);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var catalog: [9]types.ImageAttachment = undefined;
+    var captured: usize = 0;
+    defer for (catalog[0..captured]) |img| types.freeImageAttachment(alloc, img);
+    while (captured < catalog.len) : (captured += 1) {
+        const src = [_]types.ImageAttachment{.{
+            .id = captured + 1,
+            .path = @constCast(image_path),
+            .media_type = @constCast("image/png"),
+        }};
+        const duped = try types.dupeImageAttachmentSlice(alloc, &src);
+        defer alloc.free(duped);
+        var img = duped[0];
+        errdefer types.freeImageAttachment(alloc, img);
+        try image_attachments.captureImageSnapshot(alloc, &img, snapshot_dir);
+        catalog[captured] = img;
+    }
+
+    const Case = struct {
+        args: []const u8,
+        total: usize,
+        kinds: []const BatchKind,
+        expect_status: tool_contracts.ToolExecutionStatus,
+        expect_outage: bool,
+        expect_calls: usize,
+    };
+    const cases = [_]Case{
+        .{
+            .args = "{\"image_ids\":[1],\"focus\":\"inspect\"}",
+            .total = 1,
+            .kinds = &.{.parsed_unavailable},
+            .expect_status = .failure,
+            .expect_outage = false,
+            .expect_calls = 1,
+        },
+        .{
+            .args = "{\"image_ids\":[1],\"focus\":\"inspect\"}",
+            .total = 1,
+            .kinds = &.{.transport_unavailable},
+            .expect_status = .failure,
+            .expect_outage = true,
+            .expect_calls = 1,
+        },
+        .{
+            .args = "{\"image_ids\":[1,2,3,4,5,6,7,8,9],\"focus\":\"inspect\"}",
+            .total = 9,
+            .kinds = &.{ .parsed_unavailable, .parsed_unavailable },
+            .expect_status = .failure,
+            .expect_outage = false,
+            .expect_calls = 2,
+        },
+        .{
+            .args = "{\"image_ids\":[1,2,3,4,5,6,7,8,9],\"focus\":\"inspect\"}",
+            .total = 9,
+            .kinds = &.{ .parsed_unavailable, .transport_unavailable },
+            .expect_status = .failure,
+            .expect_outage = true,
+            .expect_calls = 2,
+        },
+        .{
+            .args = "{\"image_ids\":[1,2,3,4,5,6,7,8,9],\"focus\":\"inspect\"}",
+            .total = 9,
+            .kinds = &.{ .parsed_ok, .transport_unavailable },
+            .expect_status = .success,
+            .expect_outage = false,
+            .expect_calls = 2,
+        },
+        .{
+            .args = "{\"image_ids\":[1,2,3,4,5,6,7,8,9],\"focus\":\"inspect\"}",
+            .total = 9,
+            .kinds = &.{ .invalid_response, .transport_unavailable },
+            .expect_status = .failure,
+            .expect_outage = false,
+            .expect_calls = 3,
+        },
+    };
+    for (cases) |c| {
+        const request = try vision_contracts.parse_vision_request(alloc, c.args);
+        defer request.deinit(alloc);
+        var fake: Fake = .{ .kinds = c.kinds, .total_images = c.total };
+        const result = try executeRequest(alloc, request, catalog[0..c.total], .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = null,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 64 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = alloc,
+        });
+        defer alloc.free(result.model_output);
+        try std.testing.expectEqual(c.expect_calls, fake.calls);
+        try std.testing.expectEqual(c.expect_status, result.status);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "vision_unavailable") != null);
+        if (c.expect_outage) {
+            try std.testing.expectEqualStrings(outage_tip, result.interactive_notice.?.body);
+            try std.testing.expectEqualStrings(outage_system_notice, result.system_notice.?);
+        } else {
+            try std.testing.expect(result.interactive_notice == null);
+            try std.testing.expect(result.system_notice == null);
+        }
+    }
+}
+
+test "Vision outage notice property across fixed-seed multi-batch attempts" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../shared/io.zig");
+    const png_bytes = [_]u8{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0xda, 0x63, 0xfc, 0xcf, 0xc0, 0x50, 0x0f, 0x00, 0x04, 0x85, 0x01, 0x80, 0x84, 0xa9,
+        0x8c, 0x21, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    const BatchKind = enum { parsed_ok, parsed_unavailable, transport_unavailable };
+    const Fake = struct {
+        kinds: []const BatchKind,
+        total_images: usize,
+        batch_index: usize = 0,
+        buf: [1024]u8 = undefined,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            if (self.batch_index >= self.kinds.len) return error.TestVisionScriptExhausted;
+            const kind = self.kinds[self.batch_index];
+            const start_id = self.batch_index * 8 + 1;
+            const end_id = @min(start_id + 7, self.total_images);
+            self.batch_index += 1;
+            if (kind == .transport_unavailable) {
+                return .{ .failed = .{ .kind = .provider_error } };
+            }
+            var pos: usize = 0;
+            pos += (try std.mem.print(self.buf[pos..], "{{\"images\":[", .{})).len;
+            var id = start_id;
+            while (id <= end_id) : (id += 1) {
+                if (id > start_id) pos += (try std.mem.print(self.buf[pos..], ",", .{})).len;
+                const chunk = switch (kind) {
+                    .parsed_ok => try std.mem.print(
+                        self.buf[pos..],
+                        "{{\"image_id\":{d},\"status\":\"ok\",\"summary\":\"ok\",\"visible_text\":[],\"details\":[]}}",
+                        .{id},
+                    ),
+                    .parsed_unavailable => try std.mem.print(
+                        self.buf[pos..],
+                        "{{\"image_id\":{d},\"status\":\"failed\",\"error\":\"vision_unavailable\"}}",
+                        .{id},
+                    ),
+                    .transport_unavailable => unreachable,
+                };
+                pos += chunk.len;
+            }
+            pos += (try std.mem.print(self.buf[pos..], "]}}", .{})).len;
+            return .{ .completed = .{ .completion = .{ .content = self.buf[0..pos] } } };
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "fixture.png", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, &png_bytes);
+    }
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const image_path = try std.Io.Dir.path.join(alloc, &.{ root, "fixture.png" });
+    defer alloc.free(image_path);
+    const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
+    defer alloc.free(snapshot_dir);
+
+    var catalog: [24]types.ImageAttachment = undefined;
+    var captured: usize = 0;
+    defer for (catalog[0..captured]) |img| types.freeImageAttachment(alloc, img);
+    while (captured < catalog.len) : (captured += 1) {
+        const src = [_]types.ImageAttachment{.{
+            .id = captured + 1,
+            .path = @constCast(image_path),
+            .media_type = @constCast("image/png"),
+        }};
+        const duped = try types.dupeImageAttachmentSlice(alloc, &src);
+        defer alloc.free(duped);
+        var img = duped[0];
+        errdefer types.freeImageAttachment(alloc, img);
+        try image_attachments.captureImageSnapshot(alloc, &img, snapshot_dir);
+        catalog[captured] = img;
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1232);
+    const rand = prng.random();
+    var saw_parsed_only_failure = false;
+    var saw_transport_outage = false;
+    var saw_mixed_success = false;
+    var trial: usize = 0;
+    while (trial < 200) : (trial += 1) {
+        const batch_count = rand.intRangeAtMost(usize, 1, 3);
+        const total = (batch_count - 1) * 8 + rand.intRangeAtMost(usize, 1, 8);
+        var kinds_buf: [3]BatchKind = undefined;
+        var any_success = false;
+        var any_transport_unavailable = false;
+        var all_unavailable = true;
+        for (0..batch_count) |b| {
+            const kind = rand.enumValue(BatchKind);
+            kinds_buf[b] = kind;
+            switch (kind) {
+                .parsed_ok => {
+                    any_success = true;
+                    all_unavailable = false;
+                },
+                .parsed_unavailable => {},
+                .transport_unavailable => any_transport_unavailable = true,
+            }
+        }
+        const expect_outage = !any_success and any_transport_unavailable and all_unavailable;
+        if (!any_success and !any_transport_unavailable) saw_parsed_only_failure = true;
+        if (expect_outage) saw_transport_outage = true;
+        if (any_success) saw_mixed_success = true;
+
+        var args_buf: [256]u8 = undefined;
+        var pos: usize = 0;
+        pos += (try std.mem.print(args_buf[pos..], "{{\"image_ids\":[", .{})).len;
+        for (1..total + 1) |id| {
+            if (id > 1) pos += (try std.mem.print(args_buf[pos..], ",", .{})).len;
+            pos += (try std.mem.print(args_buf[pos..], "{d}", .{id})).len;
+        }
+        pos += (try std.mem.print(args_buf[pos..], "],\"focus\":\"inspect\"}}", .{})).len;
+
+        const request = try vision_contracts.parse_vision_request(alloc, args_buf[0..pos]);
+        defer request.deinit(alloc);
+        var fake: Fake = .{ .kinds = kinds_buf[0..batch_count], .total_images = total };
+        const result = try executeRequest(alloc, request, catalog[0..total], .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .api_key = "test-key",
+            .gateway_team = null,
+            .retry_count = 0,
+            .cancel_flag = null,
+            .trace_ctx = .{},
+            .output_limit = .{ .value = .{ .bytes = 64 * 1024 }, .source = .compiled_default },
+            .scratch_allocator = alloc,
+        });
+        defer alloc.free(result.model_output);
+        try std.testing.expectEqual(batch_count, fake.batch_index);
+        try std.testing.expectEqual(if (any_success) tool_contracts.ToolExecutionStatus.success else .failure, result.status);
+        try std.testing.expectEqual(expect_outage, result.interactive_notice != null);
+        try std.testing.expectEqual(expect_outage, result.system_notice != null);
+        if (expect_outage) {
+            try std.testing.expectEqualStrings(outage_tip, result.interactive_notice.?.body);
+            try std.testing.expectEqualStrings(outage_system_notice, result.system_notice.?);
+        }
+    }
+    try std.testing.expect(saw_parsed_only_failure);
+    try std.testing.expect(saw_transport_outage);
+    try std.testing.expect(saw_mixed_success);
 }

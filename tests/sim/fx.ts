@@ -44,6 +44,7 @@ export class Fx {
   readonly model = {
     says: (say: string, seconds = 0, opts?: AnswerOptions) => void this.answers.push({ say, seconds, ...opts }),
     subagentSays: (say: string, after?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}) }),
+    visionSays: (say: string) => void this.answers.push({ say, chat: "vision" }),
     calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>, opts?: AnswerOptions) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}), ...opts }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
     runs: (command: string, opts?: AnswerOptions) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } }, ...opts }),
