@@ -602,7 +602,7 @@ pub const Server = struct {
         // deadline stays, so it still ends (`request.Timeouts.refresh_ms`).
         var i: usize = 0;
         while (i < r.timers.items.len) {
-            if (r.timers.items[i].kind == .refresh) i += 1 else _ = r.timers.swapRemove(i);
+            if (r.timers.items[i].kind == .refresh) i += 1 else _ = r.timers.orderedRemove(i);
         }
         r.held_sends.clearRetainingCapacity();
         // An initialized notification still unanswered: its POST goes too.
@@ -975,7 +975,7 @@ pub const Server = struct {
             try r.endElicitations();
             var i: usize = 0;
             while (i < r.timers.items.len) {
-                if (r.timers.items[i].kind == .probe) _ = r.timers.swapRemove(i) else i += 1;
+                if (r.timers.items[i].kind == .probe) _ = r.timers.orderedRemove(i) else i += 1;
             }
         }
         // A start that failed or a process that ended on its own; a stop the
@@ -2209,7 +2209,7 @@ pub const Server = struct {
         };
         var i: usize = 0;
         while (i < r.timers.items.len) {
-            if (r.timers.items[i].kind == .probe) _ = r.timers.swapRemove(i) else i += 1;
+            if (r.timers.items[i].kind == .probe) _ = r.timers.orderedRemove(i) else i += 1;
         }
         r.legacy = null;
         try r.endElicitations();
@@ -2294,7 +2294,7 @@ pub const Server = struct {
                 var i: usize = 0;
                 while (i < r.timers.items.len) {
                     const t = r.timers.items[i];
-                    if (t.kind == .request and t.kind.request.id == id) _ = r.timers.swapRemove(i) else i += 1;
+                    if (t.kind == .request and t.kind.request.id == id) _ = r.timers.orderedRemove(i) else i += 1;
                 }
             },
             // The timer of a refused line that no request holds any more: only refused timers
@@ -2303,7 +2303,7 @@ pub const Server = struct {
                 var i: usize = 0;
                 while (i < r.timers.items.len) {
                     const t = r.timers.items[i];
-                    if (t.kind == .request and t.kind.request.kind == .refused and t.kind.request.generation == epoch) _ = r.timers.swapRemove(i) else i += 1;
+                    if (t.kind == .request and t.kind.request.kind == .refused and t.kind.request.generation == epoch) _ = r.timers.orderedRemove(i) else i += 1;
                 }
             },
         };
@@ -2458,15 +2458,13 @@ pub const Server = struct {
         };
     }
 
+    /// Fires the due timers, earliest first, and those due at once in the
+    /// order they were armed: a call's timeout then comes before that of the
+    /// initialize its 404 started, however late the timers are read. Every
+    /// removal from `timers` keeps that order.
     fn fireTimers(r: *Server) Error!void {
-        var i: usize = 0;
-        while (i < r.timers.items.len) {
-            const t = r.timers.items[i];
-            if (t.due_ms > r.now()) {
-                i += 1;
-                continue;
-            }
-            _ = r.timers.swapRemove(i);
+        while (r.nextDue()) |at| {
+            const t = r.timers.orderedRemove(at);
             switch (t.kind) {
                 .request => |timer| try r.stepRequest(.{ .timer_fired = timer }),
                 .probe => |probe| try r.stepEra(.{ .probe_timer_fired = probe }),
@@ -2489,8 +2487,17 @@ pub const Server = struct {
                     try r.runAuth(null);
                 },
             }
-            i = 0;
         }
+    }
+
+    /// Where the timer to fire next is, if one is due: the earliest, and of
+    /// those due at the same time, the first in `timers`.
+    fn nextDue(r: *const Server) ?usize {
+        const due = r.dueMs() orelse return null;
+        if (due > r.now()) return null;
+        return for (r.timers.items, 0..) |t, at| {
+            if (t.due_ms == due) break at;
+        } else null;
     }
 };
 
@@ -2675,7 +2682,7 @@ test "two ids on a refused line name no request, and give every request in fligh
 /// Ends the grace of the one refused line the server holds, as the server's own loop does when its timer is due.
 fn fireRefusedTimer(r: *Server) !void {
     for (r.timers.items, 0..) |t, at| if (t.kind == .request and t.kind.request.kind == .refused) {
-        _ = r.timers.swapRemove(at);
+        _ = r.timers.orderedRemove(at);
         return r.stepRequest(.{ .timer_fired = t.kind.request });
     };
     return error.TestExpectedRefusedTimer;
@@ -3133,4 +3140,121 @@ test "stepCatalog deduplicates repeated tools_stale events until a fresh listing
     try std.testing.expectEqual(@as(usize, 1), stale_count);
     for (0..10) |_| try r.stepCatalog(.invalidated);
     try std.testing.expect(r.pending() == null);
+}
+
+/// `std.testing.io` with an awake clock that moves only when a test moves it,
+/// so a timer is due exactly when the test says, however fast the machine is
+/// (`RULES.md` V6). The copied vtable and the clock are process storage, so
+/// one test uses it at a time.
+const StoppedClock = struct {
+    var vtable: std.Io.VTable = undefined;
+    var awake_ms: i64 = 0;
+
+    fn io() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.now = now;
+        awake_ms = 1_000_000;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock == .awake) return .fromNanoseconds(@as(i96, awake_ms) * std.time.ns_per_ms);
+        return std.testing.io.vtable.now(userdata, clock);
+    }
+};
+
+/// The id of the one request of kind `what` in flight.
+fn keyOf(r: *Server, what: std.meta.Tag(What)) !u64 {
+    for (&r.logicals) |*l| if (l.used and l.what == what) return l.id orelse error.TestExpectedRequest;
+    return error.TestExpectedRequest;
+}
+
+/// The server sends `json`, a JSON-RPC message, on request `key`'s stream.
+fn messageHttp(r: *Server, key: u64, json: []const u8) !void {
+    try r.onHttp(.{ .message = .{ .key = key, .status = 200, .bytes = json, .message = try wire.decode(json), .event_id = null, .retry_ms = null } });
+}
+
+/// The server answers request `key` with `json`, and ends its stream.
+fn answerHttp(r: *Server, key: u64, json: []const u8) !void {
+    try messageHttp(r, key, json);
+    try r.onHttp(.{ .ended = .{ .key = key, .status = 200, .how = .complete, .challenge = null } });
+}
+
+/// A 2025 server with a ready session and an 800 ms request timeout, on the
+/// stopped clock. No request goes out: each waits for a place, and there is
+/// none; the test answers them. The session's initialized POST and its
+/// listening GET ended at once, as a server that offers no stream ends them.
+fn legacyTestServer(r: *Server) !void {
+    try r.init(StoppedClock.io(), std.testing.allocator, .{
+        .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+        .timeouts = .{ .idle_ms = 800 },
+    });
+    errdefer r.deinit();
+    var line: [256]u8 = undefined;
+    try r.connect();
+    const probe = try keyOf(r, .discover);
+    try answerHttp(r, probe, try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}", .{probe}));
+    const initialize = try keyOf(r, .initialize);
+    try r.onHttp(.{ .session = .{ .key = initialize, .id = "s1" } });
+    try answerHttp(r, initialize, try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{}},\"serverInfo\":{{\"name\":\"s\",\"version\":\"1\"}}}}}}", .{initialize}));
+    try r.onHttp(.{ .ended = .{ .key = r.initialized_key.?, .status = 202, .how = .accepted, .challenge = null } });
+    try r.onHttp(.{ .ended = .{ .key = r.listen_key.?, .status = 405, .how = .http_failure, .challenge = null } });
+    while (try r.poll()) |_| {}
+}
+
+test "a call whose 404 started a new session times out before that session's initialize, however late its timers are read" {
+    // u12-http-reinit-timeout: the first session's initialized and listening
+    // waits keep their timers after they end. The call that finds the session
+    // gone and the initialize it starts time out together, read late or at once.
+    for ([_]i64{ 5, 0 }) |rtt_ms| {
+        var r: Server = undefined;
+        try legacyTestServer(&r);
+        defer r.deinit();
+
+        // A call 300 ms later finds the session gone, and starts a new one.
+        StoppedClock.awake_ms += 300;
+        const handle = try r.call("echo", null);
+        StoppedClock.awake_ms += rtt_ms;
+        try r.onHttp(.{ .ended = .{ .key = r.logicalByHandle(handle).?.id.?, .status = 404, .how = .http_failure, .challenge = null } });
+        _ = try keyOf(&r, .initialize);
+
+        // The first session's waits run out, and then, read late, both timeouts.
+        StoppedClock.awake_ms += 700;
+        while (try r.poll()) |_| {}
+        StoppedClock.awake_ms += 100 + rtt_ms;
+        var ended: ?@FieldType(Event, "called") = null;
+        while (try r.poll()) |event| if (event == .called) {
+            ended = event.called;
+        };
+        const got = ended orelse return error.TestExpectedCallEnd;
+        try std.testing.expectEqual(handle, got.handle);
+        try std.testing.expectEqual(CallOutcome.cancelled, got.outcome);
+        try std.testing.expect(got.timed_out);
+    }
+}
+
+test "calls that time out in the same late read end in the order their deadlines passed" {
+    var r: Server = undefined;
+    try legacyTestServer(&r);
+    defer r.deinit();
+    const first = try r.call("echo", null);
+    StoppedClock.awake_ms += 10;
+    const second = try r.call("echo", null);
+    // Progress on the first call moves its deadline past the second's.
+    StoppedClock.awake_ms += 10;
+    const key = r.logicalByHandle(first).?.id.?;
+    var line: [128]u8 = undefined;
+    try messageHttp(&r, key, try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{\"progressToken\":{d},\"progress\":1}}}}", .{key}));
+
+    StoppedClock.awake_ms += 2000;
+    var ended: [2]Handle = undefined;
+    var count: usize = 0;
+    while (try r.poll()) |event| if (event == .called) {
+        if (count == ended.len) return error.TestUnexpectedResult;
+        try std.testing.expect(event.called.timed_out);
+        ended[count] = event.called.handle;
+        count += 1;
+    };
+    try std.testing.expectEqualSlices(Handle, &.{ second, first }, ended[0..count]);
 }
