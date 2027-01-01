@@ -16,10 +16,15 @@ import {
 } from "node:net";
 import { basename, join } from "node:path";
 import {
+  FX_BIN,
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   runFx,
 } from "../evals/eval-helpers";
+import { parseTrace, readPid, sseCalls, traceTail } from "./deferred-shell-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { bunSpawnFxSync } from "./fx-spawn";
+import { processAlive } from "./process-alive";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -3093,5 +3098,870 @@ describe("shell strict argument type validation", () => {
       }
     },
     TIMEOUT,
+  );
+});
+
+const BG_TEST_BIN = process.env.FX_TEST_BIN || FX_BIN;
+const BG_TRACE_SCOPES = "agent,tool,shell,managed-execution,permission,interrupt";
+const BG_DESCRIPTION =
+  "For run: return at once with a session_id (same as yield_time_ms=0). Use for long builds, tests, or servers while you have other work; still ends when fx exits, no exit notice (call action=interact).";
+const BG_ASK_KEYS = [
+  "action",
+  "command",
+  "cwd",
+  "profile",
+  "yield_time_ms",
+  "timeout_ms",
+  "session_id",
+  "force",
+] as const;
+
+type BgShellResult = Omit<ParsedToolResult, "error"> & { error?: ShellError | string; session_id?: string };
+type BgTracker = { markers: string; pidFiles: string[]; releaseFiles: string[]; pids: number[] };
+
+function detectBgDevBuild(bin: string): boolean {
+  if (!existsSync(bin)) return process.env.FX_E2E_BUILD_CHANNEL === "dev";
+  const home = createIsolatedTestHome();
+  try {
+    const fxDir = join(home, ".fx");
+    mkdirSync(fxDir, { recursive: true });
+    const res = bunSpawnFxSync(["status", "--json"], {
+      bin,
+      env: {
+        HOME: home,
+        FX_HOME: fxDir,
+        NO_COLOR: "1",
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+      },
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(
+        `fx status --json failed for ${bin} (exit=${res.exitCode}): ${res.stderr.toString("utf8")}`,
+      );
+    }
+    return JSON.parse(res.stdout.toString("utf8")).build_channel === "dev";
+  } finally {
+    cleanupIsolatedTestHome(home);
+  }
+}
+
+const BG_IS_DEV_BUILD = detectBgDevBuild(BG_TEST_BIN);
+
+function makeBgTracker(fixture: Fixture): BgTracker {
+  const markers = join(fixture.workspace, ".m");
+  mkdirSync(markers, { recursive: true });
+  return { markers, pidFiles: [], releaseFiles: [], pids: [] };
+}
+
+function bgGatedCmd(tracker: BgTracker, name: string, rel: string, token: string, steps = 800): string {
+  const pidFile = join(tracker.markers, `${name}.pid`);
+  const relFile = join(tracker.markers, rel);
+  tracker.pidFiles.push(pidFile);
+  tracker.releaseFiles.push(relFile);
+  return `printf '%s\\n' "$$" > .m/${name}.pid.tmp && mv .m/${name}.pid.tmp .m/${name}.pid; : > .m/${name}.ready; i=0; while [ $i -lt ${steps} ] && [ ! -f .m/${rel} ]; do sleep 0.02; i=$((i+1)); done; echo ${token}; : > .m/${name}.end`;
+}
+
+function bgSleepCmd(tracker: BgTracker, name: string, seconds = 120): string {
+  const pidFile = join(tracker.markers, `${name}.pid`);
+  tracker.pidFiles.push(pidFile);
+  return `printf '%s\\n' "$$" > .m/${name}.pid.tmp && mv .m/${name}.pid.tmp .m/${name}.pid && exec sleep ${seconds}; printf DONE > .m/${name}.done`;
+}
+
+async function waitBgPid(tracker: BgTracker, name: string, timeoutMs = 10_000): Promise<number> {
+  const pidFile = join(tracker.markers, `${name}.pid`);
+  let pid: number | null = null;
+  const ok = await waitForCondition(() => (pid = readPid(pidFile)) !== null, timeoutMs);
+  expect(ok, `timed out waiting for ${pidFile}`).toBe(true);
+  expect(pid).not.toBeNull();
+  tracker.pids.push(pid!);
+  return pid!;
+}
+
+function releaseBgGate(tracker: BgTracker, rel: string): void {
+  const relFile = join(tracker.markers, rel);
+  if (!existsSync(relFile)) writeFileSync(relFile, "go\n");
+}
+
+function trackedAlivePids(tracker: BgTracker): number[] {
+  const seen = new Set<number>(tracker.pids);
+  for (const pf of tracker.pidFiles) {
+    const pid = readPid(pf);
+    if (pid !== null) seen.add(pid);
+  }
+  return [...seen].filter((pid) => processAlive(pid));
+}
+
+async function cleanupBgTracker(tracker: BgTracker): Promise<void> {
+  for (const rf of tracker.releaseFiles) {
+    if (!existsSync(rf)) try { writeFileSync(rf, "go\n"); } catch {}
+  }
+  for (const pid of trackedAlivePids(tracker)) {
+    try { process.kill(pid, "SIGKILL"); } catch {}
+  }
+  await waitForCondition(() => trackedAlivePids(tracker).length === 0, 2_000);
+}
+
+function releaseFixtureNow(fixture: Fixture): void {
+  const idx = activeFixtures.indexOf(fixture);
+  if (idx >= 0) activeFixtures.splice(idx, 1);
+  for (const gateway of fixture.gateways) gateway.stop();
+  const tried = [...fixture.proxy.tried];
+  fixture.proxy.stop();
+  cleanupIsolatedTestHome(fixture.root);
+  expect(tried, "unexpected non-loopback connection attempt").toEqual([]);
+}
+
+function parseBgResult(raw: string | null | undefined, label: string): BgShellResult {
+  expect(raw, `missing tool result for ${label}`).toBeTruthy();
+  return parseToolResultJson<BgShellResult>(raw!);
+}
+
+function bgShellToolFrom(body: string): any {
+  const parsed = JSON.parse(body) as { tools?: Array<{ name?: string }> };
+  return (parsed.tools ?? []).find((t) => t.name === "shell");
+}
+
+function bgDispatchEvents(tracePath: string, callId: string) {
+  return parseTrace(tracePath).filter(
+    (e) => e.scope === "shell" && e.event === "run_dispatch" && e.fields.call_id === callId,
+  );
+}
+
+function bgToolOrder(body: string): string[] {
+  const order: string[] = [];
+  const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  for (const msg of parsed.prompt ?? []) {
+    if (msg.role !== "tool" || !Array.isArray(msg.content)) continue;
+    for (const part of msg.content as Array<Record<string, unknown>>) {
+      if (part.type === "tool-result") order.push(String(part.toolCallId ?? ""));
+    }
+  }
+  return order;
+}
+
+function runBgAsk(
+  fixture: Fixture,
+  gateway: Gateway,
+  prompt: string,
+  options: {
+    modeFlag?: "--full-access" | "--auto" | "--yolo";
+    extraEnv?: Record<string, string | undefined>;
+    bin?: string;
+    timeoutMs?: number;
+  } = {},
+) {
+  const modeFlag = options.modeFlag ?? "--full-access";
+  return runFx(["ask", "--json", "--no-save", modeFlag, prompt], {
+    cwd: fixture.workspace,
+    env: fxEnv(fixture, gateway, {
+      FX_TRACE: "1",
+      FX_TRACE_SCOPES: BG_TRACE_SCOPES,
+      ...options.extraEnv,
+    }),
+    timeoutMs: options.timeoutMs ?? TIMEOUT,
+    bin: options.bin ?? BG_TEST_BIN,
+  });
+}
+
+function bgMulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b_79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+describe("[dev-experiment:run_in_background] shell run_in_background", () => {
+  const devTest = test.skipIf(!BG_IS_DEV_BUILD);
+
+  devTest(
+    "advertises exact run_in_background schema and exit notice",
+    async () => {
+      const fixture = await createFixture();
+      const gateway = makeGateway(fixture, () => fakeGatewayFinalText("SCHEMA_OK"));
+      const run = await runBgAsk(fixture, gateway, "Inspect schema.");
+      expect(run.code, `stderr=${run.stderr}`).toBe(0);
+      expect(gateway.requests.length).toBeGreaterThanOrEqual(1);
+      const shellTool = bgShellToolFrom(gateway.requests[0]!.body);
+      expect(shellTool).toBeDefined();
+      expect(shellTool.description).toContain("Owned sessions end when fx exits");
+      const props = shellTool.inputSchema?.properties ?? {};
+      expect(Object.keys(props)).toEqual([...BG_ASK_KEYS, "run_in_background"]);
+      expect(props.run_in_background).toEqual({
+        type: "boolean",
+        description: BG_DESCRIPTION,
+      });
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "runs two steps in one turn with background command overlapping other work",
+    async () => {
+      const fixture = await createFixture();
+      const tracker = makeBgTracker(fixture);
+      writeFileSync(join(fixture.workspace, "other.txt"), "OTHER_CONTENT\n");
+      const bgCmd = bgGatedCmd(tracker, "bg", "rel", "BG_DONE", 800);
+      let step = 0;
+      let bgSid = "";
+      let bgPid = 0;
+      let failure: unknown;
+      const gateway = makeGateway(fixture, async (body) => {
+        step += 1;
+        try {
+          if (step === 1) {
+            return fakeGatewayToolCall("bg_step1", "shell", {
+              action: "run",
+              command: bgCmd,
+              run_in_background: true,
+              yield_time_ms: 60_000,
+            });
+          }
+          if (step === 2) {
+            const res = parseBgResult(findToolResult(body, "bg_step1"), "bg_step1");
+            expect(res.state, `step1=${JSON.stringify(res)}`).toBe("running");
+            expect(typeof res.session_id).toBe("string");
+            bgSid = res.session_id!;
+            bgPid = await waitBgPid(tracker, "bg");
+            expect(processAlive(bgPid)).toBe(true);
+            expect(existsSync(join(tracker.markers, "bg.end"))).toBe(false);
+            return fakeGatewayToolCall("read_other", "read_file", { path: "other.txt" });
+          }
+          if (step === 3) {
+            const other = findToolResult(body, "read_other") ?? "";
+            expect(other).toContain("OTHER_CONTENT");
+            expect(processAlive(bgPid)).toBe(true);
+            expect(existsSync(join(tracker.markers, "bg.end"))).toBe(false);
+            releaseBgGate(tracker, "rel");
+            return fakeGatewayToolCall("wait_bg", "shell", {
+              action: "interact",
+              session_id: bgSid,
+              yield_time_ms: 30_000,
+            });
+          }
+          const waited = parseBgResult(findToolResult(body, "wait_bg"), "wait_bg");
+          expect(waited.output_delta ?? "", JSON.stringify(waited)).toContain("BG_DONE");
+          expect(existsSync(join(tracker.markers, "bg.end"))).toBe(true);
+        } catch (err) {
+          failure ??= err;
+        }
+        return fakeGatewayFinalText("OVERLAP_DONE");
+      });
+      try {
+        const run = await runBgAsk(fixture, gateway, "Overlap bg command.");
+        if (failure !== undefined) throw failure;
+        expect(run.code, `stderr=${run.stderr}\n${traceTail(fixture.tracePath)}`).toBe(0);
+        expect(step).toBe(4);
+        const events = bgDispatchEvents(fixture.tracePath, "bg_step1");
+        expect(events, traceTail(fixture.tracePath)).toHaveLength(1);
+        expect(events[0]!.fields).toMatchObject({
+          v: "1",
+          tty: "false",
+          bg: "true",
+          requested_ms: "60000",
+          effective_ms: "0",
+          deferred: "false",
+          call_id: "bg_step1",
+        });
+        const trace = readTrace(fixture);
+        expect(trace, traceTail(fixture.tracePath)).not.toContain("shell run yield floored");
+        expect(trace, traceTail(fixture.tracePath)).not.toContain("invalid_context");
+      } finally {
+        await cleanupBgTracker(tracker);
+      }
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "stops still-running background command when fx ask exits and told model",
+    async () => {
+      const fixture = await createFixture();
+      const tracker = makeBgTracker(fixture);
+      const stayCmd = bgSleepCmd(tracker, "stay", 120);
+      let step = 0;
+      let stayPid = 0;
+      let failure: unknown;
+      const gateway = makeGateway(fixture, async (body) => {
+        step += 1;
+        try {
+          if (step === 1) {
+            return fakeGatewayToolCall("stay_run", "shell", {
+              action: "run",
+              command: stayCmd,
+              run_in_background: true,
+            });
+          }
+          const shellTool = bgShellToolFrom(gateway.requests[0]!.body);
+          expect(shellTool?.inputSchema?.properties?.run_in_background?.description).toBe(BG_DESCRIPTION);
+          expect(shellTool?.description).toContain("Owned sessions end when fx exits");
+          const res = parseBgResult(findToolResult(body, "stay_run"), "stay_run");
+          expect(res.state, JSON.stringify(res)).toBe("running");
+          expect(typeof res.session_id).toBe("string");
+          stayPid = await waitBgPid(tracker, "stay");
+          expect(processAlive(stayPid)).toBe(true);
+          expect(existsSync(join(tracker.markers, "stay.done"))).toBe(false);
+        } catch (err) {
+          failure ??= err;
+        }
+        return fakeGatewayFinalText("EXIT_WITHOUT_STOP");
+      });
+      try {
+        const run = await runBgAsk(fixture, gateway, "Leave bg running.");
+        if (failure !== undefined) throw failure;
+        expect(run.code, `stderr=${run.stderr}\n${traceTail(fixture.tracePath)}`).toBe(0);
+        expect(stayPid).toBeGreaterThan(1);
+        const died = await waitForCondition(() => !processAlive(stayPid), 5_000);
+        expect(died, `pid=${stayPid} survived fx ask exit`).toBe(true);
+        expect(existsSync(join(tracker.markers, "stay.done"))).toBe(false);
+        const events = bgDispatchEvents(fixture.tracePath, "stay_run");
+        expect(events, traceTail(fixture.tracePath)).toHaveLength(1);
+        expect(events[0]!.fields).toMatchObject({
+          v: "1",
+          tty: "false",
+          bg: "true",
+          requested_ms: "30000",
+          effective_ms: "0",
+          deferred: "false",
+          call_id: "stay_run",
+        });
+      } finally {
+        await cleanupBgTracker(tracker);
+      }
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "treats false and null as absent and keeps solo floor",
+    async () => {
+      const fixture = await createFixture();
+      let step = 0;
+      let failure: unknown;
+      const gateway = makeGateway(fixture, (body) => {
+        step += 1;
+        try {
+          if (step === 1) {
+            return fakeGatewayToolCall("bg_false", "shell", {
+              action: "run",
+              command: "printf FALSE_OK",
+              run_in_background: false,
+              yield_time_ms: 500,
+            });
+          }
+          if (step === 2) {
+            const res = parseBgResult(findToolResult(body, "bg_false"), "bg_false");
+            expect(res.state, JSON.stringify(res)).toBe("completed");
+            expect(res.output_delta).toBe("FALSE_OK");
+            return fakeGatewayToolCall("bg_null", "shell", {
+              action: "run",
+              command: "printf NULL_OK",
+              run_in_background: null,
+            });
+          }
+          const res = parseBgResult(findToolResult(body, "bg_null"), "bg_null");
+          expect(res.state, JSON.stringify(res)).toBe("completed");
+          expect(res.output_delta).toBe("NULL_OK");
+        } catch (err) {
+          failure ??= err;
+        }
+        return fakeGatewayFinalText("ABSENT_OK");
+      });
+      const run = await runBgAsk(fixture, gateway, "Check false and null.");
+      if (failure !== undefined) throw failure;
+      expect(run.code, `stderr=${run.stderr}\n${traceTail(fixture.tracePath)}`).toBe(0);
+      const evFalse = bgDispatchEvents(fixture.tracePath, "bg_false");
+      expect(evFalse, traceTail(fixture.tracePath)).toHaveLength(1);
+      expect(evFalse[0]!.fields).toMatchObject({
+        v: "1",
+        tty: "false",
+        bg: "false",
+        requested_ms: "500",
+        effective_ms: "10000",
+        deferred: "false",
+      });
+      expect(readTrace(fixture), traceTail(fixture.tracePath)).toContain("shell run yield floored");
+      const evNull = bgDispatchEvents(fixture.tracePath, "bg_null");
+      expect(evNull, traceTail(fixture.tracePath)).toHaveLength(1);
+      expect(evNull[0]!.fields).toMatchObject({
+        v: "1",
+        tty: "false",
+        bg: "false",
+        requested_ms: "30000",
+        effective_ms: "30000",
+        deferred: "false",
+      });
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "ignores run_in_background on interact and stop",
+    async () => {
+      const fixture = await createFixture();
+      const tracker = makeBgTracker(fixture);
+      const cmdI1 = bgGatedCmd(tracker, "i1", "i1_rel", "I1_DONE", 800);
+      const cmdI2 = bgGatedCmd(tracker, "i2", "i2_rel", "I2_DONE", 800);
+      const cmdS1 = bgSleepCmd(tracker, "s1", 120);
+      const cmdS2 = bgSleepCmd(tracker, "s2", 120);
+      let step = 0;
+      let pidS1 = 0;
+      let pidS2 = 0;
+      let failure: unknown;
+      const gateway = makeGateway(fixture, async (body) => {
+        step += 1;
+        try {
+          if (step === 1) {
+            return sseCalls([
+              { id: "start_i1", name: "shell", input: { action: "run", command: cmdI1, run_in_background: true } },
+              { id: "start_i2", name: "shell", input: { action: "run", command: cmdI2, run_in_background: true } },
+            ]);
+          }
+          if (step === 2) {
+            const r1 = parseBgResult(findToolResult(body, "start_i1"), "start_i1");
+            const r2 = parseBgResult(findToolResult(body, "start_i2"), "start_i2");
+            expect(r1.state).toBe("running");
+            expect(r2.state).toBe("running");
+            expect(await waitForCondition(() => existsSync(join(tracker.markers, "i1.ready")) && existsSync(join(tracker.markers, "i2.ready")), 10_000)).toBe(true);
+            releaseBgGate(tracker, "i1_rel");
+            releaseBgGate(tracker, "i2_rel");
+            return sseCalls([
+              { id: "int_t", name: "shell", input: { action: "interact", session_id: r1.session_id, run_in_background: true } },
+              { id: "int_f", name: "shell", input: { action: "interact", session_id: r2.session_id, run_in_background: false } },
+            ]);
+          }
+          if (step === 3) {
+            const ri1 = parseBgResult(findToolResult(body, "int_t"), "int_t");
+            const ri2 = parseBgResult(findToolResult(body, "int_f"), "int_f");
+            expect(ri1.error, JSON.stringify(ri1)).toBeUndefined();
+            expect(ri2.error, JSON.stringify(ri2)).toBeUndefined();
+            expect(ri1.output_delta ?? "").toContain("I1_DONE");
+            expect(ri2.output_delta ?? "").toContain("I2_DONE");
+            return sseCalls([
+              { id: "start_s1", name: "shell", input: { action: "run", command: cmdS1, run_in_background: true } },
+              { id: "start_s2", name: "shell", input: { action: "run", command: cmdS2, run_in_background: true } },
+            ]);
+          }
+          if (step === 4) {
+            const rs1 = parseBgResult(findToolResult(body, "start_s1"), "start_s1");
+            const rs2 = parseBgResult(findToolResult(body, "start_s2"), "start_s2");
+            expect(rs1.state).toBe("running");
+            expect(rs2.state).toBe("running");
+            pidS1 = await waitBgPid(tracker, "s1");
+            pidS2 = await waitBgPid(tracker, "s2");
+            return sseCalls([
+              { id: "stop_t", name: "shell", input: { action: "stop", session_id: rs1.session_id, force: true, run_in_background: true } },
+              { id: "stop_f", name: "shell", input: { action: "stop", session_id: rs2.session_id, force: true, run_in_background: false } },
+            ]);
+          }
+          const st1 = parseBgResult(findToolResult(body, "stop_t"), "stop_t");
+          const st2 = parseBgResult(findToolResult(body, "stop_f"), "stop_f");
+          expect(st1.error, JSON.stringify(st1)).toBeUndefined();
+          expect(st2.error, JSON.stringify(st2)).toBeUndefined();
+        } catch (err) {
+          failure ??= err;
+        }
+        return fakeGatewayFinalText("IGNORE_OK");
+      });
+      try {
+        const run = await runBgAsk(fixture, gateway, "Ignore on interact and stop.");
+        if (failure !== undefined) throw failure;
+        expect(run.code, `stderr=${run.stderr}\n${traceTail(fixture.tracePath)}`).toBe(0);
+        expect(await waitForCondition(() => !processAlive(pidS1) && !processAlive(pidS2), 5_000)).toBe(true);
+      } finally {
+        await cleanupBgTracker(tracker);
+      }
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "rejects invalid run_in_background types before execution and repairs string true",
+    async () => {
+      const badFixture = await createFixture();
+      const badValues: unknown[] = ["yes", 1, []];
+      const badResults = new Map<string, string>();
+      let step = 0;
+      let pendingId: string | null = null;
+      const badGateway = makeGateway(badFixture, (body) => {
+        if (pendingId !== null) {
+          const found = findToolResult(body, pendingId);
+          if (found !== null) badResults.set(pendingId, found);
+          pendingId = null;
+        }
+        const idx = Math.floor(step / 2);
+        const isRead = step % 2 === 1;
+        step += 1;
+        if (idx >= badValues.length) return fakeGatewayFinalText("BAD_DONE");
+        if (isRead) return fakeGatewayToolCall(`sep_${idx}`, "read_file", { path: "ok.txt" });
+        const id = `bad_${idx}`;
+        pendingId = id;
+        return fakeGatewayToolCall(id, "shell", {
+          action: "run",
+          command: `touch canary_${idx}.txt`,
+          run_in_background: badValues[idx],
+        });
+      });
+      const badRun = await runBgAsk(badFixture, badGateway, "Reject invalid types.", { modeFlag: "--auto" });
+      expect(badRun.code, `stderr=${badRun.stderr}`).toBe(0);
+      const badTrace = readTrace(badFixture);
+      for (let i = 0; i < badValues.length; i += 1) {
+        const id = `bad_${i}`;
+        const raw = badResults.get(id);
+        expect(raw, `missing result for ${id}`).toBeDefined();
+        const err = expectInvalidShellRequest(raw!, id);
+        expect((err.problems ?? []).join(" "), raw!).toContain("run_in_background");
+        expect(existsSync(join(badFixture.workspace, `canary_${i}.txt`)), `canary_${i} created`).toBe(false);
+        expectNoExecOrPermission(badTrace, id);
+      }
+
+      const repairFixture = await createFixture();
+      const tracker = makeBgTracker(repairFixture);
+      const gated = bgGatedCmd(tracker, "rep", "rep_rel", "REP_DONE", 800);
+      let rStep = 0;
+      let failure: unknown;
+      const repairGateway = makeGateway(repairFixture, (body) => {
+        rStep += 1;
+        try {
+          if (rStep === 1) {
+            return fakeGatewayToolCall("rep_true", "shell", {
+              action: "run",
+              command: gated,
+              run_in_background: "true",
+              yield_time_ms: 60_000,
+            });
+          }
+          if (rStep === 2) {
+            const res = parseBgResult(findToolResult(body, "rep_true"), "rep_true");
+            expect(res.state, JSON.stringify(res)).toBe("running");
+            expect(typeof res.session_id).toBe("string");
+            return fakeGatewayToolCall("rep_stop", "shell", {
+              action: "stop",
+              session_id: res.session_id,
+              force: true,
+            });
+          }
+        } catch (err) {
+          failure ??= err;
+        }
+        return fakeGatewayFinalText("REPAIR_DONE");
+      });
+      try {
+        const repRun = await runBgAsk(repairFixture, repairGateway, "Repair string true.");
+        if (failure !== undefined) throw failure;
+        expect(repRun.code, `stderr=${repRun.stderr}\n${traceTail(repairFixture.tracePath)}`).toBe(0);
+        const events = bgDispatchEvents(repairFixture.tracePath, "rep_true");
+        expect(events, traceTail(repairFixture.tracePath)).toHaveLength(1);
+        expect(events[0]!.fields).toMatchObject({
+          v: "1",
+          tty: "false",
+          bg: "true",
+          requested_ms: "60000",
+          effective_ms: "0",
+          deferred: "false",
+        });
+      } finally {
+        await cleanupBgTracker(tracker);
+      }
+    },
+    TIMEOUT,
+  );
+
+  devTest(
+    "outside fuzz with fixed seed preserves overlap and trace invariants",
+    async () => {
+      const SEED = 0x5b6a_9103;
+      const COUNT = 24;
+      const bgChoices: Array<boolean | null | undefined> = [true, false, null, undefined];
+      const yieldChoices: Array<number | undefined> = [0, 1, 500, 30_000, 120_000, undefined];
+      const optBoolChoices: Array<boolean | undefined> = [undefined, true, false];
+      const badChoices: unknown[] = ["yes", 1, {}];
+      const pick = <T,>(rng: () => number, items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+
+      for (let i = 0; i < COUNT; i += 1) {
+        const seed = (SEED + i * 197) >>> 0;
+        const rng = bgMulberry32(seed);
+        const tag = `s${i}`;
+        const fixture = await createFixture();
+        const tracker = makeBgTracker(fixture);
+        writeFileSync(join(fixture.workspace, "other.txt"), `OTHER_${tag}\n`);
+
+        type PlannedRun = {
+          id: string;
+          bg: boolean | null | undefined;
+          yieldMs: number | undefined;
+          isGated: boolean;
+          name: string;
+          rel: string;
+          token: string;
+          input: Record<string, unknown>;
+        };
+        const leaveRunning = i % 6 === 0;
+        const runCount = 1 + Math.floor(rng() * 2);
+        const step1: PlannedRun[] = [];
+        for (let k = 0; k < runCount; k += 1) {
+          const bg = leaveRunning && k === 0 ? true : pick(rng, bgChoices);
+          const yieldMs = pick(rng, yieldChoices);
+          const isBgTrue = bg === true;
+          const isGated = isBgTrue || yieldMs === 0;
+          const name = `${tag}_r${k}`;
+          const rel = `${name}_rel`;
+          const token = `TOK_${name}`;
+          const command = isGated
+            ? (leaveRunning && k === 0 ? bgSleepCmd(tracker, name, 60) : bgGatedCmd(tracker, name, rel, token, 800))
+            : `printf ${token}`;
+          const input: Record<string, unknown> = { action: "run", command };
+          if (bg !== undefined) input.run_in_background = bg;
+          if (yieldMs !== undefined) input.yield_time_ms = yieldMs;
+          step1.push({ id: name, bg, yieldMs, isGated, name, rel, token, input });
+        }
+
+        const expectedRuns: Array<{ id: string; bg: boolean; requestedMs: number; solo: boolean; firstShell: boolean }> = step1.map((r, k) => ({
+          id: r.id,
+          bg: r.bg === true,
+          requestedMs: r.yieldMs === undefined ? 30_000 : Math.min(r.yieldMs, 120_000),
+          solo: step1.length === 1,
+          firstShell: k === 0,
+        }));
+        const invalidIds: string[] = [];
+        const canaries: string[] = [];
+        let step2Calls: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
+        const expectedInteractTokens = new Map<string, { token: string; initialDelta: string }>();
+        let leftRunningPid: number | null = null;
+        let step = 0;
+        let failure: unknown;
+
+        const gateway = makeGateway(fixture, async (body) => {
+          step += 1;
+          try {
+            if (step === 1) {
+              return sseCalls(step1.map((r) => ({ id: r.id, name: "shell", input: r.input })));
+            }
+            if (step === 2) {
+              const running: Array<{ plan: PlannedRun; sid: string; initialDelta: string }> = [];
+              for (const plan of step1) {
+                const res = parseBgResult(findToolResult(body, plan.id), plan.id);
+                if (plan.isGated) {
+                  expect(res.state, `${tag} ${plan.id} ${JSON.stringify(res)}`).toBe("running");
+                  expect(typeof res.session_id).toBe("string");
+                  expect(existsSync(join(tracker.markers, `${plan.name}.end`))).toBe(false);
+                  if (leaveRunning && plan.name === `${tag}_r0`) {
+                    leftRunningPid = await waitBgPid(tracker, plan.name);
+                  } else {
+                    running.push({ plan, sid: res.session_id!, initialDelta: res.output_delta ?? "" });
+                  }
+                } else if (res.state === "running" && plan.yieldMs !== undefined && plan.yieldMs <= 500 && step1.length > 1) {
+                  expect(typeof res.session_id).toBe("string");
+                  running.push({ plan, sid: res.session_id!, initialDelta: res.output_delta ?? "" });
+                } else {
+                  expect(res.state, `${tag} ${plan.id} ${JSON.stringify(res)}`).toBe("completed");
+                  expect(res.output_delta ?? "").toContain(plan.token);
+                }
+              }
+
+              const ops: Array<{ id: string; name: string; input: Record<string, unknown> }> = [];
+              ops.push({ id: `${tag}_rd`, name: "read_file", input: { path: "other.txt" } });
+              if (rng() < 0.6) {
+                const fastId = `${tag}_fast`;
+                const fastBg = rng() < 0.5 ? false : undefined;
+                const fastInput: Record<string, unknown> = { action: "run", command: `printf FAST_${tag}` };
+                if (fastBg !== undefined) fastInput.run_in_background = fastBg;
+                ops.push({ id: fastId, name: "shell", input: fastInput });
+                expectedRuns.push({ id: fastId, bg: false, requestedMs: 30_000, solo: false, firstShell: true });
+              }
+              if (i % 2 === 0) {
+                const badId = `${tag}_bad`;
+                const canary = `canary_${tag}.txt`;
+                invalidIds.push(badId);
+                canaries.push(canary);
+                ops.push({
+                  id: badId,
+                  name: "shell",
+                  input: { action: "run", command: `touch ${canary}`, run_in_background: badChoices[i % badChoices.length] },
+                });
+              }
+              for (const item of running) {
+                const extraBg = pick(rng, optBoolChoices);
+                if (rng() < 0.5) {
+                  releaseBgGate(tracker, item.plan.rel);
+                  const intId = `${item.plan.name}_int`;
+                  const input: Record<string, unknown> = { action: "interact", session_id: item.sid };
+                  if (extraBg !== undefined) input.run_in_background = extraBg;
+                  ops.push({ id: intId, name: "shell", input });
+                  expectedInteractTokens.set(intId, { token: item.plan.token, initialDelta: item.initialDelta });
+                } else {
+                  const stopId = `${item.plan.name}_stop`;
+                  const input: Record<string, unknown> = { action: "stop", session_id: item.sid, force: true };
+                  if (extraBg !== undefined) input.run_in_background = extraBg;
+                  ops.push({ id: stopId, name: "shell", input });
+                }
+              }
+              step2Calls = ops;
+              return sseCalls(step2Calls);
+            }
+            const order = bgToolOrder(body);
+            expect(order.slice(-step2Calls.length), `${tag} step2 order`).toEqual(step2Calls.map((c) => c.id));
+            expect(findToolResult(body, `${tag}_rd`) ?? "").toContain(`OTHER_${tag}`);
+            for (const c of step2Calls) {
+              if (c.name !== "shell") continue;
+              const raw = findToolResult(body, c.id);
+              expect(raw, `${tag} missing ${c.id}`).toBeTruthy();
+              if (invalidIds.includes(c.id)) {
+                expectInvalidShellRequest(raw!, `${tag} ${c.id}`);
+              } else {
+                const parsed = parseBgResult(raw, `${tag} ${c.id}`);
+                const okError =
+                  parsed.error === undefined ||
+                  (c.input.action === "stop" && parsed.state === "stopped" && parsed.error === "CancelledBeforeExecution");
+                expect(okError, `${tag} ${c.id} ${raw}`).toBe(true);
+                expect(raw!, `${tag} ${c.id}`).not.toContain("ExecutionBusy");
+                const expected = expectedInteractTokens.get(c.id);
+                if (expected) {
+                  expect(expected.initialDelta + (parsed.output_delta ?? ""), `${tag} ${c.id}`).toContain(expected.token);
+                }
+              }
+            }
+          } catch (err) {
+            failure ??= err;
+          }
+          return fakeGatewayFinalText(`FUZZ_${tag}`);
+        });
+
+        try {
+          const runStartMs = performance.now();
+          const run = await runBgAsk(fixture, gateway, `Fuzz ${tag}.`);
+          const runElapsedMs = Math.ceil(performance.now() - runStartMs);
+          if (failure !== undefined) throw failure;
+          expect(run.code, `stderr=${run.stderr}`).toBe(0);
+          expect(run.stderr).not.toMatch(/panic|SIGSEGV|SIGABRT|fatal/i);
+          if (leftRunningPid !== null) {
+            expect(await waitForCondition(() => !processAlive(leftRunningPid!), 5_000), `leftRunning pid=${leftRunningPid} alive`).toBe(true);
+          }
+          expect(await waitForCondition(() => trackedAlivePids(tracker).length === 0, 5_000), `leaked pids`).toBe(true);
+          for (const canary of canaries) {
+            expect(existsSync(join(fixture.workspace, canary)), `${canary} created`).toBe(false);
+          }
+          const trace = readTrace(fixture);
+          expect(trace).not.toContain("invalid_context");
+          for (const exp of expectedRuns) {
+            const ev = bgDispatchEvents(fixture.tracePath, exp.id);
+            expect(ev, `dispatch count for ${exp.id}`).toHaveLength(1);
+            const f = ev[0]!.fields;
+            expect(f.v).toBe("1");
+            expect(f.tty).toBe("false");
+            expect(f.bg).toBe(String(exp.bg));
+            expect(f.requested_ms).toBe(String(exp.requestedMs));
+            const eff = Number(f.effective_ms);
+            if (exp.bg) {
+              expect(eff, `${exp.id} effective_ms`).toBe(0);
+              expect(f.deferred, `${exp.id} deferred`).toBe("false");
+            } else {
+              const candidates = exp.solo
+                ? [exp.requestedMs > 0 && exp.requestedMs < 10_000 ? 10_000 : exp.requestedMs]
+                : exp.requestedMs > 0 && exp.requestedMs < 10_000
+                  ? [exp.requestedMs, 10_000]
+                  : [exp.requestedMs];
+              // A later shell call in the same step is clamped by the remaining 120 s step-wait budget.
+              const minBudget = exp.firstShell ? 120_000 : Math.max(0, 120_000 - runElapsedMs - 5);
+              const okEff = candidates.some((want) => eff >= Math.min(want, minBudget) && eff <= want);
+              expect(okEff, `${exp.id} effective_ms=${eff} req=${exp.requestedMs} minBudget=${minBudget} firstShell=${exp.firstShell}`).toBe(true);
+            }
+          }
+          for (const badId of invalidIds) {
+            expectNoExecOrPermission(trace, badId);
+            expect(bgDispatchEvents(fixture.tracePath, badId)).toEqual([]);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(`seed=0x${seed.toString(16)} ${tag}: ${msg}\n${traceTail(fixture.tracePath)}`);
+        } finally {
+          await cleanupBgTracker(tracker);
+          releaseFixtureNow(fixture);
+        }
+      }
+    },
+    120_000,
+  );
+});
+
+describe("shell run_in_background stable gate", () => {
+  const stableTest = test.skipIf(BG_IS_DEV_BUILD);
+
+  stableTest(
+    "omits run_in_background from schema and rejects it on all actions",
+    async () => {
+      const fixture = await createFixture();
+      const baseCases = [
+        { action: "run", base: { action: "run", command: "touch canary_r.txt" }, canary: "canary_r.txt" },
+        { action: "interact", base: { action: "interact", session_id: "s1" }, canary: null },
+        { action: "stop", base: { action: "stop", session_id: "s1" }, canary: null },
+      ] as const;
+      const calls: Array<{ id: string; input: Record<string, unknown>; fooKey: string; isFoo: boolean }> = [];
+      for (const c of baseCases) {
+        const fooId = `foo_${c.action}`;
+        calls.push({ id: fooId, input: { ...c.base, foo: true }, fooKey: fooId, isFoo: true });
+        for (const [idx, val] of ([true, false, 1] as const).entries()) {
+          calls.push({
+            id: `bg_${c.action}_${idx}`,
+            input: { ...c.base, run_in_background: val },
+            fooKey: fooId,
+            isFoo: false,
+          });
+        }
+      }
+      const results = new Map<string, string>();
+      let step = 0;
+      let pendingId: string | null = null;
+      const gateway = makeGateway(fixture, (body) => {
+        if (pendingId !== null) {
+          const found = findToolResult(body, pendingId);
+          if (found !== null) results.set(pendingId, found);
+          pendingId = null;
+        }
+        const idx = Math.floor(step / 2);
+        const isRead = step % 2 === 1;
+        step += 1;
+        if (idx >= calls.length) return fakeGatewayFinalText("STABLE_DONE");
+        if (isRead) return fakeGatewayToolCall(`sep_${idx}`, "read_file", { path: "ok.txt" });
+        const entry = calls[idx]!;
+        pendingId = entry.id;
+        return fakeGatewayToolCall(entry.id, "shell", entry.input);
+      });
+      const run = await runBgAsk(fixture, gateway, "Check stable gate.", { modeFlag: "--auto" });
+      expect(run.code, `stderr=${run.stderr}`).toBe(0);
+      const shellTool = bgShellToolFrom(gateway.requests[0]!.body);
+      expect(shellTool).toBeDefined();
+      expect(Object.keys(shellTool.inputSchema?.properties ?? {})).toEqual([...BG_ASK_KEYS]);
+      expect(shellTool.inputSchema?.properties?.run_in_background).toBeUndefined();
+      expect(JSON.stringify(shellTool)).not.toContain("still ends when fx exits");
+
+      const compareBin = process.env.FX_COMPARE_STABLE_BIN;
+      if (compareBin) {
+        const cmpFixture = await createFixture();
+        const cmpGateway = makeGateway(cmpFixture, () => fakeGatewayFinalText("CMP_OK"));
+        const cmpRun = await runBgAsk(cmpFixture, cmpGateway, "Compare stable schema.", { bin: compareBin });
+        expect(cmpRun.code, `stderr=${cmpRun.stderr}`).toBe(0);
+        const cmpShell = bgShellToolFrom(cmpGateway.requests[0]!.body);
+        expect(JSON.stringify(shellTool)).toBe(JSON.stringify(cmpShell));
+      }
+
+      const trace = readTrace(fixture);
+      for (const entry of calls) {
+        const raw = results.get(entry.id);
+        expect(raw, `missing result for ${entry.id}`).toBeDefined();
+        expectInvalidShellRequest(raw!, entry.id);
+        expectNoExecOrPermission(trace, entry.id);
+        if (!entry.isFoo) {
+          const fooRaw = results.get(entry.fooKey)!;
+          expect(raw, entry.id).toBe(fooRaw.replace("foo", "run_in_background"));
+        }
+      }
+      expect(existsSync(join(fixture.workspace, "canary_r.txt"))).toBe(false);
+    },
+    TIMEOUT * 2,
   );
 });

@@ -113,7 +113,11 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
     .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press enter, not a backslash and n." },
     .{ .name = "force", .json_type = .boolean, .description = "For stop: kill immediately." },
-};
+} ++ run_in_background_properties;
+
+const run_in_background_properties = if (shell_impl.has_run_in_background) [_]model_tool_schema.Property{
+    .{ .name = "run_in_background", .json_type = .boolean, .description = "For run: return at once with a session_id (same as yield_time_ms=0). Use for long builds, tests, or servers while you have other work; still ends when fx exits, no exit notice (call action=interact)." },
+} else [_]model_tool_schema.Property{};
 
 // Sessions that cannot keep a terminal open drop the tty fields.
 const shell_process_properties = [_]model_tool_schema.Property{
@@ -125,7 +129,7 @@ const shell_process_properties = [_]model_tool_schema.Property{
     shell_properties[7],
     shell_properties[9],
     shell_properties[11],
-};
+} ++ run_in_background_properties;
 
 const packed_schemas = model_tool_schema.packMany(.{
     .toolbox = model_tool_schema.ObjectSchemaSpec{
@@ -953,9 +957,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3c85af4084aa32c6f22f0a07b3ebc5ac2c968d9c1fb258fe96bf4ee28e2cc4c0"
+            "e43033cf574d225ca5389f7d0b3d403f1df2fd8c4e07edadecc1fa3ce4b23268"
         else
-            "804ec8ce14160d6b8c336def711d8735dcc0d82aaaf111c252b0f4a01f1b595b",
+            "e1470bc02d893b0bb90d38a07ffa45465dbce8912eb8917e53e3b696ceea7b51",
         &actual_hex,
     );
 }
@@ -1172,6 +1176,51 @@ test "shell schema fields match the runtime action contract" {
     }
     for ([_][]const u8{ "shell", "tty", "reload", "chars" }) |name| {
         try std.testing.expect(schemaPropertyIndex(process_schema, name) == null);
+    }
+}
+
+test "shell run_in_background schema matches contract" {
+    const has_bg = experiment_build.native and !host_target.is_wasm;
+    const expected_desc = "For run: return at once with a session_id (same as yield_time_ms=0). Use for long builds, tests, or servers while you have other work; still ends when fx exits, no exit notice (call action=interact).";
+    comptime std.debug.assert(expected_desc.len == 199);
+    const alloc = std.testing.allocator;
+    const runner_included = experiment_build.included and !host_target.is_wasm;
+    inline for (.{
+        .{ .schema = shell.model_schema, .has_runner_field = false },
+        .{ .schema = shell_process_only.model_schema, .has_runner_field = false },
+        .{ .schema = shellSpecFor(.{ .runner = true }).model_schema, .has_runner_field = runner_included },
+        .{ .schema = shellSpecFor(.{ .process_only = true, .runner = true }).model_schema, .has_runner_field = runner_included },
+    }) |case| {
+        const json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(alloc, case.schema);
+        defer alloc.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        const props = parsed.value.object.get("inputSchema").?.object.get("properties").?.object;
+        const keys = props.keys();
+        if (!has_bg) {
+            try std.testing.expect(props.get("run_in_background") == null);
+            try std.testing.expect(schemaPropertyIndex(case.schema.input_schema, "run_in_background") == null);
+            continue;
+        }
+        try std.testing.expect(schemaPropertyIndex(case.schema.input_schema, "run_in_background") != null);
+        const prop = props.get("run_in_background") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("boolean", prop.object.get("type").?.string);
+        const desc = prop.object.get("description").?.string;
+        try std.testing.expectEqualStrings(expected_desc, desc);
+        try std.testing.expect(std.mem.startsWith(u8, desc, "For run: "));
+        var force_idx: ?usize = null;
+        var bg_idx: ?usize = null;
+        for (keys, 0..) |key, idx| {
+            if (std.mem.eql(u8, key, "force")) force_idx = idx;
+            if (std.mem.eql(u8, key, "run_in_background")) bg_idx = idx;
+        }
+        try std.testing.expectEqual((force_idx orelse return error.TestUnexpectedResult) + 1, bg_idx orelse return error.TestUnexpectedResult);
+        if (case.has_runner_field) {
+            try std.testing.expectEqualStrings("runner", keys[keys.len - 1]);
+            try std.testing.expectEqualStrings("run_in_background", keys[keys.len - 2]);
+        } else {
+            try std.testing.expectEqualStrings("run_in_background", keys[keys.len - 1]);
+        }
     }
 }
 
