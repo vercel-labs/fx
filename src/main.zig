@@ -6574,9 +6574,18 @@ noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8
             return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
         }
         const err = std.posix.errno(-1);
-        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR and (!allow_inaccessible or (err != .ACCES and err != .PERM) or std.c.readlink(c_buf[0..prefix.len :0].ptr, &join_buf, 1) >= 0))) return null;
+        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR and (!allow_inaccessible or (err != .ACCES and err != .PERM) or isSymlinkRaw(c_buf[0..prefix.len :0].ptr)))) return null;
         end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
     }
+}
+
+fn isSymlinkRaw(path_z: [*:0]const u8) bool {
+    var probe: [1]u8 = undefined;
+    if (comptime builtin.target.os.tag == .macos) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(std.c.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) return std.c.S.ISLNK(st.mode);
+    }
+    return std.c.readlink(path_z, &probe, 1) >= 0;
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or

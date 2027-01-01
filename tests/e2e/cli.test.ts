@@ -6790,6 +6790,30 @@ describe("cli: status", () => {
         expect({ symHome, code: symRes.code }).toEqual({ symHome, code: 1 });
         expect(lstatSync(root).mode & 0o777).toBe(0o755);
       }
+      // On macOS, a chmod -h 0000 symlink (or deny-read ACL) is still a live HOME and must fail closed.
+      if (platform() === "darwin") {
+        const symNoRead = join(outer, "sym-noread");
+        const symMidNoRead = join(outer, "sym-mid-noread");
+        symlinkSync(ws, symNoRead);
+        symlinkSync(root, symMidNoRead);
+        expect(spawnSync("/bin/chmod", ["-h", "0000", symNoRead, symMidNoRead]).status).toBe(0);
+        try {
+          for (const [h, fxh, checkDir] of [
+            [symNoRead, root, root],
+            [symNoRead, ws, ws],
+            [join(symMidNoRead, "ws"), root, root],
+          ] as const) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: ws,
+              env: { ...baseEnv, HOME: h, FX_HOME: fxh },
+            });
+            expect({ h, fxh, code: res.code }).toEqual({ h, fxh, code: 1 });
+            expect(lstatSync(checkDir).mode & 0o777).toBe(0o755);
+          }
+        } finally {
+          spawnSync("/bin/chmod", ["-h", "0755", symNoRead, symMidNoRead]);
+        }
+      }
       // Unreadable FX_HOME still fails closed.
       const lockedFx = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: ws, FX_HOME: lockedSub } });
       expect(lockedFx.code).toBe(1);
