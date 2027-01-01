@@ -2293,6 +2293,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
+        const clockFile = join(home, "usage-clock");
+        writeUsageClock(clockFile, USAGE_NOW_MS);
         writeSeededKeyedFxAuth(home, "team_old", base);
         const before = profileFilesWithoutLocks(home);
         const run = runInPty({
@@ -2302,7 +2304,11 @@ describe("cli: closed terminal", () => {
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
           closeWhen: budgetAsked.promise,
-          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+          env: {
+            ...localVercelEnv(home, base),
+            AI_GATEWAY_API_KEY: undefined,
+            FX_TEST_USAGE_CLOCK_FILE: clockFile,
+          },
         });
         const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
         expect(first).toBe("budget");
