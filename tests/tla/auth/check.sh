@@ -231,7 +231,8 @@ $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
 $LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
 $LPT-mutant-b-process-account-first $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
 $LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
-$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs
+$LPT-design-b-sign-in-gate $LPT-mutant-b-digest-after-write $LPT-mutant-b-picker-inactive"
 LPT_COMPARED="$LPT-design-b-window $LPT-design-b-chat-renew-chat"
 # A refused renewal on "L" needs four events, so it has its own config.
 LPT_REFUSAL="$LPT-design-b-legacy-refusal"
@@ -252,7 +253,8 @@ $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
 $LPT-mutant-b-mismatch-drops-record $LPT-mutant-b-send-record-team $LPT-mutant-b-pick-skips-learn
 $LPT-mutant-b-learn-from-record-token $LPT-mutant-b-adopt-on-no-answer
 $LPT-mutant-b-trust-process-check $LPT-mutant-b-mark-record-from-turn
-$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs"
+$LPT-mutant-b-keep-unbound-turn-token $LPT-mutant-b-keep-when-process-differs
+$LPT-design-b-sign-in-gate $LPT-mutant-b-digest-after-write $LPT-mutant-b-picker-inactive"
 LPT_PR_1="$LPT-design-b-legacy-account"
 LPT_PR_2="$LPT-design-b-limit"
 LPT_PR_3="$LPT-mutant-b-process-account-first"
@@ -380,6 +382,9 @@ LoginPerTeamMC LoginPerTeam-mutant-b-trust-process-check NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-mutant-b-mark-record-from-turn NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-mutant-b-keep-unbound-turn-token NoSilentAccountSwitch
 LoginPerTeamMC LoginPerTeam-mutant-b-keep-when-process-differs NoSilentAccountSwitch
+LoginPerTeamMC LoginPerTeam-design-b-sign-in-gate -
+LoginPerTeamMC LoginPerTeam-mutant-b-digest-after-write NoEarlyOwnResend
+LoginPerTeamMC LoginPerTeam-mutant-b-picker-inactive GateTeamPickerVisible
 LoginPerTeamMC LoginPerTeam-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 LoginPerTeamMC LoginPerTeam-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 SubscriptionRefresh refresh -

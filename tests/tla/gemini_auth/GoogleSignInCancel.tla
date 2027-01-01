@@ -54,7 +54,12 @@ CONSTANTS
                          \* that published its end, until its worker returns)
     MutexHeldAcrossWait, \* completeToken holds SignInRuntime.mutex while the save waits
     CancellableLockWait, \* the save's lock wait ends once a cancel is recorded
-    MaxOtherHolds        \* how many times another fx takes google-auth.lock
+    MaxOtherHolds,       \* how many times another fx takes google-auth.lock
+    ModelSaveGate,       \* split Write/Publish and model digest, write failure, peek, and picker visibility
+    DigestPlace,         \* where saved_token_digest is recorded: "gate" or "after_write"
+    ClearDigestOnFail,   \* whether endFailedSave clears saved_token_digest after a failed write
+    TooLatePopCloses,    \* whether a too-late pop/close during saving/succeeded hides the picker as foreign
+    TeamPickerActivates  \* whether opening the team picker after sign-in activates picker_active
 
 ASSUME CheckPlace \in {"none", "before_lock", "under_lock"}
 ASSUME SaveFailMapping \in {"never", "cancel_error", "after_cancel"}
@@ -63,6 +68,11 @@ ASSUME AwaitSaveCovers \in {"saving_only", "published_end"}
 ASSUME MutexHeldAcrossWait \in BOOLEAN
 ASSUME CancellableLockWait \in BOOLEAN
 ASSUME MaxOtherHolds \in Nat
+ASSUME ModelSaveGate \in BOOLEAN
+ASSUME DigestPlace \in {"gate", "after_write"}
+ASSUME ClearDigestOnFail \in BOOLEAN
+ASSUME TooLatePopCloses \in BOOLEAN
+ASSUME TeamPickerActivates \in BOOLEAN
 
 None == "none"
 Ended == {"succeeded", "failed", "cancelled"}
@@ -83,15 +93,22 @@ VARIABLES
     told,            \* what the CLI told the person
     cancelReturned,  \* what SignInRuntime.cancel returned
     recordedEarly,   \* the CLI's cancel took the mutex before the save began to write
-    killed
+    killed,
+    digestSet,       \* SignInRuntime.saved_token_digest holds this sign-in's token
+    falseForeign,    \* a waiting worker saw the saved token before digestSet and treated it as another fx
+    pickerActive,    \* AuthRuntime.picker_active
+    teamPickerOpen,  \* openSignedInTeamPicker ran after sign-in succeeded
+    falseClose,      \* a too-late pop/close hid the picker or emitted the foreign-session notice
+    pickerDismissed  \* ClosePicker already fired (bounds the optional dismissal step)
 
+gateVars == <<digestSet, falseForeign, pickerActive, teamPickerOpen, falseClose, pickerDismissed>>
 vars == <<worker, granted, kept, saved, state, cancelRequested, mutex, lock, otherHolds,
-          person, signalled, told, cancelReturned, recordedEarly, killed>>
+          person, signalled, told, cancelReturned, recordedEarly, killed, gateVars>>
 workerVars == <<worker, granted, kept, saved, state, mutex, lock>>
 personVars == <<person, signalled, told, cancelReturned, recordedEarly>>
 
 TypeOK ==
-    /\ worker \in BeforeWrite \cup {"writing", "finishing", "done", "dead"}
+    /\ worker \in BeforeWrite \cup {"writing", "written", "finishing", "done", "dead"}
     /\ granted \in BOOLEAN
     /\ kept \in BOOLEAN
     /\ saved \in BOOLEAN
@@ -106,6 +123,12 @@ TypeOK ==
     /\ cancelReturned \in BOOLEAN
     /\ recordedEarly \in BOOLEAN
     /\ killed \in BOOLEAN
+    /\ digestSet \in BOOLEAN
+    /\ falseForeign \in BOOLEAN
+    /\ pickerActive \in BOOLEAN
+    /\ teamPickerOpen \in BOOLEAN
+    /\ falseClose \in BOOLEAN
+    /\ pickerDismissed \in BOOLEAN
 
 Init ==
     /\ worker = "exchanging"
@@ -123,6 +146,12 @@ Init ==
     /\ cancelReturned = FALSE
     /\ recordedEarly = FALSE
     /\ killed = FALSE
+    /\ digestSet = FALSE
+    /\ falseForeign = FALSE
+    /\ pickerActive = TRUE
+    /\ teamPickerOpen = FALSE
+    /\ falseClose = FALSE
+    /\ pickerDismissed = FALSE
 
 Alive == ~killed
 
@@ -226,24 +255,51 @@ Gate ==
               IF SaveMayWrite
                 THEN /\ state' = "saving"
                      /\ worker' = "writing"
+                     /\ digestSet' = IF ModelSaveGate /\ DigestPlace = "gate" THEN TRUE ELSE digestSet
                      /\ UNCHANGED <<kept, saved, lock, mutex>>
                 ELSE /\ SaveFailed(TRUE)
                      /\ lock' = None
+                     /\ UNCHANGED digestSet
          [] OTHER ->
               /\ worker' = "writing"
-              /\ UNCHANGED <<kept, saved, state, lock, mutex>>
-    /\ UNCHANGED granted
+              /\ UNCHANGED <<kept, saved, state, lock, mutex, digestSet>>
+    /\ UNCHANGED <<granted, falseForeign, pickerActive, teamPickerOpen, falseClose, pickerDismissed>>
 
-\* The write lands; completeToken then publishes the login under the mutex,
-\* unless a cancel retired the attempt first. The worker has not returned yet.
+\* The write lands and releases the store lock. With ModelSaveGate, publishing
+\* the completion under the runtime mutex is a separate step (Publish), so a
+\* waiting worker can peek the stored token in between.
 Write ==
     /\ Alive /\ worker = "writing" /\ CanTakeMutex
     /\ saved' = TRUE
+    /\ lock' = None
+    /\ IF ModelSaveGate
+         THEN /\ worker' = "written"
+              /\ UNCHANGED <<state, mutex>>
+         ELSE /\ state' = IF Retired THEN state ELSE "succeeded"
+              /\ worker' = "finishing"
+              /\ mutex' = None
+    /\ UNCHANGED <<granted, kept, gateVars>>
+
+\* After save() returns, completeToken takes the runtime mutex and publishes
+\* "succeeded". The old order (DigestPlace = "after_write") set the token
+\* digest only here, after the store lock was already released.
+Publish ==
+    /\ Alive /\ ModelSaveGate /\ worker = "written" /\ CanTakeMutex
     /\ state' = IF Retired THEN state ELSE "succeeded"
+    /\ digestSet' = IF DigestPlace = "after_write" /\ ~Retired THEN TRUE ELSE digestSet
     /\ worker' = "finishing"
+    /\ mutex' = None
+    /\ UNCHANGED <<granted, kept, saved, lock, falseForeign, pickerActive, teamPickerOpen, falseClose, pickerDismissed>>
+
+\* The write fails after passing the gate (endFailedSave .failed branch).
+WriteFails ==
+    /\ Alive /\ ModelSaveGate /\ worker = "writing" /\ CanTakeMutex
+    /\ state' = IF Retired THEN state ELSE "failed"
+    /\ digestSet' = IF ClearDigestOnFail THEN FALSE ELSE digestSet
+    /\ worker' = "done"
     /\ lock' = None
     /\ mutex' = None
-    /\ UNCHANGED <<granted, kept>>
+    /\ UNCHANGED <<granted, kept, saved, falseForeign, pickerActive, teamPickerOpen, falseClose, pickerDismissed>>
 
 \* The worker tells deps.finish, then returns and sets Attempt.done. (The ends
 \* that write nothing do the same; no too-late cancel precedes them, so the
@@ -254,8 +310,10 @@ Return ==
     /\ UNCHANGED <<granted, kept, saved, state, mutex, lock>>
 
 WorkerStep ==
-    /\ (Exchange \/ ExchangeStopped \/ ExchangeFails \/ BeginSave \/ TakeLock
-        \/ LockWaitStops \/ LockGivesUp \/ Gate \/ Write \/ Return)
+    /\ (\/ /\ (Exchange \/ ExchangeStopped \/ ExchangeFails \/ BeginSave \/ TakeLock
+               \/ LockWaitStops \/ LockGivesUp \/ Return)
+           /\ UNCHANGED gateVars
+        \/ Gate \/ Write \/ Publish \/ WriteFails)
     /\ UNCHANGED <<cancelRequested, otherHolds, personVars, killed>>
 
 \* ---- the person and the CLI loop ----
@@ -282,13 +340,21 @@ StartRead ==
     /\ person' = "reading"
     /\ UNCHANGED <<signalled, told, cancelReturned, recordedEarly, cancelRequested>>
 
+OpenTeamPickerIfSignedIn(outcome) ==
+    IF ModelSaveGate /\ outcome = "signed_in"
+      THEN /\ teamPickerOpen' = TRUE
+           /\ pickerActive' = (pickerActive \/ TeamPickerActivates)
+           /\ UNCHANGED <<digestSet, falseForeign, falseClose, pickerDismissed>>
+      ELSE UNCHANGED gateVars
+
 FinishRead ==
     /\ Alive /\ person = "reading" /\ mutex = None
     /\ IF PollSeesEnd
          THEN /\ told' = Outcome(state)
               /\ person' = "told"
+              /\ OpenTeamPickerIfSignedIn(Outcome(state))
          ELSE /\ person' = "sleeping"
-              /\ UNCHANGED told
+              /\ UNCHANGED <<told, gateVars>>
     /\ UNCHANGED <<signalled, cancelReturned, recordedEarly, cancelRequested>>
 
 \* cancel takes the mutex and returns without waiting for the worker. After the
@@ -303,6 +369,11 @@ CancelTakesMutex ==
          ELSE /\ cancelRequested' = TRUE
               /\ cancelReturned' = (state = "polling")
               /\ state' = IF state = "polling" THEN "cancelled" ELSE state
+    /\ IF ModelSaveGate /\ state \in {"saving", "succeeded"} /\ TooLatePopCloses
+         THEN /\ pickerActive' = FALSE
+              /\ falseClose' = TRUE
+              /\ UNCHANGED <<digestSet, falseForeign, teamPickerOpen, pickerDismissed>>
+         ELSE UNCHANGED gateVars
     /\ person' = "reporting"
     /\ UNCHANGED <<signalled, told>>
 
@@ -314,18 +385,40 @@ Report ==
     /\ Alive /\ person = "reporting"
     /\ \/ /\ cancelReturned \/ ~CliTrustsCancel
           /\ told' = "cancelled"
+          /\ UNCHANGED gateVars
        \/ /\ ~cancelReturned /\ CliTrustsCancel
           /\ AwaitSaveEnded /\ mutex = None
-          /\ told' = IF PollSeesEnd THEN Outcome(state) ELSE "cancelled"
+          /\ LET outcome == IF PollSeesEnd THEN Outcome(state) ELSE "cancelled"
+             IN /\ told' = outcome
+                /\ OpenTeamPickerIfSignedIn(outcome)
     /\ person' = "told"
     /\ UNCHANGED <<signalled, cancelReturned, recordedEarly, cancelRequested>>
 
 \* cancel sets the state while it holds the mutex, so the gate sees it too.
 PersonStep ==
-    \/ /\ (PressCtrlC \/ SeeCtrlC \/ StartRead \/ FinishRead \/ Report)
+    \/ /\ (PressCtrlC \/ SeeCtrlC \/ StartRead)
+       /\ UNCHANGED <<workerVars, otherHolds, killed, gateVars>>
+    \/ /\ (FinishRead \/ Report)
        /\ UNCHANGED <<workerVars, otherHolds, killed>>
     \/ /\ CancelTakesMutex
        /\ UNCHANGED <<worker, granted, kept, saved, mutex, lock, otherHolds, killed>>
+
+\* A waiting worker checks the stored credential before the team is chosen.
+PeekStored ==
+    /\ Alive /\ ModelSaveGate /\ saved /\ ~teamPickerOpen /\ ~digestSet /\ ~falseForeign
+    /\ falseForeign' = TRUE
+    /\ UNCHANGED <<workerVars, cancelRequested, otherHolds, personVars, killed,
+                   digestSet, pickerActive, teamPickerOpen, falseClose, pickerDismissed>>
+
+\* Another UI path (such as closePicker on recovery Esc or composer edit) hides
+\* the picker while the sign-in is already saving or succeeded.
+ClosePicker ==
+    /\ Alive /\ ModelSaveGate /\ state \in {"saving", "succeeded"}
+    /\ pickerActive /\ ~pickerDismissed /\ person \notin {"told", "dead"}
+    /\ pickerActive' = FALSE
+    /\ pickerDismissed' = TRUE
+    /\ UNCHANGED <<workerVars, cancelRequested, otherHolds, personVars, killed,
+                   digestSet, falseForeign, teamPickerOpen, falseClose>>
 
 \* ---- the environment ----
 
@@ -334,13 +427,13 @@ OtherTakesLock ==
     /\ lock' = "other"
     /\ otherHolds' = otherHolds + 1
     /\ UNCHANGED <<worker, granted, kept, saved, state, cancelRequested, mutex,
-                   personVars, killed>>
+                   personVars, killed, gateVars>>
 
 OtherFreesLock ==
     /\ lock = "other"
     /\ lock' = None
     /\ UNCHANGED <<worker, granted, kept, saved, state, cancelRequested, mutex, otherHolds,
-                   personVars, killed>>
+                   personVars, killed, gateVars>>
 
 \* kill -9: the kernel frees the lock; a write that had not landed is lost.
 Kill ==
@@ -351,12 +444,12 @@ Kill ==
     /\ lock' = IF lock = "worker" THEN None ELSE lock
     /\ mutex' = None
     /\ UNCHANGED <<granted, kept, saved, state, cancelRequested, otherHolds,
-                   signalled, told, cancelReturned, recordedEarly>>
+                   signalled, told, cancelReturned, recordedEarly, gateVars>>
 
 Finished == person \in {"told", "dead"}
 
 Next ==
-    \/ WorkerStep \/ PersonStep
+    \/ WorkerStep \/ PersonStep \/ PeekStored \/ ClosePicker
     \/ OtherTakesLock \/ OtherFreesLock \/ Kill
     \/ (Finished /\ UNCHANGED vars)
 
@@ -379,6 +472,14 @@ InputNeverWaitsOnStore ==
 
 CancelStopsLockWait ==
     (Alive /\ cancelRequested /\ worker = "waitlock" /\ lock = "other") => ENABLED LockWaitStops
+
+OwnSaveRecognized == ~falseForeign
+
+DigestClearedOnFailure == (ModelSaveGate /\ state = "failed") => ~digestSet
+
+NoFalseForeignClose == ~falseClose
+
+TeamPickerVisible == teamPickerOpen => pickerActive
 
 Settles == <>Finished
 ====
