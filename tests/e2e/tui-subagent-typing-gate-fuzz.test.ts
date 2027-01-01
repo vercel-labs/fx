@@ -386,6 +386,58 @@ async function showAgent(session: TmuxSession, name: string) {
   await session.waitForPane((pane) => !pane.includes("enter switch"), 10_000);
 }
 
+const KEY_BYTES: Record<string, string> = { "1": "31", "2": "32", "3": "33", Enter: "0d", Escape: "1b" };
+
+type Keys = { first: string; second: string; gap: number; sameAgent?: boolean };
+
+/// Answers one question with `first`, and presses `second` about `gap` ms
+/// later, once the next question is on screen. Says what the second key did and
+/// then answers what is left, so a question that stayed open still takes a yes.
+/// A run whose keys came too far apart for the 300 ms is done again.
+async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promise<"answered" | "left open"> {
+  const write: Step = { tool: "write", key: "1", done: true };
+  const isNo = (key: string) => key === "3" || key === "Escape";
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    let did: "answered" | "left open" | null = null;
+    const no = { ...write, done: false };
+    // The order the two ask in is open, so the steps follow the keys below.
+    const work: Record<string, Step[]> = sameAgent ? { alpha: [write, write] } : { alpha: [write], beta: [write] };
+    await withAskingSubagents(work, async (host) => {
+      const { session, ws, results, next, asked } = host;
+      for (const name of Object.keys(work)) next[name] = 9;
+      const waiting = sameAgent ? 1 : 2;
+      await session.waitForPane((pane) => asked() >= waiting && askingName(pane) !== null && stripAnsi(pane).includes("choose now"), 25_000);
+      const top = askingName(await session.capturePane())!;
+      const other = sameAgent ? "alpha" : top === "alpha" ? "beta" : "alpha";
+      const step = sameAgent ? 1 : 0;
+      const file = join(ws, `${other}-${step}.txt`);
+      work[top]![0] = isNo(first) ? no : write;
+      work[other]![step] = isNo(second) ? no : write;
+      // The helper sends at once and then rests, which these keys must not.
+      const began = performance.now();
+      const pressed = [session.sendHexBytes([KEY_BYTES[first]!])];
+      await session.waitForPane((pane) => askingName(pane) === other && (!sameAgent || stripAnsi(pane).includes("alpha-1.txt")), 10_000);
+      await Bun.sleep(Math.max(0, gap - (performance.now() - began)));
+      pressed.push(session.sendHexBytes([KEY_BYTES[second]!]));
+      const apart = performance.now() - began;
+      await Promise.all(pressed);
+      await Bun.sleep(700);
+      const answered = (results[other] ?? []).length > step + 1 || askingName(await session.capturePane()) !== other;
+      if (apart < 280) did = answered ? "answered" : "left open";
+      if (!answered) {
+        expect(existsSync(file)).toBe(false);
+        work[other]![step] = write;
+        await answer(host, other, step, "1");
+        expect(existsSync(file)).toBe(true);
+      } else if (second !== "Escape") {
+        expect(existsSync(file)).toBe(!isNo(second));
+      }
+    });
+    if (did) return did;
+  }
+  throw new Error("the two keys never came within 280 ms");
+}
+
 describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unanswered parent approval (24 fixed seeds)", () => {
   test("24 seeded runs hold wait behind draft as '<name> asks', keep digits in draft, open on Ctrl+X, restore exact draft on Esc", async () => {
     const proxy = await startWatchProxy();
@@ -806,5 +858,38 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     };
     const seeds = Array.from({ length: 20 }, (_, n) => 0x6354_0001 + n);
     for (let n = 0; n < seeds.length; n += 5) await Promise.all(seeds.slice(n, n + 5).map(run));
+  }, TIMEOUT_MS);
+
+  for (const first of ["3", "1", "Enter", "Escape"]) {
+    for (const second of ["Enter", "1", "2"]) {
+      test(`${second} right after ${first} leaves another subagent's question open`, async () => {
+        for (const gap of [5, 50, 120, 190, 250]) {
+          expect(await quickKeys({ first, second, gap }), `${gap} ms`).toBe("left open");
+        }
+      }, TIMEOUT_MS);
+    }
+  }
+
+  test("a no right after an answer counts at once for another subagent's question", async () => {
+    for (const second of ["3", "Escape"]) expect(await quickKeys({ first: "1", second, gap: 5 }), second).toBe("answered");
+  }, TIMEOUT_MS);
+
+  test("the same subagent's next question takes a digit at once, as before", async () => {
+    expect(await quickKeys({ first: "1", second: "1", gap: 5, sameAgent: true })).toBe("answered");
+    expect(await quickKeys({ first: "1", second: "Enter", gap: 5, sameAgent: true })).toBe("left open");
+  }, TIMEOUT_MS);
+
+  test("random quick keys answer only the question they were pressed for (20 seeds)", async () => {
+    const run = async (seed: number) => {
+      const random = mulberry32(seed);
+      const pick = <T>(from: readonly T[]) => from[Math.floor(random() * from.length)]!;
+      const keys: Keys = { first: pick(["1", "3", "Enter"]), second: pick(["1", "2", "3", "Enter"]), gap: Math.floor(random() * 250), sameAgent: random() < 0.3 };
+      const yes = keys.second !== "3";
+      // For the same subagent, only an Enter after a digit waits.
+      const waits = yes && (!keys.sameAgent || (keys.second === "Enter" && keys.first !== "Enter"));
+      expect(await quickKeys(keys), `seed ${seed.toString(16)} ${JSON.stringify(keys)}`).toBe(waits ? "left open" : "answered");
+    };
+    const seeds = Array.from({ length: 20 }, (_, n) => 0x0300_0001 + n);
+    for (let n = 0; n < seeds.length; n += 4) await Promise.all(seeds.slice(n, n + 4).map(run));
   }, TIMEOUT_MS);
 });

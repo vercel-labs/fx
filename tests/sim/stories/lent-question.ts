@@ -1,7 +1,9 @@
 // A subagent's permission question, shown and answered on main's screen.
 //
 //   main's turn is over, and the subagent asks for the person's permission
-//   └── it asks again after each answer, yes or no, for the same tool  LENT-1
+//   ├── it asks again after each answer, yes or no, for the same tool  LENT-1
+//   └── two of them ask: Enter right after the answer to one leaves the
+//       other's question open, and a later 1 answers it                 LENT-2
 import type { Story } from "../run";
 
 const write = (path: string) => ({ path, content: "ok\n" });
@@ -26,5 +28,31 @@ export default [{
     await fx.look();
     const left = (await fx.box.run("ls /data/ws")).out.trim().split(/\s+/).join(" ");
     check.result(`files written: ${left}`, left === "a.txt c.txt");
+  },
+}, {
+  name: "LENT-2: Enter right after the answer to one subagent leaves the other's question open",
+  setup: { mode: "ask" },
+  async run(fx, check) {
+    fx.model.callsBatch(["one", "two"].map((agent) => ({ tool: "subagent", input: { request: { action: "message", agent, message: "Write a file." } } })));
+    for (let n = 0; n < 6; n += 1) fx.model.says("MAIN WAITS");
+    for (const name of ["a", "b"]) fx.model.subagentCalls("write_file", write(`${name}.txt`));
+    for (let n = 0; n < 2; n += 1) fx.model.subagentSays("CHILD DONE");
+    await fx.open();
+    await fx.type("Ask both.");
+    const files = async () => (await fx.box.run("ls /data/ws")).out.trim().split(/\s+/).filter(Boolean).length;
+    check.way("both asked", await fx.until("trace.approval_requested", 2, 30));
+    await fx.until("trace.approval_lent", 1, 10);
+    await fx.shows("Apply this change", 10);
+    const second = (await fx.screen()).includes("a.txt  ·  Apply this change") ? "b" : "a";
+    await fx.press("3");
+    check.way("the other question is on main's screen", await fx.shows(`${second}.txt  ·  Apply this change`, 10));
+    await fx.press("Enter");
+    await fx.until("trace.approval_answered", 2, 2);
+    check.result("no file was written", (await files()) === 0);
+    await fx.press("1");
+    check.way("the later 1 answered it", await fx.until("trace.approval_answered", 2, 10));
+    await fx.until("trace.child_finished", 2, 10);
+    await fx.look();
+    check.result("one file was written", (await files()) === 1);
   },
 }] satisfies Story[];
