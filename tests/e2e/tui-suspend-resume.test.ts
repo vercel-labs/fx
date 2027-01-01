@@ -117,9 +117,10 @@ async function startShellFx(opts: {
   const promptTag = prompt.trimEnd();
   const dirs = createEnvDir(prompt);
   const gateway = startDynamicFakeGateway(opts.replyHandler);
+  const zshBin = existsSync("/bin/zsh") ? "/bin/zsh" : "/usr/bin/zsh";
   const cmd = opts.shell === "bash"
     ? `/bin/bash --rcfile ${shellQuote(join(dirs.home, ".bashrc"))} -i`
-    : "/bin/zsh -i";
+    : `${shellQuote(zshBin)} -f -i -o NO_BEEP -o MONITOR`;
   const session = await TmuxSession.create({
     cmd,
     cwd: dirs.workspace,
@@ -127,8 +128,11 @@ async function startShellFx(opts: {
     height: opts.rows,
     env: {
       HOME: dirs.home,
+      ZDOTDIR: dirs.home,
       PS1: prompt,
-      SHELL: opts.shell === "bash" ? "/bin/bash" : "/bin/zsh",
+      PROMPT: prompt,
+      RPROMPT: "",
+      SHELL: opts.shell === "bash" ? "/bin/bash" : zshBin,
       AI_GATEWAY_API_KEY: "fake-suspend-resume-key",
       VERCEL_OIDC_TOKEN: undefined,
       FX_THEME: undefined,
