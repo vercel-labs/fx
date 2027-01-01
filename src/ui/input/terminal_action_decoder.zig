@@ -374,7 +374,7 @@ pub const Decoder = struct {
             self.pending_double_escape_then = null;
             self.pending_double_escape_then_untrusted = false;
             if (byte == 0x1b) {
-                appendAction(&ingress, .escape, false, null, double_untrusted);
+                appendAction(&ingress, .escape, context.cancel_pending, null, double_untrusted);
                 ingress.replay_byte_after_routing = then;
                 ingress.replay_byte_untrusted = then_untrusted;
                 return ingress;
@@ -502,10 +502,11 @@ pub const Decoder = struct {
 
         if (self.stage != 0) {
             if (escape_parser.isBareEscapeStage(self.stage)) {
-                if (context.escape_timeout_ms) |timeout_ms| {
-                    if (context.now_ms - self.escape_arrival_ms >= timeout_ms and
-                        !escape_parser.isEscapeSequenceIntroducerByte(byte))
-                    {
+                if (!escape_parser.isEscapeSequenceIntroducerByte(byte)) {
+                    const timed_out = if (context.escape_timeout_ms) |t| context.now_ms - self.escape_arrival_ms >= t else false;
+                    const fenced = context.decision_surface_focused and
+                        (self.pending_untrusted or self.second_escape_untrusted or untrusted or context.cpr_fence_active);
+                    if (timed_out or (escape_parser.isDoubleBareEscapeStage(self.stage) and byte != 0x1b and !fenced)) {
                         self.expireBareEscape(
                             context.now_ms,
                             context.decision_surface_focused,
@@ -700,7 +701,7 @@ pub const Decoder = struct {
                 self.csi_prev_byte = byte;
             }
 
-            if (prior_stage == 1 and
+            if (escape_parser.isBareEscapeStage(prior_stage) and
                 self.stage == 0 and
                 context.decision_surface_focused and
                 (seq_untrusted or context.cpr_fence_active) and
@@ -1866,7 +1867,7 @@ test "the decoder says when its unfinished sequence is the start of a paste's st
     }
 }
 
-test "legacy Alt+m is the Alt chord with its unchanged ignored event, and a doubled Escape names none" {
+test "legacy Alt+m is the Alt chord with its unchanged ignored event, and a doubled Escape replays m with no chord" {
     var decoder = Decoder{};
     const context: input_action.TerminalDecodeContext = .{
         .now_ms = 1,
@@ -1881,11 +1882,24 @@ test "legacy Alt+m is the Alt chord with its unchanged ignored event, and a doub
     try expectChord("alt+m", ingress.chord);
     try std.testing.expect(!decoder.hasPending());
 
+    // A non-introducer after double bare Escape emits both Escapes and replays the byte raw with no chord.
     _ = decoder.feed(0x1b, context);
     _ = decoder.feed(0x1b, context);
     const doubled = decoder.feed('m', context);
-    try std.testing.expectEqual(input_action.Action.ignore, doubled.event.?.action.action);
+    try std.testing.expectEqual(input_action.Action.escape, doubled.event.?.action.action);
+    try std.testing.expectEqual(@as(?u8, 0x1b), doubled.replay_byte_after_routing);
     try std.testing.expect(doubled.chord == null);
+
+    const second_esc = decoder.feedReplay(0x1b, context);
+    try std.testing.expectEqual(input_action.Action.escape, second_esc.event.?.action.action);
+    try std.testing.expectEqual(@as(?u8, 'm'), second_esc.replay_byte_after_routing);
+    try std.testing.expect(second_esc.chord == null);
+
+    const replayed_m = decoder.feedReplay('m', context);
+    try std.testing.expectEqual(@as(u8, 'm'), replayed_m.event.?.raw.byte);
+    try std.testing.expect(replayed_m.replay_byte_after_routing == null);
+    try std.testing.expect(replayed_m.chord == null);
+    try std.testing.expect(!decoder.hasPending());
 }
 
 test "raw Ctrl+F names Ctrl+F and its event stays the cursor motion" {
@@ -2450,6 +2464,13 @@ test "the input escape parser never leaks control strings or long CSI and settle
             "\x1b[?62;22;52c\x1b[>0;276;0c\x1b[24;80R\x1b[?31u\x1b[I\x1b[O",
             "\x1b]11;rgb:\x00\x00bbbb/cccc/dddd\x07END",
             "\x1b[27;5;117~\x1b[27;1:1u\x1b[27;4097:1u",
+            "\x1b\x1b\x15",
+            "\x1b\x1b\x03",
+            "\x1b\x1bx",
+            "\x1b\x1bb",
+            "\x1b\x1b\r",
+            "\x1b\x1b\x1b[D",
+            "\x1b\x1b[200~a\x1b[201~",
         }) ++ @import("fuzz_corpus").input_escape_parser.*),
     });
 }
@@ -4067,5 +4088,758 @@ test "random interleaved OSC sequences with empty BEL termination never emit str
             }
         }
         try std.testing.expect(std.mem.findScalar(u8, raw_out[0..raw_len], 0xaa) == null);
+    }
+}
+
+test "double-Esc replays all 22 bare-escape controls and unmapped controls in order" {
+    const H = struct {
+        fn check(byte: u8, escape_timeout_ms: ?i64, gap_ms: i64) !void {
+            errdefer std.log.err("byte=0x{x:0>2} timeout={any} gap={d}", .{ byte, escape_timeout_ms, gap_ms });
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = escape_timeout_ms });
+            _ = decoder.feed(0x1b, .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = escape_timeout_ms });
+            const ctx: input_action.TerminalDecodeContext = .{
+                .now_ms = 105 + gap_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .escape_timeout_ms = escape_timeout_ms,
+            };
+            const first = decoder.feed(byte, ctx);
+            try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+            try std.testing.expect(first.chord == null);
+
+            const second = decoder.feedReplay(0x1b, ctx);
+            try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, byte), second.replay_byte_after_routing);
+            try std.testing.expect(second.chord == null);
+
+            const third = decoder.feedReplay(byte, ctx);
+            try std.testing.expect(third.replay_byte_after_routing == null);
+            try std.testing.expect(third.chord == null);
+            if (escape_parser.controlByteFeatureAction(byte)) |feature| {
+                try std.testing.expectEqual(feature, third.event.?.action.action);
+            } else {
+                try std.testing.expectEqual(byte, third.event.?.raw.byte);
+            }
+            try std.testing.expect(!decoder.hasPending());
+            try std.testing.expectEqual(@as(u8, 0), decoder.stage);
+            try std.testing.expect(!decoder.pending_double_escape);
+            try std.testing.expect(decoder.pending_double_escape_then == null);
+        }
+    };
+
+    var count: usize = 0;
+    for (0..256) |raw| {
+        const byte: u8 = @intCast(raw);
+        if (!shouldReplayControlAfterBareEscape(byte)) continue;
+        count += 1;
+        try H.check(byte, 30, 29);
+        try H.check(byte, null, 1);
+    }
+    try std.testing.expectEqual(@as(usize, 22), count);
+
+    for ([_]u8{ 0x00, 0x09, 0x0d, 0x12, 0x1a }) |byte| {
+        try std.testing.expect(!shouldReplayControlAfterBareEscape(byte));
+        try H.check(byte, 30, 29);
+        try H.check(byte, null, 1);
+    }
+}
+
+test "double-Esc replays unbound printables, UTF-8 sequences, and handles C1 bytes safely" {
+    for ([_]?i64{ 30, null }) |timeout_ms| {
+        const t3: i64 = if (timeout_ms != null) 134 else 106;
+        const c1: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms };
+        const c2: input_action.TerminalDecodeContext = .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms };
+        const c3: input_action.TerminalDecodeContext = .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms };
+
+        for ([_]u8{ 'x', '/', 'a', '1' }) |byte| {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, c1);
+            _ = decoder.feed(0x1b, c2);
+            const first = decoder.feed(byte, c3);
+            try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+            const second = decoder.feedReplay(0x1b, c3);
+            try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, byte), second.replay_byte_after_routing);
+            const third = decoder.feedReplay(byte, c3);
+            try std.testing.expectEqual(byte, third.event.?.raw.byte);
+            try std.testing.expect(!third.event.?.raw.from_control_string_replay);
+            try std.testing.expect(third.chord == null);
+            try std.testing.expect(!decoder.hasPending());
+        }
+
+        // UTF-8 "é" (0xc3 0xa9): lead replays trusted and keeps continuation tracking intact.
+        {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, c1);
+            _ = decoder.feed(0x1b, c2);
+            const first = decoder.feed(0xc3, c3);
+            try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+            const second = decoder.feedReplay(0x1b, c3);
+            try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0xc3), second.replay_byte_after_routing);
+            const lead = decoder.feedReplay(0xc3, c3);
+            try std.testing.expectEqual(@as(u8, 0xc3), lead.event.?.raw.byte);
+            try std.testing.expect(!lead.event.?.raw.from_control_string_replay);
+            try std.testing.expectEqual(@as(u8, 1), decoder.utf8_continuations_remaining);
+            const cont = decoder.feed(0xa9, c3);
+            try std.testing.expectEqual(@as(u8, 0xa9), cont.event.?.raw.byte);
+            try std.testing.expect(!cont.event.?.raw.from_control_string_replay);
+            try std.testing.expectEqual(@as(u8, 0), decoder.utf8_continuations_remaining);
+        }
+
+        // Bare C1 bytes (0x80, 0x9b, 0x9f): two trusted Escapes, then C1 replays untrusted (and is discarded on decision surface).
+        for ([_]u8{ 0x80, 0x9b, 0x9f }) |byte| {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, c1);
+            _ = decoder.feed(0x1b, c2);
+            const first = decoder.feed(byte, c3);
+            try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+            const second = decoder.feedReplay(0x1b, c3);
+            try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+            const third = decoder.feedReplay(byte, c3);
+            try std.testing.expectEqual(byte, third.event.?.raw.byte);
+            try std.testing.expect(third.event.?.raw.from_control_string_replay);
+            try std.testing.expect(third.chord == null);
+
+            var ds_decoder = Decoder{};
+            var dc1 = c1;
+            var dc2 = c2;
+            var dc3 = c3;
+            dc1.decision_surface_focused = true;
+            dc2.decision_surface_focused = true;
+            dc3.decision_surface_focused = true;
+            _ = ds_decoder.feed(0x1b, dc1);
+            _ = ds_decoder.feed(0x1b, dc2);
+            const df = ds_decoder.feed(byte, dc3);
+            try std.testing.expectEqual(input_action.Action.escape, df.event.?.action.action);
+            const ds = ds_decoder.feedReplay(0x1b, dc3);
+            try std.testing.expectEqual(input_action.Action.escape, ds.event.?.action.action);
+            const dt = ds_decoder.feedReplay(byte, dc3);
+            try std.testing.expectEqual(input_action.Action.ignore, dt.event.?.action.action);
+            try std.testing.expect(dt.event.?.action.from_control_string_replay);
+            try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, dt.discarded);
+        }
+    }
+}
+
+test "double-Esc replays all 8 legacy Alt-mapped bytes raw without Alt mutation" {
+    const Case = struct { byte: u8, single_action: input_action.Action };
+    const cases = [_]Case{
+        .{ .byte = 'b', .single_action = .word_left },
+        .{ .byte = 'f', .single_action = .word_right },
+        .{ .byte = 'd', .single_action = .{ .composer_shortcut = .delete_word_right } },
+        .{ .byte = 'o', .single_action = .ignore },
+        .{ .byte = '\r', .single_action = .insert_newline },
+        .{ .byte = '\n', .single_action = .insert_newline },
+        .{ .byte = 0x7f, .single_action = .delete_word_left },
+        .{ .byte = 0x08, .single_action = .delete_word_left },
+    };
+
+    for (cases) |c| {
+        // Single Esc keeps its legacy Alt mapping within timeout.
+        var single = Decoder{};
+        _ = single.feed(0x1b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const single_ev = single.feed(c.byte, .{ .now_ms = 39, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(c.single_action, single_ev.event.?.action.action);
+        try std.testing.expect(single_ev.replay_byte_after_routing == null);
+
+        // Double Esc emits two Escapes then replays the raw byte without Alt mutation.
+        for ([_]?i64{ 30, null }) |timeout_ms| {
+            const t3: i64 = if (timeout_ms != null) 39 else 11;
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 5, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms });
+            _ = decoder.feed(0x1b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms });
+            const ctx: input_action.TerminalDecodeContext = .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = timeout_ms };
+            const first = decoder.feed(c.byte, ctx);
+            try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+            const second = decoder.feedReplay(0x1b, ctx);
+            try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, c.byte), second.replay_byte_after_routing);
+            const third = decoder.feedReplay(c.byte, ctx);
+            try std.testing.expect(third.event.? == .raw);
+            try std.testing.expectEqual(c.byte, third.event.?.raw.byte);
+            try std.testing.expect(third.chord == null);
+            try std.testing.expect(!decoder.hasPending());
+        }
+    }
+}
+
+test "double-Esc keeps all 7 escape-sequence introducers and sequences intact" {
+    const introducers = [_]u8{ '[', 'O', ']', 'P', '_', '^', 'X' };
+    var count: usize = 0;
+    for (0..256) |raw| {
+        if (escape_parser.isEscapeSequenceIntroducerByte(@intCast(raw))) count += 1;
+    }
+    try std.testing.expectEqual(introducers.len, count);
+
+    for (introducers) |intro| {
+        try std.testing.expect(escape_parser.isEscapeSequenceIntroducerByte(intro));
+        for ([_]struct { timeout: ?i64, gap: i64 }{
+            .{ .timeout = 30, .gap = 10 },
+            .{ .timeout = 30, .gap = 100 },
+            .{ .timeout = null, .gap = 1 },
+        }) |cfg| {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout });
+            _ = decoder.feed(0x1b, .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout });
+            const ing = decoder.feed(intro, .{ .now_ms = 105 + cfg.gap, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout });
+            try std.testing.expect(ing.event == null);
+            try std.testing.expect(ing.replay_byte_after_routing == null);
+            try std.testing.expect(!decoder.pending_double_escape);
+            try std.testing.expect(decoder.hasPending());
+        }
+    }
+
+    const H = struct {
+        fn runNoEscape(bytes: []const u8) !?input_action.Action {
+            var decoder = Decoder{};
+            var last: ?input_action.Action = null;
+            const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+            for (bytes) |b| {
+                const ing = decoder.feed(b, ctx);
+                try std.testing.expect(ing.replay_byte_after_routing == null);
+                if (ing.event) |ev| {
+                    try std.testing.expect(ev == .action);
+                    try std.testing.expect(ev.action.action != .escape);
+                    last = ev.action.action;
+                }
+            }
+            try std.testing.expect(!decoder.hasPending());
+            return last;
+        }
+    };
+
+    const opt_left = (try H.runNoEscape("\x1b\x1b[D")).?;
+    try std.testing.expectEqual(input_action.MoveKind.word_left, opt_left.composer_shortcut.move.kind);
+    const opt_right = (try H.runNoEscape("\x1b\x1b[C")).?;
+    try std.testing.expectEqual(input_action.MoveKind.word_right, opt_right.composer_shortcut.move.kind);
+    const ss3_left = (try H.runNoEscape("\x1b\x1bOD")).?;
+    try std.testing.expectEqual(input_action.MoveKind.word_left, ss3_left.composer_shortcut.move.kind);
+    try std.testing.expectEqual(input_action.Action.paste_start, (try H.runNoEscape("\x1b\x1b[200~")).?);
+
+    {
+        var decoder = Decoder{};
+        const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+        const ing = feedSequence(&decoder, "\x1b\x1b[102;5u", ctx);
+        try std.testing.expect(ing.event.? == .action);
+        try std.testing.expect(ing.event.?.action.action != .escape);
+        try std.testing.expect(ing.chord == null);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    for ([_][]const u8{
+        "\x1b\x1b]0;title\x07",
+        "\x1b\x1bPqdata\x1b\\",
+        "\x1b\x1b_Gi=1;OK\x1b\\",
+        "\x1b\x1b^pm\x1b\\",
+        "\x1b\x1bXsos\x1b\\",
+    }) |seq| {
+        const last = try H.runNoEscape(seq);
+        if (last) |act| try std.testing.expectEqual(input_action.Action.ignore, act);
+    }
+}
+
+test "double-Esc handles three or more consecutive Esc bytes across bursts and timeout" {
+    // 1. `\x1b\x1b\x1b` emits oldest .escape and keeps 2 pending.
+    {
+        var decoder = Decoder{};
+        const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+        try std.testing.expect(decoder.feed(0x1b, ctx).event == null);
+        try std.testing.expect(decoder.feed(0x1b, ctx).event == null);
+        const third = decoder.feed(0x1b, ctx);
+        try std.testing.expectEqual(input_action.Action.escape, third.event.?.action.action);
+        try std.testing.expect(third.replay_byte_after_routing == null);
+        try std.testing.expect(escape_parser.isDoubleBareEscapeStage(decoder.stage));
+        try std.testing.expect(decoder.hasPending());
+    }
+
+    // 2. `\x1b\x1b\x1b[D` -> .escape + Option+Left.
+    {
+        var decoder = Decoder{};
+        const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+        _ = decoder.feed(0x1b, ctx);
+        _ = decoder.feed(0x1b, ctx);
+        try std.testing.expectEqual(input_action.Action.escape, decoder.feed(0x1b, ctx).event.?.action.action);
+        try std.testing.expect(decoder.feed('[', ctx).event == null);
+        const arrow = decoder.feed('D', ctx);
+        try std.testing.expectEqual(input_action.MoveKind.word_left, arrow.event.?.action.action.composer_shortcut.move.kind);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    // 3. `\x1b\x1b\x1b` + 'x' -> 3 .escapes + raw 'x' (preserving per-Esc provenance).
+    {
+        var decoder = Decoder{};
+        const base: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+        var u_ctx = base;
+        u_ctx.from_reply_hold = true;
+        _ = decoder.feed(0x1b, u_ctx); // esc1 untrusted
+        _ = decoder.feed(0x1b, base); // esc2 trusted
+        const e1 = decoder.feed(0x1b, u_ctx); // esc3 untrusted -> emits esc1
+        try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+        try std.testing.expect(e1.event.?.action.from_control_string_replay);
+
+        const e2 = decoder.feed('x', base);
+        try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+        try std.testing.expect(!e2.event.?.action.from_control_string_replay);
+        try std.testing.expectEqual(@as(?u8, 0x1b), e2.replay_byte_after_routing);
+        try std.testing.expect(e2.replay_byte_untrusted);
+
+        const e3 = decoder.feedReplay(0x1b, u_ctx);
+        try std.testing.expectEqual(input_action.Action.escape, e3.event.?.action.action);
+        try std.testing.expect(e3.event.?.action.from_control_string_replay);
+        try std.testing.expectEqual(@as(?u8, 'x'), e3.replay_byte_after_routing);
+        try std.testing.expect(!e3.replay_byte_untrusted);
+
+        const x = decoder.feedReplay('x', base);
+        try std.testing.expectEqual(@as(u8, 'x'), x.event.?.raw.byte);
+        try std.testing.expect(!x.event.?.raw.from_control_string_replay);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    // 4. `\x1b\x1b` + 30 ms + `0x1b` -> 2 .escapes + 3rd `0x1b` pending (single bare Esc).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        _ = decoder.feed(0x1b, .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const late_ctx: input_action.TerminalDecodeContext = .{ .now_ms = 135, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 };
+        const e1 = decoder.feed(0x1b, late_ctx);
+        try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+        const e2 = decoder.feedReplay(0x1b, late_ctx);
+        try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, 0x1b), e2.replay_byte_after_routing);
+        const p3 = decoder.feedReplay(0x1b, late_ctx);
+        try std.testing.expect(p3.event == null);
+        try std.testing.expect(p3.replay_byte_after_routing == null);
+        try std.testing.expectEqual(@as(u8, 1), decoder.stage);
+        try std.testing.expect(!escape_parser.isDoubleBareEscapeStage(decoder.stage));
+        try std.testing.expect(decoder.hasPending());
+    }
+}
+
+test "double-Esc timeout boundary: single Esc pairs at 29 ms while double Esc always replays" {
+    // Single Esc at 29 ms pairs '/' as .ignore; at 30 ms expires and replays '/'.
+    {
+        var d29 = Decoder{};
+        _ = d29.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const paired = d29.feed('/', .{ .now_ms = 1_029, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.ignore, paired.event.?.action.action);
+        try std.testing.expect(paired.replay_byte_after_routing == null);
+
+        var d30 = Decoder{};
+        _ = d30.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        const exp = d30.feed('/', .{ .now_ms = 1_030, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(input_action.Action.escape, exp.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), exp.replay_byte_after_routing);
+        const slash = d30.feedReplay('/', .{ .now_ms = 1_030, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+        try std.testing.expectEqual(@as(u8, '/'), slash.event.?.raw.byte);
+    }
+
+    // Double Esc at 0 ms, 29 ms, 30 ms, and escape_timeout_ms == null all emit 2 .escapes + replay '/'.
+    for ([_]struct { timeout: ?i64, gap: i64 }{
+        .{ .timeout = 30, .gap = 0 },
+        .{ .timeout = 30, .gap = 29 },
+        .{ .timeout = 30, .gap = 30 },
+        .{ .timeout = null, .gap = 0 },
+        .{ .timeout = null, .gap = 5_000 },
+    }) |cfg| {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_000, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout });
+        _ = decoder.feed(0x1b, .{ .now_ms = 1_005, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout });
+        const ctx: input_action.TerminalDecodeContext = .{ .now_ms = 1_005 + cfg.gap, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = cfg.timeout };
+        const e1 = decoder.feed('/', ctx);
+        try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+        const e2 = decoder.feedReplay(0x1b, ctx);
+        try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+        try std.testing.expectEqual(@as(?u8, '/'), e2.replay_byte_after_routing);
+        const slash = decoder.feedReplay('/', ctx);
+        try std.testing.expectEqual(@as(u8, '/'), slash.event.?.raw.byte);
+        try std.testing.expect(!decoder.hasPending());
+    }
+}
+
+test "double-Esc second replayed Escape reflects context cancel_pending" {
+    for ([_]bool{ false, true }) |initial_cancel| {
+        for ([_]bool{ false, true }) |replay_cancel| {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = initial_cancel, .escape_timeout_ms = 30 });
+            _ = decoder.feed(0x1b, .{ .now_ms = 11, .paste_active = false, .cancel_pending = initial_cancel, .escape_timeout_ms = 30 });
+            const e1 = decoder.feed(0x15, .{ .now_ms = 12, .paste_active = false, .cancel_pending = initial_cancel, .escape_timeout_ms = 30 });
+            try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+            try std.testing.expectEqual(initial_cancel, e1.event.?.action.cancel_pending);
+            try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+
+            const e2 = decoder.feedReplay(0x1b, .{ .now_ms = 12, .paste_active = false, .cancel_pending = replay_cancel, .escape_timeout_ms = 30 });
+            try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+            try std.testing.expectEqual(replay_cancel, e2.event.?.action.cancel_pending);
+            try std.testing.expectEqual(@as(?u8, 0x15), e2.replay_byte_after_routing);
+
+            const ctrl_u = decoder.feedReplay(0x15, .{ .now_ms = 12, .paste_active = false, .cancel_pending = false, .escape_timeout_ms = 30 });
+            try std.testing.expectEqual(@as(u8, 0x15), ctrl_u.event.?.raw.byte);
+        }
+    }
+}
+
+test "double-Esc decision surface fence drops trailing key across all provenance bits and preserves per-byte provenance elsewhere" {
+    const keys = [_]u8{ '\r', '1', 'y', 'x', 0x15, 0x03, 0x09 };
+    for ([_]?i64{ 30, null }) |timeout_ms| {
+        const t3: i64 = if (timeout_ms != null) 134 else 106;
+        for (keys) |key| {
+            for (0..8) |mask| {
+                const esc1_untrusted = (mask & 1) != 0;
+                const esc2_untrusted = (mask & 2) != 0;
+                const key_untrusted = (mask & 4) != 0;
+
+                // Decision surface: fenced whenever any byte is untrusted or cpr_fence_active is true.
+                for ([_]bool{ false, true }) |cpr| {
+                    errdefer std.log.err("ds key=0x{x:0>2} mask={d} cpr={} timeout={any}", .{ key, mask, cpr, timeout_ms });
+                    const fenced = esc1_untrusted or esc2_untrusted or key_untrusted or cpr;
+                    var decoder = Decoder{};
+                    _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = true, .decision_surface_focused = true, .cpr_fence_active = cpr, .from_reply_hold = esc1_untrusted, .escape_timeout_ms = timeout_ms });
+                    _ = decoder.feed(0x1b, .{ .now_ms = 105, .paste_active = false, .cancel_pending = true, .decision_surface_focused = true, .cpr_fence_active = cpr, .from_reply_hold = esc2_untrusted, .escape_timeout_ms = timeout_ms });
+                    const first = decoder.feed(key, .{ .now_ms = t3, .paste_active = false, .cancel_pending = true, .decision_surface_focused = true, .cpr_fence_active = cpr, .from_reply_hold = key_untrusted, .escape_timeout_ms = timeout_ms });
+
+                    if (fenced) {
+                        try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+                        try std.testing.expect(first.event.?.action.from_control_string_replay);
+                        try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, first.discarded);
+                        try std.testing.expect(first.replay_byte_after_routing == null);
+                        try std.testing.expect(first.chord == null);
+                    } else {
+                        try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+                        try std.testing.expect(!first.event.?.action.from_control_string_replay);
+                        try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+                        try std.testing.expect(!first.replay_byte_untrusted);
+                        const second = decoder.feedReplay(0x1b, .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .decision_surface_focused = true, .from_reply_hold = false, .escape_timeout_ms = timeout_ms });
+                        try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+                        try std.testing.expect(!second.event.?.action.from_control_string_replay);
+                        try std.testing.expectEqual(@as(?u8, key), second.replay_byte_after_routing);
+                        try std.testing.expect(!second.replay_byte_untrusted);
+                        const third = decoder.feedReplay(key, .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .decision_surface_focused = true, .from_reply_hold = false, .escape_timeout_ms = timeout_ms });
+                        try std.testing.expectEqual(key, third.event.?.raw.byte);
+                        try std.testing.expect(!third.event.?.raw.from_control_string_replay);
+                    }
+                    try std.testing.expect(!decoder.hasPending());
+                    try std.testing.expectEqual(@as(u8, 0), decoder.stage);
+                    try std.testing.expect(!decoder.pending_double_escape);
+                    try std.testing.expect(decoder.pending_double_escape_then == null);
+                }
+
+                // Non-decision surface: per-byte provenance is preserved across all 8 combinations.
+                {
+                    errdefer std.log.err("plain key=0x{x:0>2} mask={d} timeout={any}", .{ key, mask, timeout_ms });
+                    var decoder = Decoder{};
+                    _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .from_reply_hold = esc1_untrusted, .escape_timeout_ms = timeout_ms });
+                    _ = decoder.feed(0x1b, .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .from_reply_hold = esc2_untrusted, .escape_timeout_ms = timeout_ms });
+                    const first = decoder.feed(key, .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .from_reply_hold = key_untrusted, .escape_timeout_ms = timeout_ms });
+                    try std.testing.expectEqual(input_action.Action.escape, first.event.?.action.action);
+                    try std.testing.expectEqual(esc1_untrusted, first.event.?.action.from_control_string_replay);
+                    try std.testing.expectEqual(@as(?u8, 0x1b), first.replay_byte_after_routing);
+                    try std.testing.expectEqual(esc2_untrusted, first.replay_byte_untrusted);
+
+                    const second = decoder.feedReplay(0x1b, .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .from_reply_hold = first.replay_byte_untrusted, .escape_timeout_ms = timeout_ms });
+                    try std.testing.expectEqual(input_action.Action.escape, second.event.?.action.action);
+                    try std.testing.expectEqual(esc2_untrusted, second.event.?.action.from_control_string_replay);
+                    try std.testing.expectEqual(@as(?u8, key), second.replay_byte_after_routing);
+                    try std.testing.expectEqual(key_untrusted, second.replay_byte_untrusted);
+
+                    const third = decoder.feedReplay(key, .{ .now_ms = t3, .paste_active = false, .cancel_pending = false, .from_reply_hold = second.replay_byte_untrusted, .escape_timeout_ms = timeout_ms });
+                    try std.testing.expectEqual(key, third.event.?.raw.byte);
+                    try std.testing.expectEqual(key_untrusted, third.event.?.raw.from_control_string_replay);
+                    try std.testing.expect(!decoder.hasPending());
+                }
+            }
+        }
+    }
+}
+
+test "double-Esc seeded PRNG fuzz preserves replay bounds, provenance, fencing, and clean settle" {
+    const H = struct {
+        fn checkEvent(ev: input_action.TerminalInputEvent, all_untrusted: bool) !void {
+            switch (ev) {
+                .raw => |raw| {
+                    try std.testing.expect(raw.byte != 0x1b);
+                    if (all_untrusted) try std.testing.expect(raw.from_control_string_replay);
+                },
+                .action => |act| {
+                    if (all_untrusted and act.action != .ignore) {
+                        try std.testing.expect(act.from_control_string_replay);
+                    }
+                },
+                .paste_byte => {},
+            }
+        }
+
+        fn drain(
+            decoder: *Decoder,
+            first: input_action.TerminalInputIngress,
+            base_ctx: input_action.TerminalDecodeContext,
+            all_untrusted: bool,
+        ) !void {
+            var ingress = first;
+            var replays: usize = 0;
+            while (true) {
+                if (ingress.event) |ev| try checkEvent(ev, all_untrusted);
+                const replay = ingress.replay_byte_after_routing orelse return;
+                replays += 1;
+                try std.testing.expect(replays <= Decoder.AltStringReplay.capacity + 8);
+                var rctx = base_ctx;
+                rctx.from_reply_hold = ingress.replay_byte_untrusted;
+                ingress = decoder.feedReplay(replay, rctx);
+            }
+        }
+    };
+
+    const chunks = [_][]const u8{
+        "\x1b",
+        "\x1b\x1b",
+        "\x1b\x1b\x1b",
+        "\x1b[",
+        "\x1bO",
+        "\x1b]",
+        "\x1bP",
+        "\x1b_",
+        "\x1b^",
+        "\x1bX",
+        "\x1b[200~",
+        "\x1b[201~",
+        "\x1b[D",
+        "\x1b\\",
+        "\x07",
+        "\x15",
+        "\x03",
+        "\r",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_d0eb);
+    const rand = prng.random();
+
+    for (0..2000) |trial| {
+        errdefer std.log.err("trial={d}", .{trial});
+        var decoder = Decoder{};
+        var now_ms: i64 = 100;
+        const all_untrusted = (trial % 4) == 0;
+        const steps = rand.uintLessThan(usize, 24) + 4;
+
+        for (0..steps) |_| {
+            var single_buf: [1]u8 = undefined;
+            const chunk: []const u8 = if (rand.uintLessThan(u8, 3) == 0) blk: {
+                single_buf[0] = rand.int(u8);
+                break :blk &single_buf;
+            } else chunks[rand.uintLessThan(usize, chunks.len)];
+
+            const timeout_ms: ?i64 = if (rand.boolean()) 30 else null;
+            const ds = rand.boolean();
+            const cpr = rand.boolean();
+            const cancel = rand.boolean();
+
+            for (chunk) |byte| {
+                const untrusted = all_untrusted or rand.boolean();
+                const ctx: input_action.TerminalDecodeContext = .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = cancel,
+                    .decision_surface_focused = ds,
+                    .cpr_fence_active = cpr,
+                    .from_reply_hold = untrusted,
+                    .escape_timeout_ms = timeout_ms,
+                };
+                const pre_double = escape_parser.isDoubleBareEscapeStage(decoder.stage) and
+                    !decoder.orphan_control_string.active and
+                    !decoder.orphan_csi.active and
+                    decoder.late_marker.give_back == null and
+                    !decoder.pending_double_escape and
+                    decoder.alt_string_replay.give_back == null and
+                    decoder.x10_escape == .none;
+                const pre_u1 = decoder.pending_untrusted;
+                const pre_u2 = decoder.second_escape_untrusted;
+                const pre_timed_out = if (timeout_ms) |t| now_ms - decoder.escape_arrival_ms >= t else false;
+                const pre_fenced = ds and (pre_u1 or pre_u2 or untrusted or cpr);
+                const pre_idle = decoder.stage == 0 and
+                    !decoder.orphan_control_string.active and
+                    !decoder.orphan_csi.active and
+                    decoder.late_marker.next == null and
+                    decoder.late_marker.give_back == null and
+                    !decoder.pending_double_escape and
+                    decoder.alt_string_replay.give_back == null and
+                    decoder.x10_escape == .none;
+
+                const ingress = decoder.feed(byte, ctx);
+
+                if (pre_idle and untrusted) {
+                    if (ingress.event) |ev| {
+                        switch (ev) {
+                            .raw => |raw| try std.testing.expect(raw.from_control_string_replay),
+                            .action => |act| try std.testing.expect(act.from_control_string_replay),
+                            .paste_byte => {},
+                        }
+                    }
+                }
+                if (pre_double and !escape_parser.isEscapeSequenceIntroducerByte(byte) and byte != 0x1b) {
+                    if (pre_fenced and !pre_timed_out) {
+                        try std.testing.expectEqual(input_action.Action.escape, ingress.event.?.action.action);
+                        try std.testing.expect(ingress.event.?.action.from_control_string_replay);
+                        try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, ingress.discarded);
+                        try std.testing.expect(ingress.replay_byte_after_routing == null);
+                    } else if (pre_u1) {
+                        try std.testing.expect(ingress.event.?.action.from_control_string_replay);
+                    }
+                    if (!pre_fenced or pre_timed_out) {
+                        if (pre_u2) try std.testing.expect(ingress.replay_byte_untrusted);
+                    }
+                }
+
+                try H.drain(&decoder, ingress, ctx, all_untrusted);
+                if (rand.boolean()) now_ms += @as(i64, rand.uintLessThan(u8, 41));
+            }
+            now_ms += @as(i64, rand.uintLessThan(u8, 41));
+        }
+
+        const step_ms: i64 = paste_framing.paste_stall_ms + mouse_report_escape_timeout_ms + orphan_control_string_idle_timeout_ms + 100;
+        for (0..4) |_| {
+            now_ms += step_ms;
+            const flushed = decoder.flushWithOrphans(now_ms, 30, false, false, false, false, false);
+            try H.drain(&decoder, flushed, .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .from_reply_hold = all_untrusted,
+            }, all_untrusted);
+        }
+        try std.testing.expect(!decoder.hasPending());
+        try std.testing.expectEqual(@as(u8, 0), decoder.stage);
+        try std.testing.expect(!decoder.pending_double_escape);
+        try std.testing.expect(decoder.pending_double_escape_then == null);
+    }
+}
+
+test "double-Esc immediate replay resets aborted_csi_pending so a later trusted CSI does not latch orphan_csi" {
+    const ctx: input_action.TerminalDecodeContext = .{
+        .now_ms = 10,
+        .paste_active = false,
+        .cancel_pending = true,
+        .decision_surface_focused = true,
+        .escape_timeout_ms = 30,
+    };
+    var decoder = Decoder{};
+    for ("\x1b[2") |b| _ = decoder.feed(b, ctx);
+    _ = decoder.feed(0x1b, ctx);
+    try std.testing.expect(decoder.aborted_csi_pending);
+    _ = decoder.feed(0x1b, ctx);
+    try std.testing.expect(decoder.aborted_csi_pending);
+
+    const e1 = decoder.feed('x', ctx);
+    try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+    try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+    const e2 = decoder.feedReplay(0x1b, ctx);
+    try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+    try std.testing.expectEqual(@as(?u8, 'x'), e2.replay_byte_after_routing);
+    const rx = decoder.feedReplay('x', ctx);
+    try std.testing.expectEqual(@as(u8, 'x'), rx.event.?.raw.byte);
+    try std.testing.expect(rx.replay_byte_after_routing == null);
+    try std.testing.expect(!decoder.aborted_csi_pending);
+    try std.testing.expect(!decoder.orphan_csi.active);
+
+    for ("\x1b[I") |b| _ = decoder.feed(b, ctx);
+    try std.testing.expect(!decoder.orphan_csi.active);
+    const after = decoder.feed('a', ctx);
+    try std.testing.expectEqual(@as(u8, 'a'), after.event.?.raw.byte);
+}
+
+test "double-Esc second replayed Escape preserves cancel_pending on decision surface, flushWithOrphans, and untrusted replay" {
+    for ([_]bool{ false, true }) |replay_cancel| {
+        // Decision surface focused (trusted, unfenced): immediate replay after trailing key.
+        {
+            var decoder = Decoder{};
+            const ctx: input_action.TerminalDecodeContext = .{
+                .now_ms = 10,
+                .paste_active = false,
+                .cancel_pending = true,
+                .decision_surface_focused = true,
+                .escape_timeout_ms = 30,
+            };
+            _ = decoder.feed(0x1b, ctx);
+            _ = decoder.feed(0x1b, ctx);
+            const e1 = decoder.feed('x', ctx);
+            try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+            const e2 = decoder.feedReplay(0x1b, .{
+                .now_ms = 10,
+                .paste_active = false,
+                .cancel_pending = replay_cancel,
+                .decision_surface_focused = true,
+                .escape_timeout_ms = 30,
+            });
+            try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+            try std.testing.expectEqual(replay_cancel, e2.event.?.action.cancel_pending);
+            try std.testing.expectEqual(@as(?u8, 'x'), e2.replay_byte_after_routing);
+            const rx = decoder.feedReplay('x', .{
+                .now_ms = 10,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+                .escape_timeout_ms = 30,
+            });
+            try std.testing.expectEqual(@as(u8, 'x'), rx.event.?.raw.byte);
+        }
+
+        // Timeout flush via flushWithOrphans (pending_double_escape_then == null).
+        {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = true, .escape_timeout_ms = 30 });
+            _ = decoder.feed(0x1b, .{ .now_ms = 11, .paste_active = false, .cancel_pending = true, .escape_timeout_ms = 30 });
+            const e1 = decoder.flushWithOrphans(41, 30, false, false, false, false, false);
+            try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+            try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+            try std.testing.expect(decoder.pending_double_escape_then == null);
+            const e2 = decoder.feedReplay(0x1b, .{
+                .now_ms = 41,
+                .paste_active = false,
+                .cancel_pending = replay_cancel,
+                .escape_timeout_ms = 30,
+            });
+            try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+            try std.testing.expectEqual(replay_cancel, e2.event.?.action.cancel_pending);
+            try std.testing.expect(e2.replay_byte_after_routing == null);
+            try std.testing.expect(!decoder.hasPending());
+        }
+
+        // Untrusted 2nd Escape (double_untrusted == true) on non-decision surface.
+        {
+            var decoder = Decoder{};
+            _ = decoder.feed(0x1b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = true, .from_reply_hold = false, .escape_timeout_ms = 30 });
+            _ = decoder.feed(0x1b, .{ .now_ms = 11, .paste_active = false, .cancel_pending = true, .from_reply_hold = true, .escape_timeout_ms = 30 });
+            const e1 = decoder.feed('x', .{ .now_ms = 12, .paste_active = false, .cancel_pending = true, .from_reply_hold = false, .escape_timeout_ms = 30 });
+            try std.testing.expectEqual(input_action.Action.escape, e1.event.?.action.action);
+            try std.testing.expect(!e1.event.?.action.from_control_string_replay);
+            try std.testing.expectEqual(@as(?u8, 0x1b), e1.replay_byte_after_routing);
+            try std.testing.expect(e1.replay_byte_untrusted);
+            const e2 = decoder.feedReplay(0x1b, .{
+                .now_ms = 12,
+                .paste_active = false,
+                .cancel_pending = replay_cancel,
+                .from_reply_hold = e1.replay_byte_untrusted,
+                .escape_timeout_ms = 30,
+            });
+            try std.testing.expectEqual(input_action.Action.escape, e2.event.?.action.action);
+            try std.testing.expect(e2.event.?.action.from_control_string_replay);
+            try std.testing.expectEqual(replay_cancel, e2.event.?.action.cancel_pending);
+            try std.testing.expectEqual(@as(?u8, 'x'), e2.replay_byte_after_routing);
+            const rx = decoder.feedReplay('x', .{
+                .now_ms = 12,
+                .paste_active = false,
+                .cancel_pending = false,
+                .from_reply_hold = e2.replay_byte_untrusted,
+                .escape_timeout_ms = 30,
+            });
+            try std.testing.expectEqual(@as(u8, 'x'), rx.event.?.raw.byte);
+            try std.testing.expect(!rx.event.?.raw.from_control_string_replay);
+        }
     }
 }
