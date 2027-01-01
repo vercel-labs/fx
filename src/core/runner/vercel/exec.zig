@@ -219,68 +219,87 @@ fn stopBudget(grace_ms: i64) i64 {
 
 const StopStage = enum { none, wait_id, end_after_15, end_after_9, cancelled };
 
+/// One stop stage's timeout in ms: at most `quarter`, and at most `1 / shares` of the time
+/// remaining before `deadline_ms`, so `kill 15` cannot starve `kill 9` or pass the stop budget (V10).
+fn stageTimeoutMs(quarter: i64, now_ms: i64, deadline_ms: i64, shares: u8) i64 {
+    return @min(@max(quarter, 0), @divFloor(@max(deadline_ms -| now_ms, 0), shares));
+}
+
 fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
     const quarter = @divFloor(shared.stop_budget_ms, 4);
     var sent_at: ?i64 = null;
-    var stop_at: ?i64 = null;
+    var stop_deadline: ?i64 = null;
     var stage: StopStage = .none;
-    var stage_at: i64 = 0;
-    var next_extend: i64 = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
+    var stage_deadline: i64 = 0;
+    var next_extend: i64 = io_mod.addMillis(io_mod.awakeMilliTimestamp(), shared.limits.extend_every_ms);
     while (true) {
         // Read before the stop flag, so a stop that came before the run's end is seen on this pass.
         const run_over = shared.done.load(.seq_cst);
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.awakeMilliTimestamp();
         if (shared.sent.load(.acquire)) {
             if (sent_at == null) sent_at = now;
             if (shared.knownId() == null and now - sent_at.? >= shared.limits.first_line_ms) {
                 shared.stream_cancel.store(true, .seq_cst);
             }
         }
-        if (stop_at == null and shared.stop.load(.seq_cst)) {
-            stop_at = now;
+        if (stop_deadline == null and shared.stop.load(.seq_cst)) {
+            stop_deadline = io_mod.addMillis(now, @max(shared.stop_budget_ms, 0));
             stage = .wait_id;
-            stage_at = now;
+            stage_deadline = io_mod.addMillis(now, @max(quarter, 0));
         }
-        if (stop_at) |started| {
+        if (stop_deadline) |deadline| {
             if (!shared.sent.load(.acquire)) {
                 closeSendGate(shared);
-            } else switch (stage) {
-                .wait_id => if (commandEnded(shared)) {
+            } else if (stage != .cancelled) {
+                if (commandEnded(shared)) {
                     stage = .cancelled;
-                } else if (shared.knownId()) |id| {
-                    sendKill(shared, id, 15, quarter);
-                    stage = .end_after_15;
-                    stage_at = io_mod.milliTimestamp();
-                } else if (now - started >= quarter) {
+                } else if (now >= deadline) {
                     shared.stream_cancel.store(true, .seq_cst);
                     stage = .cancelled;
-                },
-                .end_after_15 => if (commandEnded(shared)) {
-                    stage = .cancelled;
-                } else if (now - stage_at >= quarter) {
-                    if (shared.knownId()) |id| sendKill(shared, id, 9, quarter);
-                    stage = .end_after_9;
-                    stage_at = io_mod.milliTimestamp();
-                },
-                .end_after_9 => if (commandEnded(shared)) {
-                    stage = .cancelled;
-                } else if (now - stage_at >= quarter) {
-                    shared.stream_cancel.store(true, .seq_cst);
-                    stage = .cancelled;
-                },
-                .none, .cancelled => {},
+                } else switch (stage) {
+                    .wait_id => if (shared.knownId()) |id| {
+                        stage = startKillStage(shared, id, 15, quarter, now, deadline, 2, .end_after_15, &stage_deadline);
+                    } else if (now >= stage_deadline) {
+                        shared.stream_cancel.store(true, .seq_cst);
+                        stage = .cancelled;
+                    },
+                    .end_after_15 => if (now >= stage_deadline) {
+                        stage = startKillStage(shared, shared.knownId(), 9, quarter, now, deadline, 1, .end_after_9, &stage_deadline);
+                    },
+                    .end_after_9 => if (now >= stage_deadline) {
+                        shared.stream_cancel.store(true, .seq_cst);
+                        stage = .cancelled;
+                    },
+                    .none, .cancelled => {},
+                }
             }
         } else if (!run_over and shared.knownId() != null and now >= next_extend) {
             extendOnWatch(shared);
-            next_extend = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
+            next_extend = io_mod.addMillis(io_mod.awakeMilliTimestamp(), shared.limits.extend_every_ms);
         }
         // Once the run has read its last stream, only a kill 9 still to send after kill 15 keeps the
         // watch: no id can come then, and the wait after kill 9 is for a stream to bring the exit (V10).
         if (run_over and stage != .end_after_15) return;
         // No event covers the cadence clock (V12) or the stop flag (V10), so the watch checks both every poll_ns.
         // The sleep is cancelable: a cancel of the watch task ends the loop at once.
-        try io.sleep(.{ .nanoseconds = @intCast(poll_ns) }, .real);
+        try io.sleep(.{ .nanoseconds = @intCast(poll_ns) }, .awake);
     }
+}
+
+fn startKillStage(shared: *Shared, id: ?[]const u8, signal: u8, quarter: i64, now: i64, deadline: i64, shares: u8, next: StopStage, stage_deadline: *i64) StopStage {
+    const kill_ms = stageTimeoutMs(quarter, now, deadline, shares);
+    if (kill_ms == 0) {
+        shared.stream_cancel.store(true, .seq_cst);
+        return .cancelled;
+    }
+    // Anchor before the call so slow connect and teardown share this stage's slice (V10).
+    stage_deadline.* = io_mod.addMillis(now, kill_ms);
+    if (id) |cmd_id| sendKill(shared, cmd_id, signal, kill_ms);
+    if (io_mod.awakeMilliTimestamp() >= deadline) {
+        shared.stream_cancel.store(true, .seq_cst);
+        return .cancelled;
+    }
+    return next;
 }
 
 /// The stop waits for the command to end (V10), and only its exit code says that. A stream that
@@ -1405,6 +1424,136 @@ test "a kill whose connect never completes gives up within its share of the stop
         return error.TestUnexpectedResult;
     }
     try testing.expect(std.mem.find(u8, capture.captured(), "step kill, failed ConnectTimeout") != null);
+}
+
+test "a stop whose kills both hang cancels inside the stop budget instead of stacking four full quarters (V10, V11)" {
+    stream.connect_hold.begin();
+    defer stream.connect_hold.end();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, 9);
+    var stop = std.atomic.Value(bool).init(true);
+    var capture: credentials.CaptureTrace = .{};
+    const budget_ms = stopBudget(1_000);
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = budget_ms,
+        .limits = test_limits,
+    };
+    shared.sent.store(true, .release);
+    shared.setId("cmd_7");
+    const io = io_mod.getIo();
+    const started = io_mod.awakeMilliTimestamp();
+    var watch = try io.concurrent(watchLoop, .{ &shared, io });
+    pauseUnlessStopped(&shared.stream_cancel, budget_ms + 2_000);
+    const elapsed = io_mod.awakeMilliTimestamp() - started;
+    const cancelled = shared.stream_cancel.load(.seq_cst);
+    shared.done.store(true, .seq_cst);
+    watch.await(io) catch {};
+
+    try testing.expect(cancelled);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, capture.captured(), "step kill, failed ConnectTimeout"));
+    if (elapsed >= budget_ms) {
+        std.debug.print("watchLoop cancelled after {d} ms, past its {d} ms stop budget\n", .{ elapsed, budget_ms });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a stop with zero stop budget cancels at once without sending a kill (V10)" {
+    stream.connect_hold.begin();
+    defer stream.connect_hold.end();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, 9);
+    var stop = std.atomic.Value(bool).init(true);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = stopBudget(instant_stop_grace_ms),
+        .limits = test_limits,
+    };
+    shared.sent.store(true, .release);
+    shared.done.store(true, .seq_cst);
+    shared.setId("cmd_7");
+    try watchLoop(&shared, io_mod.getIo());
+    try testing.expect(shared.stream_cancel.load(.seq_cst));
+    try testing.expectEqual(@as(usize, 0), capture.captured().len);
+}
+
+test "stageTimeoutMs clamps slow and overrun kills to the cumulative stop budget without starving kill 9 (V10)" {
+    const budget = stopBudget(5_000);
+    const quarter = @divFloor(budget, 4);
+    try testing.expectEqual(@as(i64, 1_200), stageTimeoutMs(quarter, 0, budget, 2));
+    // A kill 15 that overruns to 1,300 ms leaves 3,500 ms; kill 9 still gets a full quarter and ends at 2,500 ms.
+    try testing.expectEqual(@as(i64, 1_200), stageTimeoutMs(quarter, 1_300, budget, 1));
+    // A kill 15 that overruns to 4,000 ms clamps kill 9 to the remaining 800 ms instead of 1,200 ms.
+    try testing.expectEqual(@as(i64, 800), stageTimeoutMs(quarter, 4_000, budget, 1));
+    // At or past the deadline, no stage gets a positive timeout.
+    try testing.expectEqual(@as(i64, 0), stageTimeoutMs(quarter, 4_800, budget, 1));
+    try testing.expectEqual(@as(i64, 0), stageTimeoutMs(quarter, 4_900, budget, 1));
+    // When less than two quarters remain before kill 15 (e.g. slow body send), kill 15 splits 50/50 with kill 9.
+    try testing.expectEqual(@as(i64, 400), stageTimeoutMs(quarter, 4_000, budget, 2));
+    try testing.expectEqual(@as(i64, 400), stageTimeoutMs(quarter, 4_400, budget, 1));
+    try testing.expectEqual(@as(i64, 0), stageTimeoutMs(quarter, 4_799, budget, 2));
+    // Extreme i64 values never overflow.
+    const huge_budget = stopBudget(std.math.maxInt(i64));
+    const huge_quarter = @divFloor(huge_budget, 4);
+    const huge_deadline = io_mod.addMillis(1_000, huge_budget);
+    try testing.expectEqual(std.math.maxInt(i64), huge_deadline);
+    try testing.expectEqual(huge_quarter, stageTimeoutMs(huge_quarter, 1_000, huge_deadline, 2));
+    try testing.expectEqual(@as(i64, 0), stageTimeoutMs(quarter, std.math.maxInt(i64), std.math.minInt(i64), 2));
+}
+
+test "laws: stageTimeoutMs stays within quarter, share, and cumulative deadline across random budgets (V10)" {
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    const random = prng.random();
+    for (0..20_000) |iter| {
+        const grace_ms: i64 = switch (iter % 5) {
+            0 => random.intRangeAtMost(i64, 0, 210),
+            1 => random.intRangeAtMost(i64, 211, 1_000),
+            2 => random.intRangeAtMost(i64, 1_001, 60_000),
+            3 => std.math.maxInt(i64) - random.intRangeAtMost(i64, 0, 10_000),
+            else => random.intRangeAtMost(i64, 0, 1_000_000),
+        };
+        const budget = stopBudget(grace_ms);
+        const quarter = @divFloor(budget, 4);
+        const started: i64 = random.intRangeAtMost(i64, 0, 1_000_000_000);
+        const deadline = io_mod.addMillis(started, budget);
+        const shares: u8 = if (random.boolean()) 2 else 1;
+        const offset: i64 = if (budget == 0)
+            random.intRangeAtMost(i64, 0, 1_000)
+        else
+            random.intRangeAtMost(i64, 0, @min(budget, 2_000_000) + 1_000);
+        const now = io_mod.addMillis(started, offset);
+        const timeout = stageTimeoutMs(quarter, now, deadline, shares);
+        const remaining: i128 = if (deadline > now) @as(i128, deadline) - @as(i128, now) else 0;
+        try testing.expect(timeout >= 0);
+        try testing.expect(timeout <= quarter);
+        try testing.expect(@as(i128, timeout) * shares <= remaining);
+        try testing.expect(io_mod.addMillis(now, timeout) <= @max(deadline, now));
+        if (now >= deadline) try testing.expectEqual(@as(i64, 0), timeout);
+        const later = io_mod.addMillis(now, random.intRangeAtMost(i64, 0, 10_000));
+        try testing.expect(stageTimeoutMs(quarter, later, deadline, shares) <= timeout);
+        // If kill 15 finishes within its budget (with no overrun), kill 9 gets at least as much time.
+        const k15 = stageTimeoutMs(quarter, now, deadline, 2);
+        const after_k15 = io_mod.addMillis(now, k15);
+        const k9 = stageTimeoutMs(quarter, after_k15, deadline, 1);
+        try testing.expect(k9 >= k15);
+        try testing.expect(io_mod.addMillis(after_k15, k9) <= @max(deadline, now));
+        // When id arrives within the first quarter, kill 15 keeps a full quarter and never starves kill 9.
+        if (offset <= quarter) try testing.expectEqual(quarter, k15);
+        // Even with an overrun on kill 15, kill 9 never schedules past the cumulative deadline.
+        const overrun = io_mod.addMillis(after_k15, random.intRangeAtMost(i64, 0, 10_000));
+        try testing.expect(io_mod.addMillis(overrun, stageTimeoutMs(quarter, overrun, deadline, 1)) <= @max(deadline, overrun));
+    }
 }
 
 /// A grace of 200 ms leaves a stop budget of zero (V10), so a stop in these tests takes no time.
