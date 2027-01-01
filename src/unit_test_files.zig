@@ -159,6 +159,7 @@ test {
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/app/provider_runtime.zig");
+    _ = @import("core/app/side_question.zig");
     _ = @import("core/app/terminal_clipboard_runtime.zig");
     _ = @import("core/app/token_pass_runtime.zig");
     _ = @import("core/app/trace_report.zig");
@@ -903,6 +904,7 @@ test {
     _ = @import("ui/footer/resume_menu_presentation.zig");
     _ = @import("ui/footer/row_text.zig");
     _ = @import("ui/footer/settings_menu_presentation.zig");
+    _ = @import("ui/footer/side_chat_presentation.zig");
     _ = @import("ui/footer/skills_menu_presentation.zig");
     _ = @import("ui/footer/surface_frame.zig");
     _ = @import("ui/footer/surface_invalidation.zig");

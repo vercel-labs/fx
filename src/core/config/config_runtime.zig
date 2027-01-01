@@ -103,6 +103,7 @@ pub const Settings = struct {
     provider_strict: ?bool = null,
     slash_menu_categories: ?bool = null,
     collapse_tool_calls: ?bool = null,
+    btw_double_esc_to_close: ?bool = null,
     auto_upgrade: ?bool = null,
     /// Whether fx adds its resume command to Rex. Profile-only.
     rex_resume_rule: ?bool = null,
@@ -228,6 +229,7 @@ pub const ConfigSources = struct {
     fast_mode: ConfigSource = .compiled_default,
     ultrafast_mode: ConfigSource = .compiled_default,
     fast_mode_model_bound: ConfigSource = .compiled_default,
+    btw_double_esc_to_close: ConfigSource = .compiled_default,
     prompt_history_enabled: ConfigSource = .compiled_default,
     statusline_context: ConfigSource = .compiled_default,
     statusline_session: ConfigSource = .compiled_default,
@@ -1511,6 +1513,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.fast_mode != null) sources.fast_mode = source;
     if (settings.ultrafast_mode != null) sources.ultrafast_mode = source;
     if (settings.fast_mode_model_bound != null) sources.fast_mode_model_bound = source;
+    if (settings.btw_double_esc_to_close != null) sources.btw_double_esc_to_close = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
     if (settings.statusline_session != null) sources.statusline_session = source;
@@ -2848,6 +2851,11 @@ fn parseProfileOnlyFields(
         settings.slash_menu_categories = value.bool;
     }
 
+    if (root.object.get("btw_double_esc_to_close")) |value| {
+        if (value != .bool) return error.InvalidBtwDoubleEscToClose;
+        settings.btw_double_esc_to_close = value.bool;
+    }
+
     if (root.object.get("collapse_tool_calls")) |collapse_tool_calls_value| {
         const value = collapse_tool_calls_value;
         if (value != .bool) return error.InvalidCollapseToolCallsType;
@@ -3243,6 +3251,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.provider_strict) |value| target.provider_strict = value;
     if (incoming.slash_menu_categories) |value| target.slash_menu_categories = value;
     if (incoming.collapse_tool_calls) |value| target.collapse_tool_calls = value;
+    if (incoming.btw_double_esc_to_close) |value| target.btw_double_esc_to_close = value;
     if (incoming.session_titles) |value| target.session_titles = value;
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;

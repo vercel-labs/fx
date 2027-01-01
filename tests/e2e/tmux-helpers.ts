@@ -33,7 +33,7 @@ export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv, plainEnv } from "../evals/eval-help
 let sessionCounter = 0;
 
 export const buildChannel = process.env.FX_E2E_BUILD_CHANNEL ?? "stable";
-export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 44 : 42;
+export const HELP_COMMAND_COUNT = buildChannel === "dev" ? 45 : 43;
 
 // Protocols use the app version. Only the CLI and terminal add a dev build label.
 export function expectedBuild() {

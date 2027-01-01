@@ -586,6 +586,9 @@ pub const StreamState = struct {
     held_block: ?HeldBlockProgress = null,
     /// The pieces this reply streamed to the screen: text, tables, code blocks, rules, and tool activities.
     chunks: usize = 0,
+    turn_input_excerpt: [1500]u8 = undefined,
+    turn_input_length: usize = 0,
+
     read_count: usize = 0,
     list_count: usize = 0,
     write_count: usize = 0,
@@ -604,6 +607,17 @@ pub const StreamState = struct {
     /// freezes at this instant; on resume the wait is excluded by shifting
     /// turn_started_ms forward.
     waiting_since_ms: i64 = 0,
+
+    pub fn noteTurnInput(self: *StreamState, input: []const u8) void {
+        var len = @min(input.len, self.turn_input_excerpt.len);
+        while (len < input.len and len > 0 and input[len] & 0xc0 == 0x80) len -= 1;
+        @memcpy(self.turn_input_excerpt[0..len], input[0..len]);
+        self.turn_input_length = len;
+    }
+
+    pub fn turnInput(self: *const StreamState) []const u8 {
+        return self.turn_input_excerpt[0..self.turn_input_length];
+    }
 };
 
 pub const RouteRecoveryUnsafeReason = enum {
