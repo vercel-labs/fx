@@ -35,6 +35,9 @@ export default [
         30,
       );
       const trace = await fx.box.read("/box/run/trace");
+      const promptReady = await fx.shows("❯|>|┃", 10);
+      const screen = await fx.screen();
+      const drawn = await fx.screens();
       const readyAt = traceTimestamp(trace, /file index generation ready generation=1\b/);
       const joinedAt = traceTimestamp(trace, /file index generation joined generation=1\b/);
       const countMatch = /file index generation adopted generation=1\s+count=(\d+)\b/.exec(trace);
@@ -45,10 +48,15 @@ export default [
         `initial file index generation adopted ${adoptedCount ?? "missing"} entries (expected >= ${EXPECTED_FILES})`,
         adopted && adoptedCount !== null && adoptedCount >= EXPECTED_FILES && deltaMs !== null,
       );
+      check.result(
+        "the TUI prompt remains ready after index adoption",
+        promptReady && !screen.includes("FX ENDED"),
+      );
       check.way(
         `file index joined ${deltaMs ?? "missing"} ms after ready (limit < ${MAX_WAKE_LATENCY_MS} ms)`,
         deltaMs !== null && deltaMs < MAX_WAKE_LATENCY_MS,
       );
+      check.screens(drawn, ["Run /help for commands", "full access"]);
     },
   },
 ] satisfies Story[];

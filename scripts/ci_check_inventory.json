@@ -2439,7 +2439,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm\nnode --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm"
+      "run": "node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-durable.mjs memory wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable.mjs local wasm\nenv LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering-tool.mjs wasm\nnode --experimental-wasm-jspi sdk/tests/test-durable-provider-crash.mjs wasm"
     },
     {
       "job": "sdk-node-wasm",
@@ -2523,7 +2523,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "node sdk/tests/test-vercel-storage.mjs\nnode sdk/tests/test-durable.mjs memory native\nenv LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native\nnode sdk/tests/test-durable.mjs local native\nnode sdk/tests/test-agent-steering-tool.mjs native\nnode sdk/tests/test-durable.mjs world native\nnode sdk/tests/test-durable-provider-crash.mjs native\nnode sdk/tests/test-durable-core.mjs memory\nnode sdk/tests/test-durable-core.mjs local\nnode sdk/tests/test-durable-core.mjs world\nnode sdk/tests/test-durable-core.mjs queue"
+      "run": "node sdk/tests/test-vercel-storage.mjs\nnode sdk/tests/test-durable.mjs memory native\nenv LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native\nnode sdk/tests/test-durable.mjs local native\nenv LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering-tool.mjs native\nnode sdk/tests/test-durable.mjs world native\nnode sdk/tests/test-durable-provider-crash.mjs native\nnode sdk/tests/test-durable-core.mjs memory\nnode sdk/tests/test-durable-core.mjs local\nnode sdk/tests/test-durable-core.mjs world\nnode sdk/tests/test-durable-core.mjs queue"
     },
     {
       "job": "sdk-bun",

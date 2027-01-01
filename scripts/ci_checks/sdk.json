@@ -61,7 +61,7 @@
           "node sdk/tests/test-durable.mjs memory native",
           "env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native",
           "node sdk/tests/test-durable.mjs local native",
-          "node sdk/tests/test-agent-steering-tool.mjs native",
+          "env LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering-tool.mjs native",
           "node sdk/tests/test-durable.mjs world native",
           "node sdk/tests/test-durable-provider-crash.mjs native",
           "node sdk/tests/test-durable-sigterm.mjs",

@@ -165,13 +165,14 @@ export default [{
     await fx.open();
     await fx.type("one");
     await fx.shows("FIRST ANSWER");
-    await fx.wait(60);
+    check.way("the chat was warm before", await fx.until("model.ping", 1, 300));
     await fx.type("/effort low");
     const changed = await fx.shows("effort set to low");
     await fx.wait(900);
     await fx.look();
     check.way("fx changed the effort", changed);
-    check.result(`${fx.count("model.ping")} pings after the change`, fx.count("model.ping") === 0);
+    check.way("fx disarmed warming on effort change", fx.count("trace.disarmed", { why: "effort" }) === 1);
+    check.result(`${fx.count("model.ping")} ping in total, none after the change`, fx.count("model.ping") === 1);
   },
 }, {
   name: "WARM-9: a team change stops the ping",
