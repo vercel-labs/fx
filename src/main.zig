@@ -5491,9 +5491,11 @@ const App = struct {
         InputAppRuntime.syncDecisionPasteEvents(self);
     }
 
-    /// Gives a subagent's question lent to main's prompt back to it, before
-    /// main's own question or session change takes the prompt.
+    /// Gives a subagent's question or approval lent to main's screen back to
+    /// it, before main's own question or session change takes the screen. A
+    /// lent approval would hide main's question while that took the keys.
     pub fn returnLentQuestion(self: *App) void {
+        _ = AgentsAppRuntime.returnApproval(self);
         _ = AgentsAppRuntime.returnQuestion(self);
     }
 
@@ -25394,6 +25396,40 @@ test "a subagent's fx mcp call approval lent to main's screen in a run main star
     App.AgentsAppRuntime.reportSubagentStatus(&app);
     try std.testing.expectEqual(true, writer.status_slot);
     try std.testing.expectEqual(blocked.last_hash, writer.status_record.last_hash);
+}
+
+test "a lent approval goes back before main's own question takes the screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+
+    app.returnLentQuestion();
+    try std.testing.expect(app.approval_lender == null);
+    try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+    try std.testing.expect(writer.agent.approval_prompt.isActive());
+    // While main's question is open, the approval stays with the subagent.
+    const options = [_]types.QuestionOption{.{ .label = "Green", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which color?", .options = &options }};
+    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == null);
+    app.main_agent.question_prompt.discard(alloc, "test");
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
 }
 
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {

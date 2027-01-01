@@ -864,6 +864,36 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     for (let n = 0; n < seeds.length; n += 5) await Promise.all(seeds.slice(n, n + 5).map(run));
   }, TIMEOUT_MS);
 
+  test("main's own question takes the screen from a subagent's, and keys go to the one that shows", async () => {
+    const other = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    await withAskingSubagents({ alpha: [write], beta: [] }, async (host) => {
+      const { session, ws, onDone } = host;
+      try {
+        await nextQuestion(host, { alpha: 0 });
+        // Beta's report starts the turn in which main asks the person.
+        let picked = "";
+        onDone("beta", (body) => {
+          picked = toolResults(body).find((result) => result.includes('"main_asks"')) ?? "";
+          if (picked) return null;
+          return toolCall("main_asks", "ask_user_question", { questions: [{ question: "Which color?", options: [{ label: "Green" }, { label: "Blue" }] }] });
+        });
+        other.resolve();
+        const pane = await session.waitForPane((value) => value.includes("Which color?"), 15_000);
+        expect(askingName(pane)).toBe(null);
+        await session.sendKeys("2");
+        await session.waitForPane(() => picked !== "", 15_000);
+        expect(picked).toContain("Blue");
+        expect(existsSync(join(ws, "alpha-0.txt"))).toBe(false);
+        // Alpha's question comes back and is answered on its own.
+        await answer(host, "alpha", 0, "1");
+        expectWorkDone(ws, "alpha", [write]);
+      } finally {
+        other.resolve();
+      }
+    }, { hold: { beta0: other.promise } });
+  }, TIMEOUT_MS);
+
   for (const first of ["3", "1", "Enter", "Escape"]) {
     for (const second of ["Enter", "1", "2"]) {
       test(`${second} right after ${first} leaves another subagent's question open`, async () => {
