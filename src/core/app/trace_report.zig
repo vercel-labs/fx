@@ -458,10 +458,10 @@
 //!   `login_refused`, `refresh_refused`, `more_scopes`), why a sign-in ended
 //!   without a token (`discovery`, `registration`, `response`, `mismatch`,
 //!   `redemption`, `cancelled`, `refused`, `insecure_endpoint`,
-//!   `internal_endpoint`, or `metadata_not_json`), or what fx itself did
-//!   (`browser_timeout`, `signed_out`, `config_changed`, `store_unreadable`,
-//!   or `store_write_failed`). These are recorded even when `FX_TRACE` is
-//!   off, and hold no text a server sent.
+//!   `internal_endpoint`, `metadata_not_json`, or `metadata_redirect`), or what
+//!   fx itself did (`browser_timeout`, `signed_out`, `config_changed`,
+//!   `store_unreadable`, or `store_write_failed`). These are recorded even
+//!   when `FX_TRACE` is off, and hold no text a server sent.
 //! - `shell`: how fx starts the agent's shell commands in the user's own
 //!   environment, and what the user's startup files change in them.
 //!   `login_shell`, the configured login shell, left out when unknown;
