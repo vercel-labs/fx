@@ -19846,3 +19846,499 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+describe("held block reset on same-chunk close and reopen", () => {
+  type HeldFuzzBlock = {
+    kind: "code" | "table";
+    lang: string;
+    openText: string;
+    closeText: string;
+    status: string;
+    count: number;
+    mustContain: string[];
+    mustNotContain: string[];
+  };
+
+  function heldStatus(kind: "code" | "table", count: number): string {
+    return kind === "code"
+      ? `Writing code… ${count} line${count === 1 ? "" : "s"}`
+      : `Writing table… ${count} row${count === 1 ? "" : "s"}`;
+  }
+
+  function makeMulberry32(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  async function launchHeldSession(
+    prefix: string,
+    handler: (body: string) => Response | Promise<Response>,
+    remainOnExit = false,
+  ) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    const home = join(dir, "home");
+    const workspace = join(dir, "workspace");
+    const stderrPath = join(dir, "stderr.log");
+    const tracePath = join(dir, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const gw = startDynamicFakeGateway(handler);
+    const tui = await TmuxSession.create({
+      cwd: workspace,
+      width: 120,
+      height: 40,
+      isolated: true,
+      remainOnExit,
+      minimumHistoryLines: 1000,
+      stderrPath,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-held-block-reset-key",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "auto",
+        FX_GATEWAY_BASE_URL: gw.baseUrl,
+        FX_GATEWAY_CHAT_URL: gw.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,transcript",
+        NO_COLOR: "1",
+      },
+    });
+    const dispose = async () => {
+      await tui.kill();
+      gw.stop();
+      rmSync(dir, { recursive: true, force: true });
+    };
+    try {
+      await tui.waitForStableComposer(TIMEOUT);
+      return { tui, tracePath, stderrPath, dispose };
+    } catch (error) {
+      await dispose();
+      throw error;
+    }
+  }
+
+  function buildCodeBlock(lang: string, lines: string[], mustNotContain: string[]): HeldFuzzBlock {
+    return {
+      kind: "code",
+      lang,
+      openText: `\`\`\`${lang}\n${lines.join("\n")}\n`,
+      closeText: "```\n",
+      status: heldStatus("code", lines.length),
+      count: lines.length,
+      mustContain: [lang, ...lines],
+      mustNotContain,
+    };
+  }
+
+  function buildTableBlock(
+    headers: [string, string],
+    rows: Array<[string, string]>,
+    mustNotContain: string[],
+  ): HeldFuzzBlock {
+    const body = [
+      `| ${headers[0]} | ${headers[1]} |`,
+      `| ${"-".repeat(headers[0].length)} | ${"-".repeat(headers[1].length)} |`,
+      ...rows.map(([a, b]) => `| ${a} | ${b} |`),
+    ].join("\n");
+    const count = rows.length + 2;
+    return {
+      kind: "table",
+      lang: "",
+      openText: `${body}\n`,
+      closeText: "\n",
+      status: heldStatus("table", count),
+      count,
+      mustContain: [headers[0], headers[1], ...rows.flat()],
+      mustNotContain,
+    };
+  }
+
+  async function waitForCancelledAfter(tui: TmuxSession, marker: string): Promise<void> {
+    await tui.waitForPane((pane) => {
+      const parts = pane.split(marker);
+      return parts.length >= 2 && parts[parts.length - 1]!.includes("Cancelled") && hasEmptyComposer(pane);
+    }, TIMEOUT);
+  }
+
+  function assertAfterMarker(
+    scrollback: string,
+    marker: string,
+    mustContain: string[],
+    mustNotContain: string[],
+    context: string,
+  ): void {
+    const parts = scrollback.split(marker);
+    if (parts.length < 2) {
+      throw new Error(`${context}: missing marker ${JSON.stringify(marker)}\n${scrollback}`);
+    }
+    const tail = parts[parts.length - 1]!.split("Cancelled")[0]!;
+    for (const needle of mustContain) {
+      if (!tail.includes(needle)) {
+        throw new Error(`${context}: expected ${JSON.stringify(needle)} after ${marker}\n--- tail ---\n${tail}`);
+      }
+    }
+    for (const forbidden of mustNotContain) {
+      if (tail.includes(forbidden)) {
+        throw new Error(`${context}: unexpected ${JSON.stringify(forbidden)} after ${marker}\n--- tail ---\n${tail}`);
+      }
+    }
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "same-chunk close and reopen freezes the second code block or table cleanly on cancel and SIGTERM",
+    async () => {
+      const queue: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+      let reqIdx = 0;
+      const env = await launchHeldSession("fx-held-reset-e2e-", () => {
+        const entry = queue[reqIdx++];
+        if (!entry) throw new Error(`unexpected gateway request #${reqIdx}`);
+        return entry.response;
+      });
+      try {
+        // 1. Longer rust code block after closing python in one chunk (Esc Esc cancel).
+        {
+          const held = heldFakeGatewayFinalText();
+          queue.push(held);
+          await env.tui.sendText("case 1 longer code");
+          held.send("Intro.\n\n```python\nFIRST_AAA\n");
+          await env.tui.waitForText("Writing code… 1 line", TIMEOUT);
+          held.send("```\n\nMiddleLong.\n\n```rust\nSECOND_1111_2222_3333\nSECOND_LINE_TWO\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("MiddleLong.") && p.includes("Writing code… 2 lines"),
+            TIMEOUT,
+          );
+          await env.tui.sendInterruptEscapePair(TIMEOUT);
+          await waitForCancelledAfter(env.tui, "MiddleLong.");
+          held.dispose();
+          assertAfterMarker(
+            await env.tui.captureFullScrollback(),
+            "MiddleLong.",
+            ["rust", "SECOND_1111_2222_3333", "SECOND_LINE_TWO"],
+            ["FIRST_AAA", "python"],
+            `longer code (trace=${env.tracePath})`,
+          );
+        }
+
+        // 2. Equal-length, equal-line-count go block after python (Esc Esc cancel ensures queue drain).
+        {
+          const held = heldFakeGatewayFinalText();
+          queue.push(held);
+          await env.tui.sendText("case 2 equal code");
+          held.send("StartEq.\n\n```python\nALPHA1234\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("StartEq.") && p.includes("Writing code… 1 line"),
+            TIMEOUT,
+          );
+          held.send("```\n\nMiddleEq.\n\n```go\nOMEGA9876\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("MiddleEq.") && p.includes("Writing code… 1 line"),
+            TIMEOUT,
+          );
+          await env.tui.sendInterruptEscapePair(TIMEOUT);
+          await waitForCancelledAfter(env.tui, "MiddleEq.");
+          held.dispose();
+          assertAfterMarker(
+            await env.tui.captureFullScrollback(),
+            "MiddleEq.",
+            ["go", "OMEGA9876"],
+            ["ALPHA1234", "python"],
+            `equal code (trace=${env.tracePath})`,
+          );
+        }
+
+        // 3. Longer second table after closing first table in one chunk (Ctrl+C cancel).
+        {
+          const held = heldFakeGatewayFinalText();
+          queue.push(held);
+          await env.tui.sendText("case 3 table");
+          held.send("BeforeTbl.\n\n| K | V |\n|---|---|\n| a | 1 |\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("BeforeTbl.") && p.includes("Writing table… 3 rows"),
+            TIMEOUT,
+          );
+          held.send("\nBetweenTbl.\n\n| NameCol | ValueCol |\n|---------|----------|\n| zebra | 999 |\n| yak | 888 |\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("BetweenTbl.") && p.includes("Writing table… 4 rows"),
+            TIMEOUT,
+          );
+          await env.tui.sendKeys("C-c");
+          await waitForCancelledAfter(env.tui, "BetweenTbl.");
+          held.dispose();
+          assertAfterMarker(
+            await env.tui.captureFullScrollback(),
+            "BetweenTbl.",
+            ["NameCol", "ValueCol", "zebra", "yak"],
+            ["│ K "],
+            `table longer (trace=${env.tracePath})`,
+          );
+        }
+
+        // 4. code -> table -> code inside one chunk (Ctrl+C cancel).
+        {
+          const held = heldFakeGatewayFinalText();
+          queue.push(held);
+          await env.tui.sendText("case 4 code table code");
+          held.send("LeadCtc.\n\n```python\nCTC_FIRST_1\n");
+          await env.tui.waitForPane(
+            (p) => p.includes("LeadCtc.") && p.includes("Writing code… 1 line"),
+            TIMEOUT,
+          );
+          held.send(
+            "```\n\n| TCol | TVal |\n|---|---|\n| m | 7 |\n\nAfterCtcTbl.\n\n```zig\nCTC_SECOND_LONG_LINE\nCTC_SECOND_2\n",
+          );
+          await env.tui.waitForPane(
+            (p) => p.includes("AfterCtcTbl.") && p.includes("Writing code… 2 lines"),
+            TIMEOUT,
+          );
+          await env.tui.sendKeys("C-c");
+          await waitForCancelledAfter(env.tui, "AfterCtcTbl.");
+          held.dispose();
+          assertAfterMarker(
+            await env.tui.captureFullScrollback(),
+            "AfterCtcTbl.",
+            ["zig", "CTC_SECOND_LONG_LINE", "CTC_SECOND_2"],
+            ["CTC_FIRST_1", "python"],
+            `code->table->code (trace=${env.tracePath})`,
+          );
+        }
+
+        expect(readFileSync(env.stderrPath, "utf8")).toBe("");
+      } finally {
+        for (const h of queue) h.dispose();
+        await env.dispose();
+      }
+
+      // 5. SIGTERM exit flush after same-chunk close python + open longer rust.
+      const sigHeld = heldFakeGatewayFinalText();
+      const sigEnv = await launchHeldSession("fx-held-reset-sigterm-", () => sigHeld.response, true);
+      try {
+        await sigEnv.tui.sendText("case 5 sigterm");
+        sigHeld.send("SigIntro.\n\n```python\nSIG_FIRST_1\n");
+        await sigEnv.tui.waitForText("Writing code… 1 line", TIMEOUT);
+        sigHeld.send("```\n\nSigMid.\n\n```rust\nSIG_SECOND_1111_2222\nSIG_SECOND_TWO\n");
+        await sigEnv.tui.waitForPane(
+          (p) => p.includes("SigMid.") && p.includes("Writing code… 2 lines"),
+          TIMEOUT,
+        );
+        const pid = sigEnv.tui.processPid();
+        expect(pid).toBeGreaterThan(0);
+        process.kill(pid, "SIGTERM");
+        await waitForCondition(() => !sigEnv.tui.isPaneAlive(), "sigterm exit", TIMEOUT);
+        sigHeld.dispose();
+        assertAfterMarker(
+          await sigEnv.tui.captureFullScrollback(),
+          "SigMid.",
+          ["rust", "SIG_SECOND_1111_2222", "SIG_SECOND_TWO"],
+          ["SIG_FIRST_1", "python"],
+          `sigterm longer code (trace=${sigEnv.tracePath})`,
+        );
+      } finally {
+        sigHeld.dispose();
+        await sigEnv.dispose();
+      }
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "same-chunk close and reopen fuzz across 22 fixed seeds (code/table, lengths, splits, cancel methods)",
+    async () => {
+      const langs = ["python", "rust", "go", "zig", "sh", "ts"] as const;
+
+      type Trial = {
+        seed: number;
+        sep: string;
+        lead: string;
+        chunks: Array<{ text: string; wait: (p: string) => boolean }>;
+        cancel: "cc" | "esc" | "sigterm";
+        mustContain: string[];
+        mustNotContain: string[];
+        summary: string;
+      };
+
+      function buildTrial(seed: number, forceSigterm: boolean): Trial {
+        const rng = makeMulberry32(0x13572468 + seed * 97);
+        const tag = `S${String(seed).padStart(2, "0")}`;
+        const lead = `${tag}LEAD`;
+        const sep = `${tag}SEP`;
+        const pattern = Math.floor(rng() * 3); // 0: code->code, 1: table->table, 2: code->table->code
+        const sizeRel = forceSigterm ? 2 : Math.floor(rng() * 3); // 0: shorter, 1: equal, 2: longer
+        const extraFirstChunk = !forceSigterm && rng() < 0.35;
+
+        const lang1 = langs[Math.floor(rng() * langs.length)]!;
+        let lang2 = langs[Math.floor(rng() * langs.length)]!;
+        if (lang2 === lang1) lang2 = langs[(langs.indexOf(lang1) + 1) % langs.length]!;
+
+        let first: HeldFuzzBlock;
+        let second: HeldFuzzBlock;
+        let midInline = "";
+        if (pattern === 1) {
+          const h1: [string, string] = [`${tag}A`, `${tag}B`];
+          const r1: Array<[string, string]> =
+            sizeRel === 0
+              ? [[`${tag}1X`, "11"], [`${tag}2X`, "22"], [`${tag}3X`, "33"]]
+              : [[`${tag}1X`, "11"]];
+          const h2: [string, string] = sizeRel === 1 ? [`${tag}C`, `${tag}D`] : [`${tag}H1`, `${tag}H2`];
+          const r2: Array<[string, string]> =
+            sizeRel === 0
+              ? [[`${tag}Z1`, "9"]]
+              : sizeRel === 1
+                ? [[`${tag}Z1`, "99"]]
+                : [[`${tag}Z1`, "999"], [`${tag}Z2`, "888"]];
+          first = buildTableBlock(h1, r1, []);
+          second = buildTableBlock(h2, r2, [`│ ${tag}A`, `${tag}1X`]);
+        } else {
+          const lines1 =
+            sizeRel === 0
+              ? [`${tag}_LONG_FIRST_LINE_1234`, `${tag}_EXTRA_LINE`]
+              : [`${tag}_A12345`];
+          const lines2 =
+            sizeRel === 0
+              ? [`${tag}_OK`]
+              : sizeRel === 1
+                ? [`${tag}_B98765`]
+                : [`${tag}_SECOND_LONG_LINE_999`, `${tag}_LINE_TWO`];
+          first = buildCodeBlock(lang1, lines1, []);
+          second = buildCodeBlock(lang2, lines2, [...lines1, lang1]);
+          if (pattern === 2) {
+            midInline = `\n| ${tag}M1 | ${tag}M2 |\n| --- | --- |\n| p | 5 |\n\n`;
+          }
+        }
+
+        const sameStatus = first.kind === second.kind && first.count === second.count;
+        const cancel: "cc" | "esc" | "sigterm" = forceSigterm
+          ? "sigterm"
+          : sameStatus
+            ? "esc"
+            : rng() < 0.5
+              ? "cc"
+              : "esc";
+
+        const chunks: Array<{ text: string; wait: (p: string) => boolean }> = [];
+        if (extraFirstChunk) {
+          const pre = `${tag}PRE`;
+          chunks.push({
+            text: `${pre}\n\n\`\`\`sh\n${tag}_INLINE_DONE\n\`\`\`\n\n${lead}\n\n${first.openText}`,
+            wait: (p) => p.includes(lead) && p.includes(first.status),
+          });
+        } else {
+          chunks.push({
+            text: `${lead}\n\n${first.openText}`,
+            wait: (p) => p.includes(lead) && p.includes(first.status),
+          });
+        }
+        chunks.push({
+          text: `${first.closeText}\n${midInline}${sep}\n\n${second.openText}`,
+          wait: (p) => p.includes(sep) && p.includes(second.status),
+        });
+
+        const summary = `seed=${seed} pattern=${pattern} sizeRel=${sizeRel} extra=${extraFirstChunk} cancel=${cancel} langs=${first.lang || "tbl"}->${second.lang || "tbl"}`;
+        return {
+          seed,
+          sep,
+          lead,
+          chunks,
+          cancel,
+          mustContain: second.mustContain,
+          mustNotContain: second.mustNotContain,
+          summary,
+        };
+      }
+
+      const runInteractiveBatch = async (seeds: number[], batchName: string) => {
+        const queue: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+        let reqIdx = 0;
+        const env = await launchHeldSession(`fx-held-fuzz-${batchName}-`, () => {
+          const entry = queue[reqIdx++];
+          if (!entry) throw new Error(`${batchName}: unexpected request #${reqIdx}`);
+          return entry.response;
+        });
+        try {
+          for (const seed of seeds) {
+            const trial = buildTrial(seed, false);
+            const held = heldFakeGatewayFinalText();
+            queue.push(held);
+            try {
+              await env.tui.sendText(`fuzz ${seed}`);
+              for (const chunk of trial.chunks) {
+                held.send(chunk.text);
+                await env.tui.waitForPane(chunk.wait, TIMEOUT);
+              }
+              if (trial.cancel === "esc") {
+                await env.tui.sendInterruptEscapePair(TIMEOUT);
+              } else {
+                await env.tui.sendKeys("C-c");
+              }
+              await waitForCancelledAfter(env.tui, trial.sep);
+              held.dispose();
+              assertAfterMarker(
+                await env.tui.captureFullScrollback(),
+                trial.sep,
+                trial.mustContain,
+                trial.mustNotContain,
+                `${trial.summary} (trace=${env.tracePath})`,
+              );
+            } catch (error) {
+              held.dispose();
+              throw new Error(`${trial.summary} failed (trace=${env.tracePath}): ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          expect(readFileSync(env.stderrPath, "utf8")).toBe("");
+        } finally {
+          for (const h of queue) h.dispose();
+          await env.dispose();
+        }
+      };
+
+      const runSigtermSeeds = async (seeds: number[]) => {
+        for (const seed of seeds) {
+          const trial = buildTrial(seed, true);
+          const held = heldFakeGatewayFinalText();
+          const env = await launchHeldSession(`fx-held-fuzz-sig-${seed}-`, () => held.response, true);
+          try {
+            await env.tui.sendText(`fuzz sig ${seed}`);
+            for (const chunk of trial.chunks) {
+              held.send(chunk.text);
+              await env.tui.waitForPane(chunk.wait, TIMEOUT);
+            }
+            const pid = env.tui.processPid();
+            expect(pid).toBeGreaterThan(0);
+            process.kill(pid, "SIGTERM");
+            await waitForCondition(() => !env.tui.isPaneAlive(), `${trial.summary} exit`, TIMEOUT);
+            held.dispose();
+            assertAfterMarker(
+              await env.tui.captureFullScrollback(),
+              trial.sep,
+              trial.mustContain,
+              trial.mustNotContain,
+              `${trial.summary} (trace=${env.tracePath})`,
+            );
+          } catch (error) {
+            held.dispose();
+            throw new Error(`${trial.summary} failed (trace=${env.tracePath}): ${error instanceof Error ? error.message : String(error)}`);
+          } finally {
+            await env.dispose();
+          }
+        }
+      };
+
+      await Promise.all([
+        runInteractiveBatch([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "b0"),
+        runInteractiveBatch([10, 11, 12, 13, 14, 15, 16, 17, 18, 19], "b1"),
+        runSigtermSeeds([20, 21]),
+      ]);
+    },
+    120_000,
+  );
+});
