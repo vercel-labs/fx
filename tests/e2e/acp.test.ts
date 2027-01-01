@@ -33983,3 +33983,368 @@ test(
   },
   Math.max(TIMEOUT, 60_000),
 );
+
+// Skills of the directories a client names in ACP's `additionalDirectories`.
+// Dev builds only (RULES H4).
+describe("ACP additionalDirectories skills", () => {
+  const devTest = test.skipIf(buildChannel !== "dev");
+  const skillBody = (name: string) => `BODY_OF_${name.toUpperCase().replaceAll("-", "_")}_END`;
+
+  function writeSkill(base: string, layout: ".fx" | ".agents", name: string, description = `The ${name} steps.`) {
+    const dir = join(base, layout, "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n${skillBody(name)}\n`);
+    return dir;
+  }
+
+  type Probe = { names: string[]; first?: string; last?: string; hold?: Promise<void> };
+
+  // One isolated profile and a fake model that, in each probe turn, opens
+  // every probed skill through toolbox and then searches for all of them.
+  function fixture() {
+    const root = createIsolatedRoot("fx-acp-additional-skills-");
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    const probes: Probe[] = [];
+    const clients: AcpClient[] = [];
+    const traces: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const index = Number([...body.matchAll(/probe-(\d+)-turn/g)].at(-1)?.[1] ?? -1);
+      const probe = probes[index];
+      if (!probe) return finalText("unexpected");
+      probe.first ??= body;
+      probe.last = body;
+      if (probe.hold) await probe.hold;
+      for (const [i, name] of probe.names.entries()) {
+        const id = `open_${index}_${i}`;
+        if (!body.includes(`"toolCallId":"${id}"`)) return fakeGatewayToolCall(id, "toolbox", { open: name });
+      }
+      const id = `search_${index}`;
+      if (!body.includes(`"toolCallId":"${id}"`)) return fakeGatewayToolCall(id, "toolbox", { search: "steps" });
+      return finalText(`probe-${index}-done`);
+    });
+    const folder = (...parts: string[]) => {
+      const dir = join(realpathSync(root.root), ...parts);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    };
+    return {
+      root,
+      folder,
+      started: () => probes.filter((probe) => probe.first !== undefined).length,
+      async connect(args: string[] = ["acp"]) {
+        const trace = join(root.root, `trace-${traces.length}.log`);
+        traces.push(trace);
+        const client = await AcpClient.create({
+          cwd: root.workspace,
+          args,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "acp,skills,skill" },
+        });
+        clients.push(client);
+        const init = await client.request("initialize", { protocolVersion: 1 }) as any;
+        expect(init.error).toBeUndefined();
+        return { client, capabilities: init.result.agentCapabilities.sessionCapabilities, trace };
+      },
+      async open(client: AcpClient, additionalDirectories?: unknown, cwd = root.workspace): Promise<string> {
+        const created = await client.request("session/new", { cwd, mcpServers: [], ...(additionalDirectories === undefined ? {} : { additionalDirectories }) }) as any;
+        expect(created.error).toBeUndefined();
+        return created.result.sessionId;
+      },
+      async restore(client: AcpClient, method: string, sessionId: string, additionalDirectories?: unknown) {
+        const restored = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [], ...(additionalDirectories === undefined ? {} : { additionalDirectories }) }) as any;
+        expect(restored.error).toBeUndefined();
+      },
+      // Runs one turn that invokes each of `names` with `$name`, opens it
+      // through toolbox, and searches. Returns which skills each way found.
+      async probe(client: AcpClient, names: string[], hold?: Promise<void>) {
+        const index = probes.push({ names, hold }) - 1;
+        const mentions = names.map((name) => `$${name}`).join(" ");
+        const result = await runPrompt(client, `probe-${index}-turn apply ${mentions} now`, TIMEOUT);
+        expect(result.promptResult.error).toBeUndefined();
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const first = probes[index]!.first!;
+        const last = probes[index]!.last!;
+        // Only this turn's messages: earlier turns replay the skills they invoked.
+        const messages = acpGatewayRequest(first).prompt;
+        const previous = messages.findLastIndex((message) => message.role === "assistant");
+        const turn = messages.slice(previous + 1).map((message) => acpContentText(message.content)).join("\n");
+        const searched = acpToolResultText(last, `search_${index}`);
+        const skills = {
+          invoked: names.filter((name) => turn.includes(skillBody(name))),
+          opened: names.filter((name, i) => acpToolResultText(last, `open_${index}_${i}`).includes(skillBody(name))),
+          searched: names.filter((name) => searched.includes(name)),
+        };
+        return { first, skills };
+      },
+      async run(body: () => Promise<void>) {
+        try {
+          await body();
+          for (const client of clients) expect(client.stderr).toBe("");
+        } catch (err) {
+          throw new Error(`${err instanceof Error ? err.message : String(err)}\n${traces.map((trace) => traceTail(trace)).join("\n")}`);
+        } finally {
+          for (const client of clients) await client.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+    };
+  }
+
+  const found = (names: string[]) => ({ invoked: names, opened: names, searched: names });
+
+  test("ACP initialize advertises additionalDirectories only in a dev build", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      writeSkill(f.root.external, ".agents", "extra-one");
+      const { client, capabilities } = await f.connect();
+      await f.open(client, [f.root.external]);
+      const seen = await f.probe(client, ["extra-one"]);
+      if (buildChannel === "dev") {
+        expect(capabilities.additionalDirectories).toEqual({});
+        expect(seen.skills).toEqual(found(["extra-one"]));
+      } else {
+        expect(capabilities.additionalDirectories).toBeUndefined();
+        expect(seen.skills).toEqual(found([]));
+        await f.open(client, ["relative/path"]);
+      }
+    });
+  }, TIMEOUT);
+
+  devTest("a session finds, opens, searches, and invokes the skills of its additionalDirectories", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      const second = f.folder("second");
+      writeSkill(f.root.workspace, ".fx", "zz-primary");
+      writeSkill(f.root.external, ".agents", "aa-extra-agents");
+      writeSkill(f.root.external, ".fx", "mm-extra-fx");
+      writeSkill(second, ".fx", "bb-second");
+      writeSkill(f.root.home, ".fx", "cc-user");
+      const { client } = await f.connect();
+      await f.open(client, [f.root.external, second, f.root.external, f.root.workspace]);
+      const names = ["zz-primary", "mm-extra-fx", "aa-extra-agents", "bb-second", "cc-user"];
+      const seen = await f.probe(client, names);
+      expect(seen.skills).toEqual(found(names));
+      // Discovery order: cwd, then each additional directory in request order, then the user's.
+      const menu = acpTaggedBlock(seen.first, "toolbox");
+      const positions = names.map((name) => menu.indexOf(`- ${name}`));
+      expect(positions.every((at) => at >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+      // The directories are part of the session's workspace.
+      expect(acpPromptText(seen.first)).toContain(`- ${second}`);
+    });
+  }, TIMEOUT);
+
+  devTest("the parent folders of an additional directory contribute no skills", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      // Under HOME and inside a repository, where the walk from cwd would climb.
+      const parent = join(realpathSync(f.root.home), "parent");
+      const child = join(parent, "child");
+      mkdirSync(join(parent, ".git"), { recursive: true });
+      writeSkill(parent, ".fx", "parent-fx");
+      writeSkill(parent, ".agents", "parent-agents");
+      writeSkill(child, ".agents", "child-skill");
+      const { client } = await f.connect();
+      await f.open(client, [child]);
+      const names = ["child-skill", "parent-fx", "parent-agents"];
+      const seen = await f.probe(client, names);
+      expect(seen.skills).toEqual(found(["child-skill"]));
+      expect(acpTaggedBlock(seen.first, "toolbox")).not.toContain("parent-");
+      // The same folder as cwd does read its parent's skills.
+      await f.open(client, undefined, child);
+      expect((await f.probe(client, names)).skills).toEqual(found(names));
+    });
+  }, TIMEOUT);
+
+  devTest("sessions with different additionalDirectories keep their own skills", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      const other = f.folder("other");
+      writeSkill(f.root.external, ".fx", "left-skill");
+      writeSkill(other, ".agents", "right-skill");
+      const names = ["left-skill", "right-skill"];
+
+      // One process runs one session at a time: each session opened in it sees only its own.
+      const { client } = await f.connect();
+      const left = await f.open(client, [f.root.external]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["left-skill"]));
+      const right = await f.open(client, [other]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["right-skill"]));
+      await f.restore(client, "session/load", left, [f.root.external]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["left-skill"]));
+      await f.open(client);
+      expect((await f.probe(client, names)).skills).toEqual(found([]));
+      await client.close();
+
+      // Two sessions that run at the same time, each in its own process.
+      const a = (await f.connect()).client;
+      const b = (await f.connect()).client;
+      await f.restore(a, "session/resume", left, [f.root.external]);
+      await f.restore(b, "session/resume", right, [other]);
+      const gate = deferred<void>();
+      const before = f.started();
+      const both = Promise.all([f.probe(a, names, gate.promise), f.probe(b, names, gate.promise)]);
+      try {
+        await waitForCondition("both turns to reach the model", () => f.started() === before + 2, TIMEOUT);
+      } finally {
+        gate.resolve();
+      }
+      const [seenA, seenB] = await both;
+      expect((seenA).skills).toEqual(found(["left-skill"]));
+      expect((seenB).skills).toEqual(found(["right-skill"]));
+    });
+  }, TIMEOUT * 2);
+
+  for (const method of ["session/load", "session/resume"]) devTest(`${method} uses the additionalDirectories of its own request`, async () => {
+    const f = fixture();
+    await f.run(async () => {
+      const other = f.folder("other");
+      writeSkill(f.root.external, ".fx", "first-skill");
+      writeSkill(other, ".agents", "later-skill");
+      const names = ["first-skill", "later-skill"];
+      const { client } = await f.connect();
+      const sessionId = await f.open(client, [f.root.external]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["first-skill"]));
+      // The active session, with the same list and then another.
+      await f.restore(client, method, sessionId, [f.root.external]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["first-skill"]));
+      await f.restore(client, method, sessionId, [other]);
+      expect((await f.probe(client, names)).skills).toEqual(found(["later-skill"]));
+      await client.close();
+      // A saved session in a new process.
+      const next = (await f.connect()).client;
+      await f.restore(next, method, sessionId, [other, f.root.external]);
+      expect((await f.probe(next, names)).skills).toEqual(found(names));
+      await f.restore(next, method, sessionId);
+      expect((await f.probe(next, names)).skills).toEqual(found([]));
+      await f.restore(next, method, sessionId, [other]);
+      expect((await f.probe(next, names)).skills).toEqual(found(["later-skill"]));
+      await f.restore(next, method, sessionId, []);
+      expect((await f.probe(next, names)).skills).toEqual(found([]));
+    });
+  }, TIMEOUT * 2);
+
+  devTest("session/new, session/load, and session/resume refuse invalid additionalDirectories", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      writeSkill(f.root.external, ".fx", "kept-skill");
+      const file = join(f.root.external, "file.txt");
+      writeFileSync(file, "x");
+      const { client } = await f.connect();
+      const sessionId = await f.open(client, [f.root.external]);
+      await f.probe(client, []);
+      const invalid: unknown[] = [null, f.root.external, {}, [7], [null], [""], ["relative/dir"], [f.root.external, "../up"], [join(f.root.root, "missing")], [file],
+        Array.from({ length: 17 }, (_, i) => f.folder(`many-${i}`))];
+      for (const additionalDirectories of invalid) {
+        for (const method of ["session/new", "session/load", "session/resume"]) {
+          const params = { cwd: f.root.workspace, mcpServers: [], additionalDirectories, ...(method === "session/new" ? {} : { sessionId }) };
+          const refused = await client.request(method, params) as any;
+          expect({ method, additionalDirectories, code: refused.error?.code }).toEqual({ method, additionalDirectories, code: -32602 });
+        }
+      }
+      // A restore whose cwd is gone still refuses them.
+      const gone = await client.request("session/load", { sessionId, cwd: join(f.root.root, "gone"), mcpServers: [], additionalDirectories: ["relative/dir"] }) as any;
+      expect(gone.error?.code).toBe(-32602);
+      // The refused requests left the active session as it was.
+      expect((await f.probe(client, ["kept-skill"])).skills).toEqual(found(["kept-skill"]));
+    });
+  }, TIMEOUT);
+
+  devTest("skills of an additional directory follow the symlink, frontmatter, and catalog limits", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      const outside = f.folder("outside");
+      const allowed = f.folder("allowed");
+      writeFileSync(join(f.root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, skill_symlink_authorities: [allowed] }));
+      const skills = join(f.root.external, ".agents", "skills");
+      writeSkill(f.root.external, ".agents", "plain-skill");
+      const inside = writeSkill(join(f.root.external, "store"), ".fx", "inside-link");
+      symlinkSync(inside, join(skills, "inside-link"), "dir");
+      symlinkSync(writeSkill(outside, ".fx", "outside-link"), join(skills, "outside-link"), "dir");
+      symlinkSync(writeSkill(allowed, ".fx", "allowed-link"), join(skills, "allowed-link"), "dir");
+      mkdirSync(join(skills, "broken-skill"));
+      writeFileSync(join(skills, "broken-skill", "SKILL.md"), `---\ndescription: The broken steps.\n---\n\n${skillBody("broken-skill")}\n`);
+      const { client, trace } = await f.connect(["--context-limit", "skill_catalog_bytes=1024", "acp"]);
+      await f.open(client, [f.root.external]);
+      const seen = await f.probe(client, ["plain-skill", "inside-link", "allowed-link", "outside-link", "broken-skill"]);
+      expect(seen.skills).toEqual(found(["plain-skill", "inside-link", "allowed-link"]));
+      const log = readFileSync(trace, "utf8");
+      expect(log).toContain(join(skills, "outside-link"));
+      expect(log).toContain("cause=missing_name");
+      const many = f.folder("many");
+      const description = "Synthetic unrelated metadata repeated to fill the bounded catalog. ".repeat(6).trim();
+      for (let i = 0; i < 6; i++) writeSkill(many, ".fx", `long-skill-${i}`, description);
+      await f.open(client, [many]);
+      const menu = acpTaggedBlock((await f.probe(client, [])).first, "toolbox");
+      expect(menu).toContain("long-skill-0");
+      expect(menu).not.toContain(description);
+      expect(Buffer.byteLength(menu)).toBeLessThanOrEqual(1024);
+    });
+  }, TIMEOUT);
+
+  devTest("fx --add-dir acp, fx --add-dir ask, and fx doctor find the skills of additional directories", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      writeSkill(f.root.external, ".agents", "flag-skill");
+      const { client } = await f.connect(["--add-dir", f.root.external, "acp"]);
+      await f.open(client);
+      expect((await f.probe(client, ["flag-skill"])).skills).toEqual(found(["flag-skill"]));
+      const gateway = startFakeGateway([finalText("asked")]);
+      try {
+        const asked = await runFx(["--add-dir", f.root.external, "ask", "--no-save", "$flag-skill apply it"], {
+          cwd: f.root.workspace,
+          env: fakeGatewayEnv(f.root, gateway),
+          timeoutMs: TIMEOUT,
+        });
+        expect(asked.code).toBe(0);
+        expect(gateway.requests[0]!.body).toContain(skillBody("flag-skill"));
+        // fx doctor checks the skills of saved additional directories.
+        const broken = join(f.root.external, ".fx", "skills", "broken-saved");
+        mkdirSync(broken, { recursive: true });
+        writeFileSync(join(broken, "SKILL.md"), "---\ndescription: No name.\n---\nbody\n");
+        const options = { cwd: f.root.workspace, env: fakeGatewayEnv(f.root, gateway), timeoutMs: TIMEOUT };
+        expect((await runFx(["doctor", "skills", "--json"], options)).stdout).not.toContain("broken-saved");
+        expect((await runFx(["workspace", "add", f.root.external], options)).code).toBe(0);
+        expect((await runFx(["doctor", "skills", "--json"], options)).stdout).toContain("broken-saved");
+      } finally {
+        gateway.stop();
+      }
+    });
+  }, TIMEOUT);
+
+  test.skipIf(buildChannel !== "dev" || !tmuxAvailable())("/skills in the terminal lists the skills of --add-dir and /workspace add directories", async () => {
+    const f = fixture();
+    await f.run(async () => {
+      const later = f.folder("later");
+      writeSkill(f.root.workspace, ".fx", "primary-skill");
+      writeSkill(f.root.external, ".agents", "flag-skill");
+      writeSkill(later, ".fx", "later-skill");
+      const gateway = startDynamicFakeGateway(() => finalText("unused"));
+      const tui = await TmuxSession.create({
+        cmd: `${FX_BIN} --add-dir ${f.root.external}`,
+        cwd: f.root.workspace,
+        env: { ...fakeGatewayEnv(f.root, gateway), FX_SOUND: "0", NO_COLOR: "1" },
+        isolated: true,
+        width: 160,
+      });
+      try {
+        await tui.waitForComposer(TIMEOUT);
+        const menu = async () => {
+          await tui.sendText("/skills");
+          return tui.waitForPane((pane) => pane.includes("primary-skill") && pane.includes("esc close"), TIMEOUT);
+        };
+        const before = await menu();
+        expect(before).toContain("flag-skill");
+        expect(before).not.toContain("later-skill");
+        await tui.sendKeys("Escape");
+        await tui.waitForComposer(TIMEOUT);
+        await tui.sendText(`/workspace add ${later}`);
+        await tui.waitForText("runtime_changed=true", TIMEOUT);
+        expect(await menu()).toContain("later-skill");
+      } finally {
+        await tui.kill();
+        gateway.stop();
+      }
+    });
+  }, TIMEOUT * 2);
+});

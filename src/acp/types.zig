@@ -1,6 +1,7 @@
 const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
@@ -365,6 +366,8 @@ const AgentCapabilities = struct {
     steering: bool = false,
     /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
+    /// Accepts `additionalDirectories` on session setup.
+    additional_directories: bool = false,
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
@@ -396,6 +399,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":false,\"acp\":false}},", .{mcp_servers});
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
+    if (comptime experiment_build.native) if (capabilities.additional_directories) try w.writeAll(",\"additionalDirectories\":{}");
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
     if (capabilities.session_usage) try w.writeAll(",\"sessionUsage\":true");

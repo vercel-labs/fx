@@ -12,6 +12,8 @@ const list_window = @import("../shared/list_window.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
+const workspace_access = @import("../workspace/workspace_access.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const skill_contract = @import("skill_contract.zig");
 const context_limits = @import("../config/context_limits.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -561,6 +563,9 @@ fn appendConfiguredSkillRoots(
             root_policy.workspace_roots,
         );
     }
+    if (comptime additional_directories_included) {
+        try appendAdditionalRoots(alloc, roots, home, skills_dir, root_policy);
+    }
     if (root_policy.managed_root_source) |source| {
         const root_authority = if (home) |home_root|
             if (pathing.pathInside(home_root, skills_dir)) home_root else null
@@ -712,6 +717,93 @@ fn appendWorkspaceRoots(
             if (std.mem.eql(u8, dir, last)) break;
         }
     }
+}
+
+/// Whether additional workspace directories contribute skills. Dev builds
+/// only (RULES H4).
+const additional_directories_included = experiment_build.native;
+
+/// Holds the additional directories of one discovery's root policy.
+pub const AdditionalDirectories = struct {
+    buffer: [workspace_access.max_additional_directories][]const u8 = undefined,
+
+    /// `base` with the active directories among `entries`, in their order.
+    /// The result borrows `self` and the entries' paths.
+    pub noinline fn policy(
+        self: *AdditionalDirectories,
+        base: skill_contract.RootPolicy,
+        entries: []const workspace_access.Entry,
+    ) skill_contract.RootPolicy {
+        if (comptime !additional_directories_included) return base;
+        var count: usize = 0;
+        for (entries) |entry| {
+            if (!entry.active or count == self.buffer.len) continue;
+            self.buffer[count] = entry.path;
+            count += 1;
+        }
+        var result = base;
+        result.additional_directories = self.buffer[0..count];
+        return result;
+    }
+};
+
+/// The roots inside each additional directory, never those of its parents.
+/// Each directory is its own read authority. HOME and the managed root keep
+/// their place and rules as user roots.
+fn appendAdditionalRoots(
+    alloc: Allocator,
+    roots: *std.ArrayList(SkillRoot),
+    home: ?[]const u8,
+    skills_dir: []const u8,
+    root_policy: skill_contract.RootPolicy,
+) Allocator.Error!void {
+    for (root_policy.additional_directories) |dir| {
+        if (home) |home_root| {
+            if (std.mem.eql(u8, dir, home_root)) continue;
+        }
+        for (root_policy.workspace_roots) |spec| {
+            const path = try std.Io.Dir.path.join(alloc, &.{ dir, spec.path });
+            if (root_policy.managed_root_source != null and std.mem.eql(u8, path, skills_dir)) {
+                mem_utils.free(alloc, path);
+                continue;
+            }
+            try appendOwnedRoot(alloc, roots, path, spec.source, dir, dir);
+        }
+    }
+}
+
+/// A copy of `directories` that a refresh task owns. Free it with
+/// `freeAdditionalDirectories`.
+fn dupeAdditionalDirectories(alloc: Allocator, directories: []const []const u8) Allocator.Error![]const []const u8 {
+    if (comptime !additional_directories_included) return &.{};
+    if (directories.len == 0) return &.{};
+    const copy = try alloc.alloc([]const u8, directories.len);
+    var filled: usize = 0;
+    errdefer {
+        for (copy[0..filled]) |dir| mem_utils.free(alloc, dir);
+        mem_utils.free(alloc, copy);
+    }
+    for (directories) |dir| {
+        copy[filled] = try alloc.dupe(u8, dir);
+        filled += 1;
+    }
+    return copy;
+}
+
+fn freeAdditionalDirectories(alloc: Allocator, directories: []const []const u8) void {
+    if (comptime !additional_directories_included) return;
+    if (directories.len == 0) return;
+    for (directories) |dir| mem_utils.free(alloc, dir);
+    mem_utils.free(alloc, directories);
+}
+
+fn additionalDirectoriesEqual(left: []const []const u8, right: []const []const u8) bool {
+    if (comptime !additional_directories_included) return true;
+    if (left.len != right.len) return false;
+    for (left, right) |a, b| {
+        if (!std.mem.eql(u8, a, b)) return false;
+    }
+    return true;
 }
 
 fn appendSpecRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), base: []const u8, spec: skill_contract.RootSpec) !void {
@@ -2160,10 +2252,12 @@ const CatalogRefreshTask = struct {
         generation: u64,
         workspace_root: []u8,
         home: []u8,
+        additional_directories: []const []const u8,
 
         fn deinit(self: *ChainedRefresh, alloc: Allocator) void {
             mem_utils.free(alloc, self.workspace_root);
             mem_utils.free(alloc, self.home);
+            freeAdditionalDirectories(alloc, self.additional_directories);
             self.* = undefined;
         }
     };
@@ -2185,12 +2279,14 @@ const CatalogRefreshTask = struct {
         errdefer mem_utils.free(alloc, owned_home);
         const owned_skills_dir = try alloc.dupe(u8, skills_dir);
         errdefer mem_utils.free(alloc, owned_skills_dir);
+        var owned_policy = root_policy;
+        owned_policy.additional_directories = try dupeAdditionalDirectories(alloc, root_policy.additional_directories);
         task.* = .{
             .alloc = alloc,
             .workspace_root = owned_workspace,
             .home = owned_home,
             .skills_dir = owned_skills_dir,
-            .root_policy = root_policy,
+            .root_policy = owned_policy,
             .generation = generation,
             .base_catalog = base_catalog,
         };
@@ -2234,12 +2330,15 @@ const CatalogRefreshTask = struct {
         generation: u64,
         workspace_root: []const u8,
         home: []const u8,
+        additional_directories: []const []const u8,
     ) Allocator.Error!bool {
         const io = io_mod.getIo();
         self.chain_mutex.lockUncancelable(io);
         defer self.chain_mutex.unlock(io);
         if (self.done.load(.acquire)) return false;
-        if (std.mem.eql(u8, self.workspace_root, workspace_root) and std.mem.eql(u8, self.home, home)) {
+        if (std.mem.eql(u8, self.workspace_root, workspace_root) and std.mem.eql(u8, self.home, home) and
+            additionalDirectoriesEqual(self.root_policy.additional_directories, additional_directories))
+        {
             if (self.chained) |*older| {
                 traceRefreshDrop(.returned_to_active_folder, older.generation, generation);
                 older.deinit(self.alloc);
@@ -2248,10 +2347,13 @@ const CatalogRefreshTask = struct {
             self.generation = generation;
             return true;
         }
+        const owned_directories = try dupeAdditionalDirectories(self.alloc, additional_directories);
+        errdefer freeAdditionalDirectories(self.alloc, owned_directories);
         var next: ChainedRefresh = .{
             .generation = generation,
             .workspace_root = try self.alloc.dupe(u8, workspace_root),
             .home = undefined,
+            .additional_directories = owned_directories,
         };
         next.home = self.alloc.dupe(u8, home) catch |err| {
             mem_utils.free(self.alloc, next.workspace_root);
@@ -2304,8 +2406,10 @@ const CatalogRefreshTask = struct {
         self.failure = null;
         mem_utils.free(self.alloc, self.workspace_root);
         mem_utils.free(self.alloc, self.home);
+        freeAdditionalDirectories(self.alloc, self.root_policy.additional_directories);
         self.workspace_root = next.workspace_root;
         self.home = next.home;
+        self.root_policy.additional_directories = next.additional_directories;
         self.generation = next.generation;
         return true;
     }
@@ -2388,6 +2492,7 @@ const CatalogRefreshTask = struct {
         mem_utils.free(self.alloc, self.workspace_root);
         mem_utils.free(self.alloc, self.home);
         mem_utils.free(self.alloc, self.skills_dir);
+        freeAdditionalDirectories(self.alloc, self.root_policy.additional_directories);
         self.base_catalog.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -2592,7 +2697,7 @@ pub const Runtime = struct {
         const configured_home = home orelse return self.requestRefresh(alloc, workspace_root, null, root_policy);
         const generation = self.nextGeneration();
         if (self.refresh_task) |task| {
-            if (try task.chain(generation, workspace_root, configured_home)) return generation;
+            if (try task.chain(generation, workspace_root, configured_home, root_policy.additional_directories)) return generation;
             // Done, so its generation no longer moves.
             traceRefreshDrop(.rebound, task.generation, generation);
             self.refresh_task = null;
@@ -8160,4 +8265,196 @@ test "symlinked skills root: refresh detects new skill added inside symlinked wo
     _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
     try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+/// Tests only: a home with a workspace and folders beside it, all under
+/// home so the workspace walk stays inside the fixture.
+const AdditionalFixture = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+
+    fn init() !AdditionalFixture {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena.deinit();
+        const root = try io_mod.dirRealpathAlloc(arena.allocator(), tmp.dir, ".");
+        return .{ .tmp = tmp, .arena = arena, .root = root };
+    }
+
+    fn deinit(self: *AdditionalFixture) void {
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn path(self: *AdditionalFixture, sub_path: []const u8) ![]const u8 {
+        return std.Io.Dir.path.join(self.arena.allocator(), &.{ self.root, sub_path });
+    }
+
+    /// Writes the skill `name` in `<folder>/skills/<name>`.
+    fn skill(self: *AdditionalFixture, comptime folder: []const u8, comptime name: []const u8) !void {
+        try writeTempFile(&self.tmp, folder ++ "/" ++ name ++ "/SKILL.md", "---\nname: " ++ name ++ "\ndescription: A skill.\n---\nbody\n");
+    }
+
+    fn load(self: *AdditionalFixture, alloc: Allocator, directories: []const []const u8) !SkillDiscovery {
+        return loadVisibleSkills(alloc, try self.path("home/work"), try self.path("home"), try self.path("home/.fx/skills"), policyForTest(directories));
+    }
+};
+
+fn policyForTest(directories: []const []const u8) skill_contract.RootPolicy {
+    var policy = test_root_policy;
+    policy.additional_directories = directories;
+    return policy;
+}
+
+fn expectSkillNamesForTest(skills: []const Skill, expected: []const []const u8) !void {
+    for (expected, 0..) |name, index| {
+        if (index >= skills.len) return error.TestExpectedSkill;
+        try std.testing.expectEqualStrings(name, skills[index].name);
+    }
+    try std.testing.expectEqual(expected.len, skills.len);
+}
+
+test "additional directories add their own skills between the workspace's and the user's, never their parents'" {
+    const alloc = std.testing.allocator;
+    var fixture = try AdditionalFixture.init();
+    defer fixture.deinit();
+    try fixture.skill("home/.fx/skills", "user-fx");
+    try fixture.skill("home/.agents/skills", "user-agents");
+    try fixture.skill("home/work/.agents/skills", "work");
+    try fixture.skill("home/parent/.fx/skills", "parent");
+    try fixture.skill("home/parent/one/.agents/skills", "one-agents");
+    try fixture.skill("home/parent/one/.fx/skills", "one-fx");
+    try fixture.skill("home/two/.fx/skills", "two");
+    const one = try fixture.path("home/parent/one");
+    const two = try fixture.path("home/two");
+
+    var discovery = try fixture.load(alloc, &.{ two, one, two, try fixture.path("home/work"), try fixture.path("home") });
+    defer discovery.deinit(alloc);
+    try expectSkillNamesForTest(discovery.skills, &.{ "work", "two", "one-fx", "one-agents", "user-fx", "user-agents" });
+    try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[2].source);
+    try std.testing.expectEqual(SkillSource.workspace_agents, discovery.skills[3].source);
+    try std.testing.expectEqualStrings(one, discovery.skills[2].read_authority.?);
+    // HOME as an additional directory leaves the user's roots as they are.
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.skills[4].source);
+    try std.testing.expectEqual(SkillSource.global_agents, discovery.skills[5].source);
+    try std.testing.expectEqual(@as(usize, 0), discovery.diagnostics.len);
+}
+
+test "an additional directory that holds the managed skills folder leaves it managed" {
+    const alloc = std.testing.allocator;
+    var fixture = try AdditionalFixture.init();
+    defer fixture.deinit();
+    try fixture.skill("home/work/.fx/skills", "work");
+    try fixture.skill("profile/.fx/skills", "managed");
+    var discovery = try loadVisibleSkills(alloc, try fixture.path("home/work"), try fixture.path("home"), try fixture.path("profile/.fx/skills"), policyForTest(&.{try fixture.path("profile")}));
+    defer discovery.deinit(alloc);
+    try expectSkillNamesForTest(discovery.skills, &.{ "work", "managed" });
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.skills[1].source);
+    try std.testing.expect(discovery.skills[1].read_authority == null);
+}
+
+test "skills of an additional directory follow the symlink and frontmatter rules" {
+    const alloc = std.testing.allocator;
+    const env = try TestEnviron.install(alloc);
+    defer env.deinit();
+    var fixture = try AdditionalFixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.createDirPath(io_mod.getIo(), "home/work");
+    try fixture.skill("extra/store", "inside");
+    try fixture.skill("outside", "linked");
+    try writeTempFile(&fixture.tmp, "extra/.agents/skills/nameless/SKILL.md", "---\ndescription: No name.\n---\nbody\n");
+    try createTempSymlinkOrSkip(&fixture.tmp, try fixture.path("extra/store/inside"), "extra/.agents/skills/inside");
+    try createTempSymlinkOrSkip(&fixture.tmp, try fixture.path("outside/linked"), "extra/.agents/skills/linked");
+    const extra = try fixture.path("extra");
+
+    var refused = try fixture.load(alloc, &.{extra});
+    defer refused.deinit(alloc);
+    try expectSkillNamesForTest(refused.skills, &.{"inside"});
+    try std.testing.expectEqual(@as(usize, 2), refused.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticCause.linked_candidate_unavailable, refused.diagnostics[0].cause);
+    try std.testing.expectEqual(SkillDiagnosticCause{ .invalid_metadata = .missing_name }, refused.diagnostics[1].cause);
+
+    try setConfiguredSymlinkAuthorities(&.{try fixture.path("outside")});
+    defer setConfiguredSymlinkAuthorities(&.{}) catch {};
+    var allowed = try fixture.load(alloc, &.{extra});
+    defer allowed.deinit(alloc);
+    try expectSkillNamesForTest(allowed.skills, &.{ "inside", "linked" });
+}
+
+test "a root policy takes the active additional directories in order, over random entries" {
+    var prng = std.Random.DefaultPrng.init(0xadd_d125);
+    const random = prng.random();
+    var names: [workspace_access.max_additional_directories][8]u8 = undefined;
+    for (0..500) |_| {
+        var entries: [workspace_access.max_additional_directories]workspace_access.Entry = undefined;
+        const count = random.uintAtMost(usize, entries.len);
+        for (entries[0..count], 0..) |*entry, index| {
+            entry.* = .{ .path = try std.mem.print(&names[index], "/d{d}", .{index}), .saved = true, .command_line = false, .available = true, .active = random.boolean() };
+        }
+        var additional: AdditionalDirectories = .{};
+        const policy = additional.policy(test_root_policy, entries[0..count]);
+        var next: usize = 0;
+        for (entries[0..count]) |entry| {
+            if (!entry.active) continue;
+            try std.testing.expect(next < policy.additional_directories.len);
+            try std.testing.expectEqualStrings(entry.path, policy.additional_directories[next]);
+            next += 1;
+        }
+        try std.testing.expectEqual(next, policy.additional_directories.len);
+        try std.testing.expectEqual(test_root_policy.workspace_roots.len, policy.workspace_roots.len);
+    }
+}
+
+test "a workspace refresh with other additional directories replaces the running scan of the same folder" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try AdditionalFixture.init();
+    defer fixture.deinit();
+    try fixture.skill("home/work/.fx/skills", "work");
+    try fixture.skill("one/.fx/skills", "one");
+    try fixture.skill("two/.fx/skills", "two");
+    const work = try fixture.path("home/work");
+    const home = try fixture.path("home");
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, try fixture.path("home/.fx/skills")) };
+    defer runtime.deinit(alloc);
+    defer slow.release();
+
+    // The caller's list may go once the refresh is asked for.
+    const borrowed = try alloc.dupe(u8, try fixture.path("two"));
+    _ = try runtime.requestWorkspaceRefresh(alloc, work, home, policyForTest(&.{try fixture.path("one")}));
+    _ = try runtime.requestWorkspaceRefresh(alloc, work, home, policyForTest(&.{borrowed}));
+    @memset(borrowed, 'x');
+    alloc.free(borrowed);
+    slow.release();
+    _ = try runtime.awaitRefresh(alloc, work, test_root_policy);
+    try expectSkillNamesForTest(runtime.items, &.{ "work", "two" });
+
+    // The same list changes nothing; no list drops the directory's skills.
+    _ = try runtime.requestWorkspaceRefresh(alloc, work, home, policyForTest(&.{try fixture.path("two")}));
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try runtime.awaitRefresh(alloc, work, test_root_policy));
+    _ = try runtime.requestWorkspaceRefresh(alloc, work, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.awaitRefresh(alloc, work, test_root_policy));
+    try expectSkillNamesForTest(runtime.items, &.{"work"});
+}
+
+fn checkAdditionalAllocationFailures(alloc: Allocator, fixture: *AdditionalFixture, directories: []const []const u8) !void {
+    var discovery = try fixture.load(alloc, directories);
+    defer discovery.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), discovery.skills.len);
+    const copy = try dupeAdditionalDirectories(alloc, directories);
+    freeAdditionalDirectories(alloc, copy);
+}
+
+test "additional directories leave nothing behind when an allocation fails" {
+    var fixture = try AdditionalFixture.init();
+    defer fixture.deinit();
+    try fixture.skill("home/work/.fx/skills", "work");
+    try fixture.skill("extra/.agents/skills", "extra");
+    const directories = [_][]const u8{ try fixture.path("extra"), try fixture.path("home/work") };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkAdditionalAllocationFailures, .{ &fixture, @as([]const []const u8, &directories) });
 }

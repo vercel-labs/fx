@@ -103,6 +103,12 @@
       "iterations": 100000
     },
     {
+      "name": "acp_additional_directories",
+      "module": "fx",
+      "test": "ACP additionalDirectories parse or are refused on fuzzed request bytes",
+      "iterations": 600000
+    },
+    {
       "name": "acp_mcp_servers",
       "module": "fx",
       "test": "ACP MCP parser handles fuzzed request bytes",

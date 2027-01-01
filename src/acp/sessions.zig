@@ -895,7 +895,7 @@ fn handleRestoreSession(
                 .message = workspace_binding.prepareErrorMessage(err),
             });
             debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
-            break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
+            break :missing workspace_binding.prepareLaunchFolder(state, alloc, parsed.value) catch |launch_err| switch (launch_err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_params,
@@ -959,8 +959,9 @@ fn handleRestoreSession(
     defer if (state.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     if (state.active_session) |*active| {
-        // Loading the active session into another workspace releases it and
-        // reopens it through the ordinary rebinding path below.
+        // Loading the active session into another workspace, or with other
+        // additional directories, releases it and reopens it through the
+        // ordinary rebinding path below.
         if (sameSessionId(active.session_id, session_id) and workspace != null) {
             // Its pair in the new workspace is checked while it still runs,
             // so a refusal leaves its prompt running (RULES D6, RULES D9).

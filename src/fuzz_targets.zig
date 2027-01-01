@@ -11,6 +11,7 @@ test {
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/server.zig");
+    _ = @import("acp/workspace_binding.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/skills.zig");
     _ = @import("acp/prompt.zig");

@@ -44,6 +44,7 @@ pub fn searchRequest(
         ctx.allocator,
         ctx.workspace_root,
         ctx.skills_dir,
+        ctx.access_scope,
     );
     defer discovery.deinit(ctx.allocator);
     skill_runtime.traceDiagnostics("capability_search", discovery.diagnostics);

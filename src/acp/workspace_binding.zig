@@ -7,6 +7,11 @@
 //! its session record. The provider, credentials, and permission policy stay
 //! as resolved at `initialize`; the session's model follows that
 //! directory's settings (`session_pair.zig`).
+//!
+//! In dev builds the same requests may name `additionalDirectories`. They
+//! join the session's additional workspace directories, after the saved and
+//! launch ones, for that request's session only: a later request without
+//! them drops them.
 
 const std = @import("std");
 const experiment_build = @import("../core/config/experiment_build.zig");
@@ -28,13 +33,27 @@ const PrepareError = Allocator.Error || error{
     CwdMissing,
     CwdUnavailable,
     WorkspaceSettingsUnavailable,
+    InvalidAdditionalDirectories,
+    AdditionalDirectoryUnavailable,
+    TooManyAdditionalDirectories,
 };
+
+/// Whether fx reads ACP's `additionalDirectories`. Dev builds only (RULES H4).
+const additional_directories_included = experiment_build.native and !host_target.is_wasm;
+
+/// Whether this server takes `additionalDirectories` from its client.
+pub fn acceptsAdditionalDirectories(state: *const server.ServerState) bool {
+    if (comptime !additional_directories_included) return false;
+    return !state.cfg.minimalKernel() and state.cfg.workspace_root_override == null;
+}
 
 /// A staged workspace for one session. Nothing on the server changes until
 /// `commit`, so a rejected request leaves the active session untouched.
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
+    /// Whether `access` holds directories the request named.
+    requested: bool = false,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -51,52 +70,92 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
         error.CwdNotAbsolute => "cwd must be an absolute path",
         error.CwdMissing, error.CwdUnavailable => "cwd must name an existing directory",
         error.WorkspaceSettingsUnavailable => "Workspace settings for cwd could not be loaded",
+        error.InvalidAdditionalDirectories => if (comptime additional_directories_included) "additionalDirectories must be an array of absolute paths" else "Invalid params",
+        error.AdditionalDirectoryUnavailable => if (comptime additional_directories_included) "each additionalDirectories entry must name an existing directory" else "Invalid params",
+        error.TooManyAdditionalDirectories => if (comptime additional_directories_included) std.fmt.comptimePrint("a session takes at most {d} additional directories", .{workspace_access.max_additional_directories}) else "Invalid params",
     };
 }
 
-/// Stages the workspace named by `cwd`. Returns null when `cwd` is absent,
-/// names the current workspace, or the host pins the workspace root.
+/// The `additionalDirectories` of a request's params: none when absent.
+/// The paths borrow from `params`; the caller frees the slice.
+fn parseAdditionalDirectories(alloc: Allocator, params: std.json.Value) PrepareError![]const []const u8 {
+    if (comptime !additional_directories_included) return &.{};
+    if (params != .object) return &.{};
+    const value = params.object.get("additionalDirectories") orelse return &.{};
+    if (value != .array) return error.InvalidAdditionalDirectories;
+    for (value.array.items) |item| {
+        if (item != .string or !std.Io.Dir.path.isAbsolute(item.string)) return error.InvalidAdditionalDirectories;
+    }
+    if (value.array.items.len == 0) return &.{};
+    const paths = try alloc.alloc([]const u8, value.array.items.len);
+    for (value.array.items, paths) |item, *path| path.* = item.string;
+    return paths;
+}
+
+/// Stages the workspace named by `cwd` and `additionalDirectories`. Returns
+/// null when that is the current workspace, or the host pins the workspace
+/// root.
 pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?Binding {
     if (state.cfg.minimalKernel() or state.cfg.workspace_root_override != null) return null;
-    const raw = params_raw orelse return null;
+    const raw = params_raw orelse return stage(state, alloc, state.workspace_root, &.{});
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidParams,
     };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidParams;
-    const cwd = parsed.value.object.get("cwd") orelse return null;
-    if (cwd == .null) return null;
+    // Before `cwd` resolves, so a restore whose `cwd` is gone refuses a bad list too.
+    const requested = try parseAdditionalDirectories(alloc, parsed.value);
+    defer alloc.free(requested);
+    const cwd = parsed.value.object.get("cwd") orelse .null;
+    if (cwd == .null) return stage(state, alloc, state.workspace_root, requested);
     if (cwd != .string) return error.InvalidCwd;
     if (!std.Io.Dir.path.isAbsolute(cwd.string)) return error.CwdNotAbsolute;
 
     const root = io_mod.realpathAlloc(alloc, cwd.string) catch |err| return cwdFailure(err);
-    var root_owned = true;
-    defer if (root_owned) alloc.free(root);
-    if (std.mem.eql(u8, root, state.workspace_root)) return null;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| return cwdFailure(err);
-    dir.close(io_mod.getIo());
+    defer alloc.free(root);
+    if (!std.mem.eql(u8, root, state.workspace_root)) {
+        var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch |err| return cwdFailure(err);
+        dir.close(io_mod.getIo());
+    }
+    return stage(state, alloc, root, requested);
+}
 
-    const access = try loadAccess(state, alloc, root);
-    root_owned = false;
-    return .{ .root = root, .access = access };
+/// Stages `root` with the `requested` directories. Null when the server
+/// already works in that workspace.
+fn stage(state: *const server.ServerState, alloc: Allocator, root: []const u8, requested: []const []const u8) PrepareError!?Binding {
+    const same_root = std.mem.eql(u8, root, state.workspace_root);
+    if (same_root and requested.len == 0 and !state.requested_directories_bound) return null;
+    var access = try loadAccess(state, alloc, root);
+    errdefer access.deinit(alloc);
+    if (comptime additional_directories_included) {
+        access.addRequested(alloc, root, requested) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooManyDirectories => error.TooManyAdditionalDirectories,
+            else => error.AdditionalDirectoryUnavailable,
+        };
+        if (same_root and access.eql(&state.workspace_access)) {
+            access.deinit(alloc);
+            return null;
+        }
+    }
+    return .{ .root = try alloc.dupe(u8, root), .access = access, .requested = requested.len > 0 };
 }
 
 /// Stages the folder `fx acp` started in, for a restore whose `cwd` names no
-/// folder, whatever folder an earlier session bound (D112). Returns null when
-/// the server works there already. A launch folder that is gone, or that fx
-/// cannot open, is no place to open the session, so the restore is refused
-/// for its `cwd`, as before D112.
-pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator) PrepareError!?Binding {
+/// folder, whatever folder an earlier session bound (D112), with the
+/// `additionalDirectories` of `params`. Returns null when the server works
+/// there already. A launch folder that is gone, or that fx cannot open, is
+/// no place to open the session, so the restore is refused for its `cwd`,
+/// as before D112.
+pub fn prepareLaunchFolder(state: *const server.ServerState, alloc: Allocator, params: std.json.Value) PrepareError!?Binding {
     const launch_root = state.launch_workspace_root;
     if (launch_root.len == 0) return error.CwdMissing;
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), launch_root, .{}) catch |err| return cwdFailure(err);
     dir.close(io_mod.getIo());
-    if (std.mem.eql(u8, launch_root, state.workspace_root)) return null;
-    const root = try alloc.dupe(u8, launch_root);
-    errdefer alloc.free(root);
-    const access = try loadAccess(state, alloc, root);
-    return .{ .root = root, .access = access };
+    const requested = try parseAdditionalDirectories(alloc, params);
+    defer alloc.free(requested);
+    return stage(state, alloc, launch_root, requested);
 }
 
 /// Why `cwd` cannot be the session's folder: it names nothing or a file, so
@@ -155,7 +214,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
 /// them; a failure to start that load leaves the server unchanged.
 pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     std.debug.assert(state.active_session == null);
-    if (comptime !host_target.is_wasm) try server.startSkillsLoad(state, binding.root);
+    if (comptime !host_target.is_wasm) try server.startSkillsLoadFor(state, binding.root, binding.access.entries);
     debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
@@ -168,6 +227,84 @@ pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = binding.access;
     binding.access = .{};
+    state.requested_directories_bound = binding.requested;
     state.context_snapshot.deinit(state.alloc);
     state.context_snapshot = .{};
+}
+
+fn parseForTest(alloc: Allocator, text: []const u8) !usize {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer parsed.deinit();
+    const paths = try parseAdditionalDirectories(alloc, parsed.value);
+    defer alloc.free(paths);
+    return paths.len;
+}
+
+test "additionalDirectories parses a list of absolute paths and refuses anything else" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), try parseForTest(alloc, "{}"));
+    try std.testing.expectEqual(@as(usize, 0), try parseForTest(alloc, "{\"additionalDirectories\":[]}"));
+    try std.testing.expectEqual(@as(usize, 2), try parseForTest(alloc, "{\"additionalDirectories\":[\"/a\",\"/b c\"]}"));
+    for ([_][]const u8{ "null", "\"/a\"", "{}", "1", "true", "[\"\"]", "[\"a/b\"]", "[\"~/a\"]", "[1]", "[null]", "[[\"/a\"]]", "[\"/a\",\"b\"]" }) |value| {
+        var buffer: [64]u8 = undefined;
+        const text = try std.mem.print(&buffer, "{{\"additionalDirectories\":{s}}}", .{value});
+        try std.testing.expectError(error.InvalidAdditionalDirectories, parseForTest(alloc, text));
+    }
+}
+
+test "additionalDirectories keeps every path in order, and one bad entry refuses the list, over random lists" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_add);
+    const random = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bad = [_]std.json.Value{ .null, .{ .integer = 3 }, .{ .bool = false }, .{ .string = "" }, .{ .string = "rel" }, .{ .string = "./rel" } };
+    for (0..500) |_| {
+        var list: std.json.Array = .init(arena);
+        for (0..random.uintAtMost(usize, 20)) |index| try list.append(.{ .string = try arena.print("/dir{d}", .{index}) });
+        var params: std.json.Value = .{ .object = .empty };
+        try params.object.put(arena, "additionalDirectories", .{ .array = list });
+        const paths = try parseAdditionalDirectories(arena, params);
+        try std.testing.expectEqual(list.items.len, paths.len);
+        for (list.items, paths) |item, path| try std.testing.expectEqualStrings(item.string, path);
+        if (list.items.len == 0) continue;
+        list.items[random.uintLessThan(usize, list.items.len)] = bad[random.uintLessThan(usize, bad.len)];
+        try std.testing.expectError(error.InvalidAdditionalDirectories, parseAdditionalDirectories(arena, params));
+    }
+}
+
+const additional_directories_buffer_bytes = 4096;
+
+fn fuzzAdditionalDirectories(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [additional_directories_buffer_bytes]u8 = undefined;
+    const alloc = std.testing.allocator;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, buffer[0..smith.slice(&buffer)], .{}) catch return;
+    defer parsed.deinit();
+    const paths = parseAdditionalDirectories(alloc, parsed.value) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    alloc.free(paths);
+}
+
+test "ACP additionalDirectories parse or are refused on fuzzed request bytes" {
+    try std.testing.fuzz({}, fuzzAdditionalDirectories, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "[]",
+            "{\"additionalDirectories\":[]}",
+            "{\"cwd\":\"/w\",\"additionalDirectories\":[\"/a\",\"/b/c\"],\"mcpServers\":[]}",
+            "{\"additionalDirectories\":null}",
+            "{\"additionalDirectories\":\"/a\"}",
+            "{\"additionalDirectories\":[\"\"]}",
+            "{\"additionalDirectories\":[\"relative\"]}",
+            "{\"additionalDirectories\":[\"/a\",7,null]}",
+            "{\"additionalDirectories\":[\"/a\\u0000b\"]}",
+        }) ++ @import("fuzz_corpus").acp_additional_directories.*),
+    });
+}
+
+test "every saved input of the acp_additional_directories fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_additional_directories, additional_directories_buffer_bytes);
 }
