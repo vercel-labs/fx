@@ -36,6 +36,24 @@ function clearPaneTerminal(active: TmuxSession): void {
   writeFileSync(tty, "\x1b[3J\x1b[2J\x1b[H");
 }
 
+function pacedStream(lines: string[], pause_ms: number): () => Response {
+  return () => {
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({
+      async start(controller) {
+        for (const line of lines) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "paced", delta: `${line}\n` })}\n\n`));
+          await Bun.sleep(pause_ms);
+        }
+        controller.enqueue(encoder.encode(
+          `data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`,
+        ));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream; charset=utf-8" } });
+  };
+}
+
 function textHex(text: string): string[] {
   return Array.from(new TextEncoder().encode(text), (byte) =>
     byte.toString(16).padStart(2, "0")
@@ -273,11 +291,8 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     await waitForTrace(trace_path, "native_clear_probe requested");
     await session.waitForPane((pane) => composerContains(pane, "a"), 10_000);
 
-    // While the full transcript owns the alternate screen, Variant 3 probes
-    // against `target=alt_full_transcript` (the alt screen's own cursor row,
-    // `RULES.md` A4; pinned by "external clear while ctrl+o is open recovers
-    // the alternate screen and resets on close") so a healthy Ctrl+O screen
-    // never false-mismatches and typed keys still reach the composer.
+    // While the full transcript owns the alternate screen, no key asks the
+    // terminal for its cursor, and typed keys still reach the composer.
     await session.sendKeys("C-o");
     await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
     await session.sendLiteral("j");
@@ -286,6 +301,7 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     await session.waitForPane((pane) => composerContains(pane, "aj"), 10_000);
 
     const trace = readFileSync(trace_path, "utf8");
+    expect(trace).not.toContain("target=alt_full_transcript");
     expect(trace).not.toContain("native_clear_probe mismatch");
     expect(trace).not.toContain("native_clear_recovery_requested");
     expect(readFileSync(stderr_path, "utf8")).toBe("");
@@ -423,6 +439,116 @@ tmuxTest("bracketed paste comes back after the terminal turns it off under fx", 
   expect(readFileSync(stderr_path, "utf8")).toBe("");
 }, 60_000);
 
+async function startResizeSession(reply: string[]): Promise<{ trace_path: string; stderr_path: string; stop: () => void }> {
+  const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-resize-"));
+  temp_dirs.push(dir);
+  const trace_path = join(dir, "trace.log");
+  const stderr_path = join(dir, "stderr.log");
+  mkdirSync(join(dir, ".fx"), { recursive: true });
+  writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const gateway = startFakeGateway([fakeGatewayFinalText(FINISHED_LINES.join("\n\n")), pacedStream(reply, 25)]);
+  session = await TmuxSession.create({
+    cwd: dir,
+    width: 100,
+    height: 30,
+    stderrPath: stderr_path,
+    env: {
+      HOME: dir,
+      AI_GATEWAY_API_KEY: "fake-native-clear-resize-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_THEME: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      TMUX: undefined,
+      FX_TRACE_LOG: trace_path,
+      FX_TRACE_SCOPES: "native_clear",
+    },
+  });
+  await session.waitForComposer(10_000);
+  await session.sendLiteral("first");
+  await session.sendKeys("Enter");
+  await session.waitForReplyAndTurnEnd(FINISHED_LINES.at(-1)!, 10_000);
+  await session.sendLiteral("second");
+  await session.sendKeys("Enter");
+  await session.waitForScrollbackText(reply[4], 10_000);
+  return { trace_path, stderr_path, stop: () => gateway.stop() };
+}
+
+const FINISHED_LINES = Array.from({ length: 40 }, (_, i) => `FINISHED_${String(i + 1).padStart(2, "0")}`);
+
+// tmux tells fx the new size up to 250 ms after the window has it, so the
+// cursor and the size that fx knows do not fit for a moment, as in any terminal
+// that passes the size on late.
+tmuxTest("dragging the window while a reply streams keeps the finished reply above it", async () => {
+  const reply = Array.from({ length: 100 }, (_, i) => `DRAGGED_${String(i + 1).padStart(3, "0")}`);
+  const { trace_path, stderr_path, stop } = await startResizeSession(reply);
+  try {
+    for (let step = 0; step <= 24; step += 1) {
+      const shrink = step < 12 ? step : 24 - step;
+      await session!.resizeWindow(100 - 3 * shrink, 30 - shrink, 20);
+    }
+    await session!.waitForScrollbackText(reply.at(-1)!, 15_000);
+    await session!.waitForStableComposer(10_000);
+
+    const history = await session!.captureFullScrollback();
+    expect(history.match(/FINISHED_\d+/g)).toEqual(FINISHED_LINES);
+    expect(history.match(/DRAGGED_\d+/g)).toEqual(reply);
+    expect(readFileSync(trace_path, "utf8")).not.toContain("native_clear_probe mismatch");
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    stop();
+  }
+}, 45_000);
+
+tmuxTest("random window sizes, letters, focus changes and arrow keys while a reply streams keep the finished reply", async () => {
+  let state = 0x7443;
+  const random = (limit: number) => {
+    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+    return Math.floor((state / 2 ** 32) * limit);
+  };
+  for (let round = 1; round <= 4; round += 1) {
+    const reply = Array.from({ length: 100 }, (_, i) => `RANDOM_${String(i + 1).padStart(3, "0")}`);
+    const { trace_path, stderr_path, stop } = await startResizeSession(reply);
+    const steps: string[] = [];
+    try {
+      let rows = 30;
+      let cols = 100;
+      for (let step = 0; step < 30; step += 1) {
+        const pick = random(8);
+        if (pick === 0) {
+          await session!.sendHexBytes(["1b", "5b", random(2) === 0 ? "49" : "4f"]);
+          steps.push("focus");
+        } else if (pick === 1) {
+          await session!.sendLiteral(String.fromCharCode(97 + random(26)));
+          steps.push("letter");
+        } else if (pick === 2) {
+          await session!.sendKeys(["Left", "Right", "Home", "End"][random(4)]);
+          steps.push("key");
+        } else {
+          rows = Math.max(14, Math.min(36, rows + random(7) - 3));
+          cols = Math.max(60, Math.min(120, cols + random(13) - 6));
+          await session!.resizeWindow(cols, rows, random(60));
+          steps.push(`${cols}x${rows}`);
+        }
+      }
+      await session!.waitForScrollbackText(reply.at(-1)!, 15_000);
+      await session!.waitForPane(turnSettled, 10_000);
+      const label = `round ${round} ${steps.join(" ")}`;
+      const history = await session!.captureFullScrollback();
+      expect(history.match(/FINISHED_\d+/g), label).toEqual(FINISHED_LINES);
+      expect(history.split(reply.at(-1)!).length - 1, label).toBe(1);
+      expect(readFileSync(trace_path, "utf8"), label).not.toContain("native_clear_probe mismatch");
+        expect(readFileSync(stderr_path, "utf8"), label).toBe("");
+    } finally {
+      stop();
+      await session?.kill();
+      session = null;
+    }
+  }
+}, 120_000);
+
 tmuxTest("external clear right before Enter recovers cleanly and keeps the submitted turn", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-enter-"));
   temp_dirs.push(dir);
@@ -555,7 +681,7 @@ tmuxTest("external clear during local streaming recovers without needing a keyst
   }
 }, 40_000);
 
-tmuxTest("external clear while ctrl+o is open recovers the alternate screen and resets on close", async () => {
+tmuxTest("external clear while ctrl+o is open keeps the finished reply in the normal view", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-ctrlo-open-"));
   temp_dirs.push(dir);
   const trace_path = join(dir, "trace.log");
@@ -594,17 +720,40 @@ tmuxTest("external clear while ctrl+o is open recovers the alternate screen and 
 
     clearPaneTerminal(session);
     await session.sendKeys("C-o");
-    await waitForTrace(trace_path, "native_clear_recovery_requested");
-    await session.waitForPane((pane) => pane.includes("𝒇x v"), 10_000);
+    await session.waitForPane((pane) => pane.includes("CTRLO_BEFORE_CLEAR_MARKER") && composerContains(pane, ""), 10_000);
+    expect(readFileSync(trace_path, "utf8")).not.toContain("native_clear_recovery_requested");
 
-    const history = await session.captureFullScrollback();
-    expect(history).toContain("𝒇x v");
-    expect(history).not.toContain("CTRLO_BEFORE_CLEAR_MARKER");
+    // The main view still notices a clear of its own.
+    clearPaneTerminal(session);
+    await session.sendLiteral("k");
+    await session.waitForPane((pane) => pane.includes("𝒇x v") && composerContains(pane, "k"), 10_000);
+    expect(await session.captureFullScrollback()).not.toContain("CTRLO_BEFORE_CLEAR_MARKER");
     expect(readFileSync(stderr_path, "utf8")).toBe("");
   } finally {
     gateway.stop();
   }
 }, 30_000);
+
+tmuxTest("external clear while ctrl+o is open during a reply keeps every line of that reply", async () => {
+  const reply = Array.from({ length: 80 }, (_, i) => `CTRLO_LIVE_${String(i + 1).padStart(3, "0")}`);
+  const { stderr_path, stop } = await startResizeSession(reply);
+  try {
+    await session!.sendKeys("C-o");
+    await session!.waitForText("esc close · pgup/pgdn scroll", 10_000);
+    clearPaneTerminal(session!);
+    await session!.waitForText("CTRLO_LIVE_030", 10_000);
+    await session!.sendKeys("C-o");
+    await session!.waitForScrollbackText(reply.at(-1)!, 15_000);
+    await session!.waitForStableComposer(10_000);
+
+    // Only what had left the screen before the clear can be gone.
+    const shown = (await session!.captureFullScrollback()).match(/CTRLO_LIVE_\d+/g) ?? [];
+    expect(shown).toEqual(reply);
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    stop();
+  }
+}, 45_000);
 
 tmuxTest("Ctrl+Z and fg during local streaming keeps native-clear detection active", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-ctrlz-"));

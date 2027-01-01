@@ -4809,6 +4809,8 @@ const App = struct {
         trigger: @import("ui/input/native_clear_probe.zig").ProbeTrigger,
         is_streaming: bool,
     ) void {
+        // A clear under the `Ctrl+O` view leaves the main screen as it was.
+        if (target != .primary) return;
         const agent = self.screenAgent();
         const now_ms = io_mod.milliTimestamp();
         if (!self.terminal_input_runtime.native_clear_probe.shouldProbe(trigger, is_streaming, now_ms)) return;
@@ -4970,7 +4972,9 @@ const App = struct {
             },
             .position => |position| {
                 const pending = self.terminal_input_runtime.native_clear_probe.takePending(now_ms);
-                const mismatch = position.row != pending.expected_row;
+                // A clear leaves the cursor in the first row. Any other row is a
+                // resize that moved it before fx heard of the new size.
+                const mismatch = position.row != pending.expected_row and position.row == 1;
                 switch (pending.target) {
                     .primary => {
                         // A frame cut or active history catch-up while the probe waited
@@ -9594,7 +9598,7 @@ test "native clear during local streaming probes before autonomous frame" {
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 }
 
-test "native clear while Ctrl+O is open probes alt screen on key input" {
+test "the Ctrl+O view never asks whether the screen was cleared" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9618,9 +9622,59 @@ test "native clear while Ctrl+O is open probes alt screen on key input" {
     app.terminal.alternate_frame_layout.terminal_rows = 24;
     app.terminal.alternate_frame_layout.terminal_cols = 80;
 
-    // Pressing a navigation key (`j`) while Ctrl+O is open must probe the alt screen.
-    try app.handleAfterLaunchCursorByte('j');
-    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+    const probe = &app.terminal_input_runtime.native_clear_probe;
+    app.beginNativeClearProbe('j');
+    try std.testing.expect(!probe.active());
+    app.issueFocusInNativeClearProbe();
+    try std.testing.expect(!probe.active());
+    app.maybeProbeNativeClearBeforeFrame(true, false, true);
+    try std.testing.expect(!probe.active());
+    app.maybeProbeNativeClearBeforeAltExit();
+    try std.testing.expect(!probe.active());
+
+    // The same key in the main view asks.
+    app.terminal.alternate_screen_owner = .none;
+    app.beginNativeClearProbe('j');
+    try std.testing.expect(probe.active());
+}
+
+test "only a cursor in the first row means the screen was cleared" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-row", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+
+    var prng = std.Random.DefaultPrng.init(0x7443);
+    const random = prng.random();
+    for (0..400) |round| {
+        const expected = random.intRangeAtMost(u16, 2, 200);
+        const observed = if (round % 4 == 0) 1 else random.intRangeAtMost(u16, 1, 200);
+        app.shell.terminal_reset_pending = false;
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = expected, .col = 3 };
+        app.beginNativeClearProbe('a');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        var reply: [32]u8 = undefined;
+        for (try std.fmt.bufPrint(&reply, "\x1b[{d};1R\x1b[{d};2R", .{ observed, observed })) |byte| {
+            try app.handleAfterLaunchCursorByte(byte);
+        }
+        try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+        try std.testing.expectEqual(observed == 1, app.shell.terminal_reset_pending);
+    }
 }
 
 test "native clear recovers on DEC focus-in without any user keystroke" {
