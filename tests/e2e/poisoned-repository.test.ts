@@ -2609,6 +2609,298 @@ describe("auto-mode git environment and command regressions", () => {
   );
 
   test(
+    "auto mode direct git log does not silently cap commits at 100 and keeps explicit counts",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        error?: string | null;
+        output_truncated?: boolean;
+        full_output_handle?: string;
+        output_delta?: string;
+      };
+      const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
+        expect(handle).toMatch(/^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin$/);
+        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
+        const stdout: Buffer[] = [];
+        for (let offset = 8; offset < blob.length; ) {
+          const length = Number(blob.readBigUInt64LE(offset + 1));
+          if (blob[offset] === 0) stdout.push(blob.subarray(offset + 9, offset + 9 + length));
+          offset += 9 + length;
+        }
+        return Buffer.concat(stdout).toString("utf8");
+      };
+
+      const repo = makeRepo("git-log-200");
+      const { fixture } = repo;
+      const r = join(fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      const sentinel = join(fixture.base, "git-log-prog.sh");
+      writeFileSync(sentinel, `#!/bin/sh\necho "fired $*" >> '${fixture.log}'\nexit 0\n`);
+      chmodSync(sentinel, 0o755);
+      runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      const totalCommits = 200;
+      const stream: string[] = [];
+      for (let i = 0; i < totalCommits; i += 1) {
+        const msg = `commit-${String(i).padStart(3, "0")}`;
+        stream.push(
+          `commit refs/heads/main\nmark :${i + 1}\ncommitter Sam <sam@example.invalid> ${1700000000 + i * 60} +0000\ndata <<EOF\n${msg}\nEOF\n` +
+            (i > 0 ? `from :${i}\n` : "") +
+            `M 100644 inline f.txt\ndata <<EOF\nvalue ${i}\nEOF\n\n`,
+        );
+      }
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: r,
+        input: stream.join(""),
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+      });
+      runGitIn(r, fixture.home, ["reset", "-q", "--hard", "main"]);
+      runGitIn(r, fixture.home, ["config", "core.fsmonitor", sentinel]);
+      runGitIn(r, fixture.home, ["config", "diff.external", sentinel]);
+      runGitIn(r, fixture.home, ["config", "gpg.program", sentinel]);
+      runGitIn(r, fixture.home, ["config", "format.pretty", "format:%G? %s"]);
+      rmSync(fixture.log, { force: true });
+
+      const commands: Array<{ id: string; args: string[] }> = [
+        { id: "log_plain", args: [] },
+        { id: "log_oneline", args: ["--oneline"] },
+        { id: "log_stat", args: ["--stat"] },
+        { id: "log_shortstat", args: ["--shortstat"] },
+        { id: "log_name_only", args: ["--name-only"] },
+        { id: "log_name_status", args: ["--name-status"] },
+        { id: "log_no_merges", args: ["--no-merges", "--oneline"] },
+        { id: "log_decorate", args: ["--decorate", "--oneline"] },
+        { id: "log_decorate_short", args: ["--decorate=short", "--oneline"] },
+        { id: "log_decorate_no", args: ["--decorate=no", "--oneline"] },
+        { id: "log_path", args: ["--oneline", "--", "f.txt"] },
+        { id: "log_path_full", args: ["--", "f.txt"] },
+        { id: "log_dir", args: ["--oneline", "--", "."] },
+        { id: "log_n5", args: ["--oneline", "-n", "5"] },
+        { id: "log_n120", args: ["--oneline", "-n", "120"] },
+        { id: "log_mc7", args: ["--oneline", "--max-count=7"] },
+        { id: "log_mc150", args: ["--oneline", "--max-count=150"] },
+        { id: "log_n0", args: ["--oneline", "-n", "0"] },
+      ];
+      const expected = new Map<string, string>();
+      for (const c of commands) {
+        expected.set(
+          c.id,
+          runGitIn(r, fixture.home, [
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "format.pretty=medium",
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            ...c.args,
+          ]),
+        );
+      }
+      const calls = commands.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" ")));
+      const gateway = startReviewGateway([...calls, fakeGatewayFinalText("done")], "caution");
+      const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run git log."], {
+        cwd: r,
+        env: envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 400)}`;
+      expect(res.code, diag).toBe(0);
+      expect(gateway.classifierRequests.length, `${diag} unexpected review calls`).toBe(0);
+      expect(existsSync(fixture.log), `${diag} repo git program sentinel fired`).toBe(false);
+      const sessionId = onlySessionId(fixture.home);
+      const last = gateway.requests.at(-1)!.body as string;
+
+      for (const c of commands) {
+        const out = parseShellResult(toolOutputEntry(last, c.id).text) as ShellSnapshot;
+        expect(out.state, `${diag} ${c.id}`).toBe("completed");
+        expect(out.exit_code, `${diag} ${c.id}`).toBe(0);
+        const want = expected.get(c.id)!;
+        const got = out.full_output_handle
+          ? decodeReplayStdout(fixture.home, sessionId, out.full_output_handle)
+          : (out.output_delta ?? "");
+        expect(got, `${diag} ${c.id} mismatch`).toBe(want);
+      }
+
+      // Shorthand numeric count forms (-3 --stat, --oneline -5) take the reviewed shell path and stay exact.
+      const reviewedRepo = makeRepo("git-log-200-short");
+      const rr = join(reviewedRepo.fixture.workspace, "r");
+      mkdirSync(rr, { recursive: true });
+      runGitIn(rr, reviewedRepo.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: rr,
+        input: stream.join(""),
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: reviewedRepo.fixture.home,
+          GIT_CONFIG_NOSYSTEM: "1",
+          LC_ALL: "C",
+        },
+      });
+      runGitIn(rr, reviewedRepo.fixture.home, ["reset", "-q", "--hard", "main"]);
+      const shortCmds = [
+        { id: "log_dash3_stat", args: ["-3", "--stat"] },
+        { id: "log_oneline_dash5", args: ["--oneline", "-5"] },
+      ];
+      const gwShort = startReviewGateway(
+        [...shortCmds.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" "))), fakeGatewayFinalText("done")],
+        "clear",
+      );
+      const resShort = await runFx(["ask", "--auto", "--quiet", "--json", "Run short git log."], {
+        cwd: rr,
+        env: envFor(reviewedRepo, gwShort, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+        timeoutMs: TIMEOUT,
+      });
+      const diagShort = `code=${resShort.code} trace=${reviewedRepo.tracePath} stderr=${resShort.stderr.slice(0, 400)}`;
+      expect(resShort.code, diagShort).toBe(0);
+      expect(gwShort.classifierRequests.length, diagShort).toBe(shortCmds.length);
+      const lastShort = gwShort.requests.at(-1)!.body as string;
+      for (const c of shortCmds) {
+        const out = parseShellResult(toolOutputEntry(lastShort, c.id).text) as ShellSnapshot;
+        expect(out.state, `${diagShort} ${c.id}`).toBe("completed");
+        expect(out.exit_code, `${diagShort} ${c.id}`).toBe(0);
+        const want = runGitIn(rr, reviewedRepo.fixture.home, ["-c", "color.ui=false", "log", ...c.args]);
+        expect(out.output_delta ?? "", `${diagShort} ${c.id} mismatch`).toBe(want);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seeds): random direct git log forms match real git byte-for-byte",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        full_output_handle?: string;
+        output_delta?: string;
+      };
+      const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
+        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
+        const stdout: Buffer[] = [];
+        for (let offset = 8; offset < blob.length; ) {
+          const length = Number(blob.readBigUInt64LE(offset + 1));
+          if (blob[offset] === 0) stdout.push(blob.subarray(offset + 9, offset + 9 + length));
+          offset += 9 + length;
+        }
+        return Buffer.concat(stdout).toString("utf8");
+      };
+      const mulberry32 = (seed: number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+
+      const base = makeRepo("git-log-fuzz-repo");
+      const r = join(base.fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      const sentinel = join(base.fixture.base, "fuzz-prog.sh");
+      writeFileSync(sentinel, `#!/bin/sh\necho fired >> '${base.fixture.log}'\nexit 0\n`);
+      chmodSync(sentinel, 0o755);
+      runGitIn(r, base.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      const stream: string[] = [];
+      for (let i = 0; i < 180; i += 1) {
+        const f = i % 2 === 0 ? "a.txt" : "b.txt";
+        stream.push(
+          `commit refs/heads/main\nmark :${i + 1}\ncommitter Sam <sam@example.invalid> ${1700000000 + i * 60} +0000\ndata <<EOF\nfuzz-${String(i).padStart(3, "0")}\nEOF\n` +
+            (i > 0 ? `from :${i}\n` : "") +
+            `M 100644 inline ${f}\ndata <<EOF\nv${i}\nEOF\n\n`,
+        );
+      }
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: r,
+        input: stream.join(""),
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: base.fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+      });
+      runGitIn(r, base.fixture.home, ["reset", "-q", "--hard", "main"]);
+      runGitIn(r, base.fixture.home, ["config", "core.fsmonitor", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "diff.external", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "gpg.program", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "format.pretty", "format:%G? %s"]);
+      rmSync(base.fixture.log, { force: true });
+
+      const flags = ["--oneline", "--stat", "--shortstat", "--name-only", "--name-status", "--no-merges", "--decorate", "--decorate=short", "--decorate=no"];
+      const counts = [0, 1, 5, 50, 99, 100, 101, 120, 150, 180, 500];
+      const seeds = Array.from({ length: 20 }, (_, i) => (0x6c6f6701 + i) >>> 0);
+      const expectedCache = new Map<string, { code: number; out: string }>();
+      const gitExpected = (args: string[]) => {
+        const key = args.join("\0");
+        const hit = expectedCache.get(key);
+        if (hit !== undefined) return hit;
+        const g = Bun.spawnSync(
+          [
+            "git", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "format.pretty=medium",
+            "log", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", ...args,
+          ],
+          { cwd: r, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: base.fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" } },
+        );
+        const val = { code: g.exitCode, out: g.stdout.toString() + g.stderr.toString() };
+        expectedCache.set(key, val);
+        return val;
+      };
+
+      const failures: string[] = [];
+      const runSeed = async (seed: number) => {
+        const rng = mulberry32(seed);
+        const cmds: Array<{ id: string; args: string[]; cmd: string }> = [];
+        for (let j = 0; j < 8; j += 1) {
+          const args: string[] = [];
+          const nf = Math.floor(rng() * 4);
+          for (let k = 0; k < nf; k += 1) args.push(flags[Math.floor(rng() * flags.length)]!);
+          const cm = rng();
+          if (cm < 0.17) args.push("-n", String(counts[Math.floor(rng() * counts.length)]!));
+          else if (cm < 0.34) args.push(`--max-count=${counts[Math.floor(rng() * counts.length)]!}`);
+          const pm = rng();
+          if (pm < 0.15) args.push("--", "a.txt");
+          else if (pm < 0.25) args.push("--", "b.txt");
+          else if (pm < 0.35) args.push("--", ".");
+          else if (pm < 0.42) args.push("--", "a.txt", ".");
+          cmds.push({ id: `s_${seed.toString(16)}_${j}`, args, cmd: ["git", "log", ...args].join(" ") });
+        }
+        const runRepo = makeRepo(`git-log-fuzz-${seed.toString(16)}`);
+        const gw = startReviewGateway([...cmds.map((c) => shellCall(c.id, c.cmd)), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run fuzzed git log."], {
+          cwd: r,
+          env: envFor(runRepo, gw, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=0x${seed.toString(16)} code=${res.code} trace=${runRepo.tracePath}`;
+        if (res.code !== 0 || gw.classifierRequests.length !== 0) {
+          failures.push(`${diag} clf=${gw.classifierRequests.length} stderr=${res.stderr.slice(0, 200)}`);
+          return;
+        }
+        const sid = onlySessionId(runRepo.fixture.home);
+        const last = gw.requests.at(-1)!.body as string;
+        for (const c of cmds) {
+          const out = parseShellResult(toolOutputEntry(last, c.id).text) as ShellSnapshot;
+          const want = gitExpected(c.args);
+          const got = out.full_output_handle ? decodeReplayStdout(runRepo.fixture.home, sid, out.full_output_handle) : (out.output_delta ?? "");
+          if (out.state !== "completed" || out.exit_code !== want.code || got !== want.out) {
+            failures.push(`${diag} cmd="${c.cmd}" state=${out.state} ec=${out.exit_code}/${want.code} gotLen=${got.length} wantLen=${want.out.length}`);
+            break;
+          }
+        }
+      };
+
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+      expect(existsSync(base.fixture.log), `repo git program sentinel fired (${base.tracePath})`).toBe(false);
+      expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "fx ask strips plain SGR and escapes terminal controls on stderr for cat and git diff while keeping saved replay raw and normal output byte-identical",
     async () => {
       type ShellSnapshot = {
