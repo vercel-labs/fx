@@ -739,6 +739,21 @@ class ZigCacheTests(unittest.TestCase):
             with self.subTest(file=name, case="action cache-mode"):
                 self.assertEqual([f"{name}:1 names a cache: {NO_WORKFLOW_CACHE}"], release_cache_problems({**files, name: f"{NO_WORKFLOW_CACHE}\n{files[name]}"}))
 
+    def test_dev_and_publish_libfx_disable_cache(self) -> None:
+        from unittest import mock
+
+        targets = (".github/workflows/dev.yml", ".github/workflows/publish-libfx.yml")
+        files = {name: (REPO_ROOT / name).read_text(encoding="utf-8") for name in targets}
+        with mock.patch.multiple(
+            __name__,
+            RELEASE_WORKFLOWS=RELEASE_WORKFLOWS + targets,
+            RELEASE_CALLS=RELEASE_CALLS | {'workflow_path = ".github/workflows/pr.yml"'},
+        ):
+            self.assertEqual([], release_cache_problems(files))
+            self.assertEqual(4, files[".github/workflows/dev.yml"].count(f"{ZIG_USES}\n"))
+            self.assertEqual(2, files[".github/workflows/publish-libfx.yml"].count(f"{ZIG_USES}\n"))
+            self.assertEqual(1, files[".github/workflows/publish-libfx.yml"].count(f"{BUN_NO_CACHE}\n"))
+
     def test_release_bun_setup_disables_cache(self) -> None:
         files = release_files()
         name = ".github/workflows/_release-build.yml"

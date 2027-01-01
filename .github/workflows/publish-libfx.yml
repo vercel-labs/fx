@@ -183,6 +183,7 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a published package.
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
@@ -275,6 +276,7 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a published package.
       - name: Setup Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:

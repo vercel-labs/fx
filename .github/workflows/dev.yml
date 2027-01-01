@@ -24,6 +24,8 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 # Runs for different commits overlap, so a slow gate does not hold back the
 # next commit. A second run for the same commit waits for the first.
 concurrency:
@@ -706,24 +708,17 @@ jobs:
           # The build number counts main's history (build.zig readBuildNumber).
           fetch-depth: 0
 
+      # No Zig cache: a cache from an earlier run must not reach a dev binary.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: dev-release-${{ matrix.name }}
+          use-cache: false
 
       - name: Build dev binary
         env:
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
-
-      - name: Save Zig cache
-        if: vars.FX_NEW_CI == 'true'
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package
         run: |
@@ -753,22 +748,15 @@ jobs:
         with:
           ref: ${{ github.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a dev artifact.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: dev-release-web
+          use-cache: false
 
       - name: Build terminal WASM
         run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
-
-      - name: Save Zig cache
-        if: vars.FX_NEW_CI == 'true'
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package web artifacts
         run: |
@@ -825,24 +813,17 @@ jobs:
           # The build number counts main's history (build.zig readBuildNumber).
           fetch-depth: 0
 
+      # No Zig cache: a cache from an earlier run must not reach a dev binary.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: dev-release-${{ matrix.name }}
+          use-cache: false
 
       - name: Build dev binary
         env:
           FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
-
-      - name: Save Zig cache
-        if: vars.FX_NEW_CI == 'true'
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package
         run: |
@@ -872,22 +853,15 @@ jobs:
         with:
           ref: ${{ needs.select.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a dev artifact.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: dev-release-web
+          use-cache: false
 
       - name: Build terminal WASM
         run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
-
-      - name: Save Zig cache
-        if: vars.FX_NEW_CI == 'true'
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Package web artifacts
         run: |

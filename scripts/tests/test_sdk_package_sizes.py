@@ -88,7 +88,7 @@ def problems(ci: str) -> list[str]:
     upload = step_or_empty(job, UPLOAD_STEP)
     if not has_line(upload, "if: ${{ !cancelled() && github.event_name == 'push' }}"):
         found.append("the sizes must be uploaded only on push")
-    if not has_line(upload, "uses: actions/upload-artifact@v4"):
+    if not has_line(upload, "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4"):
         found.append("the sizes must be uploaded as an artifact")
     if not has_line(upload, "name: sdk-package-sizes-${{ github.sha }}"):
         found.append("the artifact must be named sdk-package-sizes-<commit>")
