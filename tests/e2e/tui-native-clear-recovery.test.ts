@@ -291,8 +291,8 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     await waitForTrace(trace_path, "native_clear_probe requested");
     await session.waitForPane((pane) => composerContains(pane, "a"), 10_000);
 
-    // While the full transcript owns the alternate screen, no key asks the
-    // terminal for its cursor, and typed keys still reach the composer.
+    // While the full transcript owns the alternate screen, an answer never
+    // counts as a clear, and typed keys still reach the composer.
     await session.sendKeys("C-o");
     await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
     await session.sendLiteral("j");
@@ -301,7 +301,6 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     await session.waitForPane((pane) => composerContains(pane, "aj"), 10_000);
 
     const trace = readFileSync(trace_path, "utf8");
-    expect(trace).not.toContain("target=alt_full_transcript");
     expect(trace).not.toContain("native_clear_probe mismatch");
     expect(trace).not.toContain("native_clear_recovery_requested");
     expect(readFileSync(stderr_path, "utf8")).toBe("");
