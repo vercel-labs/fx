@@ -78,7 +78,6 @@ export class Fx {
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
   async screen() { return (await this.box.run("tmux capture-pane -p -t fx")).out; }
-  async panePid() { return (await this.box.run("tmux list-panes -t fx -F '#{pane_pid}'")).out.trim(); }
   /// Every screen that fx drew until now, from the bytes that it wrote. fx's own
   /// terminal emulator makes them, so no screen is missed, however short.
   async screens(): Promise<string[]> {

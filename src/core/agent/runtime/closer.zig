@@ -128,8 +128,6 @@ fn stopWaitMs() u32 {
 /// `close_taken`. Every reader branches on each of these
 /// (`tests/tla/tui_close/TuiClose.tla` OneCloser, ChildrenStopped).
 var end_claim: std.atomic.Value(i32) = .init(open);
-/// Bit 1 = SIGINT seen during close, bit 2 = force-ending.
-var wd_flags: std.atomic.Value(u8) = .init(0);
 const open: i32 = 0;
 const exit_claimed: i32 = -1;
 const exit_running: i32 = -2;
@@ -193,19 +191,6 @@ var held_claims_for_test: std.atomic.Value(u32) = .init(0);
 var exit_watches_started_for_test: std.atomic.Value(u32) = .init(0);
 var exit_watches_left_for_test: std.atomic.Value(u32) = .init(0);
 
-fn finishInSignal(sig: std.posix.SIG) void {
-    on_closer_thread = false;
-    if (host_finish.load(.acquire)) |finish| finish(sig);
-    if (comptime !builtin.is_test) {
-        if (comptime builtin.target.os.tag == .linux or builtin.target.os.tag == .macos) {
-            var unblock = std.posix.sigemptyset();
-            std.posix.sigaddset(&unblock, sig);
-            std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
-        }
-        std.c._exit(signal_exit_base + @as(c_int, @intCast(@backingInt(sig))));
-    }
-}
-
 /// The handler to install for each close signal, once `start` returned
 /// true. Must remain async-signal-safe: atomic loads and exchanges, one
 /// `write(2)`, and the host's `Finish`.
@@ -214,10 +199,6 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
     var expected: i32 = open;
     while (true) {
         const claimed = end_claim.cmpxchgStrong(expected, number, .seq_cst, .seq_cst) orelse {
-            if (sig == .INT and (wd_flags.fetchOr(1, .seq_cst) & 1) != 0) {
-                if ((wd_flags.fetchOr(2, .seq_cst) & 2) == 0) finishInSignal(sig);
-                return;
-            }
             wakeCloser();
             if (loop_wake_fn.load(.acquire)) |wake| wake();
             return;
@@ -228,8 +209,14 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
             expected = exit_running;
             continue;
         }
-        // End at once once the host claimed its exit, or on a second SIGINT while closing.
-        if ((claimed == exit_claimed or (sig == .INT and (wd_flags.fetchOr(1, .seq_cst) & 1) != 0)) and (wd_flags.fetchOr(2, .seq_cst) & 2) == 0) finishInSignal(sig);
+        // The host's exit claimed its end, and it gives the signals back
+        // next. The signal ends fx now, as it would once they are back.
+        if (claimed == exit_claimed) {
+            if (host_finish.load(.acquire)) |finish| finish(sig);
+        }
+        // Otherwise a close already runs, a close on its own thread took
+        // the end, or the host's exit stops its children before it ends fx,
+        // and each ends fx.
         return;
     }
 }
@@ -380,7 +367,6 @@ pub fn cutExit() void {
 }
 
 fn finishDeadlineCut() void {
-    if ((wd_flags.fetchOr(2, .seq_cst) & 2) != 0) return if (!builtin.is_test) holdUntilEnd(deadline_cut, deadline_cut);
     const status = if (exit_finish.load(.acquire)) |exit| exit(.deadline) else 0;
     if (!builtin.is_test) std.c._exit(status);
 }
@@ -621,7 +607,6 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     const sig: std.posix.SIG = @fromBackingInt(@intCast(claim));
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ claim, saved });
     holdBeforeFinish();
-    if ((wd_flags.fetchOr(2, .seq_cst) & 2) != 0) return if (!builtin.is_test) holdUntilEnd(claim, claim);
     // A signal that cut the host's exit, such as a third Ctrl+C, ends it as
     // the cut at the deadline does: the exit's finish says what it would have
     // said, then the signal ends fx.
@@ -727,7 +712,6 @@ pub fn resetForTest() void {
     remove_files.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
-    wd_flags.store(0, .seq_cst);
     held_claims_for_test.store(0, .seq_cst);
     exit_watches_started_for_test.store(0, .seq_cst);
     exit_watches_left_for_test.store(0, .seq_cst);
@@ -1237,112 +1221,4 @@ test "armed loop signal presentation wakes on signal, unblocks closer on finish,
         try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.TERM))), TestFinish.waitForSignal());
         try std.testing.expect(io_mod.awakeMilliTimestamp() - start_ms < 1_000);
     }
-}
-
-test "second SIGINT force-exits a wedged close once while first SIGINT in exit_finishing and repeated SIGTERM stay no-ops" {
-    const int_num: i32 = @intCast(@backingInt(std.posix.SIG.INT));
-
-    // 1. exit_finishing: 1st SIGINT arms, 2nd finishes once, 3rd is ignored.
-    resetAll();
-    defer resetAll();
-    host_finish.store(TestFinish.finish, .seq_cst);
-    end_claim.store(exit_finishing, .seq_cst);
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-    try std.testing.expectEqual(int_num, TestFinish.signal.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-
-    // 2. SIGTERM then 1st SIGINT no-op, 2nd SIGINT finishes once.
-    resetAll();
-    host_finish.store(TestFinish.finish, .seq_cst);
-    handler(.TERM);
-    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-    try std.testing.expectEqual(int_num, TestFinish.signal.load(.seq_cst));
-
-    // 3. SIGINT from open then 2nd SIGINT finishes once.
-    resetAll();
-    host_finish.store(TestFinish.finish, .seq_cst);
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-    try std.testing.expectEqual(int_num, TestFinish.signal.load(.seq_cst));
-
-    // 4. SIGTERM twice during exit_finishing stays no-op.
-    resetAll();
-    host_finish.store(TestFinish.finish, .seq_cst);
-    end_claim.store(exit_finishing, .seq_cst);
-    handler(.TERM);
-    handler(.TERM);
-    handler(.HUP);
-    try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
-
-    // 5. on_closer_thread is cleared before host_finish runs in signal context.
-    resetAll();
-    const ThreadCheck = struct {
-        var saw_closer: std.atomic.Value(bool) = .init(true);
-        fn finish(_: std.posix.SIG) callconv(.c) void {
-            saw_closer.store(onCloserThread(), .seq_cst);
-        }
-    };
-    ThreadCheck.saw_closer.store(true, .seq_cst);
-    host_finish.store(ThreadCheck.finish, .seq_cst);
-    on_closer_thread = true;
-    defer on_closer_thread = false;
-    handler(.INT);
-    handler(.INT);
-    try std.testing.expect(!ThreadCheck.saw_closer.load(.seq_cst));
-}
-
-test "closer handler finishes once when a racing SIGINT already armed bit 1" {
-    resetAll();
-    defer resetAll();
-    host_finish.store(TestFinish.finish, .seq_cst);
-    // Simulate a concurrent SIGINT losing the end_claim CAS and setting bit 1 first.
-    wd_flags.store(1, .seq_cst);
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-    try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.INT))), TestFinish.signal.load(.seq_cst));
-    try std.testing.expectEqual(@as(u8, 3), wd_flags.load(.seq_cst));
-    handler(.INT);
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
-}
-
-test "closerMain sets force-ending bit before calling exit(.signal)" {
-    const SpyExit = struct {
-        var called: std.atomic.Value(bool) = .init(false);
-        var saw_force_bit: std.atomic.Value(bool) = .init(false);
-        var finish_calls_during: std.atomic.Value(u32) = .init(99);
-
-        fn finish(cut: ExitCut) u8 {
-            if (cut == .signal) {
-                saw_force_bit.store((wd_flags.load(.seq_cst) & 2) != 0, .seq_cst);
-                // A second SIGINT mid-restore must not invoke host_finish concurrently.
-                handler(.INT);
-                finish_calls_during.store(TestFinish.calls.load(.seq_cst), .seq_cst);
-                called.store(true, .seq_cst);
-            }
-            return 0;
-        }
-    };
-    resetAll();
-    defer resetAll();
-    SpyExit.called.store(false, .seq_cst);
-    SpyExit.saw_force_bit.store(false, .seq_cst);
-    SpyExit.finish_calls_during.store(99, .seq_cst);
-    try std.testing.expect(start(TestFinish.finish));
-    beginExit(SpyExit.finish);
-    handler(.INT);
-    try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.INT))), TestFinish.waitForSignal());
-    try std.testing.expect(SpyExit.called.load(.seq_cst));
-    try std.testing.expect(SpyExit.saw_force_bit.load(.seq_cst));
-    try std.testing.expectEqual(@as(u32, 0), SpyExit.finish_calls_during.load(.seq_cst));
-    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
