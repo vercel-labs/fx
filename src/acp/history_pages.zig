@@ -15,6 +15,7 @@
 //! damaged.
 
 const std = @import("std");
+const artifact_digest = @import("../core/session/artifact_digest.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const acp_types = @import("types.zig");
 const server = @import("server.zig");
@@ -73,7 +74,7 @@ pub const Updates = struct {
 
     /// Notes that the next update is a read row titled without its saving call.
     pub fn noteReadMiss(self: *Updates, miss: sessions.ReadMiss) !void {
-        const handle = try self.alloc.dupe(u8, miss.handle);
+        const handle = try self.alloc.dupe(u8, artifact_digest.shortHandle(miss.handle)); // as `ReplayedSavedOutputSources` keeps it
         errdefer self.alloc.free(handle);
         const call = try types.dupeToolCall(self.alloc, miss.call);
         errdefer types.freeToolCall(self.alloc, call);

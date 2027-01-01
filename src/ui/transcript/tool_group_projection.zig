@@ -4220,7 +4220,7 @@ fn collectOutputSources(alloc: std.mem.Allocator, details: []const ToolDetailRec
         if (record.result_handle) |handle| try sources.put(alloc, handle, index);
         if (record.command_artifact_handle) |handle| try sources.put(alloc, handle, index);
         if (record.command_output_replay) |replay| switch (replay) {
-            .available => |descriptor| try sources.put(alloc, descriptor.handle, index),
+            .available => |descriptor| try sources.put(alloc, command_replay_store.shortHandle(descriptor.handle), index),
             .unavailable => {},
         };
     }
@@ -4293,7 +4293,7 @@ fn savedOutputName(
     details: []const ToolDetailRecord,
     output_sources: *const OutputSources,
 ) !?OutputSourceName {
-    if (output_sources.get(handle)) |index| if (try outputSourceName(scratch, &details[index])) |name| return name;
+    if (output_sources.get(command_replay_store.shortHandle(handle))) |index| if (try outputSourceName(scratch, &details[index])) |name| return name;
     return try phraseSourceName(scratch, phrase_source orelse return null, handle);
 }
 
@@ -4376,7 +4376,7 @@ fn searchedOutputName(
     details: []const ToolDetailRecord,
     output_sources: *const OutputSources,
 ) !OutputSourceName {
-    if (output_sources.get(handle)) |index| {
+    if (output_sources.get(command_replay_store.shortHandle(handle))) |index| {
         const tool = details[index].tool_name;
         if (tooling_presentation.isWebSearchName(tool)) return .{ .full = handle, .short = web_results_label };
     }

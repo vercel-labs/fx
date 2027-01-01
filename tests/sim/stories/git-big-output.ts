@@ -31,9 +31,9 @@ export default [
       const raw = typeof part?.output?.value === "string" ? part.output.value : JSON.stringify(part ?? {});
       const snap = parseShellResult(raw) as { state?: string; exit_code?: number; output_truncated?: boolean; full_output_handle?: string };
       const fired = (await fx.box.run("test -e /data/ws/ext-fired.marker")).code === 0;
-      const hash = /([a-f0-9]{64})\.bin$/.exec(snap.full_output_handle ?? "")?.[1] ?? "";
-      const blobCheck = hash
-        ? (await fx.box.run(`find /data/fx/sessions -path "*/blobs/${hash}" -exec grep -qa "END_200" {} \\; -print`)).out.trim().length > 0
+      const digits = /-([a-f0-9]{16})(?:[a-f0-9]{48}\.bin)?$/.exec(snap.full_output_handle ?? "")?.[1] ?? "";
+      const blobCheck = digits
+        ? (await fx.box.run(`find /data/fx/sessions -path "*/blobs/${digits}*" -exec grep -qa "END_200" {} \\; -print`)).out.trim().length > 0
         : false;
       check.result(`git diff completed with exit 0 (got ${snap.state}/${String(snap.exit_code)})`, snap.state === "completed" && snap.exit_code === 0);
       check.result("full output handle was saved with END_200", snap.output_truncated === true && blobCheck);

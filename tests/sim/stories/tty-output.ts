@@ -17,7 +17,8 @@ type ShellJson = {
 const DRAIN_DURATIONS_MS = [4_960, 5_020, 5_080, 5_140, 5_200, 5_260];
 const FORBIDDEN_CTRL = /[\x00-\x08\x0b-\x1f\x7f]/;
 const REPLAY_HANDLE_RE = /^fx-command-replay-[a-zA-Z0-9._-]+$/;
-const BLOB_HASH_RE = /([0-9a-f]{64})\.bin$/;
+/// The first digits of the blob's name, in the short handle of large output and in a whole handle.
+const BLOB_DIGITS_RE = /-([0-9a-f]{16})(?:[0-9a-f]{48}\.bin)?$/;
 
 const DRAIN_EMITTER_JS = [
   'import { writeSync } from "node:fs";',
@@ -86,8 +87,8 @@ async function replayContains(
   tail: string,
 ): Promise<{ head: boolean; tail: boolean; found: boolean }> {
   if (!REPLAY_HANDLE_RE.test(handle)) return { head: false, tail: false, found: false };
-  const hash = BLOB_HASH_RE.exec(handle)?.[1];
-  const expr = hash ? `\\( -name '${handle}' -o -name '${hash}' \\)` : `-name '${handle}'`;
+  const digits = BLOB_DIGITS_RE.exec(handle)?.[1];
+  const expr = digits ? `\\( -name '${handle}*' -o -name '${digits}*' \\)` : `-name '${handle}*'`;
   const loc = await fx.box.run(`find /data/fx -type f ${expr} | head -n 1`);
   const file = loc.out.trim();
   if (loc.code !== 0 || !file) return { head: false, tail: false, found: false };

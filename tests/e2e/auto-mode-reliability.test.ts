@@ -2015,7 +2015,8 @@ describe("lean auto mode reliability", () => {
             );
             expect(commandResult.exit_code).toBe(0);
             outputHandle = commandResult.full_output_handle ?? "";
-            expect(outputHandle).toMatch(/^fx-command-replay-.+\.bin$/);
+            // Without a saved session the handle is the run alone.
+            expect(outputHandle).toMatch(/^fx-command-replay-[a-f0-9]{32}$/);
             return fakeGatewayToolCall("read_secret_like_output", "read_tool_result", {
               request: { handle: outputHandle, query: "TOOL_DATA_TOKEN=" },
             });

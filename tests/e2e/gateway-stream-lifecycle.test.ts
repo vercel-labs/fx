@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
+import { checkLargeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
@@ -7561,16 +7561,18 @@ describe("gateway stream lifecycle", () => {
       expect(unsaved210.output).toContain("TAIL_210K");
       expect(saved210.queried).toContain("MID_210K");
 
-      // 100 KB shell exceeds the 64 KiB fit-whole cap, so with a replay handle it drops to a 16 KiB head+tail preview in both saved and --no-save.
+      // 100 KB shell output is large, so the model gets 4 KiB of it, its beginning and end, in both saved and --no-save.
       writeFileSync(join(root.workspace, ".fx.json"), "{}");
       const shCmd =
         "python3 -c 'print(\"SH_HEAD\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_MID\"); [print(\"s\"*95) for _ in range(520)]; print(\"SH_TAIL\")'";
       const shSaved = await runTool("shell", { action: "run", command: shCmd }, [], "SH_MID");
       const shUnsaved = await runTool("shell", { action: "run", command: shCmd }, ["--no-save"]);
-      expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(12 * 1024);
-      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(16 * 1024);
-      expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(12 * 1024);
-      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(16 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeGreaterThan(3.7 * 1024);
+      expect(Buffer.byteLength(shSaved.output)).toBeLessThanOrEqual(4 * 1024);
+      checkLargeOutputNotice(parseShellResult(shSaved.output).notice, 8 + 520 * 96 + 7 + 520 * 96 + 8);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeGreaterThan(3.7 * 1024);
+      expect(Buffer.byteLength(shUnsaved.output)).toBeLessThanOrEqual(4 * 1024);
+      checkLargeOutputNotice(parseShellResult(shUnsaved.output).notice, 8 + 520 * 96 + 7 + 520 * 96 + 8);
       expect(shSaved.output).toContain("SH_HEAD");
       expect(shSaved.output).toContain("SH_TAIL");
       expect(shUnsaved.output).toContain("SH_HEAD");
@@ -7823,11 +7825,14 @@ describe("gateway stream lifecycle", () => {
     }
   });
 
-  test("shell keeps 48 KiB output inline whole without a replay handle across live and resumed turns", async () => {
-    const root = createFixtureRoot("shell-inline-48k-resume");
-    const tracePath = join(root.root, "trace-shell-48k.log");
-    const payload = `HEAD_48K\n${"a".repeat(48 * 1024)}\nTAIL_48K\n`;
-    writeFileSync(join(root.workspace, "out-48k.txt"), payload);
+  test.each([
+    { kib: 15, large: false },
+    { kib: 48, large: true },
+  ])("shell gives the model the same $kib KiB output live and resumed (large: $large)", async ({ kib, large }) => {
+    const root = createFixtureRoot(`shell-${kib}k-resume`);
+    const tracePath = join(root.root, "trace-shell-resume.log");
+    const payload = `HEAD_RESUME\n${`${"a ".repeat(63)}a\n`.repeat(kib * 8)}TAIL_RESUME\n`;
+    writeFileSync(join(root.workspace, "out.txt"), payload);
     writeFileSync(join(root.workspace, ".fx.json"), "{}");
 
     let step = 0;
@@ -7839,7 +7844,7 @@ describe("gateway stream lifecycle", () => {
         case 0:
           return fakeGatewayToolCall("call_sh_48k", "shell", {
             action: "run",
-            command: "cat out-48k.txt",
+            command: "cat out.txt",
             profile: "clean",
           });
         case 1:
@@ -7875,13 +7880,23 @@ describe("gateway stream lifecycle", () => {
       expect(second.code, `trace=${tracePath}\n${second.stderr}`).toBe(0);
 
       const liveBytes = Buffer.byteLength(liveRaw, "utf8");
-      expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(48 * 1024);
-      expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
       const parsed = parseShellResult(liveRaw);
       expect(parsed.exit_code).toBe(0);
-      expect(parsed.output_truncated).toBeUndefined();
-      expect(parsed.full_output_handle).toBeUndefined();
-      expect(parsed.output_delta).toBe(payload);
+      if (large) {
+        // Each part ends at a line break, and a line has 128 bytes.
+        expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(4 * 1024 - 2 * 128 - 64);
+        expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(4 * 1024);
+        expect(parsed.output_truncated).toBe(true);
+        expect(parsed.full_output_handle).toMatch(MODEL_REPLAY_HANDLE);
+        checkLargeOutputNotice(parsed.notice, payload.length);
+        expect(parsed.output_delta.startsWith("HEAD_RESUME\n")).toBe(true);
+        expect(parsed.output_delta.endsWith("\nTAIL_RESUME\n")).toBe(true);
+      } else {
+        expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(15 * 1024);
+        expect(parsed.output_truncated).toBeUndefined();
+        expect(parsed.full_output_handle).toBeUndefined();
+        expect(parsed.output_delta).toBe(payload);
+      }
       expect(resumedRaw).toBe(liveRaw);
 
       const logText = readFileSync(join(sessionDir(root.home, sid), "log.jsonl"), "utf8");
@@ -7896,7 +7911,7 @@ describe("gateway stream lifecycle", () => {
     }
   }, 40_000);
 
-  test("shell replay handles page over-64 KiB plain output and 32 KiB escaped output via read_tool_result", async () => {
+  test("shell replay handles page 90 KB of plain output and 32 KiB of escaped output via read_tool_result", async () => {
     const root = createFixtureRoot("shell-replay-90k-32k");
     const tracePath = join(root.root, "trace-shell-replay.log");
     const plainLines = [
@@ -7967,14 +7982,13 @@ describe("gateway stream lifecycle", () => {
       expect(res.code, `trace=${tracePath}\n${res.stderr}`).toBe(0);
       const sid = parseAskJson(res.stdout).session_id;
 
-      const handleRe = /^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/;
       const rawControlRe = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
       const plainBytes = Buffer.byteLength(plainRaw, "utf8");
-      expect(plainBytes).toBeGreaterThan(12 * 1024);
-      expect(plainBytes).toBeLessThanOrEqual(16 * 1024);
+      expect(plainBytes).toBeGreaterThan(3.7 * 1024);
+      expect(plainBytes).toBeLessThanOrEqual(4 * 1024);
       expect(parseShellResult(plainRaw).output_truncated).toBe(true);
-      expect(plainHandle).toMatch(handleRe);
+      expect(plainHandle).toMatch(MODEL_REPLAY_HANDLE);
       expect(Buffer.byteLength(plainPage, "utf8")).toBeLessThanOrEqual(64 * 1024);
       expect(plainPage).toContain("P90_HEAD");
       expect(rawControlRe.test(plainPage)).toBe(false);
@@ -7983,11 +7997,12 @@ describe("gateway stream lifecycle", () => {
       expect(rawControlRe.test(plainQuery)).toBe(false);
 
       const escBytes = Buffer.byteLength(escRaw, "utf8");
-      expect(escBytes).toBeLessThanOrEqual(64 * 1024);
+      expect(escBytes).toBeLessThanOrEqual(4 * 1024);
       const escParsed = parseShellResult(escRaw);
-      expect(escParsed.output_truncated).toBeUndefined();
+      expect(escParsed.output_truncated).toBe(true);
+      expect(escParsed.output_delta).toContain("E32_HEAD\n\\x1b[31mRED\\x1b[0m\t\\x00\\xff\n");
       expect(escParsed.output_terminal_safe).toBe(true);
-      expect(escHandle).toMatch(handleRe);
+      expect(escHandle).toMatch(MODEL_REPLAY_HANDLE);
       expect(Buffer.byteLength(escQuery, "utf8")).toBeLessThanOrEqual(64 * 1024);
       expect(escQuery).toContain("E32_MID_77");
       expect(rawControlRe.test(escQuery)).toBe(false);
@@ -8103,8 +8118,9 @@ describe("gateway stream lifecycle", () => {
         }
 
         writeFileSync(join(root.workspace, ".fx.json"), JSON.stringify({ max_tool_result_bytes: cfgCap }));
-        const inlineCap = Math.min(cfgCap, 64 * 1024);
-        const previewCap = Math.min(cfgCap, 16 * 1024);
+        // Every command here ends and is saved: up to 16 KiB is whole, more shows 4 KiB.
+        const inlineCap = Math.min(cfgCap, 16 * 1024);
+        const previewCap = Math.min(cfgCap, 4 * 1024);
 
         for (const noSave of [false, true]) {
           const tracePath = join(root.root, `trace-fuzz-${cfgCap}-${noSave ? "nosave" : "saved"}.log`);
@@ -8158,7 +8174,10 @@ describe("gateway stream lifecycle", () => {
               if (trial.byteClass === 0 && trial.rawLen <= inlineCap - 512 && truncated) {
                 failures.push(`${trial.label} noSave=${noSave}: plain ASCII under inlineCap unexpectedly truncated`);
               }
-              const bound = truncated ? (hasHandle ? previewCap : inlineCap) : inlineCap;
+              if (trial.rawLen > inlineCap && !truncated) {
+                failures.push(`${trial.label} noSave=${noSave}: output over inlineCap is whole`);
+              }
+              const bound = truncated ? previewCap : inlineCap;
               if (bytes > bound) {
                 failures.push(`${trial.label} noSave=${noSave}: bytes=${bytes} > bound=${bound} truncated=${truncated}`);
               }
@@ -9885,8 +9904,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(running.output_delta).toContain("LINE0000_");
           expect(running.output_delta).toContain("LINE0999_");
           expect(running.output_delta).toContain("bytes omitted");
-          if (running.output_delta.includes("use read_tool_result with handle")) {
-            issues.push(`${mode}: running result without handle still says "use read_tool_result with handle"`);
+          if (toolResultOutput(body, "run_big").includes("read_tool_result")) {
+            issues.push(`${mode}: running result without handle sends the model to read_tool_result`);
           }
           sessionId = running.session_id!;
           return shellStop("stop_big", sessionId);
@@ -10010,7 +10029,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             continue;
           }
           const markerLine = match[1]!;
-          expect(markerLine).toContain("use read_tool_result with handle");
+          expect(markerLine).toMatch(/^\.\.\. \d+ bytes omitted \.\.\.$/);
+          const size = checkLargeOutputNotice(res.notice, entry.payload.length);
 
           const head = res.output_delta.slice(0, match.index);
           const tail = res.output_delta.slice(match.index + match[0].length);
@@ -10021,7 +10041,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             entry.payload.subarray(entry.payload.length - tailBytes).equals(Buffer.from(tail, "utf8")),
           ).toBe(true);
 
-          const expectedOmitted = entry.payload.length - headBytes - tailBytes;
+          const expectedOmitted = size - headBytes - tailBytes;
           expect(expectedOmitted).toBeGreaterThan(0);
           const countMatch = markerLine.match(/\b(\d[\d,]*)\s+bytes omitted\b/);
           if (!countMatch) {
@@ -10265,7 +10285,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nTAIL1\nTAIL2\n$/.test(nul.output_delta)) {
           issues.push(`nul: tail suffix mismatch: ${JSON.stringify(nul.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(nul.output_delta)) {
+        expect(nul.notice).toMatch(/^\d+ bytes of output: only its beginning and its end are below/);
+        if (!/\n\.\.\. \d+ bytes omitted \.\.\.\n/.test(nul.output_delta)) {
           issues.push("nul: truncation marker is not bounded by raw newlines");
         }
 
@@ -10282,7 +10303,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\nT2\n$/.test(invalid.output_delta)) {
           issues.push(`invalidUtf8: tail suffix mismatch: ${JSON.stringify(invalid.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(invalid.output_delta)) {
+        expect(invalid.notice).toMatch(/^\d+ bytes of output: only its beginning and its end are below/);
+        if (!/\n\.\.\. \d+ bytes omitted \.\.\.\n/.test(invalid.output_delta)) {
           issues.push("invalidUtf8: truncation marker is not bounded by raw newlines");
         }
 
@@ -10301,7 +10323,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\t\\x1b\[32mGRN\\x1b\[0m\\xffTAIL\n$/i.test(mixed.output_delta)) {
           issues.push(`mixedEsc: tail suffix mismatch: ${JSON.stringify(mixed.output_delta.slice(-45))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(mixed.output_delta)) {
+        expect(mixed.notice).toMatch(/^\d+ bytes of output: only its beginning and its end are below/);
+        if (!/\n\.\.\. \d+ bytes omitted \.\.\.\n/.test(mixed.output_delta)) {
           issues.push("mixedEsc: truncation marker is not bounded by raw newlines");
         }
 
@@ -10360,7 +10383,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(res.output_delta).toContain("CTRL0000_");
         expect(res.output_delta).toContain("CTRL0999_");
         expect(res.output_delta).toContain("bytes omitted");
-        expect(res.output_delta).toContain("use read_tool_result with handle");
+        checkLargeOutputNotice(res.notice, Buffer.byteLength(payload));
         return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
           handle: res.full_output_handle!,
           query: "CTRL0500_",
@@ -10460,7 +10483,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (expectTruncated) {
             expect(res.output_truncated).toBe(true);
             expect(res.output_delta).toContain("bytes omitted");
-            expect(res.output_delta).toContain("use read_tool_result with handle");
+            checkLargeOutputNotice(res.notice, large.length);
           } else {
             expect(res.output_truncated).toBeUndefined();
           }
@@ -12102,6 +12125,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         const replaySignature = "RETAINED_COMPACTION_SIGNATURE";
         writeFileSync(join(root.workspace, "source.txt"), prefix + "x".repeat(65480 - prefix.length) + tail + "x".repeat(1024) + "\n");
         writeFileSync(join(root.workspace, "small.txt"), "small follow-up\n");
+        // The model reads 4 KiB of the command's output, so a file it reads whole fills the window up to the compaction.
+        writeFileSync(join(root.workspace, "whole.txt"), `${"x".repeat(127)}\n`.repeat(104));
         let step = 0;
         let compactions = 0;
         let sourceHandle = "";
@@ -12127,9 +12152,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               expect(source.exit_code).toBe(0);
               expect(source.full_output_handle).toBeString();
               sourceHandle = source.full_output_handle!;
-              return fakeGatewayToolCall("retrieval-page", "read_tool_result", {
-                request: { handle: source.full_output_handle, query: "RETRIEVAL_MATCH" },
-              });
+              return fakeGatewaySse([
+                { type: "tool-call", toolCallId: "retrieval-page", toolName: "read_tool_result", input: { request: { handle: sourceHandle, query: "RETRIEVAL_MATCH" } } },
+                { type: "tool-call", toolCallId: "retrieval-whole", toolName: "read_file", input: { path: "whole.txt" } },
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+              ]);
             }
             case 2: {
               const page = toolResultOutput(body, "retrieval-page");
@@ -12207,7 +12234,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           // blobs beside the command's own output, with no secondary overflow spill.
           const blobs = join(sessionDir(root.home, sessionId), "blobs");
           const savedBlobs = readdirSync(blobs)
-            .filter((hash) => !sourceHandle.includes(hash))
+            .filter((hash) => !hash.startsWith(sourceHandle.slice(-16)))
             .map((hash) => ({ hash, body: readFileSync(join(blobs, hash), "utf8") }));
           const pages = savedBlobs.filter(
             (page) =>
@@ -24530,7 +24557,7 @@ test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested
         const parsed = shellResult(body, "sh_big");
         expect(parsed.exit_code).toBe(0);
         shHandle = parsed.full_output_handle ?? "";
-        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
         return fakeGatewayToolCall("sh_65536", "read_tool_result", {
           handle: shHandle,
           start_byte: 1,
@@ -24580,8 +24607,8 @@ test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested
     const cases = [
       { id: "rs_65536", handle: rsHandle, tag: "tool_result" },
       { id: "rs_100000", handle: rsHandle, tag: "tool_result" },
-      { id: "sh_65536", handle: shHandle, tag: "command_output" },
-      { id: "sh_100000", handle: shHandle, tag: "command_output" },
+      { id: "sh_65536", handle: `${shHandle}.bin`, tag: "command_output" },
+      { id: "sh_100000", handle: `${shHandle}.bin`, tag: "command_output" },
     ] as const;
 
     for (const { id, handle, tag } of cases) {
@@ -24624,7 +24651,7 @@ test("read_tool_result clamps 65536-byte reads to fit the wrapper without nested
     }
     const blobsDir = join(sessionDir(root.home, sessionId), "blobs");
     for (const hash of readdirSync(blobsDir)) {
-      if (rsHandle.includes(hash) || shHandle.includes(hash)) continue;
+      if (rsHandle.includes(hash) || hash.startsWith(shHandle.slice(-16))) continue;
       const size = readFileSync(join(blobsDir, hash)).byteLength;
       if (size > 65_536) {
         failures.push(`overflow blob ${hash} is ${size} bytes (> 65536)`);
@@ -24701,7 +24728,7 @@ test("read_tool_result query caps a 60000-byte matching line to a match-centered
         const parsed = shellResult(body, "sh_long");
         expect(parsed.exit_code).toBe(0);
         const shHandle = parsed.full_output_handle ?? "";
-        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
         return fakeGatewayToolCall("sh_query", "read_tool_result", { handle: shHandle, query: needle });
       }
       case 5:
@@ -24802,7 +24829,7 @@ test("read_tool_result coalesces adjacent stdout lines into a single block on co
         const parsed = shellResult(body, "sh_short");
         expect(parsed.exit_code).toBe(0);
         shHandle = parsed.full_output_handle ?? "";
-        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
         return fakeGatewayToolCall("sh_partial", "read_tool_result", {
           handle: shHandle,
           start_byte: 1,
@@ -24834,7 +24861,7 @@ test("read_tool_result coalesces adjacent stdout lines into a single block on co
     expect(parseAskJson(result.stdout).output).toContain("B19C_DONE");
 
     const failures: string[] = [];
-    if (!partialOut.startsWith(`<command_output handle="${shHandle}" start_byte="1" `) || !partialOut.endsWith("</command_output>")) {
+    if (!partialOut.startsWith(`<command_output handle="${shHandle}.bin" start_byte="1" `) || !partialOut.endsWith("</command_output>")) {
       failures.push("partial: missing <command_output> wrapper");
     }
     const partialOpens = (partialOut.match(/\[stdout\]/g) ?? []).length;
@@ -24934,7 +24961,7 @@ test("read_tool_result keeps normal 8192-byte and default range reads intact acr
     expect(rs8Resumed).toBe(rs8);
     expect(rs8).not.toContain("<tool_result_preview");
 
-    expect(sh8.startsWith(`<command_output handle="${shHandle}" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
+    expect(sh8.startsWith(`<command_output handle="${shHandle}.bin" start_byte="1" end_byte="8192" total_bytes="`)).toBe(true);
     expect(sh8.endsWith("</command_output>")).toBe(true);
     expect(Buffer.byteLength(sh8, "utf8")).toBeGreaterThan(8_192);
     expect(Buffer.byteLength(sh8, "utf8")).toBeLessThanOrEqual(8_192 + 512);
@@ -24997,8 +25024,8 @@ test("read_tool_result keeps mixed stdout and stderr separated into distinct str
       timeoutMs: 30_000,
     });
     expect(result.code, result.stderr).toBe(0);
-    expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
-    expect(out.startsWith(`<command_output handle="${shHandle}" start_byte="1" `)).toBe(true);
+    expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
+    expect(out.startsWith(`<command_output handle="${shHandle}.bin" start_byte="1" `)).toBe(true);
     expect(out.endsWith("</command_output>")).toBe(true);
     const endByte = Number(/end_byte="(\d+)"/.exec(out)?.[1] ?? "-1");
     const totalBytes = Number(/total_bytes="(\d+)"/.exec(out)?.[1] ?? "-2");
@@ -25178,9 +25205,9 @@ test("read_tool_result command-replay whitespace preservation and escape-boundar
         const parsed = shellResult(body, "ws_sh");
         expect(parsed.exit_code).toBe(0);
         shHandle = parsed.full_output_handle ?? "";
-        expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+        expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
         const wrapperLen = Buffer.byteLength(
-          `<command_output handle="${shHandle}" start_byte="1" end_byte="65000" total_bytes="${expectedTotal}">\n</command_output>`,
+          `<command_output handle="${shHandle}.bin" start_byte="1" end_byte="65000" total_bytes="${expectedTotal}">\n</command_output>`,
           "utf8",
         );
         const budget = 65_536 - wrapperLen;
@@ -25373,7 +25400,7 @@ test("read_tool_result command-replay whitespace deterministic seeded fuzz pagin
       const parsed = shellResult(body, "fz_sh");
       expect(parsed.exit_code).toBe(0);
       shHandle = parsed.full_output_handle ?? "";
-      expect(shHandle).toMatch(/^fx-command-replay-[a-f0-9]+-[a-f0-9]{64}\.bin$/);
+      expect(shHandle).toMatch(MODEL_REPLAY_HANDLE);
       phase = 2;
       return fakeGatewaySse([
         ...randomQueries.slice(0, 20).map((q) => ({

@@ -1990,11 +1990,11 @@ function findShellToolResult(request: { prompt?: PromptMessage[] }, callId: stri
   return null;
 }
 
-function makeShellPayload60k(index: number): string {
+function makeShellPayload15k(index: number): string {
   const tag = String(index).padStart(2, "0");
   const fill = String.fromCharCode(0x61 + (index % 26));
   const rows = [`CMD_${tag}_HEAD`];
-  for (let r = 0; r < 250; r++) rows.push(`c${tag}-r${String(r).padStart(3, "0")}:${fill.repeat(230)}`);
+  for (let r = 0; r < 62; r++) rows.push(`c${tag}-r${String(r).padStart(3, "0")}:${fill.repeat(230)}`);
   rows.push(`CMD_${tag}_TAIL`);
   return `${rows.join("\n")}\n`;
 }
@@ -2028,8 +2028,8 @@ function buildShellCompactionEnv(
   };
 }
 
-test("shell 50x60 KB inline outputs trigger automatic compaction and keep every request within context_window", async () => {
-  const root = mkdtempSync(join(tmpdir(), "fx-shell-50x60k-"));
+test("shell 50x15 KB inline outputs trigger automatic compaction and keep every request within context_window", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-shell-50x15k-"));
   const home = join(root, "home");
   const cwd = join(root, "workspace");
   const tracePath = join(root, "trace.log");
@@ -2038,9 +2038,9 @@ test("shell 50x60 KB inline outputs trigger automatic compaction and keep every 
 
   const commandCount = 50;
   for (let i = 0; i < commandCount; i++) {
-    writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload60k(i), { mode: 0o600 });
+    writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload15k(i), { mode: 0o600 });
   }
-  const model = "fixture/shell-50x60k";
+  const model = "fixture/shell-50x15k";
   const contextWindow = 128_000;
   writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
 
@@ -2090,7 +2090,7 @@ test("shell 50x60 KB inline outputs trigger automatic compaction and keep every 
         inlineObserved += 1;
         const outBytes = Buffer.byteLength(out, "utf8");
         const parsed = parseShellResult(out);
-        if (outBytes > 64 * 1024) resultFailures.push(`sh_${tag}: bytes=${outBytes} > 64 KiB`);
+        if (outBytes > 16 * 1024) resultFailures.push(`sh_${tag}: bytes=${outBytes} > 16 KiB`);
         if (parsed.output_truncated !== undefined) resultFailures.push(`sh_${tag}: unexpectedly truncated`);
         if (parsed.full_output_handle !== undefined) resultFailures.push(`sh_${tag}: unexpected full_output_handle`);
         if (!parsed.output_delta?.includes(`CMD_${tag}_HEAD`) || !parsed.output_delta?.includes(`CMD_${tag}_TAIL`)) {
@@ -2158,7 +2158,7 @@ test("shell 50x60 KB inline outputs trigger automatic compaction and keep every 
     if (passed) rmSync(root, { recursive: true, force: true });
     else {
       writeFileSync(join(root, "stats.json"), JSON.stringify({ issued, summaryCalls, maxRequestBytes, maxRequestTokens, overWindow, resultFailures, requestStats }, null, 2));
-      console.error(`shell 50x60k evidence retained: ${root}`);
+      console.error(`shell 50x15k evidence retained: ${root}`);
     }
   }
 }, 120_000);
@@ -2171,8 +2171,8 @@ test("small context windows keep shell requests within context_window and honor 
     commandCount: number;
     maxToolResultBytes?: number;
   }> = [
-    { label: "ctx-32k", contextWindow: 32_768, maxTokens: 2_048, commandCount: 4 },
-    { label: "ctx-16k", contextWindow: 16_384, maxTokens: 1_024, commandCount: 1 },
+    { label: "ctx-32k", contextWindow: 32_768, maxTokens: 2_048, commandCount: 14 },
+    { label: "ctx-16k", contextWindow: 16_384, maxTokens: 1_024, commandCount: 5 },
     { label: "ctx-16k-cap8k", contextWindow: 16_384, maxTokens: 1_024, commandCount: 1, maxToolResultBytes: 8_192 },
   ];
 
@@ -2184,7 +2184,7 @@ test("small context windows keep shell requests within context_window and honor 
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     mkdirSync(cwd, { mode: 0o700 });
     for (let i = 0; i < sc.commandCount; i++) {
-      writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload60k(i), { mode: 0o600 });
+      writeFileSync(join(cwd, `cmd-${String(i).padStart(2, "0")}.txt`), makeShellPayload15k(i), { mode: 0o600 });
     }
     if (sc.maxToolResultBytes !== undefined) {
       writeFileSync(join(cwd, ".fx.json"), JSON.stringify({ max_tool_result_bytes: sc.maxToolResultBytes }));
@@ -2279,8 +2279,8 @@ test("small context windows keep shell requests within context_window and honor 
         expect(traceText, `${sc.label}: trace=${tracePath}`).toContain("committed");
       }
       if (sc.label === "ctx-32k") {
-        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeGreaterThan(48 * 1024);
-        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
+        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeGreaterThan(14 * 1024);
+        expect(firstResultBytes, `${sc.label}: trace=${tracePath}`).toBeLessThanOrEqual(16 * 1024);
         expect(firstResultTruncated, `${sc.label}: trace=${tracePath}`).toBe(false);
       }
       if (sc.maxToolResultBytes !== undefined) {

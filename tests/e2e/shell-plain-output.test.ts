@@ -24,7 +24,7 @@ import { spawnFxSync } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { endedLogLines, rebuildLog, sessionDir } from "./saved-sessions";
 import { fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
-import { parseShellResult, stripCarriedContextNotes, type ShellResult } from "./tool-result-json";
+import { checkLargeOutputNotice, MODEL_REPLAY_HANDLE, parseShellResult, stripCarriedContextNotes, type ShellResult } from "./tool-result-json";
 
 const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 const TRACE_SCOPES = "shell,tool,agent,hooks,session,compaction,context";
@@ -367,7 +367,7 @@ describe("shell plain-header output (outside E2E)", () => {
     expect(formats.map((e) => e.fields.state).sort()).toEqual(["running", "stopped", "stopped"]);
   }, TIMEOUT);
 
-  test("truncated (>64 KiB) and non-UTF-8/NUL outputs emit handles readable via read_tool_result", async () => {
+  test("large (>16 KiB) and non-UTF-8/NUL outputs emit handles readable via read_tool_result", async () => {
     const f = makeFixture("handles");
     const lines: string[] = ["HEAD_MARK_000"];
     for (let i = 0; i < 1_800; i += 1) {
@@ -386,15 +386,16 @@ describe("shell plain-header output (outside E2E)", () => {
       ]),
       (body) => {
         const rawBig = rawToolOutput(body, "sh_big");
-        expect(Buffer.byteLength(rawBig, "utf8")).toBeLessThanOrEqual(64 * 1024);
+        expect(Buffer.byteLength(rawBig, "utf8")).toBeLessThanOrEqual(4 * 1024);
         const big = parseShellResult(rawBig);
         expect(big.state).toBe("completed");
         expect(big.exit_code).toBe(0);
         expect(big.output_truncated).toBe(true);
-        expect(big.full_output_handle).toMatch(/^fx-command-replay-.*\.bin$/);
+        expect(big.full_output_handle).toMatch(MODEL_REPLAY_HANDLE);
         expect(big.output_delta).toContain("HEAD_MARK_000");
         expect(big.output_delta).toContain("TAIL_MARK_999");
-        expect(big.output_delta).toContain("bytes omitted; use read_tool_result with handle for exact output");
+        expect(big.output_delta).toMatch(/\n\.\.\. \d+ bytes omitted \.\.\.\n/);
+        checkLargeOutputNotice(big.notice, Buffer.byteLength(lines.join("\n")) + 1);
         truncHandle = big.full_output_handle!;
 
         const bin = parseShellResult(rawToolOutput(body, "sh_bin"));

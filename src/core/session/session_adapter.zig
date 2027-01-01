@@ -2210,9 +2210,27 @@ const BlobHost = struct {
         }
     }
 
+    /// The one blob whose hash starts with the 16 digits that `name` ends in, before `.bin`.
+    noinline fn blobOfShortHandle(host: *BlobHost, name: []const u8) ?Hash {
+        const io = io_mod.getIo();
+        const digits = name[name.len - "0123456789abcdef.bin".len .. name.len - ".bin".len];
+        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const folder = fmt_rt.bufPrint(&path_buffer, "{s}/{s}/blobs", .{ host.manager_life.manager.root_path, host.id }) catch return null;
+        var dir = std.Io.Dir.cwd().openDir(io, folder, .{ .iterate = true }) catch return null;
+        defer dir.close(io);
+        var found: ?Hash = null;
+        var entries = dir.iterate();
+        while (entries.next(io) catch return null) |entry| {
+            if (entry.name.len == artifact_digest.blob_hex_bytes and std.mem.startsWith(u8, entry.name, digits))
+                found = if (found == null) entry.name[0..artifact_digest.blob_hex_bytes].* else return null;
+        }
+        return found;
+    }
+
     fn resolve(ctx: *anyopaque, kind: session_child_store.ManagedChildKind, name: []const u8) session_child_store.BlobError!Hash {
         const host = from(ctx);
         if (artifact_digest.blobHash(name)) |hash| return hash[0..artifact_digest.blob_hex_bytes].*;
+        if (kind == .command_artifacts and artifact_digest.hasContentDigest(name, ".bin")) if (host.blobOfShortHandle(name)) |hash| return hash;
         if (kind == .tool_results) {
             const io = io_mod.getIo();
             host.mutex.lockUncancelable(io);
@@ -25200,6 +25218,45 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     defer testing.allocator.free(blob_path);
     try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
     try testing.expectEqual(@as(u64, 1), (try t.store.manager.verifyWith(id, .{})).bad_blobs);
+}
+
+test "a short replay handle opens the one blob of its session that starts with its digits" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try s.commitTurn(assistantTurn("q", "a"), types.ConversationLanguage.default());
+    const capability = try s.childCapability();
+    const blobs = try std.Io.Dir.path.join(testing.allocator, &.{ t.store.manager.root_path, s.id(), "blobs" });
+    defer testing.allocator.free(blobs);
+    const io = io_mod.getIo();
+    // No folder yet: not found, not an error of the store.
+    const digits = "0123456789abcdef";
+    try testing.expectError(error.BlobNotFound, capability.openBlobFile(testing.allocator, .command_artifacts, "fx-command-replay-aaaaaaaaaaaa-" ++ digits ++ ".bin"));
+    try std.Io.Dir.cwd().createDirPath(io, blobs);
+    const first = digits ++ text_utils.repeat("1", 48);
+    const second = digits ++ text_utils.repeat("2", 48);
+    var dir = try std.Io.Dir.openDirAbsolute(io, blobs, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = first, .data = "first" });
+    try dir.writeFile(io, .{ .sub_path = "0123456789abcdee" ++ text_utils.repeat("1", 48), .data = "other" });
+    try dir.writeFile(io, .{ .sub_path = digits ++ ".tmp", .data = "not a blob" });
+    const file = try capability.openBlobFile(testing.allocator, .command_artifacts, "fx-command-replay-aaaaaaaaaaaa-" ++ digits ++ ".bin");
+    defer file.close(io);
+    var read_buffer: [16]u8 = undefined;
+    try testing.expectEqualStrings("first", read_buffer[0..try file.readPositionalAll(io, &read_buffer, 0)]);
+    // Only a command's output has short handles, and only of exactly 16 lowercase digits.
+    for ([_][]const u8{ digits[0..15], digits ++ "1", "0123456789ABCDEF", "fedcba9876543210", "../../0123456789" }) |wrong| {
+        const name = try std.mem.concat(testing.allocator, u8, &.{ "fx-command-replay-aaaaaaaaaaaa-", wrong, ".bin" });
+        defer testing.allocator.free(name);
+        try testing.expectError(error.BlobNotFound, capability.openBlobFile(testing.allocator, .command_artifacts, name));
+    }
+    try testing.expectError(error.BlobNotFound, capability.openBlobFile(testing.allocator, .tool_results, "result-" ++ digits ++ ".bin"));
+    // Two blobs fit: fx does not guess, and the whole handle still opens each.
+    try dir.writeFile(io, .{ .sub_path = second, .data = "second" });
+    try testing.expectError(error.BlobNotFound, capability.openBlobFile(testing.allocator, .command_artifacts, "fx-command-replay-aaaaaaaaaaaa-" ++ digits ++ ".bin"));
 }
 
 test "a body is stored only while its session is on disk, and a child opens its turn to store one (D44)" {

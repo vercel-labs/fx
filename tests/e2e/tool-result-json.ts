@@ -239,6 +239,24 @@ function parseUnsignedInt(raw: string, key: string): number {
 /// carried context-note blocks. Strictly rejects JSON payloads (`{...}`),
 /// out-of-order or unknown header tokens, invalid prose lines, and empty
 /// trailing bodies.
+/// The handle of large output as the model reads it: the run, then 16 of the 64 hash digits.
+export const MODEL_REPLAY_HANDLE = /^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{16}$/;
+
+/// The notice above large output: how many bytes it has, shown and omitted, and how the model reads the rest.
+export function largeOutputNotice(bytes: number): string {
+  return `${bytes} bytes of output: only its beginning and its end are below, and all of it is saved. Read more with read_tool_result and the handle above: query for the lines with a text you know, start_byte and byte_count (up to 65536) for a part. When the answer depends on all lines (a total, an order, the largest), read all of it, or run the command again with a filter if that is safe.`;
+}
+
+/// The bytes that a notice above large output names. The rest of its text must be exact. The number is exact for a
+/// result up to 64 KiB. Larger output has the size of its saved copy: never less than `bytes`, and at most 1% more.
+export function checkLargeOutputNotice(notice: string | undefined, bytes: number): number {
+  const named = Number(/^\d+/.exec(notice ?? "")?.[0]);
+  if (notice !== largeOutputNotice(named)) throw new Error(`not the notice of large output: ${notice}`);
+  const most = bytes < 65_000 ? bytes : Math.ceil(bytes * 1.01) + 64;
+  if (!(named >= bytes && named <= most)) throw new Error(`the notice names ${named} bytes, not ${bytes} to ${most}`);
+  return named;
+}
+
 export function parseShellResult(output: unknown): ShellResult {
   const text = stripCarriedContextNotes(contentText(output));
   if (!text.startsWith("state=")) {

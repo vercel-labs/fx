@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const artifact_digest = @import("artifact_digest.zig");
+pub const shortHandle = artifact_digest.shortHandle;
 const session_child_store = @import("session_child_store.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1665,7 +1666,7 @@ fn searchAgentQuery(
             try out.writer.writeByte('\n');
         }
         try fmt_rt.print(&out.writer, query_byte_notice_fmt, .{ max_response_bytes, match_count });
-    }
+    } else try fmt_rt.print(&out.writer, "({d} matching lines in all)\n", .{match_count}); // Models count found lines wrong.
     try out.writer.writeAll(query_closing_tag);
     return try out.toOwnedSlice();
 }
@@ -2791,6 +2792,7 @@ test "agent command replay query discloses match-count and byte-limit caps" {
         try std.testing.expect(std.mem.find(u8, query, "hit-1") != null);
         try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
         try std.testing.expect(std.mem.find(u8, query, "stopped at") == null);
+        try std.testing.expect(std.mem.find(u8, query, "(50 matching lines in all)\n") != null);
     }
 
     // (2) 51 matching lines: 50 emitted plus explicit match-count notice.

@@ -40,6 +40,7 @@ const gateway_error_format = @import("../../shared/gateway_error_format.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const mem_utils = @import("../../shared/mem_utils.zig");
 const collections = @import("../../shared/collections.zig");
+const artifact_digest = @import("../../session/artifact_digest.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const json_depth = @import("../../shared/json_depth.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
@@ -2132,6 +2133,33 @@ fn projected_read_tool_result_arguments(
     return try out.toOwnedSlice();
 }
 
+test "a request shortens large shell output that is saved, and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const large = "state=completed exit_code=0\noutput:\n" ++ text_utils.repeat("a line\n", 3000);
+    const saved: types.ToolResultMemory = .{ .command_output_replay = .{ .available = .{ .handle = "fx-command-replay-65aea1a29a74-" ++ text_utils.repeat("6cbef48eb5ceac5f", 4) ++ ".bin", .framed_bytes = 1 } } };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = large },
+        .{ .role = .tool, .tool_name = "read_file", .content = large, .tool_result_memory = .{} },
+        .{ .role = .tool, .tool_name = "shell", .content = large },
+        .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = .{ .command_output_replay = .unavailable } },
+        .{ .role = .tool, .tool_name = "shell", .content = "state=completed exit_code=0\noutput:\nok\n", .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "shell", .content = large, .tool_result_memory = saved },
+        .{ .role = .tool, .tool_name = "toolbox", .content = large, .tool_result_memory = saved },
+    };
+    try std.testing.expectEqual(messages[0..5].ptr, (try projectLargeShellOutput(arena, messages[0..5])).ptr);
+    const sent = try projectLargeShellOutput(arena, &messages);
+    for (messages[0..5], sent[0..5]) |message, same| try std.testing.expectEqual(message.content.?.ptr, same.content.?.ptr);
+    const view = sent[5].content.?;
+    try std.testing.expect(view.len <= 4 * 1024);
+    try std.testing.expect(std.mem.find(u8, view, " truncated handle=fx-command-replay-65aea1a29a74-6cbef48eb5ceac5f\nnotice: 21000 bytes of output: ") != null);
+    try std.testing.expectEqualStrings(view, sent[6].content.?);
+    // The conversation keeps the whole result, and the next request reads the same.
+    try std.testing.expectEqualStrings(large, messages[5].content.?);
+    try std.testing.expectEqualStrings(view, (try projectLargeShellOutput(arena, &messages))[5].content.?);
+}
+
 test "read_tool_result history replays a call nested past the stringify depth as it was sent" {
     const alloc = std.testing.allocator;
     const limit = json_depth.stringify_max_depth;
@@ -3080,6 +3108,24 @@ test "subagent history projection cleans every partial allocation failure" {
         check_subagent_history_projection_allocation_failures,
         .{},
     );
+}
+
+/// Large shell output as the model reads it (`shell_result.largeOutputView`), in this request only. A saved
+/// command output marks a shell result, since a toolbox run of the shell has the toolbox's name.
+fn projectLargeShellOutput(arena: Allocator, source: []const ChatMessage) Allocator.Error![]const ChatMessage {
+    var projected: ?[]ChatMessage = null;
+    for (source, 0..) |message, index| {
+        if (message.role != .tool) continue;
+        const memory = message.tool_result_memory orelse continue;
+        const replay = switch (memory.command_output_replay orelse continue) {
+            .available => |descriptor| descriptor,
+            .unavailable => continue,
+        };
+        const view = try text_utils.shell_result.largeOutputView(arena, message.content orelse continue, artifact_digest.shortHandle(replay.handle), replay.framed_bytes) orelse continue;
+        if (projected == null) projected = try arena.dupe(ChatMessage, source);
+        projected.?[index].content = view;
+    }
+    return projected orelse source;
 }
 
 fn project_read_tool_result_request_messages(
@@ -9980,7 +10026,7 @@ fn projectAttemptMessages(
     const result_request_messages = try image_attachments.withholdDroppedImages(attempt_arena, try project_read_tool_result_request_messages(
         attempt_arena,
         request_unwrap,
-        subagent_request_messages,
+        try projectLargeShellOutput(attempt_arena, subagent_request_messages),
     ));
     // Synthesize `Saved images:` before materialization, projection, and
     // eviction notices so live and resumed requests match without duplicating handles.

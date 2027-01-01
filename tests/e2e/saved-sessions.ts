@@ -440,6 +440,16 @@ export function commandReplays(home: string, id: string): { name: string; path: 
 
 const commandReplayHandles = /fx-command-replay-(?:[0-9a-f]{12}-)?[0-9a-f]{64}\.bin/g;
 
+/// The blob of session `id` that a command replay handle names as the model reads it: the whole handle, or for
+/// large output the short one with 16 digits of the hash.
+export function commandReplayBlob(home: string, id: string, modelHandle: string): string {
+  const digits = /^fx-command-replay-[0-9a-f]{12}-([0-9a-f]{16})(?:[0-9a-f]{48}\.bin)?$/.exec(modelHandle)![1]!;
+  const blobs = join(sessionDir(home, id), "blobs");
+  const named = readdirSync(blobs).filter((name) => name.startsWith(digits));
+  expect(named, `blobs named by ${modelHandle}`).toHaveLength(1);
+  return join(blobs, named[0]!);
+}
+
 /// The hash of the blob a command replay handle names, which comes last.
 export function commandReplayHash(handle: string): string {
   return /([0-9a-f]{64})\.bin$/.exec(handle)![1]!;
