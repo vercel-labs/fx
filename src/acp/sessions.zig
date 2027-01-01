@@ -437,6 +437,14 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
+    var profile_selection = mcp_servers.parseProfileSelection(alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = mcp_servers.parseErrorMessage(err),
+        }),
+    };
+    defer profile_selection.deinit(alloc);
     if (!state.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -444,7 +452,7 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         });
     }
     if (state.cfg.allowsAcpMcp()) {
-        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
+        try appendMcpConfigs(state, alloc, profile_selection, workspace_root, &mcp_configs);
     }
     var mcp_preparation: mcp_servers.Preparation = .none;
     if (state.cfg.allowsAcpMcp()) {
@@ -926,6 +934,14 @@ fn handleRestoreSession(
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
+    var profile_selection = mcp_servers.parseProfileSelection(alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = mcp_servers.parseErrorMessage(err),
+        }),
+    };
+    defer profile_selection.deinit(alloc);
     if (!state.cfg.allowsAcpMcp()) {
         if (mcp_configs.items.items.len > 0) {
             return state.writer.writeError(alloc, msg.id, .{
@@ -934,7 +950,7 @@ fn handleRestoreSession(
             });
         }
     } else {
-        try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
+        try appendMcpConfigs(state, alloc, profile_selection, workspace_root, &mcp_configs);
     }
     var mcp_preparation: mcp_servers.Preparation = .none;
     if (state.cfg.allowsAcpMcp()) {
@@ -1114,21 +1130,22 @@ fn handleRestoreSession(
     );
 }
 
-/// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
-/// `_meta.fx.profileMcpServers`. ACP sessions otherwise use only client-supplied and approved project servers. With the
-/// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
-/// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
-/// Request entries win name collisions, and profile entries win over project entries.
+/// Adds the project's MCP servers after the request's own, and the user's profile servers that `profile_selection`
+/// selects (`_meta.fx.profileMcpServers`): all of them, or only the ones it names. ACP sessions otherwise use only
+/// client-supplied and approved project servers. With the profile, the servers are the ones the terminal app runs: an
+/// entry fx can't read is skipped, `${VAR}` is expanded, a name a terminal can't print is skipped, and the host keeps a
+/// note for each skip (`builtin_mcp.composeHostConfigs`). Request entries win name collisions, and selected profile
+/// entries win over project entries.
 fn appendMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
-    params_raw: ?[]const u8,
+    profile_selection: mcp_servers.ProfileSelection,
     workspace_root: []const u8,
     configs: *mcp_servers.OwnedServerConfigs,
 ) !void {
     var project = try loadProjectMcpConfigs(state, alloc, workspace_root);
     defer project.deinit(alloc);
-    if (!profileMcpRequested(alloc, params_raw)) {
+    if (profile_selection == .none) {
         try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     }
@@ -1151,6 +1168,7 @@ fn appendMcpConfigs(
         for (profile.items) |*config| config.deinit(alloc);
         profile.deinit(alloc);
     }
+    keepSelectedProfileServers(alloc, profile_selection, &profile, &loaded.diagnostics);
     try builtin_mcp.mergeNativeConfigs(alloc, &loaded, &profile, &project);
     // Read only while the servers are composed.
     var inherited = try io_mod.cloneEnvironMap(alloc);
@@ -1163,12 +1181,78 @@ fn appendMcpConfigs(
     loaded.configs.clearRetainingCapacity();
 }
 
-fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
-    const raw = params_raw orelse return false;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
+/// Leaves out of `profile` the servers that `selection` doesn't select, and the notes `readProfile` made about them:
+/// the session runs none of them, so its notes say nothing of them. A note about the whole file stays. A project server
+/// of the same name as one left out runs, as it does in a session that takes no profile server.
+fn keepSelectedProfileServers(
+    alloc: Allocator,
+    selection: mcp_servers.ProfileSelection,
+    profile: *std.ArrayList(mcp_contract.McpServerConfig),
+    diagnostics: *std.ArrayList(project_config.WorkspaceDiagnostic),
+) void {
+    var i: usize = 0;
+    while (i < profile.items.len) {
+        if (selection.selects(profile.items[i].name)) {
+            i += 1;
+            continue;
+        }
+        var removed = profile.orderedRemove(i);
+        removed.deinit(alloc);
+    }
+    i = 0;
+    while (i < diagnostics.items.len) {
+        const name = diagnostics.items[i].server_name orelse {
+            i += 1;
+            continue;
+        };
+        if (selection.selects(name)) {
+            i += 1;
+            continue;
+        }
+        var removed = diagnostics.orderedRemove(i);
+        removed.deinit(alloc);
+    }
+}
+
+test "a session that names profile servers keeps only those, and only the notes about them or the whole file" {
+    const alloc = std.testing.allocator;
+    var selection = try mcp_servers.parseProfileSelection(alloc, "{\"_meta\":{\"fx\":{\"profileMcpServers\":[\"Notion\",\"bad\"]}}}");
+    defer selection.deinit(alloc);
+    var profile: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
+    defer {
+        for (profile.items) |*config| config.deinit(alloc);
+        profile.deinit(alloc);
+    }
+    for ([_][]const u8{ "Slack", "Notion", "GitHub" }) |name| {
+        try profile.ensureUnusedCapacity(alloc, 1);
+        profile.appendAssumeCapacity(.{ .name = try alloc.dupe(u8, name) });
+    }
+    var diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    for ([_]?[]const u8{ "skipped", "bad", null }) |name| {
+        try diagnostics.ensureUnusedCapacity(alloc, 1);
+        diagnostics.appendAssumeCapacity(.{
+            .profile = true,
+            .server_name = if (name) |text| try alloc.dupe(u8, text) else null,
+            .cause = .invalid_entry,
+        });
+    }
+
+    keepSelectedProfileServers(alloc, selection, &profile, &diagnostics);
+
+    try std.testing.expectEqual(@as(usize, 1), profile.items.len);
+    try std.testing.expectEqualStrings("Notion", profile.items[0].name);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.items.len);
+    try std.testing.expectEqualStrings("bad", diagnostics.items[0].server_name.?);
+    try std.testing.expect(diagnostics.items[1].server_name == null);
+
+    // `true` keeps every server and note.
+    keepSelectedProfileServers(alloc, .all, &profile, &diagnostics);
+    try std.testing.expectEqual(@as(usize, 1), profile.items.len);
+    try std.testing.expectEqual(@as(usize, 2), diagnostics.items.len);
 }
 
 /// The session's project servers, which run in its workspace, and the notes for the entries fx skipped. Empty when the
