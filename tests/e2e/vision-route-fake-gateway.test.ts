@@ -4727,8 +4727,8 @@ describe("provider-scoped image limits", () => {
       for (const scenario of [
         { model: OPENAI_MODEL, contextWindow: 400_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
         { model: GEMINI_MODEL, contextWindow: 1_000_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
-        { model: ANTHROPIC_200K_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
-        { model: UNKNOWN_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: UNKNOWN_CLIFF_NOTICE_RE },
+        { model: ANTHROPIC_200K_MODEL, contextWindow: 200_000, expected: data.slice(5), notices: 5, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: UNKNOWN_MODEL, contextWindow: 200_000, expected: data.slice(5), notices: 5, cliffRe: UNKNOWN_CLIFF_NOTICE_RE },
       ]) {
         const tracePath = join(root.root, `trace-${scenario.model.replaceAll("/", "-")}.log`);
         const gateway = startLimitGateway({
@@ -4749,9 +4749,11 @@ describe("provider-scoped image limits", () => {
           expect(sent, `${scenario.model} kept count`).toHaveLength(scenario.expected.length);
           expect(sent, `${scenario.model} kept bytes`).toEqual(scenario.expected);
           expect(countMatches(body, scenario.cliffRe), `${scenario.model} cliff notices`).toBe(scenario.notices);
-          if (scenario.notices === 1) {
-            expect(toolResultTextOf(body, "rf_1")).toMatch(scenario.cliffRe);
-            expectImagesTrace(tracePath, 1);
+          if (scenario.notices > 0) {
+            for (let i = 1; i <= scenario.notices; i++) {
+              expect(toolResultTextOf(body, `rf_${i}`)).toMatch(scenario.cliffRe);
+            }
+            expectImagesTrace(tracePath, scenario.notices);
           }
         } finally {
           gateway.stop();
@@ -5251,7 +5253,7 @@ describe("provider-scoped image limits", () => {
         fourteen5kExact: fourteen5k.sent.every((d, i) => d === ds5k.data[i]),
         fourteen5kNotSent: fourteen5k.body.includes("not sent"),
         fifteen5kCount: fifteen5k.sent.length,
-        fifteen5kDroppedOldest: fifteen5k.sent.every((d, i) => d === ds5k.data[i + 1]),
+        fifteen5kDroppedOldest: fifteen5k.sent.every((d, i) => d === ds5k.data[i + 3]),
         fifteen5kCliffNotice: /at most 4096 per side/.test(fifteen5k.body),
         fifteen4kCount: fifteen4k.sent.length,
         fifteen4kExact: fifteen4k.sent.every((d, i) => d === ds4k.data[i]),
@@ -5260,7 +5262,7 @@ describe("provider-scoped image limits", () => {
         fourteen5kCount: 14,
         fourteen5kExact: true,
         fourteen5kNotSent: false,
-        fifteen5kCount: 14,
+        fifteen5kCount: 12,
         fifteen5kDroppedOldest: true,
         fifteen5kCliffNotice: true,
         fifteen4kCount: 15,
@@ -5420,6 +5422,238 @@ describe("provider-scoped image limits", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 2);
+  test("dimension_cliff drops oldest wide block in one pass", async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace-cliff-block.log");
+    const cliffCountsFromTrace = (path: string) =>
+      readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("[images]") && line.includes("event=images_withheld") && line.includes("reason=dimension_cliff"))
+        .map((line) => Number(/\bcount=(\d+)\b/.exec(line)?.[1] ?? -1));
+    const prefixMutated = (prevBody: string, nextBody: string) => {
+      const prev = promptMessages(prevBody);
+      const next = promptMessages(nextBody);
+      if (next.length < prev.length) return true;
+      return prev.some((message, idx) => JSON.stringify(next[idx]) !== JSON.stringify(message));
+    };
+    try {
+      const wide = writeDistinctPngs(root.workspace, "w_", 5, solidPng(3420, 2224));
+      const small = writeDistinctPngs(root.workspace, "s_", 20, solidPng(64, 64), 100);
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => {
+          if (index === 0) return readCalls([...wide.names, ...small.names.slice(0, 15)], "b0");
+          if (index >= 1 && index <= 5) return readCalls([small.names[14 + index]!], `b${index}`);
+          return sseText("DONE");
+        },
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read initial 20 images then 5 small images."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(7);
+        const r = gateway.requests;
+        const r1Sent = nativeFileParts(r[1]!).map((p) => p.data.data);
+        const r2Sent = nativeFileParts(r[2]!).map((p) => p.data.data);
+        const transitions = [1, 2, 3, 4, 5].map((k) => prefixMutated(r[k]!, r[k + 1]!));
+        const traceCounts = cliffCountsFromTrace(tracePath);
+        expect(
+          { r1Kept: r1Sent.length, r2Kept: r2Sent.length, mutations: transitions.filter(Boolean).length, transitions, traceCounts },
+          `trace: ${tracePath}`,
+        ).toEqual({
+          r1Kept: 20,
+          r2Kept: 16,
+          mutations: 1,
+          transitions: [true, false, false, false, false],
+          traceCounts: [5, 5, 5, 5, 5],
+        });
+        expect(r1Sent, `trace: ${tracePath}`).toEqual([...wide.data, ...small.data.slice(0, 15)]);
+        expect(r2Sent, `trace: ${tracePath}`).toEqual(small.data.slice(0, 16));
+        for (let i = 1; i <= 5; i++) {
+          expect(toolResultTextOf(r[2]!, `b0_${i}`), `missing cliff notice on b0_${i}`).toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+        }
+        for (let k = 2; k <= 5; k++) expectNextRequestExtends(r[k]!, r[k + 1]!);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("dimension_cliff block-cut fuzz with fixed seed", async () => {
+    const SEED = 0x20261231;
+    const mulberry32 = (seed: number) => {
+      let s = seed | 0;
+      return () => {
+        s = (s + 0x6d2b79f5) | 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const cliffCountsFromTrace = (path: string) =>
+      existsSync(path)
+        ? readFileSync(path, "utf8")
+            .split("\n")
+            .filter((line) => line.includes("[images]") && line.includes("event=images_withheld") && line.includes("reason=dimension_cliff"))
+            .map((line) => Number(/\bcount=(\d+)\b/.exec(line)?.[1] ?? -1))
+        : [];
+    const prefixMutated = (prevBody: string, nextBody: string) => {
+      const prev = promptMessages(prevBody);
+      const next = promptMessages(nextBody);
+      if (next.length < prev.length) return true;
+      return prev.some((message, idx) => JSON.stringify(next[idx]) !== JSON.stringify(message));
+    };
+
+    const shared = createIsolatedRoot();
+    try {
+      const poolSize = 36;
+      const small = writeDistinctPngs(shared.workspace, "fs_", poolSize, solidPng(64, 64), 0);
+      const mid = writeDistinctPngs(shared.workspace, "fm_", poolSize, solidPng(3420, 2224), 100);
+      const tall = writeDistinctPngs(shared.workspace, "ft_", poolSize, solidPng(5000, 5000), 200);
+      const rng = mulberry32(SEED);
+      const randInt = (min: number, max: number) => min + Math.floor(rng() * (max - min + 1));
+
+      type Item = { id: number; name: string; data: string; dim: number };
+      type Trial = {
+        index: number;
+        model: string;
+        cliffCount: number;
+        cliffDim: number;
+        blockSize: number;
+        batches: Item[][];
+      };
+      const trials: Trial[] = [];
+      for (let index = 0; index < 16; index++) {
+        const isAnthropic = index % 2 === 0;
+        const model = isAnthropic ? ANTHROPIC_200K_MODEL : DEEPSEEK_FLASH_MODEL;
+        const cliffCount = isAnthropic ? 20 : 14;
+        const cliffDim = isAnthropic ? 2000 : 4096;
+        const blockSize = Math.max(1, Math.floor(cliffCount / 4));
+        const forceWideBlock0 = index < 8;
+        const total = forceWideBlock0 ? cliffCount + blockSize : cliffCount + randInt(3, 8);
+        const wideProb = 0.2 + rng() * 0.6;
+        const items: Item[] = [];
+        for (let i = 0; i < total; i++) {
+          const wantWide = forceWideBlock0
+            ? i < blockSize || (i < cliffCount && rng() < wideProb)
+            : rng() < wideProb;
+          if (wantWide) {
+            const src = isAnthropic ? mid : tall;
+            items.push({ id: i, name: src.names[i]!, data: src.data[i]!, dim: isAnthropic ? 3420 : 5000 });
+          } else if (!isAnthropic && rng() < 0.25) {
+            items.push({ id: i, name: mid.names[i]!, data: mid.data[i]!, dim: 3420 });
+          } else {
+            items.push({ id: i, name: small.names[i]!, data: small.data[i]!, dim: 64 });
+          }
+        }
+        const batches: Item[][] = [];
+        let cursor = 0;
+        while (cursor < items.length) {
+          let size = randInt(1, 4);
+          if (forceWideBlock0 && cursor < cliffCount && cursor + size > cliffCount) {
+            size = cliffCount - cursor;
+          } else if (forceWideBlock0 && cursor >= cliffCount) {
+            size = 1;
+          }
+          batches.push(items.slice(cursor, cursor + size));
+          cursor += size;
+        }
+        trials.push({ index, model, cliffCount, cliffDim, blockSize, batches });
+      }
+
+      let checkedBlockStability = 0;
+      const runTrial = async (trial: Trial) => {
+        const home = join(shared.root, `home-${trial.index}`);
+        mkdirSync(home, { recursive: true });
+        const tracePath = join(shared.root, `trace-${trial.index}.log`);
+        const byData = new Map<string, Item>();
+        for (const batch of trial.batches) for (const item of batch) byData.set(item.data, item);
+        const gateway = startLimitGateway({
+          model: trial.model,
+          contextWindow: 200_000,
+          respond: (step) => (step < trial.batches.length ? readCalls(trial.batches[step]!.map((it) => it.name), `t${trial.index}_${step}`) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all requested images."], {
+            cwd: shared.workspace,
+            env: gateway.env(home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+            timeoutMs: TIMEOUT * 2,
+          });
+          const ctx = `trial=${trial.index} model=${trial.model} seed=0x${SEED.toString(16)} trace=${tracePath}`;
+          expect(parseFxJson(result).output, ctx).toContain("DONE");
+          expect(gateway.requests, ctx).toHaveLength(trial.batches.length + 1);
+
+          const loaded = new Set<number>();
+          const loadedOrder: Item[] = [];
+          let prevDropped = new Set<number>();
+          const expectedTraceCounts: number[] = [];
+          const stepStates: Array<{ totalLoaded: number; mutated: boolean }> = [];
+
+          for (let step = 0; step < trial.batches.length; step++) {
+            for (const item of trial.batches[step]!) {
+              loaded.add(item.id);
+              loadedOrder.push(item);
+            }
+            const body = gateway.requests[step + 1]!;
+            const sentItems = nativeFileParts(body).map((p) => {
+              const item = byData.get(p.data.data);
+              expect(item, `${ctx} unknown image at step ${step}`).toBeDefined();
+              return item!;
+            });
+            const sentIds = new Set(sentItems.map((it) => it.id));
+            if (sentItems.length > trial.cliffCount) {
+              for (const item of sentItems) {
+                expect(item.dim, `${ctx} cliff law violated at step ${step}`).toBeLessThanOrEqual(trial.cliffDim);
+              }
+            }
+            const dropped = new Set<number>();
+            for (const id of loaded) if (!sentIds.has(id)) dropped.add(id);
+            for (const id of prevDropped) {
+              expect(dropped.has(id), `${ctx} image ${id} restored at step ${step}`).toBe(true);
+            }
+            if (dropped.size > 0) expectedTraceCounts.push(dropped.size);
+
+            const mutated = step > 0 ? prefixMutated(gateway.requests[step]!, body) : false;
+            if (step > 0 && dropped.size === prevDropped.size) {
+              expect(mutated, `${ctx} prefix mutated without growing withheld set at step ${step}`).toBe(false);
+            }
+            stepStates.push({ totalLoaded: loaded.size, mutated });
+            prevDropped = dropped;
+          }
+
+          expect(cliffCountsFromTrace(tracePath), `${ctx} trace counts`).toEqual(expectedTraceCounts);
+
+          const block0Wide = loadedOrder.slice(0, trial.blockSize).filter((it) => it.dim > trial.cliffDim).length;
+          if (block0Wide >= trial.blockSize) {
+            const crossIdx = stepStates.findIndex((s) => s.totalLoaded > trial.cliffCount);
+            if (crossIdx >= 0) {
+              let mutationsInWindow = 0;
+              for (let s = crossIdx; s < stepStates.length && stepStates[s]!.totalLoaded <= trial.cliffCount + trial.blockSize; s++) {
+                if (stepStates[s]!.mutated) mutationsInWindow++;
+              }
+              expect(mutationsInWindow, `${ctx} block-0 wide images mutated prefix more than once in window`).toBeLessThanOrEqual(1);
+              if (trial.blockSize === 5) checkedBlockStability++;
+            }
+          }
+        } finally {
+          gateway.stop();
+        }
+      };
+
+      for (let i = 0; i < trials.length; i += 4) {
+        await Promise.all(trials.slice(i, i + 4).map(runTrial));
+      }
+      expect(checkedBlockStability).toBeGreaterThanOrEqual(4);
+    } finally {
+      rmSync(shared.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
 });
 
 // AI Gateway tells the main agent's requests from a subagent's by the agent

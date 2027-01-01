@@ -1116,7 +1116,7 @@ for (const resize of [false, true]) {
 
 // History, not just the current prompt, determines the pixel limit. On an
 // unknown model (conservative 20/2000px cliff), crossing twenty images with
-// three seven-image turns drops only the oldest oversized image (leaving 20
+// three seven-image turns drops the oldest oversized block of five (leaving 16
 // kept) without losing source bytes or refs during later turns and checkpoint
 // restore.
 {
@@ -1128,18 +1128,20 @@ for (const resize of [false, true]) {
   const agent = await createAgent(gateway, { model: "sdk/vision-model" });
   let checkpoint14;
   const assertHistoryRecovery = (body) => {
-    assertRecovery(body, [refs[0]], Array.from({ length: 20 }, () => expectedFile));
+    assertRecovery(body, refs.slice(0, 5), Array.from({ length: 16 }, () => expectedFile));
     const notices = body.prompt
       .filter((message) => message.role === "user" && Array.isArray(message.content))
       .flatMap((message) => message.content)
       .filter((part) => part.type === "text")
       .flatMap((part) => part.text.split("\n"))
       .filter((line) => line.includes("not sent"));
-    assert.equal(notices.length, 1);
-    const notice = notices[0];
-    assert.ok(notice.includes(refs[0]), `missing history recovery notice for ${refs[0]}`);
-    assert.match(notice, /3420x2224/);
-    assert.match(notice, /at most 2000 per side/);
+    assert.equal(notices.length, 5);
+    for (let i = 0; i < 5; i++) {
+      const notice = notices[i];
+      assert.ok(notice.includes(refs[i]), `missing history recovery notice for ${refs[i]}`);
+      assert.match(notice, /3420x2224/);
+      assert.match(notice, /at most 2000 per side/);
+    }
   };
   const assertRetainedBytes = (checkpoint) => {
     assert.ok(checkpoint.byteLength < 4 * 1024 * 1024);

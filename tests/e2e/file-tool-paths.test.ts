@@ -918,7 +918,7 @@ describe("filesystem path handling", () => {
   );
 
   test(
-    "read_file applies the 20-image dimension cliff only to Anthropic and drops the oldest oversized image",
+    "read_file applies the 20-image dimension cliff only to Anthropic and drops the oldest oversized block",
     async () => {
       const root = createIsolatedRoot();
       const baseFrame = solidPng(3420, 2224);
@@ -936,7 +936,7 @@ describe("filesystem path handling", () => {
         }
         for (const scenario of [
           { model: MODEL, contextWindow: 400_000, expectedKept: frameBase64, expectedNotices: 0 },
-          { model: "anthropic/claude-sonnet-4.6", contextWindow: 1_000_000, expectedKept: frameBase64.slice(1), expectedNotices: 1 },
+          { model: "anthropic/claude-sonnet-4.6", contextWindow: 1_000_000, expectedKept: frameBase64.slice(5), expectedNotices: 5 },
         ]) {
           const gateway = startFakeGateway(
             [
@@ -971,8 +971,8 @@ describe("filesystem path handling", () => {
             const cliffNoticeRe = /this request permits at most (?:2000|3000) per side/;
             const cliffMatches = body.match(new RegExp(cliffNoticeRe.source, "g")) ?? [];
             expect(cliffMatches, `${scenario.model} cliff notices`).toHaveLength(scenario.expectedNotices);
-            if (scenario.expectedNotices === 1) {
-              expect(toolResultOutput(body, "read_frame_1")).toMatch(cliffNoticeRe);
+            for (let i = 1; i <= scenario.expectedNotices; i++) {
+              expect(toolResultOutput(body, `read_frame_${i}`)).toMatch(cliffNoticeRe);
             }
           } finally {
             gateway.stop();

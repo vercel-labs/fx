@@ -188,18 +188,24 @@ pub noinline fn projectNativeImages(
     learned_request_bytes: ?usize,
     tool_text_limit: usize,
 ) Allocator.Error!NativeProjection {
-    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, provider_limits.tool_gifs, std.math.maxInt(usize), tool_text_limit);
+    const absolute = try filterImageDimensions(arena, cache_alloc, cache, messages, provider_limits.max_dimension_px, provider_limits.tool_gifs, std.math.maxInt(usize), 0, tool_text_limit);
     const pre_build_sizes = try imageSizes(arena, absolute.messages);
+    const req_bytes = largestRequestBytes(learned_request_bytes);
     const prebuild = try withholdImagesPastLimit(arena, absolute.messages, .{
-        .max_request_bytes = largestRequestBytes(learned_request_bytes),
+        .max_request_bytes = req_bytes,
         .max_images = provider_limits.max_images,
     }, tool_text_limit);
     const remaining = pre_build_sizes.len - prebuild.withheld;
     const cliff = if (provider_limits.cliff) |c|
-        if (remaining > c.max_full_res_images)
-            try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, true, remaining - c.max_full_res_images, tool_text_limit)
-        else
-            DimensionProjection{ .messages = prebuild.messages }
+        if (remaining > c.max_full_res_images) cliff: {
+            const minimal = pre_build_sizes.len - c.max_full_res_images;
+            const cut = blockCut(pre_build_sizes, minimal, .{
+                .max_request_bytes = req_bytes,
+                .max_images = c.max_full_res_images,
+            });
+            const prefix_end = cut - prebuild.withheld;
+            break :cliff try filterImageDimensions(arena, cache_alloc, cache, prebuild.messages, c.max_dimension_px, true, remaining - c.max_full_res_images, prefix_end, tool_text_limit);
+        } else DimensionProjection{ .messages = prebuild.messages }
     else
         DimensionProjection{ .messages = prebuild.messages };
     const block_sizes = if (cliff.withheld == 0)
@@ -224,21 +230,24 @@ fn filterImageDimensions(
     max_dimension: u32,
     tool_gifs: bool,
     max_drops: usize,
+    prefix_end: usize,
     tool_text_limit: usize,
 ) Allocator.Error!DimensionProjection {
     const check_encoding = max_drops == std.math.maxInt(usize);
-    var drops_left = max_drops;
+    var withheld: usize = 0;
+    var seen: usize = 0;
     var reasons: [absolute_cap_reason_count]usize = @splat(0);
     var projected: ?[]ChatMessage = null;
     for (messages, 0..) |message, index| {
-        if (drops_left == 0) break;
+        if (withheld >= max_drops and seen >= prefix_end) break;
         var notes: std.Io.Writer.Allocating = .init(arena);
         var kept_attachments: ?std.ArrayList(types.ImageAttachment) = null;
         for (message.images, 0..) |image, image_index| {
-            if (drops_left == 0) {
+            if (withheld >= max_drops and seen >= prefix_end) {
                 if (kept_attachments) |*list| list.appendSliceAssumeCapacity(message.images[image_index..]);
                 break;
             }
+            seen += 1;
             const dimensions = try image_attachments.attachmentDimensions(cache_alloc, cache, image);
             // Match `withholdOversizedAttachments`: do not check `supportedMediaType`
             // on user attachments here (avoids misleading pixel/5 MiB notices).
@@ -261,7 +270,7 @@ fn filterImageDimensions(
             }
             image_attachments.writeWithheldAttachmentNotice(&notes.writer, image, dimensions, max_dimension) catch return error.OutOfMemory;
             reasons[@backingInt(reason)] += 1;
-            drops_left -= 1;
+            withheld += 1;
         }
         if (kept_attachments) |kept| {
             const out = projected orelse try arena.dupe(ChatMessage, messages);
@@ -270,14 +279,15 @@ fn filterImageDimensions(
             out[index].content = try std.mem.concat(arena, u8, &.{ notes.written(), out[index].content orelse "" });
             notes = .init(arena);
         }
-        if (drops_left == 0) break;
+        if (withheld >= max_drops and seen >= prefix_end) break;
         var kept_tool_images: ?std.ArrayList(types.ToolImage) = null;
         if (message.tool_result_memory) |memory| {
             for (memory.tool_images, 0..) |image, image_index| {
-                if (drops_left == 0) {
+                if (withheld >= max_drops and seen >= prefix_end) {
                     if (kept_tool_images) |*list| list.appendSliceAssumeCapacity(memory.tool_images[image_index..]);
                     break;
                 }
+                seen += 1;
                 const drop_reason: ?AbsoluteCapReason = if (image_data.encodedImageDimensions(image.data)) |size|
                     if (size.exceeds(max_dimension))
                         .dimensions_exceed_limit
@@ -302,7 +312,7 @@ fn filterImageDimensions(
                 else
                     execution_memory.writeWithheldToolImageNotice(&notes.writer, image, max_dimension)) catch return error.OutOfMemory;
                 reasons[@backingInt(reason)] += 1;
-                drops_left -= 1;
+                withheld += 1;
             }
         }
         if (kept_tool_images) |kept| {
@@ -315,7 +325,7 @@ fn filterImageDimensions(
             if (!denied) out[index].content = try prependNotice(arena, notes.written(), content, tool_text_limit);
         }
     }
-    return .{ .messages = projected orelse messages, .withheld = max_drops - drops_left, .reasons = reasons };
+    return .{ .messages = projected orelse messages, .withheld = withheld, .reasons = reasons };
 }
 
 /// Each image's serialized size, oldest first, allocated in `arena`.
@@ -1067,7 +1077,7 @@ test "projectNativeImages runs absolute_cap before prebuild before interleaved c
     // block_sizes excludes mid-sequence cliff drop (20, not 21).
     try std.testing.expectEqual(@as(usize, 20), mix_proj.block_sizes.len);
 
-    // DeepSeek: 14x5000 kept, 15x5000 drops 1 leaving 14, 21x2500 kept, 8192 kept, 8193 dropped.
+    // DeepSeek: 14x5000 kept, 15x5000 drops 3 leaving 12, 21x2500 kept, 8192 kept, 8193 dropped.
     const ds = image_data.ImageLimits{ .max_images = 600, .max_dimension_px = 8192, .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 } };
     var ds_5k: [15]ChatMessage = undefined;
     for (&ds_5k) |*m| {
@@ -1076,7 +1086,7 @@ test "projectNativeImages runs absolute_cap before prebuild before interleaved c
         m.* = .{ .role = .tool, .content = "ok", .tool_result_memory = .{ .tool_images = imgs } };
     }
     try std.testing.expectEqual(@as(usize, 0), (try projectNativeImages(arena, arena, &cache, ds_5k[0..14], ds, null, 4096)).cliff_withheld);
-    try std.testing.expectEqual(@as(usize, 1), (try projectNativeImages(arena, arena, &cache, &ds_5k, ds, null, 4096)).cliff_withheld);
+    try std.testing.expectEqual(@as(usize, 3), (try projectNativeImages(arena, arena, &cache, &ds_5k, ds, null, 4096)).cliff_withheld);
     var ds_2500: [21]ChatMessage = undefined;
     for (&ds_2500) |*m| {
         const imgs = try arena.alloc(types.ToolImage, 1);
@@ -1588,7 +1598,8 @@ fn fuzzProjectNativeImages(_: void, smith: *std.testing.Smith) anyerror!void {
         const pre_cliff_count = total_before - abs_total - proj.prebuild_withheld;
         try std.testing.expectEqual(proj.cliff_withheld, pre_cliff_count - total_after);
         if (proj.cliff_withheld > 0) {
-            try std.testing.expect(total_after >= c.max_full_res_images);
+            try std.testing.expect(pre_cliff_count > c.max_full_res_images);
+            try std.testing.expect(total_after >= c.max_full_res_images -| (@max(1, c.max_full_res_images / 4) - 1));
         }
         if (total_after > c.max_full_res_images) {
             for (proj.messages) |m| {
@@ -1705,4 +1716,287 @@ test "contentContainsPath matches plain and JSON-quoted search on fuzzed bytes" 
 
 test "every saved input of the content_contains_path fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").content_contains_path, content_contains_path_buffer_bytes);
+}
+
+test "projectNativeImages drops oversized prefix blocks cleanly across cliff thresholds" {
+    const Helpers = struct {
+        fn makeToolMsg(arena: Allocator, width: u32, height: u32) !ChatMessage {
+            const imgs = try arena.alloc(types.ToolImage, 1);
+            imgs[0] = try testEncodedPngToolImage(arena, width, height);
+            return .{ .role = .tool, .content = "ok", .tool_result_memory = .{ .tool_images = imgs } };
+        }
+
+        fn messagesPrefixEqual(prev: []const ChatMessage, next: []const ChatMessage) bool {
+            if (next.len < prev.len) return false;
+            for (prev, next[0..prev.len]) |a, b| {
+                const ac = a.content orelse "";
+                const bc = b.content orelse "";
+                if ((a.content == null) != (b.content == null) or !std.mem.eql(u8, ac, bc)) return false;
+                if (a.images.len != b.images.len) return false;
+                for (a.images, b.images) |ai, bi| if (ai.id != bi.id) return false;
+                const am = if (a.tool_result_memory) |m| m.tool_images else &.{};
+                const bm = if (b.tool_result_memory) |m| m.tool_images else &.{};
+                if (am.len != bm.len) return false;
+                for (am, bm) |ai, bi| if (!std.mem.eql(u8, ai.data, bi.data)) return false;
+            }
+            return true;
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cache: image_attachments.AttachmentDimensionCache = .empty;
+    defer cache.deinit(arena);
+
+    // K = 5 wide at 0..4 + small 5..25, stepping N = 20..26:
+    // drops all 5 wide once at N = 21 and keeps earlier messages byte-identical afterwards.
+    var k5: [26]ChatMessage = undefined;
+    for (0..26) |i| {
+        k5[i] = try Helpers.makeToolMsg(arena, if (i < 5) 3420 else 64, if (i < 5) 2224 else 64);
+    }
+    var k5_counts: [7]usize = undefined;
+    var k5_prev: ?[]const ChatMessage = null;
+    var k5_mutations: usize = 0;
+    var k5_non_cut_same = true;
+    for (20..27, 0..) |n, idx| {
+        const proj = try projectNativeImages(arena, arena, &cache, k5[0..n], .conservative, null, 4096);
+        k5_counts[idx] = proj.cliff_withheld;
+        if (k5_prev) |prev| {
+            const same = Helpers.messagesPrefixEqual(prev, proj.messages);
+            if (!same) k5_mutations += 1;
+            if (n >= 22 and !same) k5_non_cut_same = false;
+        }
+        k5_prev = proj.messages;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 0, 5, 5, 5, 5, 5, 5 }, &k5_counts);
+    try std.testing.expectEqual(@as(usize, 1), k5_mutations);
+    try std.testing.expect(k5_non_cut_same);
+
+    // K = 26 all wide, stepping N = 20..26 -> [0, 5, 5, 5, 5, 5, 10].
+    var k26: [26]ChatMessage = undefined;
+    for (0..26) |i| k26[i] = try Helpers.makeToolMsg(arena, 3420, 2224);
+    var k26_counts: [7]usize = undefined;
+    for (20..27, 0..) |n, idx| {
+        const proj = try projectNativeImages(arena, arena, &cache, k26[0..n], .conservative, null, 4096);
+        k26_counts[idx] = proj.cliff_withheld;
+        if (n == 21) {
+            for (0..5) |i| try std.testing.expectEqual(@as(usize, 0), proj.messages[i].tool_result_memory.?.tool_images.len);
+            for (5..21) |i| try std.testing.expectEqual(@as(usize, 1), proj.messages[i].tool_result_memory.?.tool_images.len);
+        } else if (n == 26) {
+            for (0..10) |i| try std.testing.expectEqual(@as(usize, 0), proj.messages[i].tool_result_memory.?.tool_images.len);
+            for (10..26) |i| try std.testing.expectEqual(@as(usize, 1), proj.messages[i].tool_result_memory.?.tool_images.len);
+        }
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 0, 5, 5, 5, 5, 5, 10 }, &k26_counts);
+
+    // K = 1 wide at 0 + small 1..24, stepping N = 20..25 -> [0, 1, 1, 1, 1, 1].
+    var k1: [25]ChatMessage = undefined;
+    for (0..25) |i| k1[i] = try Helpers.makeToolMsg(arena, if (i == 0) 3420 else 64, if (i == 0) 2224 else 64);
+    var k1_counts: [6]usize = undefined;
+    for (20..26, 0..) |n, idx| {
+        k1_counts[idx] = (try projectNativeImages(arena, arena, &cache, k1[0..n], .conservative, null, 4096)).cliff_withheld;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 1, 1, 1, 1 }, &k1_counts);
+
+    // DeepSeek 14/15/18 x 5000 -> [0, 3, 6].
+    const ds = image_data.ImageLimits{
+        .max_images = 600,
+        .max_dimension_px = 8192,
+        .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 },
+    };
+    var ds_18: [18]ChatMessage = undefined;
+    for (&ds_18) |*m| m.* = try Helpers.makeToolMsg(arena, 5000, 5000);
+    const ds_counts = [_]usize{
+        (try projectNativeImages(arena, arena, &cache, ds_18[0..14], ds, null, 4096)).cliff_withheld,
+        (try projectNativeImages(arena, arena, &cache, ds_18[0..15], ds, null, 4096)).cliff_withheld,
+        (try projectNativeImages(arena, arena, &cache, ds_18[0..18], ds, null, 4096)).cliff_withheld,
+    };
+    try std.testing.expectEqualSlices(usize, &.{ 0, 3, 6 }, &ds_counts);
+
+    // max_full_res_images in 0..3: no underflow or divide-by-zero; 0 drops all oversized, 1..3 uses block size 1.
+    const zero_cliff = image_data.ImageLimits{
+        .max_images = 20,
+        .cliff = .{ .max_full_res_images = 0, .max_dimension_px = 2000 },
+    };
+    for (1..6) |n| {
+        try std.testing.expectEqual(n, (try projectNativeImages(arena, arena, &cache, k26[0..n], zero_cliff, null, 4096)).cliff_withheld);
+    }
+    const zero_mix = [_]ChatMessage{ k1[0], k1[1] };
+    const zero_mix_proj = try projectNativeImages(arena, arena, &cache, &zero_mix, zero_cliff, null, 4096);
+    try std.testing.expectEqual(@as(usize, 1), zero_mix_proj.cliff_withheld);
+    try std.testing.expectEqual(@as(usize, 0), zero_mix_proj.messages[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqual(@as(usize, 1), zero_mix_proj.messages[1].tool_result_memory.?.tool_images.len);
+    for ([_]usize{ 1, 2, 3 }) |cap| {
+        const tiny_cliff = image_data.ImageLimits{
+            .max_images = 20,
+            .cliff = .{ .max_full_res_images = cap, .max_dimension_px = 2000 },
+        };
+        try std.testing.expectEqual(@as(usize, 0), (try projectNativeImages(arena, arena, &cache, k26[0..cap], tiny_cliff, null, 4096)).cliff_withheld);
+        try std.testing.expectEqual(@as(usize, 1), (try projectNativeImages(arena, arena, &cache, k26[0 .. cap + 1], tiny_cliff, null, 4096)).cliff_withheld);
+        try std.testing.expectEqual(@as(usize, 2), (try projectNativeImages(arena, arena, &cache, k26[0 .. cap + 2], tiny_cliff, null, 4096)).cliff_withheld);
+    }
+
+    // Mid-message split: 7 wide attachments in 1 message + 14 small images, prefix_end = 5 drops 0..4 and keeps 5, 6.
+    var seven_atts: [7]types.ImageAttachment = undefined;
+    for (&seven_atts, 0..) |*att, i| {
+        att.* = try image_attachments.captureInlineImageBytesInMemory(arena, i + 1, "image/png", &image_data.testPngHeader(3420, 2224));
+    }
+    var split_msgs: [15]ChatMessage = undefined;
+    split_msgs[0] = .{ .role = .user, .content = "u", .images = &seven_atts };
+    for (1..15) |i| split_msgs[i] = try Helpers.makeToolMsg(arena, 64, 64);
+    const split_proj = try projectNativeImages(arena, arena, &cache, &split_msgs, .conservative, null, 4096);
+    try std.testing.expectEqual(@as(usize, 5), split_proj.cliff_withheld);
+    try std.testing.expectEqual(@as(usize, 2), split_proj.messages[0].images.len);
+    try std.testing.expectEqual(@as(u64, 6), split_proj.messages[0].images[0].id);
+    try std.testing.expectEqual(@as(u64, 7), split_proj.messages[0].images[1].id);
+    try std.testing.expect(std.mem.find(u8, split_proj.messages[0].content.?, "Image #5") != null);
+    try std.testing.expect(std.mem.find(u8, split_proj.messages[0].content.?, "Image #6") == null);
+
+    // anthropic_large_image_limits (max_images = 600, cliff = 20/2000) still uses block_images = 5, not 150.
+    const large_anth = image_data.ImageLimits{
+        .max_images = 600,
+        .cliff = .{ .max_full_res_images = 20, .max_dimension_px = 2000 },
+    };
+    try std.testing.expectEqual(@as(usize, 5), (try projectNativeImages(arena, arena, &cache, k26[0..21], large_anth, null, 4096)).cliff_withheld);
+    try std.testing.expectEqual(@as(usize, 10), (try projectNativeImages(arena, arena, &cache, k26[0..26], large_anth, null, 4096)).cliff_withheld);
+}
+
+test "projectNativeImages fuzz block-cut monotonicity" {
+    var prng = std.Random.DefaultPrng.init(0x2026_1231);
+    const rng = prng.random();
+
+    for (0..200) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var cache: image_attachments.AttachmentDimensionCache = .empty;
+        defer cache.deinit(arena);
+
+        const limits: image_data.ImageLimits = switch (rng.intRangeLessThan(usize, 0, 4)) {
+            0 => .conservative,
+            1 => .{ .max_images = 600, .cliff = .{ .max_full_res_images = 20, .max_dimension_px = 2000 } },
+            2 => .{ .max_images = 600, .max_dimension_px = 8192, .cliff = .{ .max_full_res_images = 14, .max_dimension_px = 4096 } },
+            else => .{
+                .max_images = rng.intRangeAtMost(usize, 1, 30),
+                .max_dimension_px = 8000,
+                .cliff = .{
+                    .max_full_res_images = rng.intRangeAtMost(usize, 0, 22),
+                    .max_dimension_px = 2000,
+                },
+            },
+        };
+        const cliff = limits.cliff.?;
+        const block_images = @max(1, cliff.max_full_res_images / 4);
+        const seq_len = rng.intRangeAtMost(usize, 1, 32);
+
+        var msgs: std.ArrayList(ChatMessage) = .empty;
+        var all_keys: std.ArrayList(u64) = .empty;
+        var valid_is_wide: std.ArrayList(bool) = .empty;
+        var prev_prebuild: ?usize = null;
+        var prev_cliff: usize = 0;
+        var prev_dropped: std.ArrayList(u64) = .empty;
+
+        for (0..seq_len) |idx| {
+            const roll = rng.intRangeLessThan(u8, 0, 100);
+            const is_over_abs = roll < 5;
+            const is_wide = !is_over_abs and roll < 55;
+            const h: u32 = @intCast(64 + idx);
+            const w: u32 = if (is_over_abs)
+                limits.max_dimension_px + 1
+            else if (is_wide)
+                cliff.max_dimension_px + 200
+            else
+                64;
+            if (!is_over_abs) try valid_is_wide.append(arena, is_wide);
+
+            const use_att = rng.boolean();
+            const attach_to_prev = msgs.items.len > 0 and rng.intRangeLessThan(u8, 0, 10) < 3;
+            if (use_att) {
+                const header = image_data.testPngHeader(w, h);
+                const att = try image_attachments.captureInlineImageBytesInMemory(arena, idx + 1, "image/png", &header);
+                try all_keys.append(arena, attachmentKey(att));
+                if (attach_to_prev and msgs.items[msgs.items.len - 1].role == .user and msgs.items[msgs.items.len - 1].tool_result_memory == null) {
+                    const last = &msgs.items[msgs.items.len - 1];
+                    const next_slice = try arena.alloc(types.ImageAttachment, last.images.len + 1);
+                    @memcpy(next_slice[0..last.images.len], last.images);
+                    next_slice[last.images.len] = att;
+                    last.images = next_slice;
+                } else {
+                    const slice = try arena.alloc(types.ImageAttachment, 1);
+                    slice[0] = att;
+                    try msgs.append(arena, .{ .role = .user, .content = "u", .images = slice });
+                }
+            } else {
+                const ti = try testEncodedPngToolImage(arena, w, h);
+                try all_keys.append(arena, toolImageKey(ti));
+                if (attach_to_prev and msgs.items[msgs.items.len - 1].tool_result_memory != null) {
+                    const mem = &msgs.items[msgs.items.len - 1].tool_result_memory.?;
+                    const next_slice = try arena.alloc(types.ToolImage, mem.tool_images.len + 1);
+                    @memcpy(next_slice[0..mem.tool_images.len], mem.tool_images);
+                    next_slice[mem.tool_images.len] = ti;
+                    mem.tool_images = next_slice;
+                } else {
+                    const slice = try arena.alloc(types.ToolImage, 1);
+                    slice[0] = ti;
+                    try msgs.append(arena, .{ .role = .tool, .content = "t", .tool_result_memory = .{ .tool_images = slice } });
+                }
+            }
+
+            const proj = try projectNativeImages(arena, arena, &cache, msgs.items, limits, null, 4096);
+            const total_after = image_data.countRequestImages(proj.messages);
+            if (proj.cliff_withheld > 0) {
+                try std.testing.expect(total_after >= cliff.max_full_res_images -| (block_images - 1));
+            }
+            if (total_after > cliff.max_full_res_images) {
+                for (proj.messages) |m| {
+                    for (m.images) |att| {
+                        const dims = (try image_attachments.attachmentDimensions(arena, &cache, att)) orelse return error.TestUnexpectedResult;
+                        try std.testing.expect(!dims.exceeds(cliff.max_dimension_px));
+                    }
+                    if (m.tool_result_memory) |mem| {
+                        for (mem.tool_images) |ti| {
+                            const dims = image_data.encodedImageDimensions(ti.data) orelse return error.TestUnexpectedResult;
+                            try std.testing.expect(!dims.exceeds(cliff.max_dimension_px));
+                        }
+                    }
+                }
+            }
+
+            const kept_keys = try imageKeys(arena, proj.messages);
+            if (prev_prebuild) |pp| {
+                if (pp == proj.prebuild_withheld) {
+                    try std.testing.expect(proj.cliff_withheld >= prev_cliff);
+                    for (prev_dropped.items) |dropped_key| {
+                        try std.testing.expect(std.mem.findScalar(u64, kept_keys, dropped_key) == null);
+                    }
+                }
+            }
+
+            if (proj.prebuild_withheld == 0) {
+                const remaining = valid_is_wide.items.len;
+                if (remaining <= cliff.max_full_res_images) {
+                    try std.testing.expectEqual(@as(usize, 0), proj.cliff_withheld);
+                } else {
+                    const overflow = remaining - cliff.max_full_res_images;
+                    const prefix_end = @min(remaining, ((overflow + block_images - 1) / block_images) * block_images);
+                    var wide_in_prefix: usize = 0;
+                    var wide_total: usize = 0;
+                    for (valid_is_wide.items, 0..) |flag, pos| {
+                        if (!flag) continue;
+                        wide_total += 1;
+                        if (pos < prefix_end) wide_in_prefix += 1;
+                    }
+                    try std.testing.expectEqual(@min(wide_total, @max(wide_in_prefix, overflow)), proj.cliff_withheld);
+                }
+            }
+
+            prev_dropped.clearRetainingCapacity();
+            for (all_keys.items) |k| {
+                if (std.mem.findScalar(u64, kept_keys, k) == null) try prev_dropped.append(arena, k);
+            }
+            prev_prebuild = proj.prebuild_withheld;
+            prev_cliff = proj.cliff_withheld;
+        }
+    }
 }
