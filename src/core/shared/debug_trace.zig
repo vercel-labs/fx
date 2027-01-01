@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const fmt_rt = @import("fmt_rt.zig");
 const io_mod = @import("io.zig");
 const mem_utils = @import("mem_utils.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -22,7 +23,7 @@ const State = struct {
     configured: bool = false,
     enabled: bool = false,
     stderr_enabled: bool = false,
-    lock_busy: bool = false,
+    lock_dropped: u64 = 0,
     scope_filter: ?[]u8 = null,
     file_path: ?[]u8 = null,
 };
@@ -1139,11 +1140,11 @@ fn writeLine(line: []const u8) void {
         std.debug.print("{s}", .{line});
     }
     if (state.file_path) |path| {
-        appendLineToFile(zio, path, line, &state.lock_busy);
+        appendLineToFile(zio, path, line, &state.lock_dropped);
     }
 }
 
-fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8, lock_busy: *bool) void {
+fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8, lock_dropped: *u64) void {
     // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
     // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
     const before = zio.swapCancelProtection(.blocked);
@@ -1151,19 +1152,27 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8, lock_busy: 
     var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
     defer file.close(zio);
     if (!(file.tryLock(zio, .exclusive) catch return)) {
-        if (lock_busy.*) return;
+        if (lock_dropped.* > 0) {
+            lock_dropped.* +|= 1;
+            return;
+        }
         const deadline = io_mod.awakeMilliTimestamp() +| 20;
         while (!(file.tryLock(zio, .exclusive) catch return)) {
             if (io_mod.awakeMilliTimestamp() >= deadline) {
-                lock_busy.* = true;
+                lock_dropped.* = 1;
                 return;
             }
             io_mod.sleep(std.time.ns_per_ms);
         }
     }
     defer file.unlock(zio);
-    lock_busy.* = false;
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    if (lock_dropped.* > 0) {
+        var buf: [128]u8 = undefined;
+        const note = fmt_rt.bufPrint(&buf, "{d} [trace] event=trace_lines_dropped count={d} reason=lock_busy\n", .{ io_mod.milliTimestamp(), lock_dropped.* }) catch "";
+        if (note.len > 0) file.writeStreamingAll(zio, note) catch {};
+        lock_dropped.* = 0;
+    }
     // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
 }
@@ -2206,19 +2215,19 @@ test "debug_trace appendLineToFile skips without blocking when trace log flock i
     var unlocked = false;
     defer if (!unlocked) holder.unlock(zio);
 
-    var lock_busy = false;
+    var lock_dropped: u64 = 0;
     const started_ms = io_mod.awakeMilliTimestamp();
-    appendLineToFile(zio, path, "dropped-while-locked\n", &lock_busy);
+    appendLineToFile(zio, path, "dropped-while-locked\n", &lock_dropped);
     const first_ms = io_mod.awakeMilliTimestamp() - started_ms;
     try std.testing.expect(first_ms >= 20 and first_ms < 200);
-    try std.testing.expect(lock_busy);
+    try std.testing.expectEqual(@as(u64, 1), lock_dropped);
 
     const latched_started_ms = io_mod.awakeMilliTimestamp();
-    for (0..200) |_| {
-        appendLineToFile(zio, path, "dropped-while-latched\n", &lock_busy);
+    for (0..199) |_| {
+        appendLineToFile(zio, path, "dropped-while-latched\n", &lock_dropped);
     }
     try std.testing.expect(io_mod.awakeMilliTimestamp() - latched_started_ms < 50);
-    try std.testing.expect(lock_busy);
+    try std.testing.expectEqual(@as(u64, 200), lock_dropped);
 
     const while_locked = try readFileForTest(alloc, path);
     defer alloc.free(while_locked);
@@ -2226,11 +2235,13 @@ test "debug_trace appendLineToFile skips without blocking when trace log flock i
 
     holder.unlock(zio);
     unlocked = true;
-    appendLineToFile(zio, path, "written-after-unlock\n", &lock_busy);
-    try std.testing.expect(!lock_busy);
+    appendLineToFile(zio, path, "written-after-unlock\n", &lock_dropped);
+    try std.testing.expectEqual(@as(u64, 0), lock_dropped);
     const after_unlock = try readFileForTest(alloc, path);
     defer alloc.free(after_unlock);
-    try std.testing.expectEqualStrings("written-after-unlock\n", after_unlock);
+    const expected_tail = " [trace] event=trace_lines_dropped count=200 reason=lock_busy\nwritten-after-unlock\n";
+    try std.testing.expect(std.mem.endsWith(u8, after_unlock, expected_tail));
+    _ = try std.fmt.parseInt(i64, after_unlock[0 .. after_unlock.len - expected_tail.len], 10);
 }
 
 test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent threads" {
@@ -2242,7 +2253,7 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
         id: usize,
         ready: *std.atomic.Value(usize),
         go: *const std.atomic.Value(bool),
-        lock_busy: bool = false,
+        lock_dropped: u64 = 0,
 
         fn run(self: *@This()) void {
             _ = self.ready.fetchAdd(1, .acq_rel);
@@ -2250,7 +2261,7 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
             var buf: [64]u8 = undefined;
             for (0..lines_per_worker) |seq| {
                 const line = std.mem.print(&buf, "w{d:0>2}-s{d:0>2}-trace-payload-0123456789abcdef\n", .{ self.id, seq }) catch unreachable;
-                appendLineToFile(self.zio, self.path, line, &self.lock_busy);
+                appendLineToFile(self.zio, self.path, line, &self.lock_dropped);
             }
         }
     };
@@ -2282,7 +2293,7 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
     go.store(true, .release);
     for (threads[0..started]) |thread| thread.join();
     started = 0;
-    for (workers) |worker| try std.testing.expect(!worker.lock_busy);
+    for (workers) |worker| try std.testing.expectEqual(@as(u64, 0), worker.lock_dropped);
 
     var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
     defer file.close(zio);
