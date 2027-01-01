@@ -23246,3 +23246,67 @@ describe("fx config nesting depth limit", () => {
     }
   }, 60_000);
 });
+
+describe("FX_TRACE_LOG lock contention", () => {
+  test.skipIf(!Bun.which("python3"))(
+    "held flock on FX_TRACE_LOG does not block fx ask exit",
+    async () => {
+      const home = createIsolatedTestHome();
+      const root = mkdtempSync(join(tmpdir(), "fx-trace-lock-"));
+      const tracePath = join(root, "trace.log");
+      const readyPath = join(root, "lock.ready");
+      writeFileSync(tracePath, "");
+      const holder = Bun.spawn(
+        [
+          "python3",
+          "-c",
+          [
+            "import fcntl, sys, time",
+            "f = open(sys.argv[1], 'a+b')",
+            "fcntl.flock(f.fileno(), fcntl.LOCK_EX)",
+            "with open(sys.argv[2], 'w') as r:",
+            "    r.write('ready')",
+            "while True:",
+            "    time.sleep(60)",
+          ].join("\n"),
+          tracePath,
+          readyPath,
+        ],
+        { stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+      );
+      const gateway = startFakeGateway([fakeGatewayFinalText("TRACE_LOCK_OK")]);
+      try {
+        await waitForPath(readyPath, 5_000, 10);
+        const res = await runFx(["ask", "--no-save", "Say ok."], {
+          cwd: root,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "trace-lock-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TRACE_LOG: tracePath,
+          },
+          timeoutMs: 6_000,
+        });
+        const ctx = `code=${res.code} signal=${res.signal} timedOut=${res.timedOut} elapsedMs=${Math.round(res.elapsedMs)} stderr=${res.stderr}`;
+        expect(res.timedOut, ctx).toBe(false);
+        expect(res.code, ctx).toBe(0);
+        expect(res.elapsedMs, ctx).toBeLessThan(4_500);
+        expect(res.stdout, ctx).toContain("TRACE_LOCK_OK");
+      } finally {
+        holder.kill("SIGKILL");
+        await holder.exited;
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    30_000,
+  );
+});

@@ -1149,7 +1149,7 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     defer _ = zio.swapCancelProtection(before);
     var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
     defer file.close(zio);
-    file.lock(zio, .exclusive) catch return;
+    if (!(file.tryLock(zio, .exclusive) catch return)) return;
     defer file.unlock(zio);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     // A failed write loses one trace line; the trace is best effort.
@@ -2176,4 +2176,36 @@ test "single_url_rule: debug trace masks URLs without recursing" {
     try std.testing.expect(std.mem.find(u8, content, "https://[redacted]@example.com/y") != null);
     try std.testing.expect(std.mem.find(u8, content, "tok_test_DT1") == null);
     try std.testing.expect(std.mem.find(u8, content, "secret_redacted_v1") == null);
+}
+
+test "debug_trace appendLineToFile skips without blocking when trace log flock is held" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    var holder = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
+    defer holder.close(zio);
+    try holder.lock(zio, .exclusive);
+    var unlocked = false;
+    defer if (!unlocked) holder.unlock(zio);
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    appendLineToFile(zio, path, "dropped-while-locked\n");
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < 500);
+
+    const while_locked = try readFileForTest(alloc, path);
+    defer alloc.free(while_locked);
+    try std.testing.expectEqual(@as(usize, 0), while_locked.len);
+
+    holder.unlock(zio);
+    unlocked = true;
+    appendLineToFile(zio, path, "written-after-unlock\n");
+    const after_unlock = try readFileForTest(alloc, path);
+    defer alloc.free(after_unlock);
+    try std.testing.expectEqualStrings("written-after-unlock\n", after_unlock);
 }
