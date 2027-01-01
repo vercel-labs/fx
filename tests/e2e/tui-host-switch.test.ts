@@ -4036,6 +4036,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("the second subagent's file", () => existsSync(secondFile) && readFileSync(secondFile, "utf8") === "second\n");
         expect(readFileSync(secondFile, "utf8")).toBe("second\n");
         expect(existsSync(join(workspace, "first.txt"))).toBe(false);
+        // fx drops a yes that comes within 300 ms of an answer to another
+        // agent's question. Nobody reads a question in that time.
+        await Bun.sleep(350);
         await session.sendKeys("1");
         await session.waitForComposer(15_000);
         await session.sendText("SWITCH_USER all answered");
