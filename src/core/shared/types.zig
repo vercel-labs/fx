@@ -920,6 +920,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "AccessDenied", "permission denied" },
         .{ "ReadOnlyFileSystem", "the disk is read-only" },
         .{ "NoSpaceLeft", "the disk is full" },
+        .{ "DiskQuota", "disk quota reached" },
         .{ "FileTooBig", "a file-size limit was reached" },
         .{ "InputOutput", "a disk read or write failed" },
         // A compaction's save that may have reached the log
@@ -937,6 +938,20 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
     // Startup refuses an `FX_*` value fx cannot use.
     if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
     return null;
+}
+
+/// One-line session-save failure prefixed with `what`, or null for other errors.
+pub fn sessionSaveErrorMessage(comptime what: []const u8, err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.AccessDenied => comptime what ++ ": " ++ knownErrorText("AccessDenied").?,
+        error.ReadOnlyFileSystem => comptime what ++ ": " ++ knownErrorText("ReadOnlyFileSystem").?,
+        error.NoSpaceLeft => comptime what ++ ": " ++ knownErrorText("NoSpaceLeft").?,
+        error.DiskQuota => comptime what ++ ": " ++ knownErrorText("DiskQuota").?,
+        error.FileTooBig, error.TooLarge, error.BlobTooLarge => comptime what ++ ": " ++ knownErrorText("FileTooBig").?,
+        error.InputOutput, error.Io => comptime what ++ ": " ++ knownErrorText("InputOutput").?,
+        error.BlobStoreClosed => what ++ ": session was closed",
+        else => null,
+    };
 }
 
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
@@ -961,6 +976,39 @@ test "knownErrorText gives fx's phrase for an error name and null for a name it 
     try std.testing.expect(knownErrorText("a provider's own message") == null);
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("o auth request failed", plainErrorText("OAuthRequestFailed", &buf));
+}
+
+test "knownErrorText maps DiskQuota to disk quota reached" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("disk quota reached", plainErrorText("DiskQuota", &buf));
+    try std.testing.expectEqualStrings("disk quota reached", knownErrorText("DiskQuota").?);
+}
+
+test "sessionSaveErrorMessage formats concrete save errors and returns null otherwise" {
+    const cases = [_]struct { err: anyerror, text: ?[]const u8 }{
+        .{ .err = error.NoSpaceLeft, .text = "Session could not be saved: the disk is full" },
+        .{ .err = error.DiskQuota, .text = "Session could not be saved: disk quota reached" },
+        .{ .err = error.AccessDenied, .text = "Session could not be saved: permission denied" },
+        .{ .err = error.ReadOnlyFileSystem, .text = "Session could not be saved: the disk is read-only" },
+        .{ .err = error.FileTooBig, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.TooLarge, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.BlobTooLarge, .text = "Session could not be saved: a file-size limit was reached" },
+        .{ .err = error.InputOutput, .text = "Session could not be saved: a disk read or write failed" },
+        .{ .err = error.Io, .text = "Session could not be saved: a disk read or write failed" },
+        .{ .err = error.BlobStoreClosed, .text = "Session could not be saved: session was closed" },
+        .{ .err = error.SessionPersistenceUncertain, .text = null },
+        .{ .err = error.Timeout, .text = null },
+    };
+    for (cases) |case| {
+        if (case.text) |expected|
+            try std.testing.expectEqualStrings(expected, sessionSaveErrorMessage("Session could not be saved", case.err).?)
+        else
+            try std.testing.expect(sessionSaveErrorMessage("Session could not be saved", case.err) == null);
+    }
+    try std.testing.expectEqualStrings(
+        "session could not be saved: permission denied",
+        sessionSaveErrorMessage("session could not be saved", error.AccessDenied).?,
+    );
 }
 
 /// A Zig error name, as `@errorName` gives it: one ASCII word that starts
