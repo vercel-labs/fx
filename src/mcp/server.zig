@@ -1631,10 +1631,12 @@ pub const Server = struct {
         }
         switch (effect) {
             .post_initialize => {
-                // A new session; the old one's elicitations are over.
+                // A new session; the old one's elicitations are over, and so
+                // is its wait for its first listening GET.
                 try r.endElicitations();
                 r.first_listen = true;
                 r.listen_pending = false;
+                r.disarm(.listen_wait);
                 try r.sendInitialize();
             },
             .post_initialized => {
@@ -1710,16 +1712,27 @@ pub const Server = struct {
     fn listenSettled(r: *Server) Error!void {
         if (!r.listen_pending) return;
         r.listen_pending = false;
+        r.disarm(.listen_wait);
         try r.releaseHeldSends();
     }
 
     /// The initialized POST ended: the sends held for it go out, in order.
     fn releaseHeldSends(r: *Server) Error!void {
         r.initialized_key = null;
+        r.disarm(.initialized);
         var held = r.held_sends;
         r.held_sends = .empty;
         defer held.deinit(r.gpa);
         for (held.items) |effect| try r.legacyEffect(effect);
+    }
+
+    /// A wait of this kind is over, or a new session replaced it: its timer
+    /// goes too, so it can't end a later session's wait.
+    noinline fn disarm(r: *Server, kind: std.meta.Tag(@FieldType(Timer, "kind"))) void {
+        var i: usize = 0;
+        while (i < r.timers.items.len) {
+            if (r.timers.items[i].kind == kind) _ = r.timers.orderedRemove(i) else i += 1;
+        }
     }
 
     /// POSTs initialize, without a session id, as a new request.
@@ -3133,4 +3146,111 @@ test "stepCatalog deduplicates repeated tools_stale events until a fresh listing
     try std.testing.expectEqual(@as(usize, 1), stale_count);
     for (0..10) |_| try r.stepCatalog(.invalidated);
     try std.testing.expect(r.pending() == null);
+}
+
+/// `std.testing.io` with an awake clock that moves only when a test moves it,
+/// so a timer is due exactly when the test says, however fast the machine is
+/// (`RULES.md` V6). The copied vtable and the clock are process storage, so
+/// one test uses it at a time.
+const StoppedClock = struct {
+    var vtable: std.Io.VTable = undefined;
+    var awake_ms: i64 = 0;
+
+    fn io() std.Io {
+        vtable = std.testing.io.vtable.*;
+        vtable.now = now;
+        awake_ms = 1_000_000;
+        return .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+        if (clock == .awake) return .fromNanoseconds(@as(i96, awake_ms) * std.time.ns_per_ms);
+        return std.testing.io.vtable.now(userdata, clock);
+    }
+};
+
+/// The id of the one request of kind `what` in flight.
+fn keyOf(r: *Server, what: std.meta.Tag(What)) !u64 {
+    for (&r.logicals) |*l| if (l.used and l.what == what) return l.id orelse error.TestExpectedRequest;
+    return error.TestExpectedRequest;
+}
+
+/// The server answers request `key` with `json`, and ends its stream.
+fn answerHttp(r: *Server, key: u64, json: []const u8) !void {
+    try r.onHttp(.{ .message = .{ .key = key, .status = 200, .bytes = json, .message = try wire.decode(json), .event_id = null, .retry_ms = null } });
+    try r.onHttp(.{ .ended = .{ .key = key, .status = 200, .how = .complete, .challenge = null } });
+}
+
+/// A 2025 server on the stopped clock, detected and initializing. No request
+/// goes out: each waits for a place, and there is none; the test answers them.
+fn legacyTestServer(r: *Server) !void {
+    try r.init(StoppedClock.io(), std.testing.allocator, .{
+        .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+    });
+    errdefer r.deinit();
+    var line: [256]u8 = undefined;
+    try r.connect();
+    const probe = try keyOf(r, .discover);
+    try answerHttp(r, probe, try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"Method not found\"}}}}", .{probe}));
+}
+
+/// The server answers the initialize in flight with session `sid`, and its
+/// initialized POST with 202: the session is ready, and its first listening
+/// GET is on its way.
+fn readyLegacySession(r: *Server, sid: []const u8) !void {
+    var line: [256]u8 = undefined;
+    const initialize = try keyOf(r, .initialize);
+    try r.onHttp(.{ .session = .{ .key = initialize, .id = sid } });
+    try answerHttp(r, initialize, try std.mem.print(&line, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{{}},\"serverInfo\":{{\"name\":\"s\",\"version\":\"1\"}}}}}}", .{initialize}));
+    try r.onHttp(.{ .ended = .{ .key = r.initialized_key.?, .status = 202, .how = .accepted, .challenge = null } });
+}
+
+test "a session's requests wait for its own first listening GET, not for the wait of the session before it" {
+    // Whether the first session's listening GET opened before the server
+    // ended that session with a 404 on it.
+    for ([_]bool{ true, false }) |opened| {
+        var r: Server = undefined;
+        try legacyTestServer(&r);
+        defer r.deinit();
+        try readyLegacySession(&r, "s1");
+        const first_listen = r.listen_key.?;
+        if (opened) try r.onHttp(.{ .opened = first_listen });
+
+        // 500 ms later the server ends the session; a new one starts.
+        StoppedClock.awake_ms += 500;
+        try r.onHttp(.{ .ended = .{ .key = first_listen, .status = 404, .how = .http_failure, .challenge = null } });
+        try readyLegacySession(&r, "s2");
+
+        // A call waits for the new session's listening GET, which doesn't open.
+        const handle = try r.call("echo", null);
+        const call = r.logicalByHandle(handle).?.id.?;
+        try std.testing.expect(r.kept(call) == null);
+
+        // The first session's wait would be over now: the call still waits.
+        StoppedClock.awake_ms += r.options.listen_wait_ms - 500;
+        while (try r.poll()) |_| {}
+        if (r.kept(call) != null) return error.TestCallWentOutWhenTheLastSessionsWaitEnded;
+
+        // The new session's own wait is over: the call goes out.
+        StoppedClock.awake_ms += 500;
+        while (try r.poll()) |_| {}
+        try std.testing.expect(r.kept(call) != null);
+    }
+}
+
+test "a 2025 session's initialized and listening waits take their timers when they end, so none is left for a later session" {
+    var r: Server = undefined;
+    try legacyTestServer(&r);
+    defer r.deinit();
+    for ([_][]const u8{ "s1", "s2" }) |sid| {
+        try readyLegacySession(&r, sid);
+        const listen = r.listen_key.?;
+        try r.onHttp(.{ .opened = listen });
+        var waits: usize = 0;
+        for (r.timers.items) |t| waits += @intFromBool(t.kind == .initialized or t.kind == .listen_wait);
+        try std.testing.expectEqual(@as(usize, 0), waits);
+        // The server ends the session on its listening GET; a new one starts.
+        try r.onHttp(.{ .ended = .{ .key = listen, .status = 404, .how = .http_failure, .challenge = null } });
+    }
 }
