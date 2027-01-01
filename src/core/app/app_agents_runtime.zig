@@ -6331,6 +6331,8 @@ pub fn Runtime(comptime App: type) type {
                 thread.join();
             }
             agent.worker_thread = null;
+            // Drain any bridge registration opened by the worker before it stopped.
+            if (comptime agents.hasAgentField(App, "mcp_call")) agent.mcp_call.end();
             // Only the agent's own worker arms the warmer, and it is joined, so
             // no ping goes out for a closed agent. Its task is left, not
             // awaited here: it ends once its cancelled ping returns, and fx's

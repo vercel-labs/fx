@@ -1351,9 +1351,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// What `agent` lends its commands' `fx mcp call` for their whole life:
         /// a check and a call built for each request on the app's thread, from
-        /// the agent's state then (`serviceMcpCallBuilds`).
-        fn mcpCallAgent(agent: *AppAgent) mcp_call_capability.AgentCapability {
-            return .{ .context = @ptrCast(agent), .id = agent.mcp_call.agentId(), .open_fn = openMcpCall };
+        /// the agent's state then (`serviceMcpCallBuilds`), or null once ended.
+        fn mcpCallAgent(agent: *AppAgent) ?mcp_call_capability.AgentCapability {
+            const id = agent.mcp_call.agentId();
+            if (id == 0) return null;
+            return .{ .context = @ptrCast(agent), .id = id, .open_fn = openMcpCall };
         }
 
         const ChildResolve = struct { resolver: *subagent_authority.Resolver, child_id: []const u8, user_mode: ?PermissionMode, turn_id: u64 };
