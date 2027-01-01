@@ -1996,6 +1996,127 @@ describe("custom connection on openai-responses: encrypted reasoning", () => {
       expect((sent()[4].body.input as any[]).some(item => item.type === "reasoning")).toBe(false);
     } finally { f.close(); }
   }, 60000);
+
+  test("continues tool turns and resumes when replayed provider reasoning has unexpected field types", async () => {
+    // Case 1: openai-chat-completions delta.reasoning_details with non-string type (null).
+    {
+      let calls = 0;
+      const f = fixture(body => {
+        calls++;
+        if (calls === 1) {
+          const chunks = [
+            { id: "c1", model: body.model, choices: [{ index: 0, delta: { role: "assistant", reasoning_details: [{ type: null, data: "opaque" }], tool_calls: [{ index: 0, id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "note.txt" }) } }] }, finish_reason: null }] },
+            { id: "c1", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+          ];
+          return new Response(chunks.map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+        }
+        return completion(body.model, calls === 2 ? "chat tool ok" : "chat resume ok");
+      });
+      const tracePath = join(f.home, "measure-fallback-chat.trace.log");
+      const env = { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,session,context_compaction" };
+      try {
+        connection(f).protocol = "openai-chat-completions";
+        f.save();
+        writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+        const first = await runFx(["ask", "--auto", "--json", "Read note.txt"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (first.code !== 0) throw new Error(`chat first failed (code=${first.code}) trace=${tracePath}\n${first.stdout}${first.stderr}`);
+        const saved = JSON.parse(first.stdout);
+        expect(saved.output).toBe("chat tool ok");
+        const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "follow up"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (resumed.code !== 0) throw new Error(`chat resume failed (code=${resumed.code}) trace=${tracePath}\n${resumed.stdout}${resumed.stderr}`);
+        expect(JSON.parse(resumed.stdout).output).toBe("chat resume ok");
+        expect(calls).toBe(3);
+        const replayed = f.requests[1].body.messages.find((m: any) => m.role === "assistant" && Array.isArray(m.reasoning_details));
+        expect(replayed?.reasoning_details?.[0]).toMatchObject({ type: null, data: "opaque" });
+      } finally { f.close(); }
+    }
+
+    // Case 2: openai-responses reasoning item with role: null and non-string/unusual nested fields.
+    for (const extra of [
+      { role: null },
+      { content: [{ type: null, text: "x" }] },
+      { content: [{ type: "reasoning_text", data: [1, 2, 3] }] },
+      { content: [{ type: "reasoning_text", image_url: {} }] },
+      { reasoning_details: "abc" },
+      { output: ["x"] },
+    ] as Array<Record<string, unknown>>) {
+      let calls = 0;
+      const f = fixture(undefined, {
+        [responsesFake.path]: body => {
+          calls++;
+          if (calls === 1) {
+            const reasoningItem = { id: "rs-null", type: "reasoning", status: "completed", summary: [], encrypted_content: "opaque", ...extra };
+            const msgItem = { id: "msg-1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "resp first ok", annotations: [] }] };
+            const resp = { id: "resp-1", object: "response", created_at: 1794248476, status: "completed", model: body.model, output: [reasoningItem, msgItem], usage: { input_tokens: 12, output_tokens: 3, total_tokens: 15 } };
+            const events = [
+              { type: "response.created", response: { ...resp, status: "in_progress", output: [], usage: null } },
+              { type: "response.output_item.done", output_index: 0, item: reasoningItem },
+              { type: "response.output_item.done", output_index: 1, item: msgItem },
+              { type: "response.completed", response: resp },
+            ];
+            return new Response(events.map((e, i) => `event: ${e.type}\ndata: ${JSON.stringify({ ...e, sequence_number: i })}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+          }
+          return responsesFake.completion(body.model, "resp resume ok");
+        },
+      });
+      const tracePath = join(f.home, "measure-fallback-responses.trace.log");
+      const env = { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,session,context_compaction" };
+      try {
+        connection(f).protocol = "openai-responses";
+        f.save();
+        const first = await runFx(["ask", "--auto", "--json", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (first.code !== 0) throw new Error(`resp first failed ${JSON.stringify(extra)} (code=${first.code}) trace=${tracePath}\n${first.stdout}${first.stderr}`);
+        const saved = JSON.parse(first.stdout);
+        expect(saved.output).toBe("resp first ok");
+        const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "follow up"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (resumed.code !== 0) throw new Error(`resp resume failed ${JSON.stringify(extra)} (code=${resumed.code}) trace=${tracePath}\n${resumed.stdout}${resumed.stderr}`);
+        expect(JSON.parse(resumed.stdout).output).toBe("resp resume ok");
+        expect(calls).toBe(2);
+        const sent = f.requests.filter(r => r.path === responsesFake.path);
+        const replayed = (sent[1].body.input as any[]).find(item => item.type === "reasoning");
+        for (const [k, v] of Object.entries(extra)) expect(replayed?.[k]).toEqual(v);
+      } finally { f.close(); }
+    }
+
+    // Case 3: fallback measurement does not poison cross-turn calibration (prior_input_tokens stays null).
+    {
+      let calls = 0;
+      const bigBlob = "A".repeat(400_000);
+      const f = fixture(undefined, {
+        [responsesFake.path]: body => {
+          calls++;
+          if (calls === 1) {
+            const reasoningItem = { id: "rs-big", type: "reasoning", status: "completed", summary: [], role: null, encrypted_content: bigBlob };
+            const msgItem = { id: "msg-1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: "t1 ok", annotations: [] }] };
+            const resp = { id: "resp-1", object: "response", created_at: 1794248476, status: "completed", model: body.model, output: [reasoningItem, msgItem], usage: { input_tokens: 1500, output_tokens: 3, total_tokens: 1503 } };
+            const events = [
+              { type: "response.created", response: { ...resp, status: "in_progress", output: [], usage: null } },
+              { type: "response.output_item.done", output_index: 0, item: reasoningItem },
+              { type: "response.output_item.done", output_index: 1, item: msgItem },
+              { type: "response.completed", response: resp },
+            ];
+            return new Response(events.map((e, i) => `event: ${e.type}\ndata: ${JSON.stringify({ ...e, sequence_number: i })}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+          }
+          return responsesFake.completion(body.model, "ok", { input: 1500, output: 3 });
+        },
+      });
+      const tracePath = join(f.home, "measure-fallback-cal.trace.log");
+      const env = { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context_compaction" };
+      try {
+        connection(f).protocol = "openai-responses";
+        metadata(f).context_window = 500_000;
+        f.save();
+        const t1 = await runFx(["ask", "--auto", "--json", "hello"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (t1.code !== 0) throw new Error(t1.stdout + t1.stderr);
+        const sid = JSON.parse(t1.stdout).session_id;
+        const t2 = await runFx(["ask", "--auto", "--json", "--resume", sid, "step two"], { cwd: f.workspace, env, timeoutMs: 20000 });
+        if (t2.code !== 0) throw new Error(t2.stdout + t2.stderr);
+        const trace = readFileSync(tracePath, "utf8");
+        const fallbackLine = trace.split("\n").find(l => l.includes("request_bytes=4") && l.includes("prior_input_tokens="));
+        expect(fallbackLine).toContain("prior_input_tokens=null");
+      } finally { f.close(); }
+    }
+  }, 60000);
 });
 
 describe("automatic permission review on a custom connection", () => {

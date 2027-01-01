@@ -61,7 +61,7 @@ pub const RequestTokenCalibration = struct {
     /// provider's count of the earlier request still holds for everything
     /// it had. New images add their own cost, which the next count shows.
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
-        if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
+        if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0 or self.request.opaque_bytes == null or cost.opaque_bytes == null) return false;
         if (self.ratio_only) return self.request.text_tokens != 0 and self.request.image_identity == null and cost.image_identity == null and (cost.opaque_bytes == null or self.request.opaque_bytes != null);
         if (if ((cost.opaque_bytes orelse 0) != 0) self.request.opaque_bytes == null else (self.request.opaque_bytes orelse 0) != 0) return false;
         if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
@@ -225,9 +225,22 @@ const CostRequest = struct {
 
 const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
 
+noinline fn roughCost(body: []const u8) RequestCost {
+    const tokens = textTokens(body);
+    return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens, .opaque_bytes = null };
+}
+
 /// Borrows the prepared body and request; releases parsing scratch before returning.
 /// Image payloads are transport bytes, not text. Their initial token cost is unknown.
-pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: stream_provider.RequestData) MeasurementError!RequestCost {
+/// Unreadable request shapes degrade to `textTokens(body)` instead of failing the turn.
+pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: stream_provider.RequestData) Allocator.Error!RequestCost {
+    return measureProviderRequestStrict(alloc, body, request) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidRequestMeasurement => roughCost(body),
+    };
+}
+
+fn measureProviderRequestStrict(alloc: Allocator, body: []const u8, request: stream_provider.RequestData) MeasurementError!RequestCost {
     var has_replay = false;
     for (request.messages) |message| has_replay = has_replay or message.provider_replay != null;
     const has_images = image_input: {
@@ -263,8 +276,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     const messages = parsed.value.prompt orelse parsed.value.input orelse parsed.value.messages orelse {
         // Unrecognized envelope: degrade to the conservative text estimate
         // rather than fail the request over a shape this measurer does not know.
-        const tokens = textTokens(body);
-        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens };
+        return roughCost(body);
     };
     var estimator = token_estimate.StreamingEstimator{};
     var identity = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1045,7 +1057,7 @@ test "provider request image identity includes ordering media type and detail" {
 test "provider request image accounting handles allocation and malformed input failures" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
-            _ = try measureProviderRequest(alloc, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]}]}", measurement_test_request(true));
+            _ = try measureProviderRequestStrict(alloc, "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]}]}", measurement_test_request(true));
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
@@ -1066,8 +1078,52 @@ test "provider request image accounting handles allocation and malformed input f
         "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}]}]}",
         "{\"input\":[{\"type\":\"user_input\",\"content\":[{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"escaped\\nimage\"}]}]}",
     }) |body| {
-        try std.testing.expectError(error.InvalidRequestMeasurement, measureProviderRequest(std.testing.allocator, body, measurement_test_request(true)));
+        try std.testing.expectError(error.InvalidRequestMeasurement, measureProviderRequestStrict(std.testing.allocator, body, measurement_test_request(true)));
+        const fallback = try measureProviderRequest(std.testing.allocator, body, measurement_test_request(true));
+        try std.testing.expectEqual(roughCost(body), fallback);
     }
+}
+
+test "provider request measurement degrades unreadable replayed reasoning to rough text estimate" {
+    const req = OpaqueTest.requestWith(false, true);
+    for ([_][]const u8{
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":null,\"reasoning_details\":[{\"type\":null,\"data\":\"opaque\"}]}]}",
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_details\":[{\"type\":1,\"data\":\"opaque\"}]}]}",
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_details\":[{\"type\":true,\"data\":\"opaque\"}]}]}",
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_details\":[{\"type\":{},\"data\":\"opaque\"}]}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"role\":null,\"encrypted_content\":\"opaque\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"content\":[{\"type\":null,\"text\":\"x\"}],\"encrypted_content\":\"opaque\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"data\":[1,2,3]}],\"encrypted_content\":\"opaque\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"image_url\":{}}],\"encrypted_content\":\"opaque\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"reasoning_details\":\"abc\",\"encrypted_content\":\"opaque\"}]}",
+        "{\"input\":[{\"type\":\"reasoning\",\"output\":[\"x\"],\"encrypted_content\":\"opaque\"}]}",
+        "{\"messages\":[{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_details\":[null]}]}",
+        "{\"input\":[{\"type\":null,\"encrypted_content\":\"opaque\"}]}",
+    }) |body| {
+        try std.testing.expectError(error.InvalidRequestMeasurement, measureProviderRequestStrict(std.testing.allocator, body, req));
+        const cost = try measureProviderRequest(std.testing.allocator, body, req);
+        try std.testing.expectEqual(roughCost(body), cost);
+        try std.testing.expectEqual(@as(?usize, null), cost.opaque_bytes);
+    }
+    // Fallback costs (opaque_bytes == null) must never apply or accept calibration.
+    const fb = roughCost("{\"input\":[{\"type\":null}]}");
+    const normal = try measureProviderRequestStrict(std.testing.allocator, "{\"input\":[{\"role\":\"user\",\"content\":\"hi\"}]}", measurement_test_request(false));
+    const opaque_cost = try measureProviderRequestStrict(std.testing.allocator, "{\"input\":[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque1234\"}]}", req);
+    for ([_]bool{ false, true }) |ratio_only| {
+        for ([_][2]RequestCost{ .{ normal, fb }, .{ fb, normal }, .{ fb, fb }, .{ opaque_cost, fb }, .{ fb, opaque_cost } }) |pair| {
+            const cal: RequestTokenCalibration = .{ .request = pair[0], .exact_input_tokens = 1_500, .ratio_only = ratio_only };
+            try std.testing.expect(!cal.applies(pair[1]));
+            try std.testing.expectEqual(pair[1].estimated_input_tokens, calibrateProviderRequest(pair[1], cal).estimated_input_tokens);
+        }
+    }
+    const Probe = struct {
+        fn run(alloc: Allocator) !void {
+            const body = "{\"input\":[{\"type\":\"reasoning\",\"role\":null,\"encrypted_content\":\"opaque\"}]}";
+            const cost = try measureProviderRequest(alloc, body, OpaqueTest.requestWith(false, true));
+            try std.testing.expectEqual(roughCost(body), cost);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
 const OpaqueTest = struct {
@@ -1291,18 +1347,18 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
     // Escaped JSON string inside reasoningEncryptedContent and reasoning_details: null
     // must not return error.InvalidRequestMeasurement.
     const escaped_body = "{\"prompt\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"abc\\\"def\\\\ghi\\njkl\"}}}]}]}";
-    const escaped = try measureProviderRequest(alloc, escaped_body, req);
+    const escaped = try measureProviderRequestStrict(alloc, escaped_body, req);
     try std.testing.expectEqual(escaped_body.len, escaped.serialized_bytes);
 
     const null_details_body = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"hello\",\"reasoning_details\":null}]}";
-    const null_details = try measureProviderRequest(alloc, null_details_body, req);
+    const null_details = try measureProviderRequestStrict(alloc, null_details_body, req);
     try std.testing.expectEqual(null_details_body.len, null_details.serialized_bytes);
     try std.testing.expectEqual(textTokens(null_details_body), null_details.text_tokens);
 
     // openai.compaction encryptedContent (80 KB) must stay counted.
     const compaction_body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{{\"openai\":{{\"itemId\":\"cmp_1\",\"encryptedContent\":\"{s}\"}}}}}}]}}]}}", .{blob});
     defer alloc.free(compaction_body);
-    const compaction = try measureProviderRequest(alloc, compaction_body, req);
+    const compaction = try measureProviderRequestStrict(alloc, compaction_body, req);
     try std.testing.expectEqual(compaction_body.len, compaction.serialized_bytes);
     try std.testing.expect(compaction.text_tokens >= 20_000);
     try std.testing.expectEqual(textTokens(compaction_body), compaction.text_tokens);
@@ -1310,7 +1366,7 @@ test "opaque reasoning: all five wire shapes exclude opaque payloads and keep vi
     // User message containing literal "reasoningEncryptedContent" (80 KB) must stay counted.
     const user_literal_body = try alloc.print("{{\"prompt\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{{\\\"reasoningEncryptedContent\\\":\\\"{s}\\\"}}\"}}]}}]}}", .{blob});
     defer alloc.free(user_literal_body);
-    const user_literal = try measureProviderRequest(alloc, user_literal_body, req);
+    const user_literal = try measureProviderRequestStrict(alloc, user_literal_body, req);
     try std.testing.expectEqual(user_literal_body.len, user_literal.serialized_bytes);
     try std.testing.expect(user_literal.text_tokens >= 20_000);
     try std.testing.expectEqual(textTokens(user_literal_body), user_literal.text_tokens);
@@ -1945,7 +2001,7 @@ test "fuzz opaque reasoning malformed and broken inputs" {
                 const po = weird_provider_options[rand.intRangeLessThan(usize, 0, weird_provider_options.len)];
                 const body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"hi\",\"providerOptions\":{s}}}]}}]}}", .{po});
                 defer alloc.free(body);
-                const cost = measureProviderRequest(alloc, body, req) catch |err| {
+                const cost = measureProviderRequestStrict(alloc, body, req) catch |err| {
                     std.debug.print("weird providerOptions failed seed=0x{x} i={d} err={t} po={s}\n", .{ seed, i, err, po });
                     return err;
                 };
@@ -1967,7 +2023,7 @@ test "fuzz opaque reasoning malformed and broken inputs" {
                 try out.writer.writeAll("}}]}]}");
                 const body = try out.toOwnedSlice();
                 defer alloc.free(body);
-                const cost = try measureProviderRequest(alloc, body, req);
+                const cost = try measureProviderRequestStrict(alloc, body, req);
                 try std.testing.expectEqual(body.len, cost.serialized_bytes);
             },
             2 => {
@@ -1982,33 +2038,30 @@ test "fuzz opaque reasoning malformed and broken inputs" {
                 const d = detail_cases[rand.intRangeLessThan(usize, 0, detail_cases.len)];
                 const body = try alloc.print("{{\"messages\":[{{\"role\":\"assistant\",\"content\":\"ok\",\"reasoning_details\":{s}}}]}}", .{d});
                 defer alloc.free(body);
-                const cost = try measureProviderRequest(alloc, body, req);
+                const cost = try measureProviderRequestStrict(alloc, body, req);
                 try std.testing.expectEqual(body.len, cost.serialized_bytes);
             },
             3 => {
                 // Valid JSON with missing providerOptions, escaped 16 KB opaque, or unknown fields must succeed.
                 const body = try alloc.print("{{\"prompt\":[{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"x\"}},{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}}]}}]}}", .{text_utils.repeat("a\\\"b\\\\", 2_000)});
                 defer alloc.free(body);
-                const cost = try measureProviderRequest(alloc, body, req);
+                const cost = try measureProviderRequestStrict(alloc, body, req);
                 try std.testing.expectEqual(body.len, cost.serialized_bytes);
             },
             4 => {
-                // Truly malformed JSON must return error.InvalidRequestMeasurement (never crash/leak).
+                // Truly malformed JSON must fail strict measurement and degrade to roughCost without leaking.
                 const bad = malformed_samples[rand.intRangeLessThan(usize, 0, malformed_samples.len)];
-                const res = measureProviderRequest(alloc, bad, req);
-                try std.testing.expectError(error.InvalidRequestMeasurement, res);
+                try std.testing.expectError(error.InvalidRequestMeasurement, measureProviderRequestStrict(alloc, bad, req));
+                try std.testing.expectEqual(roughCost(bad), try measureProviderRequest(alloc, bad, req));
             },
             else => {
-                // Random garbage bytes (with_replay = true) must return Ok or InvalidRequestMeasurement only.
+                // Random garbage bytes (with_replay = true) must always return a rough estimate (never fail).
                 const len = rand.intRangeAtMost(usize, 1, 128);
                 const buf = try alloc.alloc(u8, len);
                 defer alloc.free(buf);
                 rand.bytes(buf);
-                if (measureProviderRequest(alloc, buf, req)) |cost| {
-                    try std.testing.expectEqual(buf.len, cost.serialized_bytes);
-                } else |err| {
-                    try std.testing.expectEqual(error.InvalidRequestMeasurement, err);
-                }
+                const cost = try measureProviderRequest(alloc, buf, req);
+                try std.testing.expectEqual(buf.len, cost.serialized_bytes);
             },
         }
     }
