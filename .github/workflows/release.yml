@@ -638,15 +638,6 @@ jobs:
           VERSION: ${{ needs.check-version.outputs.version }}
         run: '[[ "$SUMS" =~ ^[0-9a-f]{64}$ && "$SIG" =~ ^[0-9a-f]{64}$ && "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] && printf "%s  %s\n" "$SUMS" SHA256SUMS "$SIG" SHA256SUMS.sig | (cd "$RUNNER_TEMP/sigs" && sha256sum --strict -c -) && test "$(wc -l < "$RUNNER_TEMP/sigs/SHA256SUMS")" -eq 5 && test "$(head -n 1 "$RUNNER_TEMP/sigs/SHA256SUMS")" = "# fx-checksums-v1 channel=stable ref=${VERSION} version=${VERSION#v} build=0" && sed "1d;s|  ${VERSION//./\\.}/|  |" "$RUNNER_TEMP/sigs/SHA256SUMS" | (cd "$RUNNER_TEMP/archives" && sha256sum --strict -c -) && cp -- "$RUNNER_TEMP/sigs/SHA256SUMS" "$RUNNER_TEMP/sigs/SHA256SUMS.sig" "$RUNNER_TEMP/archives/"'
 
-      - name: Create git tag
-        env:
-          RELEASE_TAG: ${{ needs.check-version.outputs.version }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git tag -- "$RELEASE_TAG"
-          git push origin "refs/tags/${RELEASE_TAG}"
-
       - name: Extract changelog entry
         run: |
           awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
@@ -656,6 +647,15 @@ jobs:
             exit 1
           fi
           echo "Extracted release notes ($LINES lines)"
+
+      - name: Create git tag
+        env:
+          RELEASE_TAG: ${{ needs.check-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git tag -- "$RELEASE_TAG"
+          git push origin "refs/tags/${RELEASE_TAG}"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
