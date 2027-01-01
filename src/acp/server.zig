@@ -7981,6 +7981,7 @@ const HeldKeychainFixture = struct {
     const oauth_session = @import("../core/auth/oauth_session.zig");
     home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome,
     keychain: oauth_session.FakeOAuthKeychain,
+    replies_mutex: std.Io.Mutex,
     replies: std.ArrayList(u8),
     input: [2]std.posix.fd_t,
     input_open: bool,
@@ -8000,6 +8001,7 @@ const HeldKeychainFixture = struct {
         self.keychain = .{ .alloc = alloc, .hold_loads = .init(true) };
         self.keychain.install();
         try oauth_session.seedLoginForTest(alloc, &self.keychain, oauth_session.test_keychain_login_json);
+        self.replies_mutex = .init;
         self.replies = .empty;
         self.input = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         self.input_open = true;
@@ -8011,7 +8013,7 @@ const HeldKeychainFixture = struct {
         self.state = .{
             .alloc = alloc,
             .cfg = cfg,
-            .writer = jsonrpc.Writer.initCallback(&self.replies, keepReply),
+            .writer = jsonrpc.Writer.initCallback(self, keepReply),
             .input_reader = &self.reader,
             .sessions_v2 = session_sink.openLogStore(alloc, self.home.home),
         };
@@ -8039,8 +8041,18 @@ const HeldKeychainFixture = struct {
     }
 
     fn keepReply(raw: ?*anyopaque, frame: []const u8) !void {
-        const replies: *std.ArrayList(u8) = @ptrCast(@alignCast(raw.?));
-        try replies.appendSlice(std.testing.allocator, frame);
+        const self: *HeldKeychainFixture = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.replies_mutex.lockUncancelable(io);
+        defer self.replies_mutex.unlock(io);
+        try self.replies.appendSlice(std.testing.allocator, frame);
+    }
+
+    fn hasReply(self: *HeldKeychainFixture, needle: []const u8) bool {
+        const io = io_mod.getIo();
+        self.replies_mutex.lockUncancelable(io);
+        defer self.replies_mutex.unlock(io);
+        return std.mem.find(u8, self.replies.items, needle) != null;
     }
 
     /// Ends the client's input.
@@ -8074,10 +8086,13 @@ const HeldKeychainFixture = struct {
     /// The reply to request `id`.
     fn reply(self: *HeldKeychainFixture, id: i64) !std.json.Parsed(std.json.Value) {
         const alloc = std.testing.allocator;
+        const io = io_mod.getIo();
+        self.replies_mutex.lockUncancelable(io);
+        defer self.replies_mutex.unlock(io);
         var lines = std.mem.splitScalar(u8, self.replies.items, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{ .allocate = .alloc_always });
             const found = parsed.value.object.get("id");
             if (found != null and found.? == .integer and found.?.integer == id) return parsed;
             parsed.deinit();
@@ -8090,6 +8105,9 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         const err = (parsed.value.object.get("error") orelse {
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
             std.debug.print("request {d} got no error: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedErrorReply;
         }).object;
@@ -8101,6 +8119,9 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         if (parsed.value.object.get("result") == null) {
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
             std.debug.print("request {d} got no result: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedResultReply;
         }
@@ -8152,6 +8173,9 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         const result = parsed.value.object.get("result") orelse {
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
             std.debug.print("request {d} got no result: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedResultReply;
         };
@@ -8292,7 +8316,7 @@ test "a bare ACP /rename keeps the title when the launch Keychain read gives no 
     reapActivePrompt(&fixture.state, true);
     // Not the sign-in error a turn gets: the title stays, and a note says why.
     try fixture.expectStopReason(3, "end_turn");
-    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in that this provider takes (CredentialStorageUnavailable).") != null);
+    try std.testing.expect(fixture.hasReply("Kept \\\"hold me\\\": the title model needs a sign-in that this provider takes (CredentialStorageUnavailable)."));
     try fixture.expectNoHeldReadWaitedOut();
     // The launch read's failure answers the prompt: no second read.
     try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
@@ -8314,7 +8338,7 @@ test "a bare ACP /rename with nothing to name answers while the launch Keychain 
     reapActivePrompt(&fixture.state, true);
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
-    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "nothing to name yet") != null);
+    try std.testing.expect(fixture.hasReply("nothing to name yet"));
     try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 }
 
@@ -8336,7 +8360,7 @@ test "a bare ACP /rename on a provider with no title model answers while the lau
     reapActivePrompt(&fixture.state, true);
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
-    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "this provider has no title model") != null);
+    try std.testing.expect(fixture.hasReply("this provider has no title model"));
     try std.testing.expect(startupReadProgress(&fixture.state) == .running);
 }
 
@@ -8390,8 +8414,8 @@ const ModelsCatalog = struct {
     }
 };
 
-fn sentConfigOptionUpdate(replies: []const u8) bool {
-    return std.mem.find(u8, replies, "\"sessionUpdate\":\"config_option_update\"") != null;
+fn sentConfigOptionUpdate(fixture: *HeldKeychainFixture) bool {
+    return fixture.hasReply("\"sessionUpdate\":\"config_option_update\"");
 }
 
 /// Goes on with `serve`'s loop from its wait, with no client line, until
@@ -8403,7 +8427,7 @@ fn loopUntilConfigOptionUpdate(fixture: *HeldKeychainFixture) !void {
         if (!catalog_update.waitForInputOrLoad(&fixture.state, &fixture.reader)) return error.TestLoopWouldBlockOnInput;
         takeEndedStartupRead(&fixture.state);
         catalog_update.sendLanded(&fixture.state, std.testing.allocator);
-        if (sentConfigOptionUpdate(fixture.replies.items)) return;
+        if (sentConfigOptionUpdate(fixture)) return;
     }
     return error.TestUpdateNeverSent;
 }
@@ -8603,7 +8627,7 @@ const QuietWakeReader = struct {
             }
             takeEndedStartupRead(&self.fixture.state);
             catalog_update.sendLanded(&self.fixture.state, std.testing.allocator);
-            if (sentConfigOptionUpdate(self.fixture.replies.items)) {
+            if (sentConfigOptionUpdate(self.fixture)) {
                 self.outcome = .sent;
                 return;
             }
@@ -8659,7 +8683,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
         catalog_update.drainWakeForTest(&fixture.state);
         catalog_update.sendLanded(&fixture.state, std.testing.allocator);
-        try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+        try std.testing.expect(!sentConfigOptionUpdate(&fixture));
 
         var reader: QuietWakeReader = .{ .fixture = &fixture };
         catalog_update.test_poll_entered = &reader.progressed;
@@ -8734,7 +8758,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
         try std.testing.expect(!fixture.state.capability_resolver.loadRunning() and !fixture.state.capability_resolver.loadEnded());
         catalog_update.drainWakeForTest(&fixture.state);
         catalog_update.sendLanded(&fixture.state, alloc);
-        try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+        try std.testing.expect(!sentConfigOptionUpdate(&fixture));
         try std.testing.expect(fixture.state.catalog_follow_up != null);
 
         switch (quiet) {
@@ -8771,7 +8795,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
                 };
             },
         }
-        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
+        try std.testing.expect(fixture.hasReply("test/later-model"));
     }
 }
 
@@ -8821,13 +8845,13 @@ test "a session/load while subagents work keeps the catalog update for a load th
     // The client reloads the session; its reply lists no catalog yet.
     try fixture.sessionRequest(3, "session/load", session_id, load_params);
     try fixture.expectResultReply(3);
-    try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
+    try std.testing.expect(!sentConfigOptionUpdate(&fixture));
     try std.testing.expect(fixture.state.catalog_follow_up != null);
 
     held.release();
     try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try loopUntilConfigOptionUpdate(&fixture);
-    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
+    try std.testing.expect(fixture.hasReply("test/later-model"));
 }
 
 test "session/load and session/resume for a client without configOptionUpdates fail on an unreadable Keychain item before the session opens" {
@@ -8851,7 +8875,7 @@ test "session/load and session/resume for a client without configOptionUpdates f
             return err;
         };
         try std.testing.expect(fixture.state.active_session == null);
-        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
+        try std.testing.expect(!fixture.hasReply("session/update"));
     }
 }
 
@@ -8935,7 +8959,7 @@ test "a cancel of session/load or session/resume that waits for the Keychain rea
         };
         try fixture.expectNoHeldReadWaitedOut();
         try std.testing.expect(fixture.state.active_session == null);
-        try std.testing.expect(std.mem.find(u8, fixture.replies.items, "session/update") == null);
+        try std.testing.expect(!fixture.hasReply("session/update"));
         try std.testing.expect(startupReadProgress(&fixture.state) == .running);
     }
 }

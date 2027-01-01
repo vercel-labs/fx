@@ -3548,6 +3548,9 @@ pub fn testKeychainInstalled() bool {
 /// An in-memory Keychain for tests, which counts the calls that reach it.
 pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
+    /// Guards `value`, `entries`, counters, and fault flags across concurrent
+    /// backend callbacks; never held across `released.waitTimeout`.
+    mutex: std.Io.Mutex = .init,
     /// The old one-login item.
     value: ?[]u8 = null,
     /// The login store's credential items, one per credential id.
@@ -3599,6 +3602,9 @@ pub const FakeOAuthKeychain = struct {
     /// Removes every item, the old one and the login store's, as a Keychain
     /// that holds no login.
     pub fn forgetAll(self: *FakeOAuthKeychain) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.value) |value| secret.zeroAndFree(self.alloc, value);
         self.value = null;
         for (self.entries.items) |item| {
@@ -3640,13 +3646,20 @@ pub const FakeOAuthKeychain = struct {
 
     fn entryLoadCallback(raw: ?*anyopaque, alloc: Allocator, key: []const u8) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
         // A read of the login store is a Keychain read as much as one of
         // the old item: tests count both.
-        self.load_calls += 1;
-        self.load_started.set(io_mod.getIo());
-        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.load_calls += 1;
+        }
+        self.load_started.set(io);
+        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io, holdTimeout()) catch {
             self.timed_out.store(true, .release);
         };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.unavailable) return error.KeychainReadFailed;
         if (self.fail_load) |err| return err;
         const value = self.entry(key) orelse return null;
@@ -3655,6 +3668,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn entryStoreCallback(raw: ?*anyopaque, key: []const u8, value: []const u8) KeychainError!void {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.fail_store) return error.KeychainWriteFailed;
         const replacement = try self.alloc.dupe(u8, value);
         errdefer secret.zeroAndFree(self.alloc, replacement);
@@ -3670,6 +3686,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn entryDeleteCallback(raw: ?*anyopaque, _: Allocator, key: []const u8) KeychainError!bool {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.fail_delete) return error.KeychainDeleteFailed;
         for (self.entries.items, 0..) |item, position| if (std.mem.eql(u8, item.key, key)) {
             self.alloc.free(item.key);
@@ -3682,6 +3701,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn entryPresenceCallback(raw: ?*anyopaque, key: []const u8) native_keychain.Error!host_contract.SecretStorePresence {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.unavailable) return .unavailable;
         return if (self.entry(key) != null) .present else .missing;
     }
@@ -3698,17 +3720,27 @@ pub const FakeOAuthKeychain = struct {
 
     fn presenceCallback(raw: ?*anyopaque) native_keychain.Error!host_contract.SecretStorePresence {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.unavailable) return .unavailable;
         return if (self.value != null) .present else .missing;
     }
 
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
-        self.load_calls += 1;
-        self.load_started.set(io_mod.getIo());
-        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+        const io = io_mod.getIo();
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.load_calls += 1;
+        }
+        self.load_started.set(io);
+        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io, holdTimeout()) catch {
             self.timed_out.store(true, .release);
         };
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         if (self.fail_load) |err| return err;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
@@ -3716,6 +3748,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn storeCallback(raw: ?*anyopaque, value: []const u8) KeychainError!void {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         self.store_calls += 1;
         if (self.fail_store) return error.KeychainWriteFailed;
         const replacement = try self.alloc.dupe(u8, value);
@@ -3725,6 +3760,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn deleteCallback(raw: ?*anyopaque, _: Allocator) KeychainError!bool {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         self.delete_calls += 1;
         if (self.fail_delete) return error.KeychainDeleteFailed;
         const previous = self.value orelse return false;
