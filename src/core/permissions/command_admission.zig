@@ -220,7 +220,8 @@ const DefaultApproval = union(enum) {
 /// local `.user` `.auto` git-only plans are also admitted without shell approval.
 pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: CommandContext, permission_mode: types.PermissionMode, allow_user_git: bool, checked_cwd: ?*bool) std.mem.Allocator.Error!DefaultApproval {
     const user_git_only = command_ctx.environment == .user and allow_user_git and permission_mode == .auto and command_ctx.placement == .local;
-    const requires_shell_authority = command_ctx.execution_mode == .tty or
+    const requires_shell_authority = command_ctx.placement != .local or
+        command_ctx.execution_mode == .tty or
         command_ctx.monitor_kind == .scheduled or
         switch (command_ctx.environment) {
             .user => !user_git_only,
@@ -370,4 +371,167 @@ test "harden auto git routing: user profile default allows only local auto git-o
         command_effect.ApprovalReason.dynamic_shell,
         (try defaultForRunCommandWithUserGit(std.testing.allocator, user_pwd, .auto, true, &checked)).approval_required,
     );
+}
+
+test "non-local placement requires shell authority without checking local git" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+
+    const environments = [_]command_environment.Environment{
+        .{ .clean = "/bin/zsh" },
+        .legacy,
+        .workspace_clean,
+    };
+    const placements = [_]command_environment.Placement{ .remote, .isolated };
+    const modes = [_]types.PermissionMode{ .auto, .ask };
+    const commands = [_][]const u8{ "pwd", "ls", "git status", "ls | cat" };
+
+    for (environments) |environment| {
+        for (placements) |placement| {
+            for (modes) |permission_mode| {
+                for (commands) |command| {
+                    var checked = false;
+                    const ctx: CommandContext = .{
+                        .command = command,
+                        .resolved_cwd = "/workspace",
+                        .target_os = .macos,
+                        .environment = environment,
+                        .placement = placement,
+                    };
+                    const outcome = try defaultForRunCommandWithUserGit(
+                        std.testing.allocator,
+                        ctx,
+                        permission_mode,
+                        false,
+                        &checked,
+                    );
+                    switch (outcome) {
+                        .approval_required => |reason| try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, reason),
+                        .direct_only => return error.TestExpectedApprovalRequired,
+                    }
+                    try std.testing.expect(!checked);
+                }
+            }
+        }
+    }
+}
+
+test "exhaustive matrix and fixed-seed commands never emit direct-only for non-local placement" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+
+    const placements = [_]command_environment.Placement{ .local, .remote, .isolated };
+    const environments = [_]command_environment.Environment{
+        .legacy,
+        .workspace_clean,
+        .{ .clean = "/bin/zsh" },
+        .{ .user = "/bin/zsh" },
+    };
+    const modes = [_]types.PermissionMode{ .ask, .auto, .yolo };
+    const exec_modes = [_]CommandExecutionMode{ .captured, .tty };
+    const monitor_kinds = [_]command_environment.MonitorKind{ .none, .stream, .scheduled };
+    const base_commands = [_][]const u8{
+        "pwd",
+        "ls",
+        "cat",
+        "printf ok",
+        "git status",
+        "git diff",
+        "git log -n 1",
+        "ls | cat",
+        "pwd | wc -l",
+        "git status | wc -l",
+        "touch created.txt",
+        "zig build",
+        "git status && ls",
+        "",
+    };
+
+    var local_direct_count: usize = 0;
+    var non_local_count: usize = 0;
+
+    for (placements) |placement| {
+        for (environments) |environment| {
+            for (modes) |permission_mode| {
+                for ([_]bool{ false, true }) |allow_user_git| {
+                    for (exec_modes) |execution_mode| {
+                        for (monitor_kinds) |monitor_kind| {
+                            for ([_][]const u8{ "pwd", "git status" }) |command| {
+                                var checked = false;
+                                const outcome = try defaultForRunCommandWithUserGit(
+                                    std.testing.allocator,
+                                    .{
+                                        .command = command,
+                                        .resolved_cwd = "/workspace",
+                                        .target_os = .macos,
+                                        .environment = environment,
+                                        .execution_mode = execution_mode,
+                                        .placement = placement,
+                                        .monitor_kind = monitor_kind,
+                                    },
+                                    permission_mode,
+                                    allow_user_git,
+                                    &checked,
+                                );
+                                if (placement != .local) {
+                                    non_local_count += 1;
+                                    switch (outcome) {
+                                        .approval_required => |reason| try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, reason),
+                                        .direct_only => return error.TestExpectedApprovalRequired,
+                                    }
+                                    try std.testing.expect(!checked);
+                                } else if (outcome == .direct_only) {
+                                    local_direct_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    var buf: [128]u8 = undefined;
+    for (0..512) |_| {
+        const placement = placements[rng.uintLessThan(usize, placements.len)];
+        const environment = environments[rng.uintLessThan(usize, environments.len)];
+        const permission_mode = modes[rng.uintLessThan(usize, modes.len)];
+        const allow_user_git = rng.boolean();
+        const execution_mode = exec_modes[rng.uintLessThan(usize, exec_modes.len)];
+        const monitor_kind = monitor_kinds[rng.uintLessThan(usize, monitor_kinds.len)];
+        const head = base_commands[rng.uintLessThan(usize, base_commands.len)];
+        const tail = base_commands[rng.uintLessThan(usize, base_commands.len)];
+        const command = switch (rng.uintLessThan(u8, 4)) {
+            0 => try std.mem.print(&buf, "{s} | {s}", .{ head, tail }),
+            1 => try std.mem.print(&buf, "{s} && {s}", .{ head, tail }),
+            else => head,
+        };
+        var checked = false;
+        const outcome = try defaultForRunCommandWithUserGit(
+            std.testing.allocator,
+            .{
+                .command = command,
+                .resolved_cwd = "/workspace",
+                .target_os = .macos,
+                .environment = environment,
+                .execution_mode = execution_mode,
+                .placement = placement,
+                .monitor_kind = monitor_kind,
+            },
+            permission_mode,
+            allow_user_git,
+            &checked,
+        );
+        if (placement != .local) {
+            switch (outcome) {
+                .approval_required => |reason| try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, reason),
+                .direct_only => return error.TestExpectedApprovalRequired,
+            }
+            try std.testing.expect(!checked);
+        }
+    }
+    try std.testing.expect(local_direct_count > 0);
+    try std.testing.expectEqual(@as(usize, 576), non_local_count);
 }

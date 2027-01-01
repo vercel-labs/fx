@@ -15766,6 +15766,82 @@ test "shell placement follows the sandbox rules and leaves other commands local"
     try std.testing.expect(local.sandbox == null);
 }
 
+test "placed clean-profile read-only git command routes to automatic review" {
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    defer command_effect.setGitPreparedForTest(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const config = try arena.print(
+        "{{\"provider\":[\"{s}/fake-cli\"]," ++
+            "\"rules\":[{{\"command\":\"git log*\",\"runner\":\"isolated\"}}]}}",
+        .{fx_home},
+    );
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, config);
+    defer policy.destroy();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    input.sandbox_policy = policy;
+
+    const remote_outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "remote-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\",\"runner\":\"remote\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, remote_outcome.decision);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        remote_outcome.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(
+        command_environment.Placement.remote,
+        remote_outcome.execution_authority.?.run_command.shell_allowed.fingerprint.placement,
+    );
+
+    const isolated_outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "isolated-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git log -n 1\",\"profile\":\"clean\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, isolated_outcome.decision);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        isolated_outcome.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqual(
+        command_environment.Placement.isolated,
+        isolated_outcome.execution_authority.?.run_command.shell_allowed.fingerprint.placement,
+    );
+
+    const local_outcome = try requestPermissionOutcome(
+        input,
+        arena,
+        .{ .id = "local-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" },
+        .auto,
+        &.{},
+    );
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, local_outcome.decision);
+    try std.testing.expect(local_outcome.execution_authority.?.run_command == .direct_only);
+}
+
 test "an invalid sandbox config refuses a local shell run with its diagnostic" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

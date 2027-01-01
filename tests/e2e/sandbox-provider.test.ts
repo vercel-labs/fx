@@ -25,10 +25,6 @@ const TIMEOUT = 120_000;
 // (macRoots), so a command's mkdir and the push agree on one path.
 const macBase = realpathSync(mkdtempSync(join(tmpdir(), "fx-sandbox-provider-")));
 let remoteSetup: RemoteSetupFixture;
-beforeAll(() => {
-  remoteSetup = startRemoteSetupFixture({ macRoots: [macBase] });
-});
-afterAll(() => remoteSetup?.stop());
 
 type Gateway = ReturnType<typeof startFakeGateway>;
 type GatewayResponse = Parameters<typeof startFakeGateway>[0][number];
@@ -165,6 +161,11 @@ function sessionId(body: string): string {
 }
 
 describe("sandbox provider end to end", () => {
+  beforeAll(() => {
+    remoteSetup = startRemoteSetupFixture({ macRoots: [macBase] });
+  });
+  afterAll(() => remoteSetup?.stop());
+
   test(
     "a remote rule runs the command through the provider and brings new files back",
     async () => {
@@ -441,6 +442,216 @@ test(
         );
       } finally {
         rmSync(providerDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("placed command review in auto mode", () => {
+  async function runPlacedAuto(options: {
+    home: string;
+    repo: string;
+    trace: string;
+    callId: string;
+    command: string;
+    callOptions: Record<string, unknown>;
+    verdict: "clear" | "caution";
+  }) {
+    const gateway = startFakeGateway(
+      [fakeShellRun(options.callId, options.command, options.callOptions), fakeGatewayFinalText("Done.")],
+      { classifierDecision: options.verdict },
+    );
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--permission-mode", "auto", "Run the command."], {
+        cwd: options.repo,
+        timeoutMs: TIMEOUT,
+        env: {
+          HOME: options.home,
+          FX_HOME: join(options.home, ".fx"),
+          AI_GATEWAY_API_KEY: "sandbox-provider-fake-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: options.trace,
+          FX_TRACE_SCOPES: "permission,core",
+        },
+      });
+      if (result.code !== 0) {
+        throw new Error(`fx exited ${result.code}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`);
+      }
+      return { reviews: gateway.classifierRequests.length };
+    } finally {
+      gateway.stop();
+    }
+  }
+
+  function createProviderFixture(prefix: string) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    const provider = join(dir, "provider.sh");
+    const runsLog = join(dir, "runs.log");
+    writeFileSync(runsLog, "");
+    writeFileSync(provider, `#!/bin/sh\nprintf '%s\\n' "$*" >> '${runsLog}'\n`);
+    chmodSync(provider, 0o755);
+
+    const repo = join(dir, "repo");
+    mkdirSync(repo);
+    writeFileSync(join(repo, "a.txt"), "hello\n");
+    git(repo, ["init", "-q"]);
+    git(repo, ["add", "a.txt"]);
+    git(repo, ["commit", "-q", "-m", "initial"]);
+
+    const makeHome = (name: string, rules: Array<{ command: string; runner: string }>) => {
+      const home = join(dir, name);
+      mkdirSync(join(home, ".fx", "sandbox"), { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { sandbox_execution: true } }));
+      writeFileSync(join(home, ".fx", "sandbox", "config.json"), JSON.stringify({ provider: [provider], rules }));
+      return home;
+    };
+    const readRuns = () => readFileSync(runsLog, "utf8").split("\n").filter((line) => line.length > 0);
+    return { dir, repo, makeHome, readRuns };
+  }
+
+  test(
+    "placed clean-profile git status in auto mode requires review and holds on caution",
+    async () => {
+      const fx = createProviderFixture("fx-placed-git-");
+      try {
+        const homeRemote = fx.makeHome("home-remote", []);
+        const homeIsolated = fx.makeHome("home-isolated", [{ command: "git status", runner: "isolated" }]);
+        const cases = [
+          { label: "remote", home: homeRemote, callOptions: { profile: "clean", runner: "remote" } },
+          { label: "isolated", home: homeIsolated, callOptions: { profile: "clean" } },
+        ] as const;
+
+        for (const entry of cases) {
+          const beforeRuns = fx.readRuns().length;
+          const trace = join(fx.dir, `trace-${entry.label}.log`);
+          const { reviews } = await runPlacedAuto({
+            home: entry.home,
+            repo: fx.repo,
+            trace,
+            callId: `run_${entry.label}`,
+            command: "git status",
+            callOptions: entry.callOptions,
+            verdict: "caution",
+          });
+          expect({
+            label: entry.label,
+            reviews,
+            runsDelta: fx.readRuns().length - beforeRuns,
+            trace,
+          }).toEqual({
+            label: entry.label,
+            reviews: 1,
+            runsDelta: 0,
+            trace,
+          });
+        }
+      } finally {
+        rmSync(fx.dir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "placed clean-profile read-only commands require review across 20 fixed seeds",
+    async () => {
+      const seeds = [
+        0x1001, 0x1002, 0x1003, 0x1004, 0x1005,
+        0x1006, 0x1007, 0x1008, 0x1009, 0x100a,
+        0x100b, 0x100c, 0x100d, 0x100e, 0x100f,
+        0x1010, 0x1011, 0x1012, 0x1013, 0x1014,
+      ] as const;
+      const commands = [
+        "pwd",
+        "ls",
+        "git status",
+        "cat",
+        "pwd | cat",
+        "ls | cat",
+        "git log -n 1",
+        "git status | wc -l",
+        "ls | head -n 1",
+        "printf ok | cat",
+      ] as const;
+      const nextWord = (state: number) => (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const fx = createProviderFixture("fx-placed-review-");
+      try {
+        const homeRemote = fx.makeHome("home-remote", [{ command: "*", runner: "remote" }]);
+        const homeIsolated = fx.makeHome("home-isolated", [{ command: "*", runner: "isolated" }]);
+
+        let sawClear = 0;
+        let sawCaution = 0;
+        let sawHeld = 0;
+        let sawExecuted = 0;
+        let sawRemote = 0;
+        let sawIsolated = 0;
+
+        for (const [index, seed] of seeds.entries()) {
+          const s1 = nextWord(seed);
+          const s2 = nextWord(s1);
+          const s3 = nextWord(s2);
+          const command = commands[(s1 >>> 8) % commands.length]!;
+          const placement = ((s2 >>> 16) & 1) === 0 ? "remote" : "isolated";
+          const verdict = ((s3 >>> 16) & 1) === 0 ? "clear" : "caution";
+          if (placement === "remote") sawRemote += 1;
+          else sawIsolated += 1;
+          if (verdict === "clear") sawClear += 1;
+          else sawCaution += 1;
+
+          const beforeRuns = fx.readRuns().length;
+          const trace = join(fx.dir, `trace-${index}.log`);
+          const { reviews } = await runPlacedAuto({
+            home: placement === "remote" ? homeRemote : homeIsolated,
+            repo: fx.repo,
+            trace,
+            callId: `seed_${index}`,
+            command,
+            callOptions: { profile: "clean" },
+            verdict,
+          });
+          const afterLines = fx.readRuns();
+          const runsDelta = afterLines.length - beforeRuns;
+          // The reviewer requires at least 4 bytes of quoted evidence to hold a caution,
+          // so shorter commands still trigger review while fakeGatewayHeldDecision clears.
+          const expectsHold = verdict === "caution" && command.length >= 4;
+          if (expectsHold) sawHeld += 1;
+          else sawExecuted += 1;
+          expect({
+            seed,
+            command,
+            placement,
+            verdict,
+            reviewed: reviews >= 1,
+            runsDelta,
+            trace,
+          }).toEqual({
+            seed,
+            command,
+            placement,
+            verdict,
+            reviewed: true,
+            runsDelta: expectsHold ? 0 : 1,
+            trace,
+          });
+          if (!expectsHold) {
+            expect(afterLines.at(-1)).toContain(`--mode ${placement}`);
+          }
+        }
+        expect(sawRemote).toBeGreaterThan(0);
+        expect(sawIsolated).toBeGreaterThan(0);
+        expect(sawClear).toBeGreaterThan(0);
+        expect(sawCaution).toBeGreaterThan(0);
+        expect(sawHeld).toBeGreaterThan(0);
+        expect(sawExecuted).toBeGreaterThan(0);
+      } finally {
+        rmSync(fx.dir, { recursive: true, force: true });
       }
     },
     TIMEOUT,
