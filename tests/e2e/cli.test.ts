@@ -6673,17 +6673,38 @@ describe("cli: status", () => {
     const steps: string[] = [];
     try {
       const home = join(root, "home");
+      const home000 = join(root, "home-000");
+      const home111 = join(root, "home-111");
+      const locked = join(root, "locked");
+      const lockedSub = join(locked, "sub");
+      const symMid = join(outer, "sym-mid");
+      const symMid000 = join(symMid, "home-000");
+      const goodFx = join(outer, "good-fx");
       const workspace = join(outer, "workspace");
       mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
       mkdirSync(workspace, { mode: 0o755 });
+      symlinkSync(root, symMid);
       chmodSync(outer, 0o755);
       chmodSync(root, 0o755);
       chmodSync(home, 0o755);
+      chmodSync(goodFx, 0o700);
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (!isRoot) {
+        chmodSync(home000, 0o000);
+        chmodSync(home111, 0o111);
+        chmodSync(locked, 0o000);
+      }
       symlinkSync(home, join(root, "lh"));
       symlinkSync(root, join(root, "lr"));
 
+      const homes = isRoot ? [home] : [home, home000, home111, lockedSub, symMid000];
       const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
       const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      let sawUnreadable = false;
       for (let i = 0; i < 24; i++) {
         let candidate = bases[next() % bases.length];
         const depth = next() % 3;
@@ -6691,26 +6712,159 @@ describe("cli: status", () => {
           const sepStr = next() % 3 === 0 ? "//" : "/";
           candidate += sepStr + parts[next() % parts.length];
         }
-        steps.push(candidate);
+        const envHome = homes[next() % homes.length];
+        if (envHome === home) chmodSync(home, 0o755);
+        steps.push(`${envHome}::${candidate}`);
         await runFx(["config", "set", "theme", "light"], {
           cwd: workspace,
           env: {
             ...NO_GATEWAY_AUTH,
             ...NO_SETTING_ENV,
-            HOME: home,
+            HOME: envHome,
             FX_HOME: candidate,
             FX_DISABLE_KEYCHAIN: "1",
           },
         });
-        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        if (envHome !== home) {
+          sawUnreadable = true;
+          const ok = await runFx(["status", "--json"], {
+            cwd: workspace,
+            env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: envHome, FX_HOME: goodFx, FX_DISABLE_KEYCHAIN: "1" },
+          });
+          expect({ envHome, code: ok.code, stderr: ok.stderr }).toEqual({ envHome, code: 0, stderr: "" });
+        } else {
+          expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        }
         expect(lstatSync(root).mode & 0o777).toBe(0o755);
+        expect(lstatSync(outer).mode & 0o777).toBe(0o755);
+        if (!isRoot) {
+          expect(lstatSync(home000).mode & 0o777).toBe(0o000);
+          expect(lstatSync(home111).mode & 0o777).toBe(0o111);
+          expect(lstatSync(locked).mode & 0o777).toBe(0o000);
+        }
       }
+      if (!isRoot) expect(sawUnreadable).toBe(true);
     } catch (err) {
       throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
     } finally {
-      chmodSync(outer, 0o755);
-      if (existsSync(root)) chmodSync(root, 0o755);
-      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      for (const p of [outer, root, join(root, "home"), join(root, "home-000"), join(root, "home-111"), join(root, "locked")]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME allows unreadable HOME while keeping ancestor and symlink guards", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-unreadable-")));
+    const root = join(outer, "r");
+    const home000 = join(root, "home-000");
+    const home111 = join(root, "home-111");
+    const locked = join(root, "locked");
+    const lockedSub = join(locked, "sub");
+    const sym000 = join(outer, "sym-000");
+    const symLockedSub = join(outer, "sym-locked-sub");
+    const symMid = join(outer, "sym-mid");
+    const symMid000 = join(symMid, "home-000");
+    const ws = join(root, "ws");
+    const traceLog = join(ws, "trace.log");
+    const goodFx = join(root, "good-fx");
+    const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+    try {
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(ws, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
+      symlinkSync(home000, sym000);
+      symlinkSync(lockedSub, symLockedSub);
+      symlinkSync(root, symMid);
+      chmodSync(root, 0o755);
+      chmodSync(goodFx, 0o700);
+      chmodSync(home000, 0o000);
+      chmodSync(home111, 0o111);
+      chmodSync(locked, 0o000);
+
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (isRoot) return;
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+        FX_HOME: goodFx,
+      };
+      const unreadableHomes = [home000, home111, lockedSub, symMid000];
+      if (platform() === "darwin" && existsSync("/var/root")) unreadableHomes.push("/var/root");
+      for (const badHome of unreadableHomes) {
+        for (const args of [
+          ["--version"],
+          ["status", "--json"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: ws, env: { ...baseEnv, HOME: badHome } });
+          expect({ badHome, args, code: res.code, stderr: res.stderr, traceLog }).toEqual({
+            badHome,
+            args,
+            code: 0,
+            stderr: "",
+            traceLog,
+          });
+        }
+        if (badHome !== "/var/root") {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: root } });
+          expect({ badHome, code: anc.code, stderr: anc.stderr }).toEqual({ badHome, code: 1, stderr: homeErr });
+          const self = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: badHome } });
+          expect(self.code).toBe(1);
+        } else {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: "/var/root", FX_HOME: "/private/var" } });
+          expect({ code: anc.code, stderr: anc.stderr }).toEqual({ code: 1, stderr: homeErr });
+        }
+      }
+      // Symlink HOME pointing directly to an unreadable target or parent fails closed.
+      for (const symHome of [sym000, symLockedSub]) {
+        const symRes = await runFx(["config", "set", "theme", "light"], {
+          cwd: ws,
+          env: { ...baseEnv, HOME: symHome, FX_HOME: root },
+        });
+        expect({ symHome, code: symRes.code }).toEqual({ symHome, code: 1 });
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+      // On macOS, a chmod -h 0000 symlink (or deny-read ACL) is still a live HOME and must fail closed.
+      if (platform() === "darwin") {
+        const symNoRead = join(outer, "sym-noread");
+        const symMidNoRead = join(outer, "sym-mid-noread");
+        const symAcl = join(outer, "sym-acl");
+        symlinkSync(ws, symNoRead);
+        symlinkSync(root, symMidNoRead);
+        symlinkSync(ws, symAcl);
+        expect(spawnSync("/bin/chmod", ["-h", "0000", symNoRead, symMidNoRead]).status).toBe(0);
+        const aclSet = spawnSync("/bin/chmod", ["-h", "+a", "everyone deny read,readattr", symAcl]).status === 0;
+        try {
+          const cases: Array<readonly [string, string, string]> = [
+            [symNoRead, root, root],
+            [symNoRead, ws, ws],
+            [join(symMidNoRead, "ws"), root, root],
+          ];
+          if (aclSet) cases.push([symAcl, root, root], [symAcl, ws, ws]);
+          for (const [h, fxh, checkDir] of cases) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: ws,
+              env: { ...baseEnv, HOME: h, FX_HOME: fxh },
+            });
+            expect({ h, fxh, code: res.code }).toEqual({ h, fxh, code: 1 });
+            expect(lstatSync(checkDir).mode & 0o777).toBe(0o755);
+          }
+        } finally {
+          spawnSync("/bin/chmod", ["-h", "0755", symNoRead, symMidNoRead]);
+        }
+      }
+      // Unreadable FX_HOME still fails closed.
+      const lockedFx = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: ws, FX_HOME: lockedSub } });
+      expect(lockedFx.code).toBe(1);
+    } finally {
+      for (const p of [outer, root, home000, home111, locked]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
       rmSync(outer, { recursive: true, force: true });
     }
   }, TIMEOUT);
