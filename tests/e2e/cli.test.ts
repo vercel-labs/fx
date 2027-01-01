@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult } from "./tool-result-json";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
@@ -2293,6 +2293,8 @@ describe("cli: closed terminal", () => {
       });
       const base = `http://127.0.0.1:${vercel.port}`;
       try {
+        const clockFile = join(home, "usage-clock");
+        writeUsageClock(clockFile, USAGE_NOW_MS);
         writeSeededKeyedFxAuth(home, "team_old", base);
         const before = profileFilesWithoutLocks(home);
         const run = runInPty({
@@ -2302,7 +2304,11 @@ describe("cli: closed terminal", () => {
           needle: "NEVER-PRINTED",
           stdinDevNull: true,
           closeWhen: budgetAsked.promise,
-          env: { ...localVercelEnv(home, base), AI_GATEWAY_API_KEY: undefined },
+          env: {
+            ...localVercelEnv(home, base),
+            AI_GATEWAY_API_KEY: undefined,
+            FX_TEST_USAGE_CLOCK_FILE: clockFile,
+          },
         });
         const first = await Promise.race([budgetAsked.promise.then(() => "budget"), run.then(() => "exit")]);
         expect(first).toBe("budget");
@@ -19984,7 +19990,7 @@ describe("cli: ask stream events", () => {
       const msg = messages[i];
       if (msg?.role !== "tool" || !Array.isArray(msg.content)) continue;
       for (const part of msg.content) {
-        if (part?.toolCallId === callId) return parseToolResultJson<T>(part.output);
+        if (part?.toolCallId === callId) return parseShellResult(part.output) as unknown as T;
       }
     }
     return undefined;
@@ -20871,7 +20877,7 @@ describe("cli: ask stream events", () => {
     function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
       const request = JSON.parse(body);
       const last = (request.prompt ?? request.messages).at(-1);
-      return parseToolResultJson(last.content[0].output);
+      return parseShellResult(last.content[0].output);
     }
 
     /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
@@ -21160,6 +21166,375 @@ describe("cli: ask stream events", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "fx ask --stream-events preserves started commands on resume when stdout pipe closes",
+    async () => {
+      const pipeBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const runPipeCase = async (cfg: {
+        label: string;
+        k: number;
+        n: number;
+        cut?: boolean;
+        emitInputStart?: boolean;
+        chunkDelayMs?: number;
+      }) => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        const tracePath = join(home, "pipe-trace.log");
+        const resumeTracePath = join(home, "resume-trace.log");
+        const headOutPath = join(home, "head.out");
+        const headDonePath = join(home, "head.done");
+        const errPath = join(home, "fx.err");
+        const statusPath = join(home, "fx.status");
+        const ctrs = Array.from({ length: cfg.k }, (_, i) => join(home, `ctr_${i}`));
+        const callIds = Array.from({ length: cfg.k }, (_, i) => `pipe_c${i}`);
+        const neededEnds = Math.max(0, cfg.n - (1 + cfg.k));
+        const shouldGate = cfg.n >= 2 && neededEnds < cfg.k;
+        const emitInputStart = cfg.emitInputStart ?? true;
+
+        const toolEvents = () => {
+          const events: object[] = [];
+          for (let i = 0; i < cfg.k; i++) {
+            const gate =
+              shouldGate && i >= neededEnds
+                ? `g=0; while [ ! -f ${shellQuote(headDonePath)} ] && [ "$g" -lt 150 ]; do g=$((g+1)); sleep 0.02; done; `
+                : "";
+            const command = `printf x >> ${shellQuote(ctrs[i]!)}; ${gate}echo PIPE_DONE_${i}`;
+            if (emitInputStart) {
+              events.push({ type: "tool-input-start", id: callIds[i]!, toolName: "shell" });
+            }
+            events.push({
+              type: "tool-call",
+              toolCallId: callIds[i]!,
+              toolName: "shell",
+              input: { request: { action: "run", command, yield_time_ms: 30_000 } },
+            });
+          }
+          events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          return events;
+        };
+
+        let phase: "pipe" | "resume" = "pipe";
+        let cutDone = false;
+        let toolCallsSent = false;
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("pipe title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK_RESUMED");
+          }
+          if (cfg.cut && !cutDone) {
+            cutDone = true;
+            return new Response('data: {"type":"stream-start","warnings":[]}\n\n', {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (toolCallsSent) return fakeGatewayFinalText("PIPE_ALL_DONE");
+          toolCallsSent = true;
+          const events = toolEvents();
+          if (cfg.chunkDelayMs && cfg.chunkDelayMs > 0) {
+            const encoder = new TextEncoder();
+            const delay = cfg.chunkDelayMs;
+            const stream = new ReadableStream<Uint8Array>({
+              async start(controller) {
+                try {
+                  for (const ev of events) {
+                    controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                    await Bun.sleep(delay);
+                  }
+                  controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                  controller.close();
+                } catch {}
+              },
+            });
+            return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+          }
+          return fakeGatewaySse(events);
+        });
+
+        try {
+          const baseEnv = {
+            HOME: home,
+            FX_HOME: undefined,
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            AI_GATEWAY_API_KEY: "fake-pipe-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          };
+          const pipeEnv = {
+            ...fxChildEnv({
+              ...baseEnv,
+              FX_TRACE_LOG: tracePath,
+              FX_ERR_PATH: errPath,
+              FX_STATUS_PATH: statusPath,
+              FX_HEAD_OUT: headOutPath,
+              FX_HEAD_DONE: headDonePath,
+              FX_HEAD_N: String(cfg.n),
+            }),
+          };
+          const proc = Bun.spawn(
+            [
+              "sh",
+              "-c",
+              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n "$FX_HEAD_N" > "$FX_HEAD_OUT"; exec <&-; touch "$FX_HEAD_DONE")',
+              pipeBin,
+              "ask",
+              "--stream-events",
+              "--full-access",
+              "--model",
+              FAKE_GATEWAY_MODEL,
+              `run ${cfg.k} commands`,
+            ],
+            { cwd: workspace, env: plainEnv(pipeEnv), stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+          );
+          await proc.exited;
+          const exitCode = Number(readFileSync(statusPath, "utf8").trim());
+          const stderr = existsSync(errPath) ? readFileSync(errPath, "utf8") : "";
+          const ctx = `${cfg.label} exit=${exitCode} cutDone=${cutDone} stderr=${stderr.slice(0, 300)} trace=${tracePath}`;
+          expect([0, 141], ctx).toContain(exitCode);
+          if (cfg.cut && toolCallsSent) expect(cutDone, ctx).toBe(true);
+
+          const executedIds = callIds.filter((_, i) => existsSync(ctrs[i]!) && readFileSync(ctrs[i]!, "utf8").length >= 1);
+          if (executedIds.length === 0) {
+            return { exitCode, executed: 0, recovered: false };
+          }
+
+          phase = "resume";
+          const res = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Say ok."],
+            { bin: pipeBin, cwd: workspace, env: { ...baseEnv, FX_TRACE_LOG: resumeTracePath }, timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${res.code} resumeErr=${res.stderr.slice(0, 300)} resumeTrace=${resumeTracePath}`;
+          expect(res.code, rCtx).toBe(0);
+          const resumeBody = resumeBodies.find((b) => b.includes("Say ok."));
+          expect(resumeBody, `${rCtx} bodies=${resumeBodies.length}`).toBeDefined();
+          for (const id of executedIds) {
+            expect(resumeBody, `${rCtx} missing executed ${id}`).toContain(id);
+          }
+          const recoveredPartlyRun = resumeBody!.includes("may have partly run");
+          if (exitCode === 141 && recoveredPartlyRun) {
+            expect(resumeBody, `${rCtx} missing <turn_aborted>`).toContain("<turn_aborted>");
+          }
+          const recovered = recoveredPartlyRun || executedIds.some((_, i) => resumeBody!.includes(`PIPE_DONE_${i}`));
+          return { exitCode, executed: executedIds.length, recovered, recoveredPartlyRun };
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      };
+
+      const cases: Array<Parameters<typeof runPipeCase>[0]> = [];
+      for (const k of [1, 4]) {
+        for (const n of [2, 3, 4, 5, 6, 7]) {
+          cases.push({ label: `k=${k},n=${n}`, k, n });
+        }
+      }
+      cases.push({ label: "cut,k=4,n=4", k: 4, n: 4, cut: true });
+
+      let hit141 = 0;
+      let hitPartlyRun = 0;
+      for (let i = 0; i < cases.length; i += 4) {
+        const batch = await Promise.all(cases.slice(i, i + 4).map(runPipeCase));
+        for (const r of batch) {
+          if (r.exitCode === 141 && r.executed >= 1) hit141 += 1;
+          if (r.exitCode === 141 && r.recoveredPartlyRun) hitPartlyRun += 1;
+        }
+      }
+      expect(hit141).toBeGreaterThanOrEqual(2);
+      expect(hitPartlyRun).toBeGreaterThanOrEqual(1);
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "fx ask --stream-events closed-pipe outside fuzz preserves executed commands on resume",
+    async () => {
+      const pipeBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const mulberry32 = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const next = mulberry32(0x5b6a_f701);
+      const trials = Array.from({ length: 16 }, (_, idx) => ({
+        idx,
+        k: 1 + Math.floor(next() * 4),
+        n: 1 + Math.floor(next() * 9),
+        cut: next() < 0.25,
+        emitInputStart: next() < 0.75,
+        chunkDelayMs: next() < 0.4 ? Math.floor(next() * 8) + 1 : 0,
+      }));
+
+      const runTrial = async (tr: (typeof trials)[number]) => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        const tracePath = join(home, `fuzz-${tr.idx}.trace.log`);
+        const resumeTracePath = join(home, `fuzz-${tr.idx}.resume.log`);
+        const headOutPath = join(home, "head.out");
+        const headDonePath = join(home, "head.done");
+        const errPath = join(home, "fx.err");
+        const statusPath = join(home, "fx.status");
+        const ctrs = Array.from({ length: tr.k }, (_, i) => join(home, `ctr_${i}`));
+        const callIds = Array.from({ length: tr.k }, (_, i) => `fz${tr.idx}_c${i}`);
+        const neededEnds = Math.max(0, tr.n - (1 + tr.k));
+        const shouldGate = tr.n >= 2 && neededEnds < tr.k;
+
+        let phase: "pipe" | "resume" = "pipe";
+        let cutDone = false;
+        let sent = false;
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("fuzz title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK_FUZZ");
+          }
+          if (tr.cut && !cutDone) {
+            cutDone = true;
+            return new Response('data: {"type":"stream-start","warnings":[]}\n\n', {
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          if (sent) return fakeGatewayFinalText("FUZZ_PIPE_DONE");
+          sent = true;
+          const events: object[] = [];
+          for (let i = 0; i < tr.k; i++) {
+            const gate =
+              shouldGate && i >= neededEnds
+                ? `g=0; while [ ! -f ${shellQuote(headDonePath)} ] && [ "$g" -lt 150 ]; do g=$((g+1)); sleep 0.02; done; `
+                : "";
+            const command = `printf x >> ${shellQuote(ctrs[i]!)}; ${gate}echo FZ_DONE_${tr.idx}_${i}`;
+            if (tr.emitInputStart) events.push({ type: "tool-input-start", id: callIds[i]!, toolName: "shell" });
+            events.push({
+              type: "tool-call",
+              toolCallId: callIds[i]!,
+              toolName: "shell",
+              input: { request: { action: "run", command, yield_time_ms: 30_000 } },
+            });
+          }
+          events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          if (tr.chunkDelayMs > 0) {
+            const encoder = new TextEncoder();
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                async start(controller) {
+                  try {
+                    for (const ev of events) {
+                      controller.enqueue(encoder.encode(`data: ${JSON.stringify(ev)}\n\n`));
+                      await Bun.sleep(tr.chunkDelayMs);
+                    }
+                    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+                    controller.close();
+                  } catch {}
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          }
+          return fakeGatewaySse(events);
+        });
+
+        try {
+          const baseEnv = {
+            HOME: home,
+            FX_HOME: undefined,
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            AI_GATEWAY_API_KEY: "fake-fuzz-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          };
+          const proc = Bun.spawn(
+            [
+              "sh",
+              "-c",
+              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n "$FX_HEAD_N" > "$FX_HEAD_OUT"; exec <&-; touch "$FX_HEAD_DONE")',
+              pipeBin,
+              "ask",
+              "--stream-events",
+              "--full-access",
+              "--model",
+              FAKE_GATEWAY_MODEL,
+              `fuzz ${tr.idx}`,
+            ],
+            {
+              cwd: workspace,
+              env: plainEnv(
+                fxChildEnv({
+                  ...baseEnv,
+                  FX_TRACE_LOG: tracePath,
+                  FX_ERR_PATH: errPath,
+                  FX_STATUS_PATH: statusPath,
+                  FX_HEAD_OUT: headOutPath,
+                  FX_HEAD_DONE: headDonePath,
+                  FX_HEAD_N: String(tr.n),
+                }),
+              ),
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore",
+            },
+          );
+          await proc.exited;
+          const exitCode = Number(readFileSync(statusPath, "utf8").trim());
+          const ctx = `trial=${tr.idx} k=${tr.k} n=${tr.n} cut=${tr.cut} exit=${exitCode} trace=${tracePath}`;
+          expect([0, 141], ctx).toContain(exitCode);
+          const executed = callIds
+            .map((id, i) => ({ id, i }))
+            .filter(({ i }) => existsSync(ctrs[i]!) && readFileSync(ctrs[i]!, "utf8").length >= 1);
+          if (executed.length === 0) return false;
+
+          phase = "resume";
+          const res = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "Say ok."],
+            { bin: pipeBin, cwd: workspace, env: { ...baseEnv, FX_TRACE_LOG: resumeTracePath }, timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${res.code} resumeErr=${res.stderr.slice(0, 300)} resumeTrace=${resumeTracePath}`;
+          expect(res.code, rCtx).toBe(0);
+          const resumeBody = resumeBodies.find((b) => b.includes("Say ok."));
+          expect(resumeBody, rCtx).toBeDefined();
+          for (const { id } of executed) {
+            expect(resumeBody, `${rCtx} missing ${id}`).toContain(id);
+          }
+          const hasPartlyRun = resumeBody!.includes("may have partly run");
+          if (exitCode === 141 && hasPartlyRun) {
+            expect(resumeBody, `${rCtx} missing <turn_aborted>`).toContain("<turn_aborted>");
+          }
+          const hasOutcome =
+            hasPartlyRun ||
+            executed.some(({ i }) => resumeBody!.includes(`FZ_DONE_${tr.idx}_${i}`));
+          expect(hasOutcome, rCtx).toBe(true);
+          return exitCode === 141;
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      };
+
+      let recovered141 = 0;
+      for (let i = 0; i < trials.length; i += 4) {
+        const batch = await Promise.all(trials.slice(i, i + 4).map(runTrial));
+        recovered141 += batch.filter(Boolean).length;
+      }
+      expect(recovered141).toBeGreaterThanOrEqual(3);
+    },
+    TIMEOUT * 6,
   );
 
   test(

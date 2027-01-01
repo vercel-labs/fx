@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseToolResultJson, tryParseShellResult } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -7212,7 +7212,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
             if (part.type !== "tool-result" || part.toolCallId !== callId) continue;
             const output = part.output as { value?: string } | string | undefined;
             const raw = typeof output === "string" ? output : (output?.value ?? "");
-            return parseToolResultJson<Record<string, unknown>>(raw);
+            return (tryParseShellResult(raw) ?? parseToolResultJson<Record<string, unknown>>(raw)) as Record<string, unknown>;
           }
         }
         return null;

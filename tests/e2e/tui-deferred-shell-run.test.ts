@@ -14,7 +14,7 @@ import { bunSpawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayPermissionDecision, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
-import { contentText, parseToolResultJson } from "./tool-result-json";
+import { contentText, parseShellResult } from "./tool-result-json";
 
 const tTui = test.skipIf(!tmuxAvailable());
 const shellCall = (id: string, command: string) => ({ id, name: "shell", input: { action: "run", command, yield_time_ms: 30_000 } });
@@ -100,7 +100,7 @@ describe("deferred shell execution", () => {
         const { gwMap } = await verifyBindings({ home: f.home, requestBody: req2, expected: calls.map((c) => ({ id: c.id, toolName: "shell" })), label: row.id });
         let running = 0;
         for (const n of names) {
-          const p = parseToolResultJson(gwMap.get(n)!.rawOutput);
+          const p = parseShellResult(gwMap.get(n)!.rawOutput);
           expect(["running", "completed"]).toContain(p.state);
           if (p.state === "running") { running += 1; expect(typeof p.session_id).toBe("string"); expect(typeof p.steering_notice).toBe("string"); }
           expect(readCount(f, n), `count ${n}`).toBe(1);
@@ -215,7 +215,7 @@ describe("deferred shell execution", () => {
         ],
       });
       expect(res.gwIds).toEqual(order);
-      expect(parseToolResultJson(res.gwMap.get("mix_sh")!.rawOutput).state).toBe("running");
+      expect(parseShellResult(res.gwMap.get("mix_sh")!.rawOutput).state).toBe("running");
       verifyTraceOverlap(f.tracePath, order, order, ["mix_sh"], "T_mix_steer");
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
   }, TIMEOUT);
@@ -252,7 +252,7 @@ describe("deferred shell execution", () => {
       expect(modal2Open, "expected shell_2 Permission needed modal while shell_1 ran").toBe(true);
       expect(await s.capturePane()).not.toMatch(/not executed/i);
       const { gwMap } = await verifyBindings({ home: f.home, requestBody: gw.requests[1]!.body, expected: [{ id: "ask_1", toolName: "shell" }, { id: "ask_2", toolName: "shell" }], label: "T_ask_overlap" });
-      for (const id of ["ask_1", "ask_2"]) expect(parseToolResultJson(gwMap.get(id)!.rawOutput).state).toBe("running");
+      for (const id of ["ask_1", "ask_2"]) expect(parseShellResult(gwMap.get(id)!.rawOutput).state).toBe("running");
       verifyTraceOverlap(f.tracePath, ["ask_1", "ask_2"], ["ask_1", "ask_2"], ["ask_1", "ask_2"], "T_ask_overlap");
     } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
   }, TIMEOUT);
@@ -362,7 +362,7 @@ describe("deferred shell execution", () => {
               };
             }));
           }
-          st.states = roundResults.map((r) => String(parseToolResultJson(r!.rawOutput).state ?? ""));
+          st.states = roundResults.map((r) => String(parseShellResult(r!.rawOutput).state ?? ""));
           st.yielded = true;
           st.hold?.dispose();
           st.hold = heldFakeGatewayFinalText();
@@ -1011,7 +1011,7 @@ describe("deferred shell cancel outcomes", () => {
         expect(res.outputType, `${diag}: call_B outputType`).not.toMatch(/^error|execution-denied/);
         expect(res.outputText, `${diag}: call_B must not be aborted`).not.toContain("aborted by user");
         expect(res.outputText, `${diag}: call_B missing DONE_B`).toContain("DONE_B");
-        expect(parseToolResultJson(res.rawOutput).state, `${diag}: call_B state`).toBe("completed");
+        expect(parseShellResult(res.rawOutput).state, `${diag}: call_B state`).toBe("completed");
       } else {
         expect(res.outputType, `${diag}: call_${l} outputType`).toBe("error-text");
         expect(res.outputText, `${diag}: call_${l} expected aborted by user`).toContain("aborted by user");
@@ -1478,9 +1478,9 @@ describe("step wait budget and mail yield interaction", () => {
 
   function parseShellJson(rawOutput: unknown, label: string): Record<string, unknown> {
     try {
-      return parseToolResultJson<Record<string, unknown>>(rawOutput);
+      return parseShellResult(rawOutput) as unknown as Record<string, unknown>;
     } catch (err) {
-      throw new Error(`${label}: expected JSON shell result, got ${JSON.stringify(contentText(rawOutput))} (${String(err)})`);
+      throw new Error(`${label}: expected shell result, got ${JSON.stringify(contentText(rawOutput))} (${String(err)})`);
     }
   }
 
@@ -1919,7 +1919,7 @@ describe("step wait budget and mail yield interaction", () => {
           for (const r of gwToolResults(raw)) {
             if (r.toolName !== "shell" || r.outputType === "error-text" || r.outputType === "execution-denied") continue;
             try {
-              const parsed = parseToolResultJson<Record<string, unknown>>(r.rawOutput);
+              const parsed = parseShellResult(r.rawOutput);
               const sid = typeof parsed.session_id === "string" ? parsed.session_id : targetSidByCallId.get(r.toolCallId);
               if (sid && typeof parsed.state === "string") latestStateBySid.set(sid, parsed.state);
             } catch {}

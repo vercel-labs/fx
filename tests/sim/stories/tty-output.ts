@@ -1,6 +1,7 @@
 // Normal-screen TTY output stays intact instead of being truncated to a 24x80
 // viewport, wiped by a single CSI 2J clear, or dropped when a command exits
 // mid-observe across a 5 s poll read.
+import { tryParseShellResult } from "../../e2e/tool-result-json";
 import type { Fx } from "../fx";
 import type { Story } from "../run";
 
@@ -142,6 +143,8 @@ function collectToolResults(node: unknown, out: Array<{ id: string; output: stri
 }
 
 function parseShellJson(text: string): ShellJson {
+  const plain = tryParseShellResult(text);
+  if (plain) return plain;
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end < start) return {};

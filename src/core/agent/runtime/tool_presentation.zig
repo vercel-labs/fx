@@ -119,6 +119,8 @@ pub const ProvisionalToolStatuses = struct {
         arguments_sent: bool = false,
         /// Preserved fail-closed steering flag so argument-progress updates do not drop or weaken it.
         blocks_steering: bool = true,
+        /// Whether this start came from an earlier attempt (kept when a later attempt is malformed).
+        prior: bool = false,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
@@ -835,7 +837,7 @@ pub const ProvisionalToolStatuses = struct {
         try self.finishUnmatchedStarts(hooks, alloc, arena, turn_id, &.{}, "Dropped before {s} ran");
     }
 
-    fn finishUnmatchedStarts(
+    pub noinline fn finishUnmatchedStarts(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
         alloc: Allocator,
@@ -848,7 +850,7 @@ pub const ProvisionalToolStatuses = struct {
         while (index > 0) {
             index -= 1;
             const status = &self.tracked.items[index];
-            if (trackedStatusMatchesCalls(status.*, recovered_calls)) continue;
+            if ((summary_format.len == 0 and status.prior) or trackedStatusMatchesCalls(status.*, recovered_calls)) continue;
             if (streamStartMayHaveExecutedAtProvider(
                 hooks.tool_registry,
                 status.tool_name,
@@ -871,7 +873,7 @@ pub const ProvisionalToolStatuses = struct {
                 detail,
                 diff.max_encoded_label_bytes,
             );
-            const summary = try arena.print(summary_format, .{encoded.bytes});
+            const summary = if (summary_format.len == 0) "" else try fmt_rt.allocPrint(arena, summary_format, .{encoded.bytes});
             try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
                 .id = self.lifecycleId(turn_id, status.id),
                 .outcome = .{ .kind = .failed, .summary = summary },
@@ -2213,7 +2215,8 @@ fn runningCommandDecisionIn(
     output: []const u8,
 ) !?ToolOutcomeDecision {
     if (!std.mem.eql(u8, call.name, "shell")) return null;
-    if (std.mem.find(u8, output, "\"running\"") == null) return null;
+    const plain = text_utils.shell_result.parse(output);
+    if (if (plain) |r| !std.mem.eql(u8, r.state, "running") else std.mem.find(u8, output, "\"running\"") == null) return null;
     var scratch_state = std.heap.ArenaAllocator.init(scratch_backing);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -2224,6 +2227,7 @@ fn runningCommandDecisionIn(
         else => return null,
     };
     if (!tool_args.shellActionIsRun(args)) return null;
+    if (plain != null) return .{ .outcome = .completed, .label = still_running_label };
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -2263,7 +2267,8 @@ test "a shell run that returns its command running reads Still running" {
 /// (publishSnapshotMetadata in src/tools/shell/shell.zig).
 pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     if (!std.mem.eql(u8, call.name, "shell")) return false;
-    if (std.mem.find(u8, output, "\"completed\"") == null) return false;
+    const plain = text_utils.shell_result.parse(output);
+    if (if (plain) |r| !std.mem.eql(u8, r.state, "completed") else std.mem.find(u8, output, "\"completed\"") == null) return false;
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -2274,6 +2279,7 @@ pub fn checkFoundCommandEnded(call: ToolCall, output: []const u8) !bool {
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
     if (!std.mem.eql(u8, action, "interact")) return false;
     if (tool_args.shellInteractChars(args) != null) return false;
+    if (plain != null) return true;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
@@ -3871,6 +3877,45 @@ test "unmatched recovery starts hide registered names but retain unknown identit
         }
     }
     try std.testing.expectEqual(@as(usize, 2), terminal_count);
+}
+
+test "discarding unmatched starts drops only current-attempt non-provider rows" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    try statuses.publishWithOrder(&hooks, alloc, 9, "cut_1", "read_file", .read, "Reading", "cut.txt", null, null, true);
+    for (statuses.tracked.items) |*status| status.prior = true;
+    try statuses.publishWithOrder(&hooks, alloc, 9, "mal_2", "read_file", .read, "Reading", "mal.txt", null, null, true);
+    try statuses.publishWithOrder(&hooks, alloc, 9, "search_2", "exa_search", .read, "Searching", "zig", null, null, true);
+    try statuses.finishUnmatchedStarts(&hooks, alloc, arena, 9, &.{}, "");
+
+    try std.testing.expect(statuses.visibleId(.{ .id = "mal_2", .name = "read_file", .arguments_json = "{}" }) == null);
+    try std.testing.expect(statuses.visibleId(.{ .id = "cut_1", .name = "read_file", .arguments_json = "{}" }) != null);
+    try std.testing.expect(statuses.visibleId(.{ .id = "search_2", .name = "exa_search", .arguments_json = "{}" }) != null);
+    try statuses.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 9, &.{});
+    try std.testing.expect(statuses.visibleId(.{ .id = "cut_1", .name = "read_file", .arguments_json = "{}" }) == null);
+
+    var saw_mal = false;
+    var saw_cut = false;
+    for (capture.events.items) |event| {
+        if (event != .terminal) continue;
+        if (std.mem.eql(u8, event.terminal.id.call_id, "mal_2")) {
+            try std.testing.expectEqual(types.ToolOutcomeKind.failed, event.terminal.outcome.kind);
+            try std.testing.expectEqualStrings("", event.terminal.outcome.summary);
+            saw_mal = true;
+        } else if (std.mem.eql(u8, event.terminal.id.call_id, "cut_1")) {
+            try std.testing.expectEqualStrings("Connection interrupted before cut.txt ran", event.terminal.outcome.summary);
+            saw_cut = true;
+        } else return error.TestUnexpectedToolCallId;
+    }
+    try std.testing.expect(saw_mal and saw_cut);
 }
 
 test "provisional lifecycle remains distinct from authoritative lifecycle" {

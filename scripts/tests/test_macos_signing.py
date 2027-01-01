@@ -1320,7 +1320,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         expected_jobs = sorted((
             "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:fuzz-1 "
             "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
-            "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release sign-macos-arm64-from-run.yml:sign-macos-arm64"
+            "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release release.yml:validate-release-key sign-macos-arm64-from-run.yml:sign-macos-arm64"
         ).split())
         checked, privileged, mutable, shas = self._audit_pinned_uses(full_files=full_files)
         self.assertLessEqual(set(full_files), checked)
@@ -1474,8 +1474,8 @@ class LinuxReleaseWorkflowTests(unittest.TestCase):
 
 
 class IntelReleaseWorkflowTests(unittest.TestCase):
-    """The Intel binary builds on Linux, sign-macos signs it with the arm64
-    candidate, and an Intel Mac runs the signed archive before release."""
+    """The Intel binary cross-builds on macOS with split-opt, sign-macos signs
+    it with the arm64 candidate, and an Intel Mac runs the signed archive before release."""
 
     def setUp(self) -> None:
         self.release = RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -1490,7 +1490,7 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("uses: ./.github/workflows/_release-build.yml", self.build_caller)
         self.assertIn("require_oauth_secret: true", self.build_caller)
         self.assertIn("verify_intel_macos: false", self.build_caller)
-        self.assertTrue(has_line(self.build, "runs-on: ubuntu-24.04", "    "))
+        self.assertTrue(has_line(self.build, "runs-on: macos-15", "    "))
         # The same shallow checkout as the macOS build had, so the build
         # number and commit that build.zig reads are the same.
         self.assertIn("      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n", self.build)
@@ -1498,6 +1498,8 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
         setup = workflow_step(self.build, "      - name: Setup Zig\n")
         self.assertTrue(has_line(setup, 'version: "0.17.1"'))
         self.assertTrue(has_line(setup, "use-cache: false"))
+        llvm = workflow_step(self.build, "      - name: Setup LLVM\n")
+        self.assertTrue(has_line(llvm, "uses: ./.github/actions/setup-llvm"))
         build = workflow_step(self.build, "      - name: Build\n")
         self.assertTrue(
             has_line(
@@ -1505,11 +1507,18 @@ class IntelReleaseWorkflowTests(unittest.TestCase):
                 "FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.require_oauth_secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}",
             )
         )
-        self.assertTrue(has_line(build, "zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos"))
-        self.assertNotIn("update-channel", self.build)
+        self.assertTrue(has_line(build, "TARGET: x86_64-macos"))
+        self.assertTrue(has_line(build, "CHANNEL: ${{ inputs.channel }}"))
+        self.assertTrue(has_line(build, 'python3 -B -m scripts.split_opt_build "${args[@]}"'))
+        self.assertTrue(has_line(build, '--update-channel "$CHANNEL"'))
+        self.assertIn("--require-oauth-secret", build)
+        self.assertNotIn("--enforce-artifact", build)
         upload = workflow_step(self.build, "      - name: Upload the unsigned Intel binary\n")
         # The release job downloads fx-*, so the unsigned binary never ships.
         self.assertTrue(has_line(upload, "name: unsigned-macos-x86_64"))
+        self.assertTrue(has_line(upload, "${{ runner.temp }}/release-out/fx"))
+        self.assertTrue(has_line(upload, "${{ runner.temp }}/release-out/fx.sha256"))
+        self.assertNotIn("/split-opt", upload)
 
     def confirm_script(self) -> str:
         return step_script(workflow_step(self.sign, "      - name: Confirm the Intel binary is the one the build made\n"))

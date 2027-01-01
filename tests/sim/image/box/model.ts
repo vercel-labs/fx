@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; finishRaw?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
@@ -142,7 +142,7 @@ Bun.serve({
       seen("refused", { status: answer.status, chat });
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
-    if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+    if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: answer.finishRaw ?? "content_filter" }, ...(answer.providerMetadata ? { providerMetadata: answer.providerMetadata } : {}) });
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool
       ? call(`call_${++calls}`, answer.tool, answer.input!, answer)

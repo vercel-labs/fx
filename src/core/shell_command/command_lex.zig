@@ -449,7 +449,7 @@ pub fn isListOperator(value: []const u8) bool {
 }
 
 /// Whether `value` is one of `control_operators`.
-pub fn isControlOperator(value: []const u8) bool {
+fn isControlOperator(value: []const u8) bool {
     return isOneOf(&control_operators, value);
 }
 

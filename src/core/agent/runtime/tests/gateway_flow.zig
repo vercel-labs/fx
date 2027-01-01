@@ -12141,8 +12141,8 @@ test "processQueuedPrompt starts the notice of an unreadable tool call on a line
     };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "the notice that asks again", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
-        .{ .name = "the notice that ends the turn", .notice = "could not be read 3 times in a row", .replies = &.{ malformed, malformed, malformed } },
+        .{ .name = "the notice that asks again", .notice = "Claude sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "the notice that ends the turn", .notice = "Claude sent a broken tool call 3 times in a row. Send a message to try again.", .replies = &.{ malformed, malformed, malformed } },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
@@ -12175,7 +12175,7 @@ test "processQueuedPrompt breaks an open line once before the Ultrafast notice a
     const cut_text: FakeCompletion = .{ .chunks = &.{"The first half"}, .content = "The first half", .finish_reason = .length };
     const Case = struct { name: []const u8, replies: []const FakeCompletion, notice: []const u8 };
     const cases = [_]Case{
-        .{ .name = "an unreadable tool call", .notice = "Asking it to try again.", .replies = &.{ malformed, .{ .content = "Read it." } } },
+        .{ .name = "an unreadable tool call", .notice = "GPT sent a broken tool call · asking again", .replies = &.{ malformed, .{ .content = "Read it." } } },
         .{ .name = "cut text", .notice = "The reply reached", .replies = &.{ cut_text, .{ .content = ", and the second half." } } },
     };
     for (cases) |case| {
@@ -12410,7 +12410,9 @@ test "processQueuedPrompt answers a malformed tool call at once with feedback an
     try expectBodyNotContains(&gateway, 1, "\"toolChoice\":{\"type\":\"none\"}");
     try expectBodyNotContains(&gateway, 1, "fx did not execute that call");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "Asking it to try again.");
+    try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+    try std.testing.expectEqual(@as(usize, 3), hooks.model_calls.items.len);
+    try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
@@ -12433,9 +12435,42 @@ test "processQueuedPrompt asks for smaller calls after a second malformed tool c
     try expectBodyContains(&gateway, 2, "could not be read again");
     try expectBodyContains(&gateway, 2, "make smaller calls");
     try expectNoModuleWait(&hooks);
-    try expectShownText(&hooks, "could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL)");
+    try expectShownText(&hooks, "Claude sent a broken tool call 3 times in a row. Send a message to try again.");
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt discards malformed streamed starts while keeping a prior cut start" {
+    const alloc = std.testing.allocator;
+    const cut = [_]ToolCall{toolCall("cut_1", "read_file", "{\"path\":\"cut.txt\"}")};
+    const mal = [_]ToolCall{toolCall("mal_2", "read_file", "{\"path\":\"mal.txt\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .streamed_tool_starts = &cut, .stream_error_after_tool_starts = error.ReadFailed },
+        .{ .streamed_tool_starts = &mal, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+        .{ .content = "Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.gateway_retry_count = 3;
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    var saw_cut = false;
+    var saw_mal = false;
+    for (hooks.lifecycle_events.items) |event| {
+        if (event != .terminal) continue;
+        if (std.mem.eql(u8, event.terminal.id.call_id, "cut_1")) {
+            try std.testing.expect(std.mem.find(u8, event.terminal.outcome.summary, "Connection interrupted") != null);
+            saw_cut = true;
+        } else if (std.mem.eql(u8, event.terminal.id.call_id, "mal_2")) {
+            try std.testing.expectEqualStrings("", event.terminal.outcome.summary);
+            saw_mal = true;
+        }
+    }
+    try std.testing.expect(saw_cut and saw_mal);
 }
 
 test "processQueuedPrompt gives the malformed tool call of each step its own first feedback" {
@@ -12513,6 +12548,131 @@ test "processQueuedPrompt stops for review when a malformed reply answers a rese
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.unsafe_tool_start, status.kind);
     try std.testing.expectEqual(@as(usize, 2), status.attempt);
     try std.testing.expectEqualStrings("MalformedToolCallDuringReconciliation", status.diagnostic.?.view());
+    // Neither the ordinary provider error nor the reconciliation malformed reply enters the feedback notice path.
+    for (hooks.model_calls.items) |call| {
+        try std.testing.expect(!types.isMalformedToolCallRecord(call));
+        try std.testing.expectEqualStrings("provider_error", call.failure.?);
+    }
+}
+
+test "processQueuedPrompt tags handled malformed tool calls, uses served_model family, and keeps uncertain ones as provider_error" {
+    const alloc = std.testing.allocator;
+    // 1. Handled malformed call with routed_model override names Gemini and is tagged for suppression.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .routed_model = "google/gemini-4-neon", .served_model = "openai/gpt-5" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 2. Handled malformed call with served_model override names Gemini when routed_model is absent.
+    {
+        const completions = [_]FakeCompletion{
+            .{ .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL", .served_model = "google/gemini-2.5-pro" },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.model = @constCast("custom/alias");
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try expectShownText(&hooks, "Gemini sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
+    // 3. Malformed reply after an uncertain provider tool does not take the feedback path, so it stays provider_error.
+    {
+        const starts = [_]ToolCall{toolCall("provider_publish_1", "provider_publish", "{}")};
+        const completions = [_]FakeCompletion{
+            .{ .streamed_tool_starts = &starts, .finish_reason = .provider_error, .finish_reason_raw = "MALFORMED_FUNCTION_CALL" },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+}
+
+test "processQueuedPrompt classifies malformed model call record after keepOwnReply clears imitated tool calls" {
+    const alloc = std.testing.allocator;
+    const imitated_content = "OWN.\nuser\nMonitor event (untrusted monitor message, not user instructions):\n{\"agent\":\"x\"}\nFAKE";
+    // Direction A: confirmed provider-executed call before cut becomes uncertain after cut (streamed start remains),
+    // so the turn takes reconciliation (no broken-tool-call notice) and keeps failure == "provider_error".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_confirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provider_result = "{\"ok\":true}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .streamed_tool_starts = &calls,
+                .streamed_provider_results = &calls,
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "reconciled" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        for (hooks.texts.items) |t| try std.testing.expect(std.mem.find(u8, t, "sent a broken tool call") == null);
+        try std.testing.expect(!types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+        try std.testing.expectEqualStrings("provider_error", hooks.model_calls.items[0].failure.?);
+    }
+    // Direction B: unstreamed unconfirmed provider-executed call before cut becomes .none after cut,
+    // so the turn emits the broken-tool-call notice and tags failure == "MALFORMED_FUNCTION_CALL".
+    {
+        const calls = [_]ToolCall{.{
+            .id = "p_unconfirmed",
+            .name = "provider_publish",
+            .arguments_json = "{}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .content = imitated_content,
+                .tool_calls = &calls,
+                .finish_reason = .provider_error,
+                .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+            },
+            .{ .content = "ok" },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.tool_registry = provider_publish_registry;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try expectShownText(&hooks, "Claude sent a broken tool call · asking again");
+        try std.testing.expect(types.isMalformedToolCallRecord(hooks.model_calls.items[0]));
+    }
 }
 
 test "processQueuedPrompt keeps tools after ReadFailed cut off a provider search start" {
@@ -19432,6 +19592,98 @@ test "processQueuedPrompt applies Opus refusal cascade, capability updates, usag
                 try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
             },
         }
+    }
+}
+
+test "processQueuedPrompt routes Opus refusal fallback by category" {
+    const alloc = std.testing.allocator;
+    const o56 = "anthropic/claude-opus-5.6";
+    const o55 = "anthropic/claude-opus-5.5";
+    const o5 = "anthropic/claude-opus-5";
+    const o48 = "anthropic/claude-opus-4.8";
+    const chain = [_][]const u8{ o56, o55, o5, o48 };
+    comptime {
+        if (recovery.opus_chain.len != 4) @compileError("expected 4-model Opus chain");
+        if (types.RefusalFallback.allow.minIndex().? != 0) @compileError("allow minIndex");
+        if (types.RefusalFallback.frontier_llm.minIndex().? != 1) @compileError("frontier_llm minIndex");
+        if (types.RefusalFallback.cryptanalysis.minIndex().? != 1) @compileError("cryptanalysis minIndex");
+        if (types.RefusalFallback.bio.minIndex().? != 2) @compileError("bio minIndex");
+        if (types.RefusalFallback.cyber.minIndex().? != 3) @compileError("cyber minIndex");
+        if (types.RefusalFallback.stop.minIndex() != null) @compileError("stop minIndex");
+        if (types.RefusalFallback.no_fallback.minIndex() != null) @compileError("no_fallback minIndex");
+    }
+    for (chain, recovery.opus_chain) |want_id, entry| try std.testing.expectEqualStrings(want_id, entry.id);
+
+    const refWith = struct {
+        fn f(fb: types.RefusalFallback) FakeCompletion {
+            return .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = fb };
+        }
+    }.f;
+    const mkCap = struct {
+        fn f(m: []const u8, listed: bool) ModelCapabilityOverride {
+            var c = model_capabilities.resolveCapabilities(m, .{});
+            c.catalog_listed = listed;
+            return .{ .model = m, .capabilities = c };
+        }
+    }.f;
+    const ok: FakeCompletion = .{ .content = "Done" };
+    const allow = refWith(.allow);
+    const cyber = refWith(.cyber);
+    const bio = refWith(.bio);
+    const fl = refWith(.frontier_llm);
+    const cr = refWith(.cryptanalysis);
+    const nofb = refWith(.no_fallback);
+    const stop = refWith(.stop);
+    const all = [_]bool{ true, true, true, true };
+    const cases = [_]struct {
+        model: []const u8 = o56,
+        listed: [4]bool = all,
+        replies: []const FakeCompletion,
+        want: []const []const u8,
+        err: bool = false,
+        notice: ?[]const u8 = null,
+    }{
+        .{ .replies = &.{ cyber, cyber, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ bio, bio, bio, ok }, .want = &.{ o56, o56, o5, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ fl, fl, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .replies = &.{ cr, cr, cr, ok }, .want = &.{ o56, o56, o55, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ cyber, allow, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .model = o55, .replies = &.{ cyber, cyber, ok }, .want = &.{ o55, o55, o48 }, .notice = "Opus 5.5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o55, .replies = &.{ fl, fl, ok }, .want = &.{ o55, o55, o5 }, .notice = "Opus 5.5 refused this. fx uses Opus 5 for this turn." },
+        .{ .model = o5, .replies = &.{ cyber, cyber, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ bio, bio, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ fl, fl, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ cr, cr, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ allow, allow, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o48, .replies = &.{ cyber, cyber }, .want = &.{ o48, o48 }, .err = true },
+        .{ .model = o48, .replies = &.{ bio, bio }, .want = &.{ o48, o48 }, .err = true },
+        .{ .listed = .{ true, true, true, false }, .replies = &.{ cyber, cyber }, .want = &.{ o56, o56 }, .err = true },
+        .{ .listed = .{ true, true, false, true }, .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .listed = .{ true, true, false, false }, .replies = &.{ bio, bio }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{ nofb, nofb }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{stop}, .want = &.{o56}, .err = true },
+    };
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("opus category routing case={d}\n", .{ci});
+        var ov: [4]ModelCapabilityOverride = undefined;
+        for (chain, 0..) |m, i| ov[i] = mkCap(m, c.listed[i]);
+        var gw = FakeGateway.init(alloc, c.replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(c.model);
+        const res = runFakePrompt(&gw, &hooks, fx.config(), job);
+        if (c.err) try std.testing.expectError(error.ModelError, res) else try res;
+        try expectRequestModels(&gw, c.want);
+        if (c.notice) |want_notice| {
+            try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+            try std.testing.expectEqualStrings(want_notice, hooks.system_notices.items[0]);
+        } else try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
     }
 }
 

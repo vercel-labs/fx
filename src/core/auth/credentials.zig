@@ -1674,7 +1674,7 @@ fn refreshFxSessionKeepingUserInfo(
 fn refreshFxSessionSteps(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
-    mutation: *oauth_session.Mutation,
+    mutation: anytype,
     session: *oauth_session.Session,
     progress: *IssuerProgress,
     userinfo: *UserInfoEndpoint,
@@ -1733,14 +1733,17 @@ fn refreshFxSessionSteps(
         // The old record's checked account stays with the renewed tokens.
         .fx_account = session.fx_account,
     };
-    mutation.save(alloc, replacement) catch |err| {
+    const adopted = saveRefreshed(alloc, mutation, session, replacement, true) catch |err| {
         debug_trace.logf("auth", "fx login refresh save failed err={t}", .{err});
         if (err == error.SessionChanged) return err;
+        if (err == error.OAuthSessionRevisionConflict) return error.CredentialRefreshPersistenceUncertain;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         const settled = try settleFailedFxRefresh(alloc, mutation, session, progress, .save_failed, rotated_refresh_token);
         // The kept login holds the rotated token, so a later refresh can use it.
         if (settled == .keep_with_rotated_token) return error.CredentialRefreshNotSaved;
         return error.CredentialRefreshPersistenceUncertain;
     };
+    if (adopted) return;
 
     secret.zeroAndFree(alloc, session.access_token);
     session.access_token = refreshed.access_token;
@@ -1759,6 +1762,47 @@ fn refreshFxSessionSteps(
     refreshed.token_type = &.{};
 
     session.expires_at_ms = expires_at_ms;
+}
+
+/// Saves `updated` over `session.*`. On `OAuthSessionRevisionConflict`,
+/// reloads once: when the reloaded record keeps the same owner and base
+/// refresh token, merges `updated`'s token fields (or only `refresh_token`
+/// when `full` is false) onto it and retries once; when it already holds
+/// `updated.refresh_token`, adopts it without writing again and returns
+/// `true`. Otherwise returns the conflict error without a second write.
+/// Replaces the caller-owned `session.*` whenever a conflict recovers.
+fn saveRefreshed(
+    alloc: std.mem.Allocator,
+    mutation: anytype,
+    session: *oauth_session.Session,
+    updated: oauth_session.Session,
+    full: bool,
+) !bool {
+    const err = if (mutation.save(alloc, updated)) return false else |e| e;
+    if (err != error.OAuthSessionRevisionConflict) return err;
+    var latest = (mutation.load(alloc) catch |e| return if (e == error.OutOfMemory) e else err) orelse return err;
+    errdefer latest.deinit(alloc);
+    if (!std.mem.eql(u8, latest.issuer, session.issuer) or
+        !std.mem.eql(u8, latest.client_id, session.client_id) or
+        !oauth_session.optionalBytesEqual(latest.account_id, session.account_id) or
+        !oauth_session.optionalBytesEqual(latest.fx_account, session.fx_account)) return err;
+    var adopted = false;
+    if (std.mem.eql(u8, latest.refresh_token, session.refresh_token)) {
+        var merged = latest;
+        merged.refresh_token = updated.refresh_token;
+        if (full) {
+            merged.access_token = updated.access_token;
+            merged.expires_at_ms = updated.expires_at_ms;
+            merged.scope = updated.scope;
+            merged.token_type = updated.token_type;
+        }
+        mutation.save(alloc, merged) catch |e| return if (e == error.OutOfMemory) e else err;
+    } else if (std.mem.eql(u8, latest.refresh_token, updated.refresh_token)) {
+        adopted = true;
+    } else return err;
+    session.deinit(alloc);
+    session.* = latest;
+    return adopted;
 }
 
 /// How far a request to the issuer got, for its `/trace` record.
@@ -1783,8 +1827,8 @@ fn fxRefreshFailure(err: anyerror) login_plan.RefreshFailure {
 /// refresh token the issuer rotated that nothing has saved, if any.
 fn settleFailedFxRefresh(
     alloc: std.mem.Allocator,
-    mutation: *oauth_session.Mutation,
-    session: *const oauth_session.Session,
+    mutation: anytype,
+    session: *oauth_session.Session,
     progress: *IssuerProgress,
     failure: login_plan.RefreshFailure,
     rotated: ?[]u8,
@@ -1801,7 +1845,7 @@ fn settleFailedFxRefresh(
         .keep_with_rotated_token => {
             var kept = session.*;
             kept.refresh_token = rotated.?;
-            mutation.save(alloc, kept) catch |err| {
+            _ = saveRefreshed(alloc, mutation, session, kept, false) catch |err| {
                 debug_trace.logf("auth", "fx login rotated refresh token not saved err={t}", .{err});
                 return error.CredentialRefreshPersistenceUncertain;
             };
@@ -1812,7 +1856,7 @@ fn settleFailedFxRefresh(
 
 fn retire_fx_session(
     alloc: std.mem.Allocator,
-    mutation: *oauth_session.Mutation,
+    mutation: anytype,
     session: *const oauth_session.Session,
 ) !void {
     keepRetiredTeam(alloc, mutation, session);
@@ -1826,7 +1870,7 @@ fn retire_fx_session(
 /// returned.
 fn keepRetiredTeam(
     alloc: std.mem.Allocator,
-    mutation: *oauth_session.Mutation,
+    mutation: anytype,
     session: *const oauth_session.Session,
 ) void {
     if (oauth_session.hasKeepableTeam(session.team_id, session.team_slug)) {
@@ -4545,4 +4589,515 @@ test "loadStoredSource and sourceExists resolve a bound team-slug login after an
     var resolved = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
     defer resolved.deinit(alloc);
     try std.testing.expectEqualStrings("new-id-token", resolved.token);
+}
+
+const FakeHostOAuthStore = struct {
+    const js_host = @import("js_host_auth.zig");
+
+    alloc: std.mem.Allocator,
+    record: ?[]u8 = null,
+    rev: u32 = 1,
+    next_rev: u32 = 2,
+    load_count: usize = 0,
+    commit_count: usize = 0,
+    expected_revs: [4]?[]u8 = .{ null, null, null, null },
+    fail_first_with: ?anyerror = null,
+    before_commit_1: ?[]const u8 = null,
+    before_commit_1_clear: bool = false,
+    before_commit_1_bump: bool = false,
+    before_commit_2: ?[]const u8 = null,
+    before_commit_2_clear: bool = false,
+    before_commit_2_bump: bool = false,
+
+    fn init(alloc: std.mem.Allocator, initial: []const u8) !FakeHostOAuthStore {
+        return .{
+            .alloc = alloc,
+            .record = try alloc.dupe(u8, initial),
+        };
+    }
+
+    fn deinit(self: *FakeHostOAuthStore) void {
+        if (self.record) |bytes| self.alloc.free(bytes);
+        for (&self.expected_revs) |*slot| {
+            if (slot.*) |bytes| self.alloc.free(bytes);
+            slot.* = null;
+        }
+        self.* = undefined;
+    }
+
+    fn provider(self: *FakeHostOAuthStore) js_host.SessionStore {
+        return .{
+            .context = self,
+            .load_fn = load,
+            .commit_fn = commit,
+            .remove_fn = remove,
+        };
+    }
+
+    fn setRecord(self: *FakeHostOAuthStore, next: ?[]const u8) !void {
+        const copy = if (next) |bytes| try self.alloc.dupe(u8, bytes) else null;
+        if (self.record) |old| self.alloc.free(old);
+        self.record = copy;
+        if (copy == null) {
+            self.rev = 0;
+        } else {
+            self.rev = self.next_rev;
+            self.next_rev += 1;
+        }
+    }
+
+    fn load(raw: ?*anyopaque, alloc: std.mem.Allocator) !?js_host.StoredSession {
+        const self: *FakeHostOAuthStore = @ptrCast(@alignCast(raw.?));
+        self.load_count += 1;
+        const rec = self.record orelse return null;
+        const bytes = try alloc.dupe(u8, rec);
+        errdefer secret.zeroAndFree(alloc, bytes);
+        const rev_str = try alloc.print("{d}", .{self.rev});
+        return .{ .bytes = bytes, .revision = rev_str };
+    }
+
+    fn commit(raw: ?*anyopaque, alloc: std.mem.Allocator, bytes: []const u8, expected: ?[]const u8) ![]u8 {
+        const self: *FakeHostOAuthStore = @ptrCast(@alignCast(raw.?));
+        const idx = self.commit_count;
+        self.commit_count += 1;
+        if (idx < self.expected_revs.len) {
+            if (expected) |val| self.expected_revs[idx] = try self.alloc.dupe(u8, val);
+        }
+        if (idx == 0) {
+            if (self.before_commit_1_clear) {
+                try self.setRecord(null);
+            } else if (self.before_commit_1) |next| {
+                try self.setRecord(next);
+            } else if (self.before_commit_1_bump and self.record != null) {
+                self.rev = self.next_rev;
+                self.next_rev += 1;
+            }
+            if (self.fail_first_with) |err| return err;
+        } else if (idx == 1) {
+            if (self.before_commit_2_clear) {
+                try self.setRecord(null);
+            } else if (self.before_commit_2) |next| {
+                try self.setRecord(next);
+            } else if (self.before_commit_2_bump and self.record != null) {
+                self.rev = self.next_rev;
+                self.next_rev += 1;
+            }
+        }
+        if (self.rev == 0) {
+            if (expected != null) return error.OAuthSessionRevisionConflict;
+        } else {
+            var buf: [16]u8 = undefined;
+            const cur = std.mem.print(&buf, "{d}", .{self.rev}) catch unreachable;
+            if (expected == null or !std.mem.eql(u8, expected.?, cur)) {
+                return error.OAuthSessionRevisionConflict;
+            }
+        }
+        const copy = try self.alloc.dupe(u8, bytes);
+        errdefer self.alloc.free(copy);
+        const rev_str = try alloc.print("{d}", .{self.next_rev});
+        if (self.record) |old| self.alloc.free(old);
+        self.record = copy;
+        self.rev = self.next_rev;
+        self.next_rev += 1;
+        return rev_str;
+    }
+
+    fn remove(raw: ?*anyopaque, _: ?[]const u8) !js_host.RemoveOutcome {
+        const self: *FakeHostOAuthStore = @ptrCast(@alignCast(raw.?));
+        if (self.record == null) return .missing;
+        try self.setRecord(null);
+        return .deleted;
+    }
+};
+
+fn testHostSessionJson(
+    alloc: std.mem.Allocator,
+    client_id: []const u8,
+    access: []const u8,
+    refresh: []const u8,
+    team_id: ?[]const u8,
+    team_slug: ?[]const u8,
+    account_id: ?[]const u8,
+    fx_account: ?[]const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print(
+        "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"{s}\",\"access_token\":\"{s}\",\"refresh_token\":\"{s}\",\"expires_at_ms\":1,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"",
+        .{ client_id, access, refresh },
+    );
+    if (team_id) |v| try w.print(",\"team_id\":\"{s}\"", .{v});
+    if (team_slug) |v| try w.print(",\"team_slug\":\"{s}\"", .{v});
+    if (account_id) |v| try w.print(",\"account_id\":\"{s}\"", .{v});
+    if (fx_account) |v| try w.print(",\"fx_account\":\"{s}\"", .{v});
+    try w.writeAll("}\n");
+    return out.toOwnedSlice();
+}
+
+fn testRunHostRefresh(
+    alloc: std.mem.Allocator,
+    store: *FakeHostOAuthStore,
+    token_body: []const u8,
+    session_out: *oauth_session.Session,
+) !void {
+    var mutation = oauth_session.HostMutation.init(store.provider());
+    defer mutation.deinit();
+    session_out.* = (try mutation.load(alloc)) orelse return error.TestExpectedSavedLogin;
+    var probe = FxLoginRefreshProbe{ .token_body = token_body };
+    var userinfo: UserInfoEndpoint = .{};
+    defer userinfo.deinit(alloc);
+    var progress: IssuerProgress = .{};
+    try refreshFxSessionSteps(alloc, probe.provider(), &mutation, session_out, &progress, &userinfo);
+}
+
+test "fx login refresh retries once on revision conflict after a concurrent team switch" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    const switched = try testHostSessionJson(alloc, "client", "a1", "r1", "team_2", "slug-2", null, null);
+    defer alloc.free(switched);
+    var store = try FakeHostOAuthStore.init(alloc, initial);
+    defer store.deinit();
+    store.before_commit_1 = switched;
+
+    var session: oauth_session.Session = undefined;
+    defer session.deinit(alloc);
+    try testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session);
+
+    try std.testing.expectEqual(@as(usize, 2), store.commit_count);
+    try std.testing.expectEqual(@as(usize, 2), store.load_count);
+    try std.testing.expectEqual(@as(u32, 3), store.rev);
+    try std.testing.expectEqualStrings("1", store.expected_revs[0].?);
+    try std.testing.expectEqualStrings("2", store.expected_revs[1].?);
+    try std.testing.expectEqualStrings("a2", session.access_token);
+    try std.testing.expectEqualStrings("r2", session.refresh_token);
+    try std.testing.expectEqualStrings("team_2", session.team_id.?);
+    try std.testing.expectEqualStrings("slug-2", session.team_slug.?);
+
+    var saved = try oauth_session.parse(alloc, store.record.?);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("a2", saved.access_token);
+    try std.testing.expectEqualStrings("r2", saved.refresh_token);
+    try std.testing.expectEqualStrings("team_2", saved.team_id.?);
+    try std.testing.expectEqualStrings("slug-2", saved.team_slug.?);
+}
+
+test "fx login partial refresh retries once on revision conflict and keeps latest team and access token" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    const switched = try testHostSessionJson(alloc, "client", "a1-newer", "r1", "team_2", "slug-2", null, null);
+    defer alloc.free(switched);
+    var store = try FakeHostOAuthStore.init(alloc, initial);
+    defer store.deinit();
+    store.before_commit_1 = switched;
+
+    var session: oauth_session.Session = undefined;
+    defer session.deinit(alloc);
+    try std.testing.expectError(
+        error.InvalidOAuthResponse,
+        testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":0,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session),
+    );
+    try std.testing.expectEqual(@as(usize, 2), store.commit_count);
+    try std.testing.expectEqual(@as(u32, 3), store.rev);
+
+    var saved = try oauth_session.parse(alloc, store.record.?);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("a1-newer", saved.access_token);
+    try std.testing.expectEqualStrings("r2", saved.refresh_token);
+    try std.testing.expectEqualStrings("team_2", saved.team_id.?);
+}
+
+test "fx login refresh does not resurrect logged-out or overwrite corrupt session on conflict" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    const body = "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}";
+
+    {
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+        store.before_commit_1_clear = true;
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, testRunHostRefresh(alloc, &store, body, &session));
+        try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+        try std.testing.expect(store.record == null);
+    }
+    {
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+        store.before_commit_1 = "{corrupt";
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, testRunHostRefresh(alloc, &store, body, &session));
+        try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+        try std.testing.expectEqualStrings("{corrupt", store.record.?);
+    }
+}
+
+test "fx login refresh refuses foreign account or third rotation on conflict" {
+    const alloc = std.testing.allocator;
+    const body = "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}";
+    const Case = struct {
+        init_acct: ?[]const u8,
+        init_fx: ?[]const u8,
+        client: []const u8,
+        rt: []const u8,
+        acct: ?[]const u8,
+        fx: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .init_acct = "acct_1", .init_fx = null, .client = "client", .rt = "r1", .acct = "acct_2", .fx = null },
+        .{ .init_acct = "acct_1", .init_fx = null, .client = "client", .rt = "r1", .acct = null, .fx = null },
+        .{ .init_acct = null, .init_fx = "acct_1", .client = "client", .rt = "r1", .acct = null, .fx = "acct_2" },
+        .{ .init_acct = null, .init_fx = null, .client = "client", .rt = "r1", .acct = null, .fx = "acct_2" },
+        .{ .init_acct = null, .init_fx = null, .client = "other-client", .rt = "r1", .acct = null, .fx = null },
+        .{ .init_acct = null, .init_fx = null, .client = "client", .rt = "r3", .acct = null, .fx = null },
+    };
+    for (cases) |c| {
+        const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", c.init_acct, c.init_fx);
+        defer alloc.free(initial);
+        const concurrent = try testHostSessionJson(alloc, c.client, "a3", c.rt, "team_2", "slug-2", c.acct, c.fx);
+        defer alloc.free(concurrent);
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+        store.before_commit_1 = concurrent;
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, testRunHostRefresh(alloc, &store, body, &session));
+        try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+        try std.testing.expectEqualStrings(concurrent, store.record.?);
+    }
+}
+
+test "fx login refresh adopts same rotated token without saving again and merges non-rotating" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    {
+        const already = try testHostSessionJson(alloc, "client", "a3", "r2", "team_2", "slug-2", null, null);
+        defer alloc.free(already);
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+        store.before_commit_1 = already;
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        try testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session);
+        try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+        try std.testing.expectEqualStrings("a3", session.access_token);
+        try std.testing.expectEqualStrings("r2", session.refresh_token);
+        try std.testing.expectEqualStrings("team_2", session.team_id.?);
+    }
+    {
+        const switched = try testHostSessionJson(alloc, "client", "a1", "r1", "team_2", "slug-2", null, null);
+        defer alloc.free(switched);
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+        store.before_commit_1 = switched;
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        try testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r1\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session);
+        try std.testing.expectEqual(@as(usize, 2), store.commit_count);
+        try std.testing.expectEqualStrings("a2", session.access_token);
+        try std.testing.expectEqualStrings("r1", session.refresh_token);
+        try std.testing.expectEqualStrings("team_2", session.team_id.?);
+    }
+}
+
+test "fx login refresh retries rotated token save after a non-conflict failure and team switch" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    const switched = try testHostSessionJson(alloc, "client", "a1", "r1", "team_2", "slug-2", null, null);
+    defer alloc.free(switched);
+    var store = try FakeHostOAuthStore.init(alloc, initial);
+    defer store.deinit();
+    store.fail_first_with = error.OAuthSessionStoreUnavailable;
+    store.before_commit_2 = switched;
+
+    var session: oauth_session.Session = undefined;
+    defer session.deinit(alloc);
+    try std.testing.expectError(
+        error.CredentialRefreshNotSaved,
+        testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session),
+    );
+    try std.testing.expectEqual(@as(usize, 3), store.commit_count);
+    var saved = try oauth_session.parse(alloc, store.record.?);
+    defer saved.deinit(alloc);
+    try std.testing.expectEqualStrings("r2", saved.refresh_token);
+    try std.testing.expectEqualStrings("team_2", saved.team_id.?);
+}
+
+test "fx login refresh stops after one retry on double revision conflict" {
+    const alloc = std.testing.allocator;
+    const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", null, null);
+    defer alloc.free(initial);
+    const second = try testHostSessionJson(alloc, "client", "a1", "r1", "team_2", "slug-2", null, null);
+    defer alloc.free(second);
+    const third = try testHostSessionJson(alloc, "client", "a1", "r1", "team_3", "slug-3", null, null);
+    defer alloc.free(third);
+    var store = try FakeHostOAuthStore.init(alloc, initial);
+    defer store.deinit();
+    store.before_commit_1 = second;
+    store.before_commit_2 = third;
+    var session: oauth_session.Session = undefined;
+    defer session.deinit(alloc);
+    try std.testing.expectError(
+        error.CredentialRefreshPersistenceUncertain,
+        testRunHostRefresh(alloc, &store, "{\"access_token\":\"a2\",\"refresh_token\":\"r2\",\"expires_in\":3600,\"scope\":\"openid\",\"token_type\":\"Bearer\"}", &session),
+    );
+    try std.testing.expectEqual(@as(usize, 2), store.commit_count);
+    try std.testing.expectEqualStrings("1", store.expected_revs[0].?);
+    try std.testing.expectEqualStrings("2", store.expected_revs[1].?);
+    try std.testing.expectEqual(@as(u32, 3), store.rev);
+    try std.testing.expectEqualStrings(third, store.record.?);
+    try std.testing.expectEqualStrings("a1", session.access_token);
+    try std.testing.expectEqualStrings("team_1", session.team_id.?);
+}
+
+test "fx login refresh conflict fuzz holds across 256 seeded interleavings" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4f61757468526574);
+    const rand = prng.random();
+    const teams = [_]?[]const u8{ "team_1", "team_2", "team_3", null };
+    const Kind = enum {
+        none,
+        team_switch,
+        rev_bump,
+        logout,
+        corrupt,
+        foreign_acct,
+        foreign_fx,
+        foreign_client,
+        other_rot,
+        same_rot,
+    };
+    const kinds = std.enums.values(Kind);
+    for (0..256) |_| {
+        const k1 = kinds[rand.intRangeLessThan(usize, 0, kinds.len)];
+        const k2 = kinds[rand.intRangeLessThan(usize, 0, kinds.len)];
+        const partial = rand.boolean();
+        const non_rotating = rand.boolean() and k1 != .same_rot;
+        const t1 = teams[rand.intRangeLessThan(usize, 0, teams.len)];
+        const t2 = teams[rand.intRangeLessThan(usize, 0, teams.len)];
+        const next_rt = if (non_rotating) "r1" else "r2";
+        const body = try alloc.print(
+            "{{\"access_token\":\"a2\",\"refresh_token\":\"{s}\",\"expires_in\":{d},\"scope\":\"openid\",\"token_type\":\"Bearer\"}}",
+            .{ next_rt, if (partial) @as(u32, 0) else @as(u32, 3600) },
+        );
+        defer alloc.free(body);
+
+        const init_acct: ?[]const u8 = if (k1 == .foreign_acct) "u1" else null;
+        const init_fx: ?[]const u8 = if (k1 == .foreign_fx) "u1" else null;
+        const initial = try testHostSessionJson(alloc, "client", "a1", "r1", "team_1", "slug-1", init_acct, init_fx);
+        defer alloc.free(initial);
+        var store = try FakeHostOAuthStore.init(alloc, initial);
+        defer store.deinit();
+
+        var rec1: ?[]u8 = null;
+        defer if (rec1) |b| alloc.free(b);
+        switch (k1) {
+            .none => {},
+            .rev_bump => store.before_commit_1_bump = true,
+            .logout => store.before_commit_1_clear = true,
+            .corrupt => {
+                rec1 = try alloc.dupe(u8, "{bad");
+                store.before_commit_1 = rec1;
+            },
+            .team_switch => {
+                rec1 = try testHostSessionJson(alloc, "client", "a1", "r1", t1, t1, init_acct, init_fx);
+                store.before_commit_1 = rec1;
+            },
+            .foreign_acct => {
+                rec1 = try testHostSessionJson(alloc, "client", "a3", "r1", t1, t1, "u2", init_fx);
+                store.before_commit_1 = rec1;
+            },
+            .foreign_fx => {
+                rec1 = try testHostSessionJson(alloc, "client", "a3", "r1", t1, t1, init_acct, "u2");
+                store.before_commit_1 = rec1;
+            },
+            .foreign_client => {
+                rec1 = try testHostSessionJson(alloc, "other", "a3", "r1", t1, t1, init_acct, init_fx);
+                store.before_commit_1 = rec1;
+            },
+            .other_rot => {
+                rec1 = try testHostSessionJson(alloc, "client", "a3", "r3", t1, t1, init_acct, init_fx);
+                store.before_commit_1 = rec1;
+            },
+            .same_rot => {
+                rec1 = try testHostSessionJson(alloc, "client", "a3", next_rt, t1, t1, init_acct, init_fx);
+                store.before_commit_1 = rec1;
+            },
+        }
+        var rec2: ?[]u8 = null;
+        defer if (rec2) |b| alloc.free(b);
+        switch (k2) {
+            .none => {},
+            .rev_bump => store.before_commit_2_bump = true,
+            .logout => store.before_commit_2_clear = true,
+            .corrupt => {
+                rec2 = try alloc.dupe(u8, "{bad2");
+                store.before_commit_2 = rec2;
+            },
+            else => {
+                rec2 = try testHostSessionJson(alloc, "client", "a3", "r3", t2, t2, init_acct, init_fx);
+                store.before_commit_2 = rec2;
+            },
+        }
+
+        var session: oauth_session.Session = undefined;
+        defer session.deinit(alloc);
+        const result = testRunHostRefresh(alloc, &store, body, &session);
+        try std.testing.expect(store.commit_count >= 1 and store.commit_count <= 2);
+
+        switch (k1) {
+            .none => {
+                try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+                if (partial) try std.testing.expectError(error.InvalidOAuthResponse, result) else try result;
+                var saved = try oauth_session.parse(alloc, store.record.?);
+                defer saved.deinit(alloc);
+                try std.testing.expectEqualStrings(next_rt, saved.refresh_token);
+            },
+            .logout => {
+                try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, result);
+                try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+                try std.testing.expect(store.record == null);
+            },
+            .corrupt, .foreign_acct, .foreign_fx, .foreign_client, .other_rot => {
+                try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, result);
+                try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+                try std.testing.expectEqualStrings(rec1.?, store.record.?);
+            },
+            .same_rot => {
+                try std.testing.expectEqual(@as(usize, 1), store.commit_count);
+                if (partial) try std.testing.expectError(error.InvalidOAuthResponse, result) else try result;
+                try std.testing.expectEqualStrings(rec1.?, store.record.?);
+            },
+            .team_switch, .rev_bump => {
+                try std.testing.expectEqual(@as(usize, 2), store.commit_count);
+                if (k2 == .none) {
+                    if (partial) try std.testing.expectError(error.InvalidOAuthResponse, result) else try result;
+                    var saved = try oauth_session.parse(alloc, store.record.?);
+                    defer saved.deinit(alloc);
+                    try std.testing.expectEqualStrings(next_rt, saved.refresh_token);
+                    try std.testing.expectEqualStrings(if (partial) "a1" else "a2", saved.access_token);
+                    const want_team = if (k1 == .team_switch) t1 else "team_1";
+                    try std.testing.expect(oauth_session.optionalBytesEqual(want_team, saved.team_id));
+                    if (!partial) {
+                        try std.testing.expectEqualStrings("a2", session.access_token);
+                        try std.testing.expect(oauth_session.optionalBytesEqual(want_team, session.team_id));
+                    }
+                } else {
+                    try std.testing.expectError(error.CredentialRefreshPersistenceUncertain, result);
+                    if (k2 == .logout) {
+                        try std.testing.expect(store.record == null);
+                    } else if (rec2) |expected| {
+                        try std.testing.expectEqualStrings(expected, store.record.?);
+                    }
+                }
+            },
+        }
+    }
 }

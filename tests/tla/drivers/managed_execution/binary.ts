@@ -20,7 +20,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binary, parseToolResultJson, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, parseShellResult, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 // The model's clock for this driver: one tick is TickMs of the binary's
@@ -104,7 +104,7 @@ function shellResult(body: string, callId: string): Record<string, any> {
   for (const message of prompt) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<Record<string, unknown>>) {
-      if (part.type === "tool-result" && part.toolCallId === callId) return parseToolResultJson(part.output);
+      if (part.type === "tool-result" && part.toolCallId === callId) return parseShellResult(part.output);
     }
   }
   throw new Error(`missing tool result for ${callId}`);

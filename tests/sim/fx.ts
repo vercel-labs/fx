@@ -16,7 +16,7 @@ export type Setup = Options & { settings?: object; mode?: "ask" | "auto" | "full
   recordResults?: boolean;
   /// Writes each non-ping model request body to /box/run/req-<n>.json.
   saveRequests?: boolean };
-export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number };
+export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number; after?: string };
 export type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 export type Seen = { at: number; room: string; name: string; data: Record<string, any>; log?: string };
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
@@ -52,7 +52,7 @@ export class Fx {
     refuses: (status: number, body: object = {}, chat: "main" | "subagent" = "main") => void this.answers.push({ chat, status, body }),
     /// Answers the next `count` requests from `chat` with the content filter's
     /// finish reason, as a provider blocks a reply.
-    filters: (count = 1, chat: "main" | "subagent" = "subagent") => { for (let i = 0; i < count; i++) this.answers.push({ chat, finish: "content_filter" }); },
+    filters: (count = 1, chat: "main" | "subagent" = "subagent", opts?: { raw?: string; providerMetadata?: Record<string, unknown> }) => { for (let i = 0; i < count; i++) this.answers.push({ chat, finish: "content_filter", ...(opts?.raw ? { finishRaw: opts.raw } : {}), ...(opts?.providerMetadata ? { providerMetadata: opts.providerMetadata } : {}) }); },
     /// The models the gateway lists, in this order.
     models: (ids: ModelSpec[]) => void (this.modelList = ids),
   };

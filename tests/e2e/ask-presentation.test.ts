@@ -1151,8 +1151,8 @@ describe("fx ask presentation", () => {
     // quotes arrive escaped.
     const followUp = gateway.requests[1]!.body;
     expect(followUp).toContain("waited-done");
-    expect(followUp).toContain(JSON.stringify('"state":"completed"').slice(1, -1));
-    expect(followUp).not.toContain(JSON.stringify('"state":"running"').slice(1, -1));
+    expect(followUp).toContain("state=completed");
+    expect(followUp).not.toContain("state=running");
   }, 150_000);
 
   test("redirected and JSON stdout preserve raw assistant Markdown", async () => {
@@ -7256,4 +7256,182 @@ test("jwt_mask: outside seeded fuzz masks random bare and cut-short JWTs", async
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_j");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
   expect(trace, `trace: ${tracePath}`).toContain("kind=jwt");
+}, TIMEOUT * 3);
+
+test("single_url_rule: outside paths with parens, UTF-8 escapes, and plain non-http URIs stay visible while secrets mask", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: { web_fetch: { "domain:*": "deny" } } }));
+  const tracePath = join(home, "url-paths-trace.log");
+  const keepFree = [
+    "https://en.wikipedia.org/wiki/Zig_(programming_language)",
+    "[Zig](https://en.wikipedia.org/wiki/Zig_(programming_language))",
+    "(https://en.wikipedia.org/wiki/Zig_(programming_language))",
+    "https://de.wikipedia.org/wiki/K%C3%A4se",
+    "https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC",
+    "https://en.wikipedia.org/wiki/Caf%C3%A9_(disambiguation)",
+    "REDIS_URL=redis://localhost:6379",
+    "redis://localhost:6379/0",
+    "s3://bucket/path/to/file?versionId=abc",
+    "git+https://github.com/user/repo.git#semver:^5.0",
+    "https://github.com/user/repo.git#semver:^5.0",
+    "unix:///tmp/rex.sock",
+    "sqlite:///tmp/test.db",
+    "postgres:///mydb",
+    "s3://bucket/path?token=[redacted]",
+    "https://example.com/wiki/foo-sk-programming-guide_(1)",
+  ];
+  const maskFree = [
+    { in: "https://example.com/wiki/%73k-proj-0123456789abcdef", hide: "0123456789abcdef" },
+    { in: "https://example.com/wiki/K%C3%A4se(sk-proj-0123456789abcdef)", hide: "0123456789abcdef" },
+    { in: "https://example.com/wiki/K%C3%A4se%20sk-proj-0123456789abcdef", hide: "0123456789abcdef" },
+    { in: "https://example.com/wiki/a(b", hide: "a(b" },
+    { in: "https://example.com/wiki/a%C2%A0b", hide: "%C2%A0" },
+    { in: "https://example.com/wiki/a%E2%80%AEb", hide: "%E2%80%AE" },
+    { in: "https://example.com/p?key=name&sort=asc", hide: "name" },
+    { in: "https://example.com/p?sig=none", hide: "none" },
+    { in: "https://example.com/p?ref=\\u0061bc&x=1", hide: "\\u0061bc" },
+    { in: "redis://:tok_test_E1@h:6379", hide: "tok_test_E1" },
+    { in: "redis://localhost:99999", hide: "99999" },
+    { in: "postgres://user:", hide: "user:" },
+    { in: "s3://bucket/path?X-Amz-Signature=tok_test_E2", hide: "tok_test_E2" },
+    { in: 's3://bucket/path?token="tok_test_LEAK1"', hide: "tok_test_LEAK1" },
+    { in: 'redis://localhost:6379?password="tok_test_LEAK12"', hide: "tok_test_LEAK12" },
+    { in: "s3://bucket/path?password=!!!", hide: "password=!!!" },
+    { in: "git+https://sam:tok_test_E3@h/r.git#semver:^5.0", hide: "tok_test_E3" },
+    { in: "git+https://h/r.git#semver:^5.0&token=tok_test_E4", hide: "tok_test_E4" },
+  ];
+  const keepDisplay = [
+    "https://en.wikipedia.org/wiki/Zig_(programming_language)",
+    "https://de.wikipedia.org/wiki/K%C3%A4se",
+    "https://ja.wikipedia.org/wiki/%E6%9D%B1%E4%BA%AC",
+    "https://github.com/user/repo.git#semver:^5.0",
+  ];
+  const maskDisplay = [
+    { in: "https://example.com/wiki/%73k-proj-0123456789abcdef", want: "https://example.com/wiki/[redacted]" },
+    { in: "https://example.com/p?key=name&sort=asc", want: "https://example.com/p?key=[redacted]" },
+    { in: "https://example.com/p?sig=none", want: "https://example.com/p?sig=[redacted]" },
+  ];
+  const keepChunks = [keepFree.slice(0, 5), keepFree.slice(5, 11), keepFree.slice(11)];
+  const srv = startFakeGateway([
+    ...keepChunks.map((c) => badRequest(c.join(" "))),
+    ...maskFree.map((c) => badRequest(`m ${c.in}`)),
+    ...keepDisplay.map(() => fakeGatewayFinalText("ok\n")),
+    ...maskDisplay.map(() => fakeGatewayFinalText("ok\n")),
+    fakeGatewaySse([
+      { type: "tool-call", toolCallId: "wf_1", toolName: "web_fetch", input: { url: keepDisplay[0] } },
+      { type: "tool-call", toolCallId: "wf_2", toolName: "web_fetch", input: { url: keepDisplay[1] } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]),
+    fakeGatewayFinalText("done\n"),
+  ]);
+  gateways.push(srv);
+  const env = { ...gatewayEnv(home, srv), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const chunk of keepChunks) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    for (const item of chunk) expect(r.stderr, `missing ${item}; trace: ${tracePath}`).toContain(item);
+  }
+  for (const c of maskFree) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    expect(r.stdout + r.stderr, `leaked ${c.hide} for ${c.in}; trace: ${tracePath}`).not.toContain(c.hide);
+    expect(r.stderr, `trace: ${tracePath}`).toContain("[redacted]");
+  }
+  for (const u of keepDisplay) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+      cwd: workspace,
+      env: { ...env, FX_GATEWAY_BASE_URL: u, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/c" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(r.code, `trace: ${tracePath}`).toBe(0);
+    expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${u} is ignored:`);
+  }
+  for (const c of maskDisplay) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+      cwd: workspace,
+      env: { ...env, FX_GATEWAY_BASE_URL: c.in, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/c" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(r.code, `trace: ${tracePath}`).toBe(0);
+    expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${c.want} is ignored:`);
+  }
+  const wf = await runFx(["ask", "--stream-events", "--no-save", "--no-color", "fetch"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+  expect(wf.code, `trace: ${tracePath}`).toBe(0);
+  const events = wf.stdout.split("\n").filter((l) => l.length > 0).map((l) => JSON.parse(l));
+  expect(events.find((e) => e.type === "tool_start" && e.call_id === "wf_1")?.target).toBe(keepDisplay[0]);
+  expect(events.find((e) => e.type === "tool_start" && e.call_id === "wf_2")?.target).toBe(keepDisplay[1]);
+  const trace = readFileSync(tracePath, "utf8");
+  expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+}, TIMEOUT * 3);
+
+test("single_url_rule: outside seeded fuzz checks random path escapes, parens, and non-http URIs", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "url-paths-fuzz-trace.log");
+  const rng = mulberry32(0x20261231);
+  const badEsc = ["%73k-proj-0123456789abcdef", "%2F", "%3B", "%40", "%25C3%25A4", "%C2%A0", "%E2%80%AE", "%E2%80%8B", "%EF%BF%BD", "%C0%AF", "%ED%A0%80", "%FF", "%ZZ"];
+  const schemes = ["redis", "postgres", "s3", "amqp", "git+https"];
+  const badItems: string[] = [];
+  const goodItems: string[] = [];
+  for (let i = 0; i < 20; i++) {
+    const tag = `tok_test_u${i}_${Math.floor(rng() * 0xffff).toString(16)}`;
+    const sc = schemes[Math.floor(rng() * schemes.length)]!;
+    const esc = badEsc[Math.floor(rng() * badEsc.length)]!;
+    const port = 1000 + Math.floor(rng() * 60000);
+    badItems.push(
+      [
+        `https://example.com/wiki/a(sk-proj-${tag})`,
+        `https://example.com/wiki/x${esc}${tag}`,
+        `${sc}://u:${tag}@h:${port}/db`,
+        `${sc}://h:${tag}/db`,
+        `s3://bucket/p?X-Amz-Signature=${tag}`,
+        `${sc}://bucket/p?token="${tag}"`,
+        `git+https://h/r.git#semver:^1.0&token=${tag}`,
+      ][i % 7]!,
+    );
+    goodItems.push(
+      [
+        `https://example.com/wiki/Item_${i}_(ok)`,
+        `https://de.wikipedia.org/wiki/K%C3%A4se_${i}`,
+        `redis://localhost:${port}/${i}`,
+        `s3://bucket/p${i}?versionId=v${i}`,
+        `git+https://github.com/u/r${i}.git#semver:^${i + 1}.0`,
+      ][i % 5]!,
+    );
+  }
+  const batches: string[] = [];
+  for (const list of [badItems, goodItems]) {
+    let cur = "";
+    for (const item of list) {
+      if (cur && cur.length + 1 + item.length > 500) {
+        batches.push(cur);
+        cur = item;
+      } else {
+        cur = cur ? `${cur} ${item}` : item;
+      }
+    }
+    if (cur) batches.push(cur);
+  }
+  const badCount = batches.findIndex((b) => b.includes("Item_0_(ok)"));
+  const srv = startFakeGateway(batches.map(badRequest));
+  gateways.push(srv);
+  const env = { ...gatewayEnv(home, srv), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+  for (let i = 0; i < badCount; i++) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    expect(r.stdout + r.stderr, `trace: ${tracePath}`).not.toContain("tok_test_u");
+    expect(r.stderr, `trace: ${tracePath}`).toContain("[redacted]");
+  }
+  for (let i = badCount; i < batches.length; i++) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    for (const item of batches[i]!.split(" ")) expect(r.stderr, `missing ${item}; trace: ${tracePath}`).toContain(item);
+  }
+  const trace = readFileSync(tracePath, "utf8");
+  expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_u");
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);

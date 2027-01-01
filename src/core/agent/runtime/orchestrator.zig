@@ -192,7 +192,6 @@ test "empty reply notice names the provider's reason and the next step" {
 // (`tests/tla/agent_runtime/MalformedToolCall.tla` EveryStallGetsFeedback,
 // FeedbackRightAway, EndsAfterThird).
 const malformed_tool_call_max_feedbacks = 2;
-const malformed_tool_call_asking = "Asking it to try again.";
 
 /// What fx tells the model after its `attempt`-th malformed tool call in a
 /// step. `tool_name` is a registered tool the call named, or null.
@@ -208,11 +207,16 @@ fn malformedToolCallFeedback(arena: Allocator, attempt: usize, tool_name: ?[]con
     );
 }
 
-/// What fx shows when it asks the model again after a malformed tool call.
-const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
-    "The model's tool call could not be read (provider reason: {s}). {s}",
-    .{ types.malformed_function_call_reason, malformed_tool_call_asking },
-);
+/// What fx shows when a model's tool call could not be read: once per retry,
+/// and once the feedback budget is spent. Only maps to fixed family labels so
+/// untrusted model IDs cannot reach the terminal. Caller owns the result.
+noinline fn malformedToolCallNotice(arena: Allocator, model: []const u8, retries: bool) ![]const u8 {
+    const bare = if (std.mem.findScalarLast(u8, model, '/')) |i| model[i + 1 ..] else model;
+    const family = for ([_][2][]const u8{ .{ "gemini", "Gemini" }, .{ "claude", "Claude" }, .{ "gpt", "GPT" }, .{ "grok", "Grok" } }) |f| {
+        if (std.ascii.startsWithIgnoreCase(bare, f[0]) and (bare.len == f[0].len or bare[f[0].len] == '-' or bare[f[0].len] == '_')) break f[1];
+    } else "The model";
+    return std.mem.concat(arena, u8, &.{ family, if (retries) " sent a broken tool call · asking again" else std.fmt.comptimePrint(" sent a broken tool call {d} times in a row. Send a message to try again.", .{malformed_tool_call_max_feedbacks + 1}) });
+}
 
 /// What fx shows once in a chat for a model that takes no tools, with the model id.
 const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose a model that supports tools to read or edit files.";
@@ -220,13 +224,6 @@ const toolless_notice_format = "{s} can't use tools, so it replies in text only.
 /// What fx shows when it cannot send images to a model that takes no tools
 /// and has no image input, with the model id.
 const toolless_image_line_format = "{s} can't read images or use tools, so fx didn't send this message. Choose a model that supports images.";
-
-/// What fx shows once the feedback is spent: the turn failed, and the next
-/// step is the user's.
-const malformed_tool_call_failed_notice = std.fmt.comptimePrint(
-    "The model's tool call could not be read {d} times in a row (provider reason: {s}). {s}",
-    .{ malformed_tool_call_max_feedbacks + 1, types.malformed_function_call_reason, empty_reply_follow_up },
-);
 
 /// The tool a malformed reply's call named, when it is one fx knows; a name
 /// the provider made up stays out of the feedback.
@@ -249,14 +246,27 @@ test "malformed tool call feedback names the tool, then asks for smaller calls" 
         "Your tool call could not be read again (MALFORMED_FUNCTION_CALL), and fx did not run it. Long or deeply nested arguments often cause this: make smaller calls with short arguments, such as writing a large file in several steps, or answer in text.",
         try malformedToolCallFeedback(arena, 2, null),
     );
-    try std.testing.expectEqualStrings(
-        "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
-        malformed_tool_call_retry_notice,
-    );
-    try std.testing.expectEqualStrings(
-        "The model's tool call could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL). Continue with a follow-up prompt if needed.",
-        malformed_tool_call_failed_notice,
-    );
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "google/gemini-4-neon", "Gemini" },
+        .{ "google/gemini-2.5-pro", "Gemini" },
+        .{ "gemini-4-hydrogen", "Gemini" },
+        .{ "GOOGLE/GEMINI_4", "Gemini" },
+        .{ "anthropic/claude-opus-4-8", "Claude" },
+        .{ "openai/gpt-5", "GPT" },
+        .{ "xai/grok-4", "Grok" },
+        .{ "custom/geminix", "The model" },
+        .{ "my-org/custom-model", "The model" },
+        .{ "", "The model" },
+        .{ "google/gemini-4\x1b[31m", "Gemini" },
+        .{ "custom/bad\x1b[31m", "The model" },
+    };
+    for (cases) |c| {
+        const expected_retry = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call · asking again" });
+        const expected_fail = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call 3 times in a row. Send a message to try again." });
+        try std.testing.expectEqualStrings(expected_retry, try malformedToolCallNotice(arena, c[0], true));
+        try std.testing.expectEqualStrings(expected_fail, try malformedToolCallNotice(arena, c[0], false));
+    }
+    try std.testing.expectEqualStrings("Gemini sent a broken tool call \xc2\xb7 asking again", try malformedToolCallNotice(arena, "google/gemini-4-neon", true));
 }
 
 // A reply that goes on as the next message: fx keeps the model's own part and
@@ -7525,6 +7535,23 @@ fn appendRunningToolCalls(
     if (count > 0) try saveRunningCalls(deps, finalization, job, current_turn_messages, running[0..count], issuing.content);
 }
 
+/// Answers each local call of the newest step that an error left without a
+/// result, as the reader of the saved chat does after a crash, so a failed
+/// turn never forgets a command that ran (RULES D5). Returns whether it
+/// answered any.
+fn answerUnfinishedCalls(arena: Allocator, messages: *std.ArrayList(ChatMessage)) !bool {
+    const step = for (0..messages.items.len) |back| {
+        const index = messages.items.len - 1 - back;
+        if (messages.items[index].role == .assistant) break index;
+    } else return false;
+    const held = messages.items.len;
+    for (messages.items[step].tool_calls) |call| {
+        if (call.executionProvenance() != .fx_local or hasToolResult(messages.items[step + 1 ..], call.id)) continue;
+        try messages.append(arena, try runtime_tool_batch.toolResultMessage(arena, call, continuation.unfinished_call_output, null, .failure));
+    }
+    return messages.items.len > held;
+}
+
 fn saveRunningCalls(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -8213,6 +8240,224 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
         persistPromptAtStart(&deps, &finalization, &job, &.{});
         try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running));
         try std.testing.expect(!finalization.turn_saved);
+    }
+}
+
+test "answerUnfinishedCalls fills unanswered local calls in newest step only" {
+    const alloc = std.testing.allocator;
+    const local_c0: ToolCall = .{ .id = "c0", .name = "shell", .arguments_json = "{}" };
+    const local_c1: ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{}" };
+    const local_old: ToolCall = .{ .id = "old_c0", .name = "shell", .arguments_json = "{}" };
+    const provider_c: ToolCall = .{ .id = "p0", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+
+    // Empty messages.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 0), messages.items.len);
+    }
+
+    // No assistant message.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .system, .content = "sys" },
+            .{ .role = .user, .content = "hi" },
+        });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    }
+
+    // Assistant with 0 calls.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.append(alloc, .{ .role = .assistant, .content = "done" });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+    }
+
+    // All calls answered.
+    {
+        const calls = [_]ToolCall{local_c0};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+        });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    }
+
+    // Partial: c0 answered, c1 unanswered .fx_local; idempotent on 2nd call.
+    {
+        const calls = [_]ToolCall{ local_c0, local_c1 };
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+        try std.testing.expectEqualStrings("c0", messages.items[1].tool_call_id.?);
+        try std.testing.expectEqualStrings("ok", messages.items[1].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .success), messages.items[1].tool_result_status);
+        try std.testing.expectEqual(types.ChatRole.tool, messages.items[2].role);
+        try std.testing.expectEqualStrings("c1", messages.items[2].tool_call_id.?);
+        try std.testing.expectEqualStrings(continuation.unfinished_call_output, messages.items[2].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), messages.items[2].tool_result_status);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    }
+
+    // Unanswered .provider_executed call is skipped.
+    {
+        const calls = [_]ToolCall{provider_c};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.append(alloc, .{ .role = .assistant, .tool_calls = &calls });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+    }
+
+    // Multiple assistant steps: only newest step is inspected/answered.
+    {
+        const earlier_calls = [_]ToolCall{local_old};
+        const newest_calls = [_]ToolCall{local_c0};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &earlier_calls },
+            .{ .role = .assistant, .tool_calls = &newest_calls },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+        try std.testing.expectEqualStrings("c0", messages.items[2].tool_call_id.?);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    }
+    {
+        const earlier_calls = [_]ToolCall{local_old};
+        const newest_calls = [_]ToolCall{local_c1};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &earlier_calls },
+            .{ .role = .tool, .tool_call_id = "old_c0", .content = "old_ok", .tool_result_status = .success },
+            .{ .role = .assistant, .tool_calls = &newest_calls },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+        try std.testing.expectEqualStrings("old_ok", messages.items[1].content.?);
+        try std.testing.expectEqualStrings("c1", messages.items[3].tool_call_id.?);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+    }
+
+    // Trailing .user steering message after .tool still answers remaining calls in newest step.
+    {
+        const calls = [_]ToolCall{ local_c0, local_c1 };
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+            .{ .role = .user, .content = "steer" },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+        try std.testing.expectEqualStrings("c1", messages.items[3].tool_call_id.?);
+        try std.testing.expectEqualStrings(continuation.unfinished_call_output, messages.items[3].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), messages.items[3].tool_result_status);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+    }
+}
+
+test "answerUnfinishedCalls fixed-seed fuzz matches reference oracle" {
+    const alloc = std.testing.allocator;
+    const call_ids = [3][4][]const u8{
+        .{ "s0c0", "s0c1", "s0c2", "s0c3" },
+        .{ "s1c0", "s1c1", "s1c2", "s1c3" },
+        .{ "s2c0", "s2c1", "s2c2", "s2c3" },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed_f702_0001_0001);
+    const rng = prng.random();
+
+    for (0..500) |_| {
+        var step_calls: [3][4]ToolCall = undefined;
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+
+        const steps = rng.intRangeAtMost(usize, 1, 3);
+        var expected_ids: [4][]const u8 = undefined;
+        var expected_len: usize = 0;
+
+        for (0..steps) |s| {
+            if (rng.boolean()) {
+                try messages.append(alloc, .{
+                    .role = if (rng.boolean()) .user else .system,
+                    .content = "note",
+                });
+            }
+            const n = rng.intRangeAtMost(usize, 0, 4);
+            var is_local: [4]bool = undefined;
+            var answered: [4]bool = undefined;
+            for (0..n) |i| {
+                is_local[i] = rng.boolean();
+                answered[i] = rng.boolean();
+                step_calls[s][i] = if (is_local[i])
+                    .{ .id = call_ids[s][i], .name = "shell", .arguments_json = "{}" }
+                else
+                    .{ .id = call_ids[s][i], .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+            }
+            try messages.append(alloc, .{
+                .role = .assistant,
+                .tool_calls = step_calls[s][0..n],
+            });
+            for (0..n) |i| {
+                if (answered[i]) {
+                    try messages.append(alloc, .{
+                        .role = .tool,
+                        .tool_call_id = call_ids[s][i],
+                        .content = "done",
+                        .tool_result_status = .success,
+                    });
+                }
+                if (rng.intRangeAtMost(u8, 0, 2) == 0) {
+                    try messages.append(alloc, .{
+                        .role = if (rng.boolean()) .user else .system,
+                        .content = "interleaved",
+                    });
+                }
+            }
+            if (s == steps - 1) {
+                for (0..n) |i| {
+                    if (is_local[i] and !answered[i]) {
+                        expected_ids[expected_len] = call_ids[s][i];
+                        expected_len += 1;
+                    }
+                }
+            }
+        }
+
+        const before_len = messages.items.len;
+        const changed = try answerUnfinishedCalls(alloc, &messages);
+        try std.testing.expectEqual(expected_len > 0, changed);
+        try std.testing.expectEqual(before_len + expected_len, messages.items.len);
+        for (0..expected_len) |i| {
+            const appended = messages.items[before_len + i];
+            try std.testing.expectEqual(types.ChatRole.tool, appended.role);
+            try std.testing.expectEqualStrings(expected_ids[i], appended.tool_call_id.?);
+            try std.testing.expectEqualStrings(continuation.unfinished_call_output, appended.content.?);
+            try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), appended.tool_result_status);
+        }
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(before_len + expected_len, messages.items.len);
     }
 }
 
@@ -13725,6 +13970,12 @@ fn processQueuedPromptInner(
             finish_trace.finish("interrupted");
             return;
         }
+        // A turn stopped inside a step ends as interrupted, so the model also
+        // reads that it must not go on with it by itself.
+        const stopped_in_step = !sessionWriteFailure(err) and
+            endsSavedTurnAsFailed(finalization, finalization.request_closed) and
+            // On allocation failure, fall back to the existing failed-turn path, like `sessionWriteFailure` (RULES S6).
+            (answerUnfinishedCalls(arena, &within_turn_suffix) catch false);
         if (stop_state.retained_candidate != null and
             !stop_state.terminal_materializing and
             finalization.state == .open)
@@ -13759,7 +14010,7 @@ fn processQueuedPromptInner(
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
-            const committed = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
+            const committed = if (stopped_in_step) false else runtime_finalization.finishExecutionOnlyFailureIfNeeded(
                 deps,
                 finalization,
                 arena,
@@ -14540,6 +14791,12 @@ test "compactionSize applies text correction only when opaque_bytes is explicitl
             try std.testing.expect(correction == null);
         }
     }
+    agent.storeRequestTokenCalibration("gateway\x00m", .{
+        .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = 0 },
+        .exact_input_tokens = 5_000,
+        .ratio_only = true,
+    });
+    try std.testing.expect(compactionSize(&agent, .{}, 80, .gateway, "m").correction == null);
 }
 
 /// The sizes compaction works with for `provider`'s `model`, including what
@@ -14559,7 +14816,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0 and !cost.ratio_only) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
@@ -15902,7 +16159,8 @@ noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_reco
     var mode: runtime_request_recovery.Failure.Refusal = if (!std.mem.eql(u8, completion.finish_reason_raw.slice(), "refusal")) .none else if (completion.refusal_fallback == .stop) .stop else if (fb.start == null or job.provider != .gateway) .none else .retry_only;
     var next_idx: u2 = fb.pos;
     var fetched: ?*const model_capabilities.Capabilities = null;
-    if (mode == .retry_only and completion.refusal_fallback != .no_fallback and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[@as(usize, fb.pos) + 1 ..], @as(usize, fb.pos) + 1..) |entry, cand| {
+    const start = if (completion.refusal_fallback.minIndex()) |min_idx| @max(@as(usize, fb.pos) + 1, min_idx) else recovery_rules.opus_chain.len;
+    if (mode == .retry_only and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[start..], start..) |entry, cand| {
         if (rr.cancel_flag.load(.seq_cst)) return null;
         const c = rr.deps.resolve_model_capabilities(rr.deps.ctx, arena.*, entry.id) catch |err| if (err == error.Cancelled) break else return err;
         if (c.catalog_listed) {
@@ -17163,7 +17421,7 @@ fn processQueuedPromptLoop(
                             request_cost.text_tokens,
                             if (request_cost.image_identity != null) "true" else "false",
                             if (request_cost.image_identity != null and applicable_calibration != null) "true" else "false",
-                            compactor.traceOptUsize(&prior_input_buf, if (applicable_calibration) |calibration| calibration.exact_input_tokens else null),
+                            compactor.traceOptUsize(&prior_input_buf, if (applicable_calibration) |c| if (!c.ratio_only) c.exact_input_tokens else null else null),
                             compactor.traceOptUsize(&usable_buf, usable_tokens),
                             compactor.traceOptUsize(&compact_at_buf, compact_at_tokens),
                             job.agent_settings.auto_compact_percent,
@@ -17177,7 +17435,7 @@ fn processQueuedPromptLoop(
                         compactor.traceFailure(step_ctx, .overflow_without_compaction, "estimated_tokens={d} usable_tokens={s}", .{ request_cost.estimated_input_tokens, compactor.traceOptUsize(&usable_buf, usable_tokens) });
                         return error.ContextCapacityExceeded;
                     }
-                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if (request_cost.estimated_input_tokens > tokens) {
+                    if (!has_new_compactable_context) if (usable_tokens) |tokens| if ((if (applicable_calibration != null and applicable_calibration.?.ratio_only) measured_request_cost else request_cost).estimated_input_tokens > tokens) {
                         compactor.traceFailure(step_ctx, .no_compactable_context, "estimated_tokens={d} usable_tokens={d}", .{ request_cost.estimated_input_tokens, tokens });
                         return error.ContextCapacityExceeded;
                     };
@@ -17465,7 +17723,7 @@ fn processQueuedPromptLoop(
                             .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
                         );
                         if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
-                        agent.request_token_calibration = null;
+                        if (agent.request_token_calibration) |*c| c.cost.ratio_only = true;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
@@ -17681,6 +17939,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = repetition_retry.relaxed,
             };
+            var settled_record: types.ModelCallRecord = undefined;
             send: while (true) {
                 request_recovery.beginSend();
                 // Each send's trace record names its try, so a trace links a
@@ -18019,7 +18278,8 @@ fn processQueuedPromptLoop(
                     return err;
                 };
                 stream_result_set = true;
-                noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                settled_record = settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start);
+                if (stream_result == .failed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
@@ -18091,6 +18351,9 @@ fn processQueuedPromptLoop(
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
             }
+            // Classify and record completed calls after keepOwnReply (which may clear tool_calls) and before persistRecoveryCheckpoint.
+            if (stream_result == .completed and settled_record.outcome == .failed and !config.cancel_flag.load(.seq_cst) and recovery_strategy != .reconcile_tool and types.isMalformedToolCallFinish(streamCompletion(stream_result).finish_reason, streamCompletion(stream_result).finish_reason_raw) and @call(.never_inline, settledAttemptToolEvidence, .{ deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx }) != .uncertain) settled_record.failure = types.malformed_function_call_reason;
+            if (stream_result == .completed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
             if (streamCompletionPtr(&stream_result)) |completion| {
                 if (job.agent_settings.ultrafast_mode) {
@@ -18937,9 +19200,10 @@ fn processQueuedPromptLoop(
                             tool_name orelse "",
                             attempt_completion.tool_calls.len,
                         });
-                        // The streamed rows settle as calls that never ran.
-                        if (stream_ctx.saw_tool_start) recovery_has_unexecuted_tool_start = true;
+                        // Drop this attempt's streamed rows instead of settling them as interrupted.
+                        if (stream_ctx.saw_tool_start) try stream_ctx.provisional_statuses.finishUnmatchedStarts(deps, stream_ctx.alloc, arena, turn_id, &.{}, "");
                         try breakOpenStreamLine(deps, &stream_ctx);
+                        const notice = try malformedToolCallNotice(arena, attempt_completion.routed_model orelse attempt_completion.served_model orelse gateway_model, feedback);
                         if (!feedback) {
                             try finishFailedTurnWithNotice(
                                 deps,
@@ -18950,13 +19214,13 @@ fn processQueuedPromptLoop(
                                 &summary_accumulator,
                                 stop_state,
                                 &finish_trace,
-                                malformed_tool_call_failed_notice,
+                                notice,
                                 "malformed_tool_call",
                                 null,
                             );
                             return;
                         }
-                        try deps.push_text(deps.ctx, .{ .operational = malformed_tool_call_retry_notice });
+                        try deps.push_text(deps.ctx, .{ .operational = notice });
                         try deps.push_text(deps.ctx, .{ .operational = "\n" });
                         // The feedback stays in the turn, so a later request
                         // in it still explains the earlier stall.

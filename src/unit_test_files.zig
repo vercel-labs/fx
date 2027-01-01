@@ -254,6 +254,7 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/execution/child_env_fuzz_test.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");
@@ -613,6 +614,7 @@ test {
     _ = @import("core/shared/repo_path.zig");
     _ = @import("core/shared/select_watch.zig");
     _ = @import("core/shared/self_exe.zig");
+    _ = @import("core/shared/shell_result_format.zig");
     _ = @import("core/shared/signal_disposition.zig");
     _ = @import("core/shared/sort_utils.zig");
     _ = @import("core/shared/terminal_env.zig");

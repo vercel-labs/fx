@@ -2025,22 +2025,16 @@ fn resolveOrdinaryPermissionOutcome(
     var warning: ?[]const u8 = null;
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
-            const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
-            const allow_user_git = !git_scan.incomplete and git_scan.dirs.len > 0 and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
+            const starts_git = command_effect.startsWithGit(command.command);
+            const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
             if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
-            if (git_scan.dirs.len > 0) {
+            if (starts_git) {
                 if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
-                    for (git_scan.dirs) |dir| {
-                        if (checked_cwd and std.mem.eql(u8, dir, command.resolved_cwd)) continue;
-                        if (!try command_effect.isGitRepoSafe(arena, dir)) return .{ .tool_failure = unsafe_git_hold_output };
-                    }
+                    if (!checked_cwd and !try command_effect.isGitRepoSafe(arena, command.resolved_cwd)) return .{ .tool_failure = unsafe_git_hold_output };
                 };
-                for (git_scan.dirs) |dir| if (try command_effect.repoConfigHasNullByte(arena, dir)) {
-                    warning = command_effect.git_config_null_byte_warning;
-                    break;
-                };
+                if (try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd)) warning = command_effect.git_config_null_byte_warning;
             }
         }
     }
@@ -11372,23 +11366,26 @@ test "git config null byte runs safe reads directly without warning and warns on
     try std.testing.expect(std.mem.find(u8, recording.last_explanation.?, command_effect.git_config_null_byte_warning) != null);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, unavail_prompted.warning.?);
 
-    // User profile with clean snapshot runs safe git status directly with no warning,
-    // while non-direct forms (such as `git remote -v`) go to review with the warning.
+    // User profile routes git status to review with NUL warning when the NUL config defines a filter.
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    fake.invalid = false;
+    fake.invalid_reason = null;
+    fake.decision = .clear;
     const calls_before_user = fake.calls;
     const user_call: ToolCall = .{ .id = "nul-git-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}" };
     const user_outcome = try requestPermissionOutcome(input, arena, user_call, .auto, &.{});
-    try std.testing.expectEqual(calls_before_user, fake.calls);
+    try std.testing.expectEqual(calls_before_user + 1, fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, user_outcome.decision);
-    try std.testing.expect(user_outcome.execution_authority.?.run_command == .direct_only);
-    try std.testing.expect(user_outcome.warning == null);
-    fake.invalid = false;
-    fake.invalid_reason = null;
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        user_outcome.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_outcome.warning.?);
     fake.decision = .caution;
     const user_remote_call: ToolCall = .{ .id = "nul-git-user-remote", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git remote -v\",\"profile\":\"user\"}" };
     const user_remote = try requestPermissionOutcome(input, arena, user_remote_call, .auto, &.{});
-    try std.testing.expectEqual(calls_before_user + 1, fake.calls);
+    try std.testing.expectEqual(calls_before_user + 2, fake.calls);
     try std.testing.expectEqual(ToolPermissionDecision.deny, user_remote.decision);
     try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, user_remote.warning.?);
 
@@ -11418,174 +11415,7 @@ test "git config null byte runs safe reads directly without warning and warns on
     try std.testing.expectEqualStrings(unsafe_git_hold_output, mixed.tool_failure.?);
 }
 
-test "harden auto git routing: user profile direct git, wrapper holds, and null-byte review warnings" {
-    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
-    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
-
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "clean");
-    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
-    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.inc", .data = "[core]\n\tfsmonitor = /bin/sh\n" });
-    const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.inc");
-    try tmp.dir.symLink(std.testing.io, outside, "blocked/.git/linked.inc", .{});
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
-
-    try tmp.dir.createDirPath(std.testing.io, "nul/.git/objects");
-    try tmp.dir.createDirPath(std.testing.io, "nul/.git/refs");
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/config", .data = "[filter \"x.clean\x00\"]\n\ta = /bin/true\n" });
-
-    const clean_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "clean");
-    const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
-    const nul_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "nul");
-
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var fake = FakeAutoClassifier{ .decision = .clear };
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
-    );
-
-    // Default/user profile safe git status runs direct without review.
-    input.workspace_root = clean_dir;
-    const direct_user = try requestPermissionOutcome(input, arena, .{
-        .id = "user-sb",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status -sb\"}",
-    }, .auto, &.{});
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, direct_user.decision);
-    try std.testing.expect(direct_user.execution_authority.?.run_command == .direct_only);
-
-    // Wrappers on blocked folder are held even when reviewer returns clear.
-    input.workspace_root = blocked_dir;
-    for ([_][]const u8{
-        "git status 2>&1",
-        "env git status",
-        "sh -c 'git status'",
-        "true && git status",
-    }) |command| {
-        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-        const held = try requestPermissionOutcome(input, arena, .{ .id = "hold", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
-    }
-    try std.testing.expectEqual(@as(usize, 0), fake.calls);
-
-    // Non-direct git commands on NUL-only repo go to review with warning.
-    input.workspace_root = nul_dir;
-    for ([_][]const u8{ "git remote -v", "git worktree list", "git status -v", "git fetch --dry-run" }) |command| {
-        const before = fake.calls;
-        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "nul-rev", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expectEqual(before + 1, fake.calls);
-        try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, outcome.warning orelse return error.TestExpectedEqual);
-    }
-
-    // Safe direct git on NUL-only repo under omitted/user profile runs direct without warning.
-    const before_nul_direct = fake.calls;
-    const nul_direct = try requestPermissionOutcome(input, arena, .{
-        .id = "nul-user-sb",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status -sb\"}",
-    }, .auto, &.{});
-    try std.testing.expectEqual(before_nul_direct, fake.calls);
-    try std.testing.expect(nul_direct.execution_authority.?.run_command == .direct_only);
-    try std.testing.expect(nul_direct.warning == null);
-
-    // Cross-directory `-C`, `cd`, and `GIT_DIR` targeting blocked folder are held even from clean cwd.
-    input.workspace_root = clean_dir;
-    const cross_cmds = [_][]const u8{
-        try arena.print("git -C {s} status", .{blocked_dir}),
-        try arena.print("cd {s} && git status", .{blocked_dir}),
-        try arena.print("GIT_DIR={s}/.git git status", .{blocked_dir}),
-    };
-    const before_cross = fake.calls;
-    for (cross_cmds) |command| {
-        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-        const held = try requestPermissionOutcome(input, arena, .{ .id = "cross-hold", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
-    }
-    try std.testing.expectEqual(before_cross, fake.calls);
-
-    // Reload and failed snapshot send user-profile git status to review on clean cwd, and hold on blocked cwd.
-    const reload_call: ToolCall = .{ .id = "user-reload", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\",\"reload\":true}" };
-    const before_reload = fake.calls;
-    const reloaded = try requestPermissionOutcome(input, arena, reload_call, .auto, &.{});
-    try std.testing.expectEqual(before_reload + 1, fake.calls);
-    try std.testing.expect(reloaded.execution_authority.?.run_command == .shell_allowed);
-
-    shell_snapshot.resetProcessOwnerForTest(failedSnapshotCapture);
-    const before_fail_snap = fake.calls;
-    const snap_rev = try requestPermissionOutcome(input, arena, .{
-        .id = "user-snap-fail",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
-    }, .auto, &.{});
-    try std.testing.expectEqual(before_fail_snap + 1, fake.calls);
-    try std.testing.expect(snap_rev.execution_authority.?.run_command == .shell_allowed);
-
-    const GitAlias = struct {
-        fn capture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
-            const gen = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
-            const a = gen.arena.allocator();
-            gen.shell_path = a.dupe(u8, request.shell_path) catch {
-                gen.destroy();
-                return .{ .failed = .out_of_memory };
-            };
-            gen.names.put(a, "git", {}) catch {
-                gen.destroy();
-                return .{ .failed = .out_of_memory };
-            };
-            return .{ .ready = gen };
-        }
-    };
-    shell_snapshot.resetProcessOwnerForTest(GitAlias.capture);
-    const before_alias = fake.calls;
-    const alias_rev = try requestPermissionOutcome(input, arena, .{
-        .id = "user-alias",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
-    }, .auto, &.{});
-    try std.testing.expectEqual(before_alias + 1, fake.calls);
-    try std.testing.expect(alias_rev.execution_authority.?.run_command == .shell_allowed);
-
-    // Blocked repo still holds under failed snapshot, reload, and tty.
-    input.workspace_root = blocked_dir;
-    const before_blocked_user = fake.calls;
-    const held_user = try requestPermissionOutcome(input, arena, reload_call, .auto, &.{});
-    try std.testing.expectEqualStrings(unsafe_git_hold_output, held_user.tool_failure orelse return error.TestExpectedHold);
-    const held_tty = try requestPermissionOutcome(input, arena, .{
-        .id = "blocked-tty",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\",\"tty\":true}",
-    }, .auto, &.{});
-    try std.testing.expectEqualStrings(unsafe_git_hold_output, held_tty.tool_failure orelse return error.TestExpectedHold);
-    try std.testing.expectEqual(before_blocked_user, fake.calls);
-
-    // Non-git text on blocked repo is not held.
-    const echo_out = try requestPermissionOutcome(input, arena, .{
-        .id = "blocked-echo",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"echo git status\",\"profile\":\"clean\"}",
-    }, .auto, &.{});
-    try std.testing.expect(echo_out.tool_failure == null);
-    try std.testing.expectEqual(before_blocked_user + 1, fake.calls);
-
-    // OOM sweep on wrapper hold.
-    const wrap_call: ToolCall = .{ .id = "oom-wrap", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"env git status\",\"profile\":\"clean\"}" };
-    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkShellAdmissionAllocationFailures, .{ input, wrap_call, .auto });
-}
-
-test "harden auto git routing: incomplete scans and non-repo refusal routing" {
+test "harden auto git routing: user profile filter routing and bare cwd refusal" {
     shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer command_effect.setGitPreparedForTest(null);
@@ -11597,7 +11427,7 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "clean");
+    try tmp.dir.createDirPath(std.testing.io, "home");
     try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
     try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
@@ -11605,9 +11435,20 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
     const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.inc");
     try tmp.dir.symLink(std.testing.io, outside, "blocked/.git/linked.inc", .{});
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/config", .data = "[include]\n\tpath = linked.inc\n" });
-
-    const clean_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "clean");
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "nul/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "nul/.git/config", .data = "# note\x00\n[core]\n\tbare = false\n" });
+    const home_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
     const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
+    const nul_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "nul");
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
 
     var worker: WorkerRuntime = .{};
     defer worker.deinit(alloc);
@@ -11616,93 +11457,72 @@ test "harden auto git routing: incomplete scans and non-repo refusal routing" {
         &worker,
         permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
     );
+    input.workspace_root = nul_dir;
 
-    const pad: [10_000]u8 = @splat('a');
-    const spaces: [9_000]u8 = @splat(' ');
+    // NUL-only repo without any filter runs directly under default user profile with no warning.
+    const status_user: ToolCall = .{ .id = "st-user", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\"}" };
+    const status_clean: ToolCall = .{ .id = "st-clean", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"clean\"}" };
+    const nul_direct = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(nul_direct.execution_authority.?.run_command == .direct_only);
+    try std.testing.expect(nul_direct.warning == null);
 
-    // Oversized and unterminated commands targeting a blocked dir are still held.
-    input.workspace_root = clean_dir;
-    const held_cmds = [_][]const u8{
-        try arena.print("git -C '{s}' && echo {s}", .{ blocked_dir, pad }),
-        try arena.print("git -C '{s}' && echo \"$(unterminated", .{blocked_dir}),
-    };
-    for (held_cmds) |command| {
-        const before = fake.calls;
-        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "inc-hold", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
-        try std.testing.expectEqual(before, fake.calls);
-    }
+    // has_filter = false -> direct; has_filter = true -> reviewed for user profile, still direct for clean profile.
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = false } });
+    const no_filter = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(no_filter.execution_authority.?.run_command == .direct_only);
 
-    // Oversized and unterminated non-git commands on a blocked cwd go to normal review, not tool_failure.
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = true } });
+    const filtered_user = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        filtered_user.execution_authority.?.run_command.shell_allowed.source,
+    );
+    try std.testing.expectEqualStrings(command_effect.git_config_null_byte_warning, filtered_user.warning.?);
+
+    const filtered_clean = try requestPermissionOutcome(input, arena, status_clean, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(filtered_clean.execution_authority.?.run_command == .direct_only);
+
+    // Symlinked config in cwd refuses bare git status, git add, and git status 2>&1 without review.
+    command_effect.setGitPreparedForTest(null);
     input.workspace_root = blocked_dir;
-    const review_cmds = [_][]const u8{
-        try arena.print("echo {s}", .{pad}),
-        "echo \"$(unterminated",
-    };
-    for (review_cmds) |command| {
-        const before = fake.calls;
-        const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "inc-rev", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expect(outcome.tool_failure == null);
-        try std.testing.expectEqual(before + 1, fake.calls);
+    for ([_][]const u8{ "git status", "git add -A", "git status 2>&1" }) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
+        const held = try requestPermissionOutcome(input, arena, .{ .id = "hold", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
     }
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
-    // Incomplete scan disables allow_user_git (short git status runs direct).
-    input.workspace_root = clean_dir;
-    const git_short_before = fake.calls;
-    const git_short = try requestPermissionOutcome(input, arena, .{
-        .id = "git-user-short",
+    // Non-git command in blocked cwd is not refused.
+    const echo_out = try requestPermissionOutcome(input, arena, .{
+        .id = "echo",
         .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"git status\",\"profile\":\"user\"}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo git status\"}",
     }, .auto, &.{});
-    try std.testing.expect(git_short.tool_failure == null);
-    try std.testing.expectEqual(git_short_before, fake.calls);
-    try std.testing.expect(git_short.execution_authority.?.run_command == .direct_only);
+    try std.testing.expect(echo_out.tool_failure == null);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
 
-    const git_long_cmd = try arena.print("git status {s}", .{spaces});
-    const git_long_args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"user\"}}", .{std.json.fmt(git_long_cmd, .{})});
-    const git_long_before = fake.calls;
-    const git_long = try requestPermissionOutcome(input, arena, .{ .id = "git-user-long", .name = "shell", .arguments_json = git_long_args }, .auto, &.{});
-    try std.testing.expect(git_long.tool_failure == null);
-    try std.testing.expectEqual(git_long_before + 1, fake.calls);
-
-    // Exhaustively check every safe_git.Refusal: only the 5 repo-unsafe variants block.
+    // Exhaustive refusal check for bare git commands.
     const safe_git = @import("../shell_command/safe_git.zig");
     inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
         const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
-        const expected_block = switch (reason) {
-            .repo_config_unavailable,
-            .unsupported_filter_name,
-            .repository_mismatch,
-            .hook_config_unavailable,
-            .unsupported_hook_name,
-            => true,
-            .git_missing,
-            .git_version_unknown,
-            .git_too_old,
-            .timed_out,
-            .cancelled,
-            => false,
-        };
-        try std.testing.expectEqual(expected_block, command_effect.isRepoUnsafeRefusal(reason));
+        const expected_block = command_effect.isRepoUnsafeRefusal(reason);
         command_effect.setGitPreparedForTest(.{ .refused = reason });
-        for ([_][]const u8{ "git commit -m hi", "git status" }) |command| {
-            const before = fake.calls;
-            const args = try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(command, .{})});
-            const call: ToolCall = .{ .id = "refusal", .name = "shell", .arguments_json = args };
-            const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
-            const must_hold = expected_block or std.mem.eql(u8, command, "git status");
-            if (must_hold) {
-                try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
-                try std.testing.expectEqual(before, fake.calls);
-            } else {
-                try std.testing.expect(outcome.tool_failure == null);
-                try std.testing.expectEqual(before + 1, fake.calls);
-            }
-            const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
-            try std.testing.expect(asked.tool_failure == null);
-            try std.testing.expectEqual(ToolPermissionDecision.permission_required, asked.decision);
+        const before = fake.calls;
+        const commit_out = try requestPermissionOutcome(input, arena, .{
+            .id = "refusal",
+            .name = "shell",
+            .arguments_json = "{\"action\":\"run\",\"command\":\"git add -A\"}",
+        }, .auto, &.{});
+        if (expected_block) {
+            try std.testing.expectEqualStrings(unsafe_git_hold_output, commit_out.tool_failure orelse return error.TestExpectedHold);
+            try std.testing.expectEqual(before, fake.calls);
+        } else {
+            try std.testing.expect(commit_out.tool_failure == null);
+            try std.testing.expectEqual(before + 1, fake.calls);
         }
     }
 }

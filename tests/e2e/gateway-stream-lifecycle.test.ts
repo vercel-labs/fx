@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { processAlive as isProcessAlive } from "./process-alive";
-import { parseToolResultJson } from "./tool-result-json";
+import { parseShellResult, parseToolResultJson, tryParseShellResult, type ShellResult } from "./tool-result-json";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import {
   chmodSync,
@@ -1028,27 +1028,8 @@ function toolResultOutput(body: string, callId: string): string {
   return contentText(result.output);
 }
 
-// A shell result leaves out every field that is null or false.
-type ShellResult = {
-  session_id?: string;
-  state: string;
-  backend?: string;
-  persistence?: string;
-  output_delta: string;
-  output_truncated?: boolean;
-  output_terminal_safe?: true;
-  full_output_handle?: string;
-  exit_code?: number;
-  signal?: string;
-  termination_indeterminate?: true;
-  error?: string;
-  running_ms?: number;
-  quiet_ms?: number;
-  quiet_notice?: string;
-};
-
 function shellResult(body: string, callId: string): ShellResult {
-  return parseToolResultJson<ShellResult>(toolResultOutput(body, callId));
+  return parseShellResult(toolResultOutput(body, callId));
 }
 
 /** The text of tool result `callId` anywhere in the request, or null. */
@@ -7027,7 +7008,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedFailure);
+      const observedSnapshot = parseShellResult(observedFailure);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         termination_indeterminate: true,
@@ -7109,7 +7090,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      expect(parseToolResultJson(observedFailure)).toMatchObject({
+      expect(parseShellResult(observedFailure)).toMatchObject({
         state: "completed",
         exit_code: 0,
         output_incomplete: true,
@@ -7191,7 +7172,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedResult);
+      const observedSnapshot = parseShellResult(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -7271,7 +7252,7 @@ describe("gateway stream lifecycle", () => {
       expect(json.output).toContain("acknowledged without retry");
       expect(gateway.requestCount()).toBe(2);
       expect(readFileSync(effectPath, "utf8")).toBe("effect\n");
-      const observedSnapshot = parseToolResultJson(observedResult);
+      const observedSnapshot = parseShellResult(observedResult);
       expect(observedSnapshot).toMatchObject({
         state: "completed",
         exit_code: 0,
@@ -7896,7 +7877,7 @@ describe("gateway stream lifecycle", () => {
       const liveBytes = Buffer.byteLength(liveRaw, "utf8");
       expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(48 * 1024);
       expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
-      const parsed = JSON.parse(liveRaw) as ShellResult;
+      const parsed = parseShellResult(liveRaw);
       expect(parsed.exit_code).toBe(0);
       expect(parsed.output_truncated).toBeUndefined();
       expect(parsed.full_output_handle).toBeUndefined();
@@ -7992,7 +7973,7 @@ describe("gateway stream lifecycle", () => {
       const plainBytes = Buffer.byteLength(plainRaw, "utf8");
       expect(plainBytes).toBeGreaterThan(12 * 1024);
       expect(plainBytes).toBeLessThanOrEqual(16 * 1024);
-      expect((JSON.parse(plainRaw) as ShellResult).output_truncated).toBe(true);
+      expect(parseShellResult(plainRaw).output_truncated).toBe(true);
       expect(plainHandle).toMatch(handleRe);
       expect(Buffer.byteLength(plainPage, "utf8")).toBeLessThanOrEqual(64 * 1024);
       expect(plainPage).toContain("P90_HEAD");
@@ -8003,7 +7984,7 @@ describe("gateway stream lifecycle", () => {
 
       const escBytes = Buffer.byteLength(escRaw, "utf8");
       expect(escBytes).toBeLessThanOrEqual(64 * 1024);
-      const escParsed = JSON.parse(escRaw) as ShellResult;
+      const escParsed = parseShellResult(escRaw);
       expect(escParsed.output_truncated).toBeUndefined();
       expect(escParsed.output_terminal_safe).toBe(true);
       expect(escHandle).toMatch(handleRe);
@@ -8163,11 +8144,9 @@ describe("gateway stream lifecycle", () => {
                 continue;
               }
               const bytes = Buffer.byteLength(raw, "utf8");
-              let parsed: ShellResult;
-              try {
-                parsed = JSON.parse(raw) as ShellResult;
-              } catch {
-                failures.push(`${trial.label} noSave=${noSave}: invalid JSON bytes=${bytes}`);
+              const parsed = tryParseShellResult(raw);
+              if (!parsed) {
+                failures.push(`${trial.label} noSave=${noSave}: invalid shell result bytes=${bytes}`);
                 continue;
               }
               const truncated = parsed.output_truncated === true;
@@ -8890,7 +8869,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       if (gatewayObservationError) throw gatewayObservationError;
       expect(json.output).toContain("Combined timeout cleanup complete.");
       expect(gateway.requestCount()).toBe(3);
-      expect(parseToolResultJson(timeoutOutput)).toMatchObject({
+      expect(parseShellResult(timeoutOutput)).toMatchObject({
         state: "stopped",
         error: "TimeoutExpired",
       });
@@ -9906,8 +9885,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(running.output_delta).toContain("LINE0000_");
           expect(running.output_delta).toContain("LINE0999_");
           expect(running.output_delta).toContain("bytes omitted");
-          if (running.output_delta.includes("use full_output_handle")) {
-            issues.push(`${mode}: running result without full_output_handle still says "use full_output_handle"`);
+          if (running.output_delta.includes("use read_tool_result with handle")) {
+            issues.push(`${mode}: running result without handle still says "use read_tool_result with handle"`);
           }
           sessionId = running.session_id!;
           return shellStop("stop_big", sessionId);
@@ -10031,7 +10010,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             continue;
           }
           const markerLine = match[1]!;
-          expect(markerLine).toContain("use full_output_handle");
+          expect(markerLine).toContain("use read_tool_result with handle");
 
           const head = res.output_delta.slice(0, match.index);
           const tail = res.output_delta.slice(match.index + match[0].length);
@@ -10148,7 +10127,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body, [gA, gB]) => {
           valid.forEach((ms, i) => { const r = shellResult(body, `v${i}`); if (ms === 0) expect(["running", "completed"]).toContain(r.state); else expect([r.state, r.exit_code, r.output_delta]).toEqual(["completed", 0, "ok"]); });
-          broken.forEach((_, i) => { const raw = toolResultOutput(body, `b${i}`); expect(raw).not.toContain("RAN_BAD"); expect(raw).not.toContain('"state":"completed"'); });
+          broken.forEach((_, i) => { const raw = toolResultOutput(body, `b${i}`); expect(raw).not.toContain("RAN_BAD"); expect(raw).not.toContain("state=completed"); });
           const sidA = shellResult(body, "ga").session_id;
           expect(sidA).toBeTruthy();
           timer = setTimeout(() => writeFileSync(gA!, "go\n"), 40);
@@ -10286,7 +10265,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nTAIL1\nTAIL2\n$/.test(nul.output_delta)) {
           issues.push(`nul: tail suffix mismatch: ${JSON.stringify(nul.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(nul.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(nul.output_delta)) {
           issues.push("nul: truncation marker is not bounded by raw newlines");
         }
 
@@ -10303,7 +10282,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\nT2\n$/.test(invalid.output_delta)) {
           issues.push(`invalidUtf8: tail suffix mismatch: ${JSON.stringify(invalid.output_delta.slice(-30))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(invalid.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(invalid.output_delta)) {
           issues.push("invalidUtf8: truncation marker is not bounded by raw newlines");
         }
 
@@ -10322,7 +10301,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         if (!/\nT1\t\\x1b\[32mGRN\\x1b\[0m\\xffTAIL\n$/i.test(mixed.output_delta)) {
           issues.push(`mixedEsc: tail suffix mismatch: ${JSON.stringify(mixed.output_delta.slice(-45))}`);
         }
-        if (!/\n[^\n]*bytes omitted[^\n]*use full_output_handle[^\n]*\n/.test(mixed.output_delta)) {
+        if (!/\n[^\n]*bytes omitted[^\n]*use read_tool_result with handle[^\n]*\n/.test(mixed.output_delta)) {
           issues.push("mixedEsc: truncation marker is not bounded by raw newlines");
         }
 
@@ -10381,7 +10360,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(res.output_delta).toContain("CTRL0000_");
         expect(res.output_delta).toContain("CTRL0999_");
         expect(res.output_delta).toContain("bytes omitted");
-        expect(res.output_delta).toContain("use full_output_handle");
+        expect(res.output_delta).toContain("use read_tool_result with handle");
         return fakeGatewayToolCall("ctrl_big_read", "read_tool_result", {
           handle: res.full_output_handle!,
           query: "CTRL0500_",
@@ -10481,7 +10460,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (expectTruncated) {
             expect(res.output_truncated).toBe(true);
             expect(res.output_delta).toContain("bytes omitted");
-            expect(res.output_delta).toContain("use full_output_handle");
+            expect(res.output_delta).toContain("use read_tool_result with handle");
           } else {
             expect(res.output_truncated).toBeUndefined();
           }
@@ -11971,7 +11950,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = parseToolResultJson(toolResultOutput(body, "read-text-source"));
+            const source = parseShellResult(toolResultOutput(body, "read-text-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-text-page", "read_tool_result", {
@@ -12042,7 +12021,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               request: { action: "run", command: `printf '${marker} found\\377\\n'`, profile: "clean", yield_time_ms: 30000 },
             });
           case 1: {
-            const source = parseToolResultJson(toolResultOutput(body, "read-long-source"));
+            const source = parseShellResult(toolResultOutput(body, "read-long-source"));
             expect(source.output_terminal_safe).toBe(true);
             expect(source.full_output_handle).toBeString();
             return fakeGatewayToolCall("read-long-page", "read_tool_result", {
@@ -12144,10 +12123,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 request: { action: "run", command: "printf 'once\\n' >> effects.txt; cat source.txt", profile: "clean", yield_time_ms: 30000 },
               });
             case 1: {
-              const source = parseToolResultJson(toolResultOutput(body, "retrieval-source"));
+              const source = parseShellResult(toolResultOutput(body, "retrieval-source"));
               expect(source.exit_code).toBe(0);
               expect(source.full_output_handle).toBeString();
-              sourceHandle = source.full_output_handle;
+              sourceHandle = source.full_output_handle!;
               return fakeGatewayToolCall("retrieval-page", "read_tool_result", {
                 request: { handle: source.full_output_handle, query: "RETRIEVAL_MATCH" },
               });
@@ -18103,10 +18082,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         case 0:
           return run("same-a", "printf 'SAME_OUTPUT\\377\\n'");
         case 1:
-          handles.push(parseToolResultJson(toolResultOutput(body, "same-a")).full_output_handle);
+          handles.push(parseShellResult(toolResultOutput(body, "same-a")).full_output_handle!);
           return run("same-b", "printf '%s\\377\\n' SAME_OUTPUT");
         case 2:
-          handles.push(parseToolResultJson(toolResultOutput(body, "same-b")).full_output_handle);
+          handles.push(parseShellResult(toolResultOutput(body, "same-b")).full_output_handle!);
           return fakeGatewayFinalText("DISTINCT_HANDLES_RECORDED");
         case 3:
           return read("read-a", handles[0]!);
@@ -19537,26 +19516,42 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
   });
   const countLines = (s: string, needle: string) => s.split("\n").filter((l) => l.includes(needle)).length;
-  const uRef = (i: number, cat: string | null = "cyber") => refusalSse(cat, undefined, "refusal", { in: i * 10, out: i });
+  const uRef = (i: number, cat: string | null | undefined = null) => refusalSse(cat, undefined, "refusal", { in: i * 10, out: i });
 
   test.each([
     ["5.6 -> 5.5", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", { in: 33, out: 8 }],
-    ["5.6 -> 5", OPUS_56, OPUS_CHAIN, "text", [uRef(1), uRef(2, null), uRef(3, "bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
+    ["5.6 -> 5", OPUS_56, OPUS_CHAIN, "text", [uRef(1, "cyber"), uRef(2, null), uRef(3, "bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
     ["5.6 -> 4.8 json + resume", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), fakeGatewayFinalText("OK_48")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", { in: 103, out: 15 }],
-    ["5.6 -> all refuse", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), refusalSse("cyber", "All declined.", "refusal", { in: 50, out: 5 })], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 1, 1, 3, null, "All declined.", { in: 150, out: 15 }],
-    ["5.6 skip 5.5", OPUS_56, [OPUS_56, OPUS_5, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP1")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
+    ["5.6 -> all refuse", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), refusalSse(null, "All declined.", "refusal", { in: 50, out: 5 })], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 1, 1, 3, null, "All declined.", { in: 150, out: 15 }],
+    ["5.6 skip 5.5", OPUS_56, [OPUS_56, OPUS_5, OPUS_48], "json", [refusalSse(undefined), refusalSse(undefined), fakeGatewayFinalText("OK_SKIP1")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
     ["5.6 skip 5.5+5", OPUS_56, [OPUS_56, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP2")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
-    ["5.5 -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
-    ["5.5 -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_48")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(1, 3), "", undefined],
-    ["5.5 all refuse", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.5.")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 1, 1, 2, null, "End 5.5.", undefined],
-    ["5 -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_5_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
-    ["5 all refuse", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.")], [OPUS_5, OPUS_5, OPUS_48], 1, 1, 1, null, "End 5.", undefined],
-    ["4.8 all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber", "End 4.8.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8.", undefined],
+    ["5.5 -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_55_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.5 -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_55_48")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(1, 3), "", undefined],
+    ["5.5 all refuse", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null), refusalSse(null, "End 5.5.")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 1, 1, 2, null, "End 5.5.", undefined],
+    ["5 -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_5_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
+    ["5 all refuse", OPUS_5, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null, "End 5.")], [OPUS_5, OPUS_5, OPUS_48], 1, 1, 1, null, "End 5.", undefined],
+    ["4.8 all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null, "End 4.8.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8.", undefined],
+    ["5.6 cyber -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_CYBER_48")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
+    ["5.6 cyber 4.8 unlisted", OPUS_56, [OPUS_56, OPUS_55, OPUS_5], "json", [refusalSse("cyber"), refusalSse("cyber", "No 4.8.")], [OPUS_56, OPUS_56], 1, 1, 0, null, "No 4.8.", undefined],
+    ["5.6 cyber all refuse", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "Cyber 4.8 declined.")], [OPUS_56, OPUS_56, OPUS_48], 1, 1, 1, null, "Cyber 4.8 declined.", undefined],
+    ["5.5 cyber -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_CYBER_48")], [OPUS_55, OPUS_55, OPUS_48], 0, 1, 1, opusNotice(1, 3), "", undefined],
+    ["5 cyber -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_5_CYBER_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
+    ["4.8 cyber all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber", "End 4.8 cyber.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8 cyber.", undefined],
+    ["5.6 bio -> 5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_5")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
+    ["5.6 bio -> 5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_48")], [OPUS_56, OPUS_56, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(0, 3), "", undefined],
+    ["5.6 bio 5 unlisted", OPUS_56, [OPUS_56, OPUS_55, OPUS_48], "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_SKIP5")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
+    ["5.5 bio -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_55_BIO_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.6 frontier_llm -> 5.5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_FL_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", undefined],
+    ["5.6 frontier_llm -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_FL_48")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
+    ["5.5 frontier_llm -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_55_FL_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.6 cryptanalysis -> 5.5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), fakeGatewayFinalText("OK_CR_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", undefined],
+    ["5.6 cryptanalysis -> 5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), fakeGatewayFinalText("OK_CR_5")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
+    ["unknown category future_cat", OPUS_56, OPUS_CHAIN, "json", [refusalSse("future_cat"), refusalSse("future_cat", "Unknown declined.")], [OPUS_56, OPUS_56], 1, 1, 0, null, "Unknown declined.", undefined],
     ["reasoning_extraction", OPUS_56, OPUS_CHAIN, "json", [refusalSse("reasoning_extraction", "Blocked reasoning.")], [OPUS_56], 1, 0, 0, null, "Blocked reasoning.", undefined],
     ["general_harms", OPUS_56, OPUS_CHAIN, "json", [refusalSse("general_harms", "Blocked harms.")], [OPUS_56], 1, 0, 0, null, "Blocked harms.", undefined],
     ["Gemini SAFETY", "google/gemini-4-neon", OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill("google/gemini-4-neon"), 1, 3, 0, null, "", undefined],
     ["Opus 5.6 SAFETY", OPUS_56, OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill(OPUS_56), 1, 3, 0, null, "", undefined],
-    ["mid-stream text 5.5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", undefined, "refusal", undefined, "text"), refusalSse("cyber"), fakeGatewayFinalText("OK_MID")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
+    ["mid-stream text 5.5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null, undefined, "refusal", undefined, "text"), refusalSse(null), fakeGatewayFinalText("OK_MID")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
   ] as const)("Opus refusal cascade matrix: %s", async (name, model, listed, mode, queue, wantModels, wantCode, wantResends, wantFb, wantNotice, wantExpl, wantUsage) => {
     const root = createFixtureRoot("opus-refusal");
     const tracePath = join(root.root, "trace.log");
@@ -19616,7 +19611,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const seen: Array<string | null> = [];
     const gateway = startDynamicFakeGateway(() => {
       seen.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
-      if (seen.length <= 2) return refusalSse("cyber");
+      if (seen.length <= 2) return refusalSse(null);
       onHold();
       return held.response;
     }, { models: opusModels(OPUS_CHAIN) });
@@ -19633,17 +19628,24 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 15_000);
 
-  test.each([true, false] as const)("headless subagent Opus refusal cascade reports model_fallback only when answered (succeeds=%s)", async (succeeds) => {
+  test.each([
+    ["null ok", null, true],
+    ["null fail", null, false],
+    ["cyber ok", "cyber", true],
+    ["cyber fail", "cyber", false],
+  ] as const)("headless subagent Opus refusal cascade reports model_fallback only when answered (%s)", async (_label, category, succeeds) => {
     const root = createFixtureRoot("opus-subagent-refusal");
     const tracePath = join(root.root, "trace.log");
+    const direct = category === "cyber";
+    const wantModels = direct ? [OPUS_56, OPUS_56, OPUS_48] : [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48];
     const workerModels: Array<string | null> = [];
     let rawReport = "";
     const gateway = startDynamicFakeGateway((raw) => {
       const user = latestUserText(raw);
       if (user.includes("OPUS_CHILD_TASK")) {
         workerModels.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
-        if (workerModels.length <= 4) return refusalSse("cyber");
-        return succeeds ? fakeGatewayFinalText("CHILD_48_OK") : refusalSse("cyber", "Child 4.8 refused.");
+        if (workerModels.length <= (direct ? 2 : 4)) return refusalSse(category);
+        return succeeds ? fakeGatewayFinalText("CHILD_48_OK") : refusalSse(category, "Child 4.8 refused.");
       }
       if (latestUserIsReport(raw)) {
         const text = withoutContextUpdates(contentText(JSON.parse(raw).prompt.filter((e: any) => e.role === "user").at(-1).content));
@@ -19656,7 +19658,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     try {
       const res = await runFx(["ask", "--json", "--full-access", "Delegate to worker."], { cwd: root.workspace, env: opusEnv(root, gateway, tracePath), timeoutMs: 25_000 });
       expect(res.code).toBe(0);
-      expect(workerModels).toEqual([OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48]);
+      expect(workerModels).toEqual(wantModels);
       const parsed = JSON.parse(rawReport);
       expect(parsed.outcome).toBe(succeeds ? "completed" : "failed");
       if (succeeds) {
@@ -19667,7 +19669,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       const trace = readFileSync(tracePath, "utf8");
       expect(countLines(trace, "event=content_filter_resend")).toBe(1);
-      expect(countLines(trace, "event=refusal_fallback ")).toBe(3);
+      expect(countLines(trace, "event=refusal_fallback ")).toBe(direct ? 1 : 3);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -19678,28 +19680,33 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let st = 0x5f42c1a9 >>> 0;
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
     const pick = (r: number) => r < 0.28 ? "elig" : r < 0.44 ? "mid-text" : r < 0.58 ? "mid-tool" : r < 0.72 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
+    const cats = ["cyber", "bio", "frontier_llm", "cryptanalysis", null, undefined, "future_cat"] as const;
+    type FuzzCat = (typeof cats)[number];
+    const minIndexOf = (cat: FuzzCat): number | null => cat === "future_cat" ? null : cat === "cyber" ? 3 : cat === "bio" ? 2 : cat === "frontier_llm" || cat === "cryptanalysis" ? 1 : 0;
     const isRef = (k: string) => k === "elig" || k === "mid-text" || k === "mid-tool";
     let switches = 0, cancels = 0, unlistedHits = 0, midStreamHits = 0;
     const startsSeen = new Set<number>();
+    const catsSeen = new Set<FuzzCat>();
     for (let trial = 0; trial < 24; trial++) {
       const startIdx = trial % 4;
       startsSeen.add(startIdx);
       const mask = Math.floor(rng() * 8);
       const listed = OPUS_CHAIN.filter((_, i) => i <= startIdx || (i === 1 && (mask & 1) !== 0) || (i === 2 && (mask & 2) !== 0) || (i === 3 && (mask & 4) !== 0));
       const cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 3) : 0;
-      const script = Array.from({ length: 8 }, () => pick(rng()));
+      const script = Array.from({ length: 8 }, () => ({ kind: pick(rng()), cat: cats[Math.floor(rng() * cats.length)]! }));
       const root = createFixtureRoot(`opus-fuzz-${trial}`), tracePath = join(root.root, "trace.log"), held = heldFakeGatewayFinalText();
       let onHold!: () => void, didCancel = false;
       const holdReady = new Promise<void>((r) => { onHold = r; });
-      const served: Array<{ kind: string; model: string | null }> = [];
+      const served: Array<{ kind: string; model: string | null; cat?: FuzzCat }> = [];
       const gateway = startDynamicFakeGateway(() => {
         const idx = served.length, model = gateway.requests.at(-1)!.headers.get("ai-language-model-id");
         if (cancelAt === idx + 1) { didCancel = true; served.push({ kind: "hold", model }); onHold(); return held.response; }
-        const kind = script[idx] ?? "ok";
-        served.push({ kind, model });
-        if (kind === "elig") return refusalSse(idx % 2 === 0 ? "cyber" : null);
-        if (kind === "mid-text") return refusalSse("cyber", undefined, "refusal", undefined, "text");
-        if (kind === "mid-tool") return refusalSse("cyber", undefined, "refusal", undefined, idx % 2 === 0 ? "tool" : "tool-call");
+        const step = script[idx] ?? { kind: "ok", cat: undefined };
+        const { kind, cat } = step;
+        served.push({ kind, model, ...(isRef(kind) ? { cat } : {}) });
+        if (kind === "elig") return refusalSse(cat);
+        if (kind === "mid-text") return refusalSse(cat, undefined, "refusal", undefined, "text");
+        if (kind === "mid-tool") return refusalSse(cat, undefined, "refusal", undefined, idx % 2 === 0 ? "tool" : "tool-call");
         if (kind === "block") return refusalSse(idx % 2 === 0 ? "reasoning_extraction" : "general_harms", "No.");
         if (kind === "e500") return new Response("err", { status: 500 });
         if (kind === "e429") return new Response("slow", { status: 429, headers: { "retry-after": "0" } });
@@ -19725,7 +19732,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const expectedEvents: string[] = [];
         let sw = 0, streak = 0, prevIdx = startIdx;
         for (let i = 0; i < served.length; i++) {
-          const { kind, model } = served[i]!;
+          const { kind, model, cat } = served[i]!;
           const mIdx = OPUS_CHAIN.indexOf(model as any);
           expect(mIdx, tag).toBeGreaterThanOrEqual(startIdx);
           expect(listed, tag).toContain(model);
@@ -19737,28 +19744,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           if (kind === "mid-text" || kind === "mid-tool") midStreamHits += 1;
           if (kind === "block" || kind === "ok") expect(i, tag).toBe(served.length - 1);
           if (isRef(kind)) {
-            if (sw === 0) {
-              streak += 1;
-              if (streak === 1) {
-                if (i + 1 < served.length) {
-                  expect(served[i + 1]!.model, tag).toBe(model);
-                  expectedEvents.push("content_filter_resend");
-                }
-              } else {
-                const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
-                if (nextListed >= 0) {
-                  if (!didCancel) {
-                    expect(served.length, tag).toBeGreaterThan(i + 1);
-                    expect(served[i + 1]!.model, tag).toBe(OPUS_CHAIN[nextListed]);
-                  }
-                  if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
-                } else {
-                  expect(i, tag).toBe(served.length - 1);
-                  unlistedHits += 1;
-                }
-              }
-            } else {
-              const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
+            catsSeen.add(cat);
+            const checkFallback = () => {
+              const minIdx = minIndexOf(cat);
+              const floor = minIdx === null ? OPUS_CHAIN.length : Math.max(mIdx + 1, minIdx);
+              const nextListed = OPUS_CHAIN.findIndex((m, j) => j >= floor && listed.includes(m));
               if (nextListed >= 0) {
                 if (!didCancel) {
                   expect(served.length, tag).toBeGreaterThan(i + 1);
@@ -19767,8 +19757,21 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
                 if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
               } else {
                 expect(i, tag).toBe(served.length - 1);
-                unlistedHits += 1;
+                if (minIdx !== null) unlistedHits += 1;
               }
+            };
+            if (sw === 0) {
+              streak += 1;
+              if (streak === 1) {
+                if (i + 1 < served.length) {
+                  expect(served[i + 1]!.model, tag).toBe(model);
+                  expectedEvents.push("content_filter_resend");
+                }
+              } else {
+                checkFallback();
+              }
+            } else {
+              checkFallback();
             }
           } else if (kind !== "hold") {
             streak = 0;
@@ -19797,6 +19800,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(unlistedHits).toBeGreaterThanOrEqual(1);
     expect(midStreamHits).toBeGreaterThanOrEqual(1);
     expect(startsSeen.size).toBe(4);
+    expect(catsSeen.size).toBe(cats.length);
   }, 90_000);
 
   test("content filter blocks twice, then the resend's answer finishes the turn", async () => {
@@ -20955,11 +20959,16 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         '"toolChoice":{"type":"none"}',
       );
       expect(result.stderr).not.toMatch(/· in \d+/);
-      expect(`${result.stdout}\n${result.stderr}`).toContain("Asking it to try again.");
+      expect(result.stderr).toContain("GPT sent a broken tool call · asking again");
+      expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
+      expect(result.stderr).not.toContain("model call");
+      expect(result.stderr).not.toContain("Connection interrupted");
+      expect(json.notices?.some((n) => n.text === "MALFORMED_FUNCTION_CALL")).toBe(true);
       expect(toolResultOutput(gateway.requests[2]!.body, "read_resent")).toContain(
         "malformed call fixture",
       );
       expect(trace).toContain("event=malformed_tool_call_feedback");
+      expect(trace).toContain("provider_finish_reason=MALFORMED_FUNCTION_CALL");
       expect(trace).not.toContain("event=uncertain_provider_tool_rejected");
     } finally {
       gateway.stop();
@@ -21034,20 +21043,62 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           timeoutMs: 15_000,
         },
       );
-      const combined = `${result.stdout}\n${result.stderr}`;
+      const json = parseAskJson(result.stdout);
 
       expect(result.code).toBe(1);
       expect(gateway.requestCount()).toBe(3);
       expect(gateway.requests[1]!.body).toContain("Your last tool call could not be read");
       expect(gateway.requests[2]!.body).toContain("could not be read again");
       expect(gateway.requests[2]!.body).toContain("make smaller calls");
-      expect(combined).toContain(
-        "The model's tool call could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL).",
+      expect(result.stderr).toContain(
+        "GPT sent a broken tool call 3 times in a row. Send a message to try again.",
       );
+      expect(result.stderr).not.toContain("MALFORMED_FUNCTION_CALL");
+      expect(json.error).toBe("MALFORMED_FUNCTION_CALL");
+      expect(json.notices?.filter((n) => n.text === "MALFORMED_FUNCTION_CALL")).toHaveLength(3);
       expect(result.stderr).not.toMatch(/· in \d+/);
+      expect(result.stderr).not.toContain("Connection interrupted");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a broken tool call with a streamed start omits Connection interrupted in fx ask plain and --stream-events", async () => {
+    for (const mode of ["plain", "stream"] as const) {
+      const root = createFixtureRoot(`broken-tool-call-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const responses = [
+        fakeGatewaySse([
+          { type: "tool-input-start", id: "read_malformed", toolName: "read_file" },
+          { type: "tool-input-delta", id: "read_malformed", delta: '{"path":"notes.txt"}' },
+          { type: "tool-call", toolCallId: "read_malformed", toolName: "read_file", input: { path: "notes.txt" } },
+          { type: "finish", finishReason: { unified: "error", raw: "MALFORMED_FUNCTION_CALL" } },
+        ]),
+        fakeGatewayFinalText("RECOVERED_ASK_OK"),
+      ];
+      const gateway = startGateway(() =>
+        responses.shift() ?? new Response("unexpected request", { status: 500 })
+      );
+      try {
+        const args = mode === "stream"
+          ? ["ask", "--stream-events", "--no-save", "--auto", "Read notes.txt."]
+          : ["ask", "--no-save", "--auto", "Read notes.txt."];
+        const result = await runFx(args, { cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 15_000 });
+        expect(result.code).toBe(0);
+        expect(result.stderr).toContain("sent a broken tool call · asking again");
+        expect(result.stderr).not.toContain("Connection interrupted");
+        expect(result.stdout).not.toContain("Connection interrupted");
+        if (mode === "stream") {
+          const events = result.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+          const malformedEnd = events.find((e) => e.type === "tool_end" && e.call_id === "read_malformed");
+          expect(malformedEnd?.status).toBe("failed");
+          expect(malformedEnd?.error).toBeUndefined();
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
     }
   });
 
@@ -28636,8 +28687,8 @@ describe("identical failure escalation", () => {
       expect(toolResultOutput(bodies[1]!, "sh_1")).not.toContain(ESCALATION_NEEDLE);
       const out2 = toolResultOutput(bodies[2]!, "sh_2");
       expect(out2.endsWith(escalationSuffix(2))).toBe(true);
-      const parsed1 = JSON.parse(toolResultOutput(bodies[1]!, "sh_1")) as { exit_code: number; output_delta: string };
-      const parsed2 = JSON.parse(out2.slice(0, -escalationSuffix(2).length)) as { exit_code: number; output_delta: string };
+      const parsed1 = parseShellResult(toolResultOutput(bodies[1]!, "sh_1"));
+      const parsed2 = parseShellResult(out2.slice(0, -escalationSuffix(2).length));
       expect(parsed1).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
       expect(parsed2).toMatchObject({ exit_code: 7, output_delta: "SAME_ERR\n" });
       expect(result.stderr).toContain(SHELL_STOP_NOTICE);
@@ -28943,7 +28994,7 @@ describe("identical failure escalation", () => {
           }
           if (step.kind === "shell") {
             if (step.reversed) coverage.reorderedKeys += 1;
-            const parsed = JSON.parse(payload) as { exit_code: number; output_delta: string; duration_ms: number };
+            const parsed = parseShellResult(payload);
             if (parsed.exit_code !== step.outcome.code || parsed.output_delta !== `${step.outcome.body}\n`) {
               mismatches.push(`${label}/${step.id}: shell payload mismatch ${payload}`);
             }
@@ -29051,6 +29102,8 @@ describe("scoped rules execution gate", () => {
   function parseShellPrefix(output: string): ShellResult | null {
     const marker = output.indexOf("\n\n<scoped-rules");
     const prefix = marker >= 0 ? output.slice(0, marker) : output;
+    const plain = tryParseShellResult(prefix);
+    if (plain !== null) return plain;
     try {
       return JSON.parse(prefix) as ShellResult;
     } catch {

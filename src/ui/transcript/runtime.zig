@@ -9182,7 +9182,7 @@ pub const TranscriptRuntime = struct {
         const line = if (keeps_cancelled_row)
             try self.shownToolLine(alloc, record.entry_id)
         else
-            try lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
+            try if (outcome.kind == .failed and outcome.summary.len == 0) alloc.dupe(u8, "") else lifecycleTerminalLine(alloc, outcome.kind, outcome.summary);
         defer alloc.free(line);
         const kept_memory = if (keeps_cancelled_row) storedOutputOnly(result_memory) else result_memory;
         const append_turn_cancellation = shown_kind != .cancelled and

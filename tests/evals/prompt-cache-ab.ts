@@ -343,7 +343,7 @@ export function staleShellReuses(run: ScenarioRun): number {
   for (const prompt of agent.slice(0, lastStart + 1)) {
     for (const message of prompt ?? []) {
       if (message.role !== "tool") continue;
-      for (const match of JSON.stringify(message.content).matchAll(/session_id\\?"\s*:\s*\\?"(shell-[A-Za-z0-9_-]+)/g)) ids.add(match[1]);
+      for (const match of JSON.stringify(message.content).matchAll(/(?:session_id\\?"\s*:\s*\\?"|\bsession_id=)(shell-[A-Za-z0-9_-]+)/g)) ids.add(match[1]);
     }
   }
   const lastTurn = run.requests.slice(lastStart).filter((r) => agentPrompt(r.body) !== null);

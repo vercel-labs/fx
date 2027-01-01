@@ -241,6 +241,8 @@ pub const FakeCompletion = struct {
     generation_id: ?[]const u8 = null,
     /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
+    /// The model AI Gateway routed an alias request to, when it names one.
+    routed_model: ?[]const u8 = null,
     /// AI Gateway credit paid for the reply because the Token Pass is used up.
     token_pass_used_up: bool = false,
     delivery_ambiguous: bool = false,
@@ -555,6 +557,7 @@ pub const FakeGateway = struct {
                 .initial_input_tokens = completion.initial_input_tokens,
                 .generation_id = completion.generation_id,
                 .served_model = completion.served_model,
+                .routed_model = completion.routed_model,
                 .token_pass_used_up = completion.token_pass_used_up,
             },
         } };

@@ -2411,6 +2411,7 @@ def _extract_handle_from_text(text: str) -> str | None:
         r"<tool_result_handle>([^<]+)</tool_result_handle>",
         r'"full_output_handle"\s*:\s*"([^"\\]+)"',
         r'\\"full_output_handle\\"\s*:\s*\\"([^"\\]+)\\"',
+        r"(?:^|\n)state=(?:running|completed|stopped|lost)\b[^\n]*\bhandle=([^\s\\]+)",
     ):
         match = re.search(pattern, text)
         if match:
@@ -2420,8 +2421,8 @@ def _extract_handle_from_text(text: str) -> str | None:
 
 def _extract_tool_result_handle(body: bytes) -> str | None:
     """Extract a truncated tool-result replay handle from a fake-gateway chat
-    request body, supporting both XML `<tool_result_handle>` and shell JSON
-    `"full_output_handle"` payloads (raw or JSON-escaped)."""
+    request body, supporting XML `<tool_result_handle>`, plain-header shell
+    `handle=`, and legacy shell JSON `"full_output_handle"` payloads."""
     raw_text = body.decode("utf-8", errors="replace")
     try:
         payload = json.loads(raw_text)

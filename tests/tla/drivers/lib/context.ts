@@ -37,7 +37,14 @@ export function hashFile(path: string): string {
   return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-export { contentText, parseToolResultJson, stripCarriedContextNotes } from "../../../e2e/tool-result-json";
+export {
+  contentText,
+  parseShellResult,
+  parseToolResultJson,
+  stripCarriedContextNotes,
+  tryParseShellResult,
+  type ShellResult,
+} from "../../../e2e/tool-result-json";
 
 /// A minimal environment for an fx process under test: no inherited
 /// credentials, sound, keychain, upgrade check, or dotenv.

@@ -10,6 +10,7 @@ const url_reader = @import("url_reader.zig");
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
+pub const shell_result = @import("shell_result_format.zig");
 
 /// Writes `value` as a JSON string, replacing each byte outside a valid UTF-8
 /// sequence with `\ufffd` so the output stays valid UTF-8 (RFC 8259 section 8.1).
@@ -3204,7 +3205,7 @@ const RealLineEnds = struct {
 fn realLineEnd(text: []const u8, at: usize) usize {
     var end = at;
     while (end < text.len) {
-        if (text[end] == '\n' or (text[end] == '\r' and end + 1 < text.len and text[end + 1] == '\n')) return end;
+        if (text[end] == '\n' or text[end] == '\r') return end;
         if (text[end] == '\\' and end + 1 < text.len) {
             if (text[end + 1] == 'n' or (text[end + 1] == 'r' and std.mem.startsWith(u8, text[end + 2 ..], "\\n"))) return end;
             end += 2;
@@ -3219,6 +3220,7 @@ fn lineBreakLen(text: []const u8, at: usize) usize {
     const rest = text[at..];
     if (std.mem.startsWith(u8, rest, "\n")) return 1;
     if (std.mem.startsWith(u8, rest, "\r\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\r")) return 1;
     if (std.mem.startsWith(u8, rest, "\\n")) return 2;
     if (std.mem.startsWith(u8, rest, "\\r\\n")) return 4;
     return 0;
@@ -6430,32 +6432,11 @@ fn assignmentValueSpan(
 ) ?AssignmentValueSpan {
     if (value_start >= text.len) return null;
 
-    if (text[value_start] == '"' or text[value_start] == '\'') {
-        const quote = text[value_start];
-        const content_start = value_start + 1;
-        var end = content_start;
-        while (end < text.len and text[end] != '\n' and text[end] != '\r' and text[end] != quote) : (end += 1) {}
-        const value_len = end - content_start;
-        if (value_len >= 1) return .{ .prefix_end = content_start, .value_len = value_len, .quote = quote };
-        return null;
-    }
-
-    if (assignment_start > 0 and text[assignment_start - 1] == '"') {
-        var end = value_start;
-        while (end < text.len and text[end] != '\n' and text[end] != '\r' and
-            text[end] != '"') : (end += 1)
-        {}
-        const value_len = end - value_start;
-        if (value_len >= 1) return .{ .prefix_end = value_start, .value_len = value_len, .quote = '"' };
-        return null;
-    }
-
-    // An escaped quote, as a JSON string writes a shell's `"`, opens a value
-    // that the same escaped quote closes, or the bare `"` that ends that
-    // string (`quotedValueEnd`). The value ends before the closing quote's
-    // backslashes, so masking keeps the escape whole.
-    if (escapedQuoteAt(text, value_start)) |quote| {
-        const end = quotedValueEnd(.plain(text), quote);
+    const open_quote: ?QuoteAt = if (text[value_start] == '"' or text[value_start] == '\'') .{ .char = text[value_start], .escapes = 0, .end = value_start + 1 } else escapedQuoteAt(text, value_start) orelse if (assignment_start >= 1 and text[assignment_start - 1] == '"') .{ .char = '"', .escapes = assignment_start - 1 - std.mem.trimEnd(u8, text[0 .. assignment_start - 1], "\\").len, .end = value_start } else null;
+    if (open_quote) |quote| {
+        var i = quote.end;
+        if (quote.escapes == 0) while (i < text.len and text[i] != '\n' and text[i] != '\r' and (text[i] != quote.char or (quote.char == '"' and escapesQuote(text, quote.end, i)))) : (i += 1) {};
+        const end: ValueEnd = if (quote.escapes == 0 and (i == text.len or text[i] == quote.char)) .{ .end = i } else quotedValueEnd(.plain(text), quote);
         if (end.end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .quote = quote.char, .inexact = end.inexact };
     }
@@ -11457,6 +11438,105 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "assignmentValueSpan handles multiline quoted values, trailing backslash, bare CR, and SegmentReader stays plain on state=" {
+    // Multiline double-quoted value.
+    const dq = "API_KEY=\"abc\ndef ghi\"";
+    const dq_span = assignmentValueSpan(dq, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef ghi", dq[dq_span.prefix_end .. dq_span.prefix_end + dq_span.value_len]);
+
+    // Multiline single-quoted value.
+    const sq = "API_KEY='abc\ndef'";
+    const sq_span = assignmentValueSpan(sq, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef", sq[sq_span.prefix_end .. sq_span.prefix_end + sq_span.value_len]);
+
+    // Assignment opened inside a double quote.
+    const iq = "\"API_KEY=abc\ndef\"";
+    const iq_span = assignmentValueSpan(iq, 1, "\"API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef", iq[iq_span.prefix_end .. iq_span.prefix_end + iq_span.value_len]);
+
+    // Escaped trailing backslash before closing quote closes the value at the quote.
+    const bs = "API_KEY=\"foo\\\\\" tail";
+    const bs_span = assignmentValueSpan(bs, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("foo\\\\", bs[bs_span.prefix_end .. bs_span.prefix_end + bs_span.value_len]);
+
+    // Bare CR ends line and unquoted assignment value.
+    const cr = "API_KEY=abc\rdef";
+    try std.testing.expectEqual(@as(usize, 11), realLineEnd(cr, 0));
+    try std.testing.expectEqual(@as(usize, 1), lineBreakLen(cr, 11));
+    const cr_span = assignmentValueSpan(cr, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc", cr[cr_span.prefix_end .. cr_span.prefix_end + cr_span.value_len]);
+
+    // SegmentReader treats state=... plain shell results as non-JSON even when body holds JSON.
+    const reader = SegmentReader.init("state=completed exit_code=0\noutput:\n{\"API_KEY\":\"secret\"}");
+    try std.testing.expect(!reader.json);
+}
+
+test "assignmentValueSpan and masking handle escaped double quotes in plain quoted values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const H = struct {
+        fn expectSpan(text: []const u8, assign_start: usize, val_start: usize, want: []const u8) !void {
+            const span = assignmentValueSpan(text, assign_start, val_start) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(want, text[span.prefix_end..][0..span.value_len]);
+        }
+        fn expectMasked(a: std.mem.Allocator, text: []const u8, forbidden: []const u8) !void {
+            const cut = try maskSecretsCutShortQuiet(a, text);
+            try std.testing.expect(std.mem.find(u8, cut, forbidden) == null);
+            const tool = try maskToolSecrets(a, text);
+            try std.testing.expect(std.mem.find(u8, tool, forbidden) == null);
+        }
+    };
+
+    try H.expectSpan("API_KEY=\"foo\\\"OPAQUE991\"", 0, 8, "foo\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"OPAQUE991\"", "OPAQUE991");
+
+    try H.expectSpan("API_KEY=\"foo\\\\\\\"OPAQUE991\"", 0, 8, "foo\\\\\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\\\\\"OPAQUE991\"", "OPAQUE991");
+
+    const even_bs = "API_KEY=\"foo\\\\\" OPAQUE_OUTSIDE";
+    try H.expectSpan(even_bs, 0, 8, "foo\\\\");
+    try std.testing.expect(std.mem.find(u8, try maskSecretsCutShortQuiet(arena, even_bs), "OPAQUE_OUTSIDE") != null);
+    try std.testing.expect(std.mem.find(u8, try maskToolSecrets(arena, even_bs), "OPAQUE_OUTSIDE") != null);
+
+    try H.expectSpan("API_KEY=\"foo\\\"OPAQUE_EOF", 0, 8, "foo\\\"OPAQUE_EOF");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"OPAQUE_EOF", "OPAQUE_EOF");
+
+    try H.expectSpan("API_KEY=\"foo\\\"\nbar\"", 0, 8, "foo\\\"\nbar");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"\nbar\"", "bar");
+
+    const sq = "API_KEY='foo\\'OUTSIDE'";
+    try H.expectSpan(sq, 0, 8, "foo\\");
+    try std.testing.expect(std.mem.find(u8, try maskSecretsCutShortQuiet(arena, sq), "OUTSIDE'") != null);
+
+    const long_line = "API_KEY=\"" ++ repeat("a", 1100) ++ "\\\"OPAQUE_LONG\"";
+    try H.expectSpan(long_line, 0, 8, repeat("a", 1100) ++ "\\\"OPAQUE_LONG");
+    try H.expectMasked(arena, long_line, "OPAQUE_LONG");
+
+    try H.expectSpan("API_KEY=\"$VAR\\\"OPAQUE991\"", 0, 8, "$VAR\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"$VAR\\\"OPAQUE991\"", "OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"$VAR\\\" OPAQUE992\"", "OPAQUE992");
+
+    try H.expectSpan("\"API_KEY=foo\\\"OPAQUE991\"", 1, 9, "foo\\\"OPAQUE991");
+    try H.expectMasked(arena, "\"API_KEY=foo\\\"OPAQUE991\"", "OPAQUE991");
+
+    // Multiline with \" on line 2 stays masked.
+    try H.expectMasked(arena, "API_KEY=\"a\nfoo\\\"OPAQUE991\"", "OPAQUE991");
+
+    // Multiline closing quote after even backslashes on line 2 followed by >1024 'x's:
+    // verify plain and JSON-escaped forms behave identically (both leave OPAQUE unmasked).
+    const ml_plain = "API_KEY=\"a\nfoo OPAQUE\\\\\"\n" ++ repeat("x", 1100);
+    const ml_json = "{\"output_delta\":\"API_KEY=\\\"a\\nfoo OPAQUE\\\\\\\\\\\"\\n" ++ repeat("x", 1100) ++ "\"}";
+    try std.testing.expect(try std.json.validate(arena, ml_json));
+    const plain_cut_has = std.mem.find(u8, try maskSecretsCutShortQuiet(arena, ml_plain), "OPAQUE") != null;
+    const json_cut_has = std.mem.find(u8, try maskSecretsCutShortQuiet(arena, ml_json), "OPAQUE") != null;
+    const plain_tool_has = std.mem.find(u8, try maskToolSecrets(arena, ml_plain), "OPAQUE") != null;
+    const json_tool_has = std.mem.find(u8, try maskToolSecrets(arena, ml_json), "OPAQUE") != null;
+    try std.testing.expect(plain_cut_has and json_cut_has);
+    try std.testing.expect(plain_tool_has and json_tool_has);
 }
 
 test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {

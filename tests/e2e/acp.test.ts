@@ -10977,9 +10977,9 @@ describe("acp: model-independent", () => {
           gateway.requests[1]!.body,
           toolCallId,
         );
-        expect(toolResult).toContain('"state":"completed"');
-        expect(toolResult).toContain('"backend":"tty"');
-        expect(toolResult).toContain('"exit_code":0');
+        expect(toolResult).toContain("state=completed");
+        expect(toolResult).toContain("backend=tty");
+        expect(toolResult).toContain("exit_code=0");
         expect(toolResult).not.toContain("owner_authority");
         expect(toolResult).not.toContain("proof");
         expect(client.stderr).toBe("");
@@ -11031,7 +11031,7 @@ describe("acp: model-independent", () => {
         expect(result.promptResult.result.stopReason).toBe("end_turn");
         expect(gateway.requests).toHaveLength(2);
         const toolResult = acpToolResultText(gateway.requests[1]!.body, toolCallId);
-        expect(toolResult).toContain('"backend":"tty"');
+        expect(toolResult).toContain("backend=tty");
         expect(toolResult).toContain("TTY_AC TTY_lqqk_END");
         expect(toolResult).not.toContain("TTY_ABC");
         expect(client.stderr).toBe("");
@@ -20829,9 +20829,14 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  test.each([true, false] as const)(
-    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (succeeds=%s)",
-    async (succeeds) => {
+  test.each([
+    ["null ok", null, true],
+    ["null fail", null, false],
+    ["cyber ok", "cyber", true],
+    ["cyber fail", "cyber", false],
+  ] as const)(
+    "Opus refusal cascade ends on Opus 4.8 or refuses cleanly (%s)",
+    async (_label, category, succeeds) => {
       const root = createIsolatedRoot("fx-acp-opus-cascade-");
       const tracePath = join(root.root, "trace.log");
       const chain = [
@@ -20840,14 +20845,17 @@ describe("acp: model-independent", () => {
         "anthropic/claude-opus-5",
         "anthropic/claude-opus-4.8",
       ];
+      const direct = category === "cyber";
       const ref = (explanation?: string) => () =>
         fakeGatewaySse([{
           type: "finish",
           finishReason: { unified: "content-filter", raw: "refusal" },
-          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+          providerMetadata: { anthropic: { stopDetails: { type: "refusal", category, ...(explanation ? { explanation } : {}) } } },
         }]);
       const gateway = startFakeGateway(
-        [ref(), ref(), ref(), ref(), succeeds ? finalText("ACP_48_OK") : ref("All Opus models declined.")],
+        succeeds
+          ? [...Array.from({ length: direct ? 2 : 4 }, () => ref()), finalText("ACP_48_OK")]
+          : Array.from({ length: 5 }, (_, i) => (i >= (direct ? 2 : 4) ? ref("All Opus models declined.") : ref())),
         { models: chain.map((id) => ({ id, type: "language", tags: ["tool-use"] })) },
       );
       try {
@@ -20865,7 +20873,7 @@ describe("acp: model-independent", () => {
         await startAutoSession(client);
         const { promptResult, messages } = await runPrompt(client, "Trigger Opus cascade.", TIMEOUT);
         expect(promptResult.error).toBeUndefined();
-        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([chain[0], chain[0], chain[1], chain[2], chain[3]]);
+        expect(gateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual(direct ? [chain[0], chain[0], chain[3]] : [chain[0], chain[0], chain[1], chain[2], chain[3]]);
         const text = messages
           .filter((m) => m.method === "session/update" && (m.params?.update?.sessionUpdate === "agent_message_chunk" || m.params?.update?.sessionUpdate === "notice"))
           .map((m) => m.params.update.content?.text ?? m.params.update.title ?? "")
@@ -20884,7 +20892,7 @@ describe("acp: model-independent", () => {
           expect(listed.error).toBeUndefined();
         }
         const trace = readFileSync(tracePath, "utf8");
-        expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+        expect(trace.split("event=refusal_fallback ").length - 1).toBe(direct ? 1 : 3);
         expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
         expect(client.stderr).toBe("");
       } finally {
@@ -33938,4 +33946,40 @@ test(
     }
   },
   TIMEOUT,
+);
+
+test(
+  "back-to-back prompts sent immediately after each reply succeed without busy rejection",
+  async () => {
+    const root = createIsolatedRoot("fx-acp-b2b-prompts-");
+    mkdirSync(join(root.home, ".fx"), { recursive: true });
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startDynamicFakeGateway(() => finalText("OK"));
+    let acpClient: AcpClient | undefined;
+    try {
+      acpClient = await AcpClient.create({
+        cwd: root.workspace,
+        env: {
+          ...fakeGatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "acp",
+        },
+      });
+      // Best-effort single-CPU pinning to widen the worker-exit scheduling window.
+      try { execFileSync("taskset", ["-acp", "0", String(acpClient.processId)], { stdio: "ignore" }); } catch {}
+      await startAutoSession(acpClient);
+      for (let i = 0; i < 300; i++) {
+        const result = await runPrompt(acpClient, `turn-${i}`, TIMEOUT);
+        expect(result.promptResult.error, `turn ${i} rejected (trace: ${tracePath})`).toBeUndefined();
+        expect(result.promptResult.result.stopReason, `turn ${i} stopReason`).toBe("end_turn");
+      }
+      expect(acpClient.stderr).toBe("");
+    } finally {
+      await acpClient?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  },
+  Math.max(TIMEOUT, 60_000),
 );
