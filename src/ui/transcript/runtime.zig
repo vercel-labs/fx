@@ -12188,6 +12188,7 @@ pub const TranscriptRuntime = struct {
         prepared: *const ?transcript_painter.PreparedTranscriptSurfacePaint,
     ) !render_engine.frame_fixed_point.FramePlan {
         var solve_input = input;
+        var floor: u32 = 0;
         if (self.flowStartsUnwritten() and !self.terminal_reset_pending and self.resume_committed_history != null) {
             const source_bytes: ?[]const u8 = if (comptime @hasField(Context, "source")) blk: {
                 const src = ctx.source;
@@ -12197,15 +12198,19 @@ pub const TranscriptRuntime = struct {
                     break :blk src.bytes;
                 }
             } else null;
-            if (source_bytes) |bytes| {
-                const total_rows: u32 = solve_input.transcript.natural_visual_rows;
-                const floor = self.resumeCommittedFloor(bytes, total_rows);
-                if (floor > 0) {
-                    const unwritten = total_rows -| floor;
-                    solve_input.transcript.natural_visual_rows = @intCast(@min(@max(unwritten, 1), std.math.maxInt(u16)));
-                    solve_input.transcript.rows_above_projection = true;
-                }
-            }
+            if (source_bytes) |bytes| floor = self.resumeCommittedFloor(bytes, solve_input.transcript.natural_visual_rows);
+        } else if (!self.terminal_reset_pending and !self.fullTranscriptActive() and solve_input.owned_top > 1 and self.resize_history_row_delta == null and self.committed_frame_layout.terminal_cols == self.layout.cols and self.committed_frame_layout.terminal_rows == self.layout.rows) {
+            floor = switch (self.transcript_commit_state) {
+                .stable => |anchor| anchor.history_visual_offset,
+                .recovering => |receipt| if (receipt.attempt_cols == self.layout.cols) receipt.accepted_history_visual_offset else 0,
+                .invalid => 0,
+            };
+        }
+        if (floor > 0 and solve_input.transcript.natural_visual_rows > 0) {
+            const trim: u16 = @intCast(@min(floor, std.math.maxInt(u16)));
+            solve_input.transcript.natural_visual_rows = @max(solve_input.transcript.natural_visual_rows -| trim, 1);
+            solve_input.transcript.rows_above_projection = true;
+            if (solve_input.prompt_turn.active()) solve_input.prompt_turn.transcript_rows = @max(solve_input.prompt_turn.transcript_rows -| trim, 1);
         }
         const plan = try render_engine.frame_fixed_point.solve(Context, ctx, solve_input, prepare_candidate, resolve_candidate);
         const selection = if (prepared.*) |*paint| paint.selection else null;

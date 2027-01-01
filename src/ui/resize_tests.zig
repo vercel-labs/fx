@@ -22016,6 +22016,615 @@ test "job-control suspend and resume during a pending tool call keeps committed 
     try std.testing.expectEqual(@as(usize, 1), ran_count);
 }
 
+fn captureVisibleGridText(alloc: std.mem.Allocator, screen: *const FillScrollback) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var r: u16 = 1;
+    while (r <= screen.grid.rows) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try screen.grid.rowTextTrimmed(r, &row_buf);
+        try out.appendSlice(alloc, row_buf.items);
+        try out.append(alloc, '\n');
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn drainHistoryCatchup(
+    h: *Harness,
+    screen: *FillScrollback,
+    input: *const InputRuntime,
+    approval: *const approval_prompt.ApprovalPrompt,
+    max_frames: usize,
+) !void {
+    var frames: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        frames < max_frames) : (frames += 1)
+    {
+        try fillFrame(h, screen, input, approval);
+    }
+    if (h.shell.transcript_commit_state == .stable) {
+        try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+    }
+}
+
+fn appendNumberedReplyLines(
+    alloc: std.mem.Allocator,
+    h: *Harness,
+    prefix: u8,
+    start: usize,
+    count: usize,
+) !void {
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..count) |i| {
+        const idx = start + i;
+        try reply.print(alloc, "[{c}{d:03}] reply line {d:03} content.\n", .{ prefix, idx, idx });
+    }
+    try h.shell.writeTranscript(alloc, &h.metrics, reply.items, true);
+}
+
+test "job-control resume keeps owned_top and visible rows on subsequent keystroke frame" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_BEFORE\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+    try appendNumberedReplyLines(alloc, &h, 'V', 0, 35);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_AFTER_SUSPEND\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+
+    // Frame 1 after fg commits stable with history_visual_offset holding the resume floor.
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expect(h.shell.owned_top_row > 1);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_visual_offset > 0);
+    try std.testing.expect(!h.shell.flow_unwritten);
+    try std.testing.expect(h.shell.resume_committed_history == null);
+
+    const top_after_fg = h.shell.owned_top_row;
+    const sb_after_fg = screen.rows.items.len;
+    const vis_before = try captureVisibleGridText(alloc, &screen);
+    defer alloc.free(vis_before);
+    try std.testing.expect(std.mem.find(u8, vis_before, "SHELL_AFTER_SUSPEND") != null);
+
+    // Frame 2 (typing 'x') must not release preserved rows or scroll content off screen.
+    try input.edit_state.input.appendSlice(alloc, "x");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(top_after_fg, h.shell.owned_top_row);
+    try std.testing.expectEqual(sb_after_fg, screen.rows.items.len);
+    const vis_after = try captureVisibleGridText(alloc, &screen);
+    defer alloc.free(vis_after);
+    try std.testing.expect(std.mem.find(u8, vis_after, "SHELL_AFTER_SUSPEND") != null);
+    try std.testing.expect(std.mem.find(u8, vis_after, "[V034]") != null);
+
+    // Frame 3 (clearing back to empty draft) also keeps owned_top and scrollback stable.
+    input.edit_state.input.clearRetainingCapacity();
+    input.edit_state.cursor = 0;
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(top_after_fg, h.shell.owned_top_row);
+    try std.testing.expectEqual(sb_after_fg, screen.rows.items.len);
+}
+
+test "job-control resume trims prompt_turn reservation on short reply submit" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 28, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(100, 28);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try screen.feed("SHELL_SHORT\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+    try appendNumberedReplyLines(alloc, &h, 'P', 0, 10);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("IMP_1\r\nIMP_2\r\nIMP_3\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    const floor = h.shell.transcript_commit_state.stable.history_visual_offset;
+    try std.testing.expect(floor >= 10);
+    const top_with_room = h.shell.owned_top_row;
+    try std.testing.expect(top_with_room > 10);
+
+    var source = try h.shell.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    var footer_ctx = defaultFooterContext(&input);
+    footer_ctx.transcript_depth = h.shell.transcriptPresentationDepth();
+    var measurement = try surface_frame.measureSurfaceFooter(alloc, &h.shell, approval.projection(), footer_ctx);
+    defer measurement.deinit(alloc);
+
+    // Simulate a 3-row pending submission card on top of the full preview, matching app_render_runtime.
+    var preview = source.preview;
+    preview.natural_visual_rows +|= 3;
+    const prompt_turn = render_engine.frame_layout.PromptTurnReservation{
+        .transcript_rows = source.preview.natural_visual_rows +| 2,
+        .activity = render_engine.frame_layout.liveBandAfterUserTurn(),
+    };
+    {
+        var prepared: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
+        defer if (prepared) |*p| p.deinit(alloc);
+        var resolved: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+        var ctx = TestFrameSolveContext{
+            .h = &h,
+            .source = &source,
+            .prepared = &prepared,
+            .resolved_target = &resolved,
+            .measurement = &measurement,
+            .activity = null,
+            .footer_reservation_changed = false,
+            .replay_displaced_footer_history = false,
+            .attempt_invalidations = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        };
+        const plan = try h.shell.solveFrameWithFooterCloseReset(
+            &h.metrics,
+            TestFrameSolveContext,
+            &ctx,
+            .{
+                .terminal = h.shell.layout,
+                .owned_top = top_with_room,
+                .footer = measurement.frameLayoutMeasurement(),
+                .transcript = preview,
+                .prompt_turn = prompt_turn,
+                .prior = h.shell.committed_frame_layout,
+            },
+            TestFrameSolveContext.prepareCandidate,
+            TestFrameSolveContext.resolveCandidate,
+            false,
+            &prepared,
+        );
+        // Plenty of room below top_with_room: zero preserved rows released.
+        try std.testing.expectEqual(top_with_room, plan.layout.owned_top);
+        try std.testing.expectEqual(@as(u16, 0), plan.scroll_plan.preserved_release_rows);
+    }
+
+    // Near the bottom (owned_top = 26): release only rows needed for the new prompt turn, not pre-suspend history.
+    {
+        var prepared: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
+        defer if (prepared) |*p| p.deinit(alloc);
+        var resolved: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+        var ctx = TestFrameSolveContext{
+            .h = &h,
+            .source = &source,
+            .prepared = &prepared,
+            .resolved_target = &resolved,
+            .measurement = &measurement,
+            .activity = null,
+            .footer_reservation_changed = false,
+            .replay_displaced_footer_history = false,
+            .attempt_invalidations = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        };
+        const plan = try h.shell.solveFrameWithFooterCloseReset(
+            &h.metrics,
+            TestFrameSolveContext,
+            &ctx,
+            .{
+                .terminal = h.shell.layout,
+                .owned_top = 26,
+                .footer = measurement.frameLayoutMeasurement(),
+                .transcript = preview,
+                .prompt_turn = prompt_turn,
+                .prior = h.shell.committed_frame_layout,
+            },
+            TestFrameSolveContext.prepareCandidate,
+            TestFrameSolveContext.resolveCandidate,
+            false,
+            &prepared,
+        );
+        // Without trimming prompt_turn, owned_top drops to ~11; trimmed stays >= 18.
+        try std.testing.expect(plan.layout.owned_top >= 18);
+        try std.testing.expect(plan.scroll_plan.preserved_release_rows <= 8);
+    }
+}
+
+test "job-control resume after clear during suspend keeps owned_top mid-screen on keystroke" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try appendNumberedReplyLines(alloc, &h, 'C', 0, 35);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("\x1b[2J\x1b[HHELLO_AFTER_CLEAR\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    const top_after_fg = h.shell.owned_top_row;
+    const sb_after_fg = screen.rows.items.len;
+    try std.testing.expect(top_after_fg > 1);
+    try std.testing.expect(h.shell.committed_frame_layout.owned_band.bottom < 24);
+
+    try input.edit_state.input.appendSlice(alloc, "x");
+    input.edit_state.cursor = 1;
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(top_after_fg, h.shell.owned_top_row);
+    try std.testing.expectEqual(sb_after_fg, screen.rows.items.len);
+    try std.testing.expect(h.shell.committed_frame_layout.owned_band.bottom < 24);
+    const vis = try captureVisibleGridText(alloc, &screen);
+    defer alloc.free(vis);
+    try std.testing.expect(std.mem.find(u8, vis, "HELLO_AFTER_CLEAR") != null);
+}
+
+test "job-control resume twice in a row preserves rows on each keystroke" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try appendNumberedReplyLines(alloc, &h, 'T', 0, 35);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var terminal = shell_runtime.TerminalState{};
+    for ([_][2][]const u8{ .{ "SHELL_ONE", "a" }, .{ "SHELL_TWO", "b" } }) |cycle| {
+        _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+        try capturePhysicalFrameInto(&h, &screen);
+        try screen.feed(cycle[0]);
+        try screen.feed("\r\n");
+        try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+        try fillFrame(&h, &screen, &input, &approval);
+        const top_fg = h.shell.owned_top_row;
+        const sb_fg = screen.rows.items.len;
+        try std.testing.expect(top_fg > 1);
+
+        try input.edit_state.input.appendSlice(alloc, cycle[1]);
+        input.edit_state.cursor = input.edit_state.input.items.len;
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expectEqual(top_fg, h.shell.owned_top_row);
+        try std.testing.expectEqual(sb_fg, screen.rows.items.len);
+        const vis = try captureVisibleGridText(alloc, &screen);
+        defer alloc.free(vis);
+        try std.testing.expect(std.mem.find(u8, vis, cycle[0]) != null);
+    }
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "[T") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[T{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 35), found);
+}
+
+test "job-control resume handles resize while stopped and resize while awake" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try appendNumberedReplyLines(alloc, &h, 'R', 0, 35);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var stage: []const u8 = "init";
+    errdefer std.debug.print("resize test failed stage={s} owned_top={d} sb={d} size={d}x{d}\n", .{ stage, h.shell.owned_top_row, screen.rows.items.len, h.shell.layout.cols, h.shell.layout.rows });
+    var terminal = shell_runtime.TerminalState{};
+    for ([_]struct { cols: u16, rows: u16, marker: []const u8, ch: []const u8 }{
+        .{ .cols = 45, .rows = 20, .marker = "STOP_NARROW", .ch = "x" },
+        .{ .cols = 110, .rows = 34, .marker = "STOP_WIDE", .ch = "y" },
+    }) |step| {
+        stage = step.marker;
+        _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+        try capturePhysicalFrameInto(&h, &screen);
+        h.shell.layout = layoutFor(step.cols, step.rows, 4);
+        try h.vt.resize(step.cols, step.rows);
+        try screen.grid.resize(step.cols, step.rows);
+        try screen.feed(step.marker);
+        try screen.feed("\r\n");
+        try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+        try fillFrame(&h, &screen, &input, &approval);
+        try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+        const top_fg = h.shell.owned_top_row;
+        const sb_fg = screen.rows.items.len;
+        const vis_fg = try captureVisibleGridText(alloc, &screen);
+        defer alloc.free(vis_fg);
+        try std.testing.expect(std.mem.find(u8, vis_fg, step.marker) != null);
+
+        try input.edit_state.input.appendSlice(alloc, step.ch);
+        input.edit_state.cursor = input.edit_state.input.items.len;
+        try fillFrame(&h, &screen, &input, &approval);
+        try std.testing.expectEqual(top_fg, h.shell.owned_top_row);
+        try std.testing.expectEqual(sb_fg, screen.rows.items.len);
+        const vis = try captureVisibleGridText(alloc, &screen);
+        defer alloc.free(vis);
+        try std.testing.expect(std.mem.find(u8, vis, step.marker) != null);
+    }
+
+    // Resize while awake after fg (vertical then horizontal) must keep rendering cleanly.
+    for ([_][2]u16{ .{ 110, 24 }, .{ 70, 24 } }) |sz| {
+        stage = if (sz[0] == 110) "awake_110x24" else "awake_70x24";
+        try h.vt.resize(sz[0], sz[1]);
+        try screen.grid.resize(sz[0], sz[1]);
+        try resize_runtime.applyResizeWithLayoutResolved(&h.shell, &h.metrics, layoutFor(sz[0], sz[1], 4), true, null);
+        try fillFrame(&h, &screen, &input, &approval);
+        try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+    }
+    stage = "verify_rows";
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "[R") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[R{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 35), found);
+}
+
+test "job-control resume during streaming partial tail preserves rows on steer keystroke" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var stream_head: std.ArrayList(u8) = .empty;
+    defer stream_head.deinit(alloc);
+    for (0..25) |i| {
+        try stream_head.print(alloc, "[M{d:03}] streamed line {d:03}.\n", .{ i, i });
+    }
+    try stream_head.appendSlice(alloc, "PARTIAL_HEAD");
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, stream_head.items);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_MID_STREAM\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    const top_fg = h.shell.owned_top_row;
+    const sb_fg = screen.rows.items.len;
+    try std.testing.expect(top_fg > 1);
+    const vis_fg = try captureVisibleGridText(alloc, &screen);
+    defer alloc.free(vis_fg);
+    try std.testing.expect(std.mem.find(u8, vis_fg, "PARTIAL_HEAD") != null);
+
+    // Typing a steer character while partial tail is held must not drop owned_top.
+    try input.edit_state.input.appendSlice(alloc, "s");
+    input.edit_state.cursor = 1;
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expectEqual(top_fg, h.shell.owned_top_row);
+    try std.testing.expectEqual(sb_fg, screen.rows.items.len);
+    const vis_steer = try captureVisibleGridText(alloc, &screen);
+    defer alloc.free(vis_steer);
+    try std.testing.expect(std.mem.find(u8, vis_steer, "SHELL_MID_STREAM") != null);
+
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "_TAIL\n[M025] final line.\n");
+    try fillFrame(&h, &screen, &input, &approval);
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    var joined_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "PARTIAL_HEAD_TAIL") != null) joined_count += 1;
+        if (std.mem.find(u8, row, "[M") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[M{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), joined_count);
+    try std.testing.expectEqual(@as(usize, 26), found);
+}
+
+test "job-control resume in recovering state keeps owned_top on next frame" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try appendNumberedReplyLines(alloc, &h, 'E', 0, 35);
+    try fillFrame(&h, &screen, &input, &approval);
+    try drainHistoryCatchup(&h, &screen, &input, &approval, 32);
+
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_RECOVER\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expect(h.shell.owned_top_row > 1);
+
+    // Cut the next transcript frame partway so transcript_commit_state enters .recovering.
+    try h.shell.writeTranscript(alloc, &h.metrics, "AFTER_FG_ONE\n", true);
+    var cut = PartialFrameSink{ .file = h.file, .accept = 16, .shell = &h.shell };
+    h.shell.test_frame_sink = cut.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+    try std.testing.expect(h.shell.transcript_commit_state == .recovering);
+    const receipt = h.shell.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u16, 80), receipt.attempt_cols);
+    try std.testing.expect(receipt.accepted_history_visual_offset >= 35);
+    const top_recovering = h.shell.owned_top_row;
+    try std.testing.expect(top_recovering > 1);
+
+    // While .recovering at the same width, solving the next frame must not release pre-suspend rows.
+    var frames: usize = 0;
+    while (h.shell.hasOwedBytes() and frames < 16) : (frames += 1) {
+        try h.shell.drainOwedBytes(&h.metrics);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.owned_top_row >= top_recovering -| 2);
+}
+
+test "job-control resume fuzz keeps owned_top stable and preserves transcript rows" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    for (1..25) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rnd = prng.random();
+        var cols: u16 = rnd.intRangeAtMost(u16, 45, 130);
+        var rows: u16 = rnd.intRangeAtMost(u16, 12, 40);
+        var step_idx: usize = 0;
+        errdefer std.debug.print("job-control resume fuzz failed seed={d} step={d} size={d}x{d}\n", .{ seed, step_idx, cols, rows });
+
+        var h = try Harness.init(alloc, cols, rows, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(cols, rows);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+
+        const start_row = rnd.intRangeAtMost(u16, 1, @min(rows, 4));
+        for (1..start_row) |_| try screen.feed("PRE\r\n");
+        try h.shell.initViewport(&h.metrics, start_row);
+
+        var total_lines: usize = rnd.intRangeAtMost(usize, 1, 80);
+        try appendNumberedReplyLines(alloc, &h, 'F', 0, total_lines);
+        try fillFrame(&h, &screen, &input, &approval);
+        try drainHistoryCatchup(&h, &screen, &input, &approval, 64);
+
+        var terminal = shell_runtime.TerminalState{};
+        const cycles = rnd.intRangeAtMost(usize, 1, 3);
+        var did_clear = false;
+        for (0..cycles) |c| {
+            step_idx = c * 10 + 1;
+            _ = app_lifecycle.suspendTerminalForJobControlWithInput(&terminal, &h.shell, &h.metrics, true);
+            try capturePhysicalFrameInto(&h, &screen);
+
+            if (rnd.uintLessThan(u8, 4) == 0) {
+                did_clear = true;
+                try screen.feed("\x1b[2J\x1b[H");
+            }
+            const shell_lines = rnd.intRangeAtMost(usize, 0, 20);
+            for (0..shell_lines) |s| {
+                var buf: [24]u8 = undefined;
+                try screen.feed(try std.mem.print(&buf, "SH_{d}_{d}\r\n", .{ c, s }));
+            }
+            if (rnd.uintLessThan(u8, 3) == 0) {
+                cols = rnd.intRangeAtMost(u16, 45, 130);
+                rows = rnd.intRangeAtMost(u16, 12, 40);
+                h.shell.layout = layoutFor(cols, rows, 4);
+                try h.vt.resize(cols, rows);
+                try screen.grid.resize(cols, rows);
+            }
+            try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+            step_idx = c * 10 + 2;
+            try fillFrame(&h, &screen, &input, &approval);
+            try drainHistoryCatchup(&h, &screen, &input, &approval, 64);
+
+            const key_frames = rnd.intRangeAtMost(usize, 1, 4);
+            for (0..key_frames) |k| {
+                step_idx = c * 10 + 3 + k;
+                const before_top = h.shell.owned_top_row;
+                const before_footer_h = h.shell.committed_frame_layout.footer_area.height();
+                const before_sb = screen.rows.items.len;
+                try input.edit_state.input.append(alloc, 'a' + @as(u8, @intCast(k % 26)));
+                input.edit_state.cursor = input.edit_state.input.items.len;
+                try fillFrame(&h, &screen, &input, &approval);
+                if (h.shell.committed_frame_layout.footer_area.height() == before_footer_h and
+                    !h.shell.terminal_reset_pending and
+                    !h.shell.historyCatchupPending())
+                {
+                    try std.testing.expectEqual(before_top, h.shell.owned_top_row);
+                    try std.testing.expectEqual(before_sb, screen.rows.items.len);
+                }
+            }
+
+            if (rnd.uintLessThan(u8, 2) == 0) {
+                const grow = rnd.intRangeAtMost(usize, 0, 30);
+                if (grow > 0) {
+                    step_idx = c * 10 + 9;
+                    try appendNumberedReplyLines(alloc, &h, 'F', total_lines, grow);
+                    total_lines += grow;
+                    try fillFrame(&h, &screen, &input, &approval);
+                    try drainHistoryCatchup(&h, &screen, &input, &approval, 64);
+                }
+            }
+        }
+
+        if (!did_clear) {
+            var all = try screen.allRows(alloc, h.shell.committed_frame_layout.footer_area.top -| 1);
+            defer freeFillRows(alloc, &all);
+            var found: usize = 0;
+            for (all.items) |row| {
+                if (std.mem.find(u8, row, "[F") == null) continue;
+                var want_buf: [16]u8 = undefined;
+                const want = try std.mem.print(&want_buf, "[F{d:03}]", .{found});
+                try std.testing.expect(std.mem.find(u8, row, want) != null);
+                found += 1;
+            }
+            try std.testing.expectEqual(total_lines, found);
+        }
+    }
+}
+
 fn buildFullTranscriptProjectionForTest(
     shell: *transcript_runtime.TranscriptRuntime,
     alloc: std.mem.Allocator,
