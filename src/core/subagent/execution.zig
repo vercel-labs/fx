@@ -583,15 +583,11 @@ pub const TurnContext = struct {
         const self: *TurnContext = @ptrCast(@alignCast(raw));
         const child_id = self.child_id orelse return error.ChildNotAttached;
         const work_id = self.active_work_id orelse return error.StaleRequest;
-        const prepared = approval_registry_mod.preparedRequestFingerprint(request);
         const grant = offeredChildGrant(call.name, request.command orelse call.name);
         var context = PermissionObservation{
             .turn = self,
-            .stable_id = approval_registry_mod.stableApprovalId(
-                child_id,
-                work_id,
-                prepared,
-            ),
+            .child_id = child_id,
+            .work_id = work_id,
             .call = call,
             .grants = grant_offer orelse &.{grant},
         };
@@ -615,7 +611,9 @@ pub const TurnContext = struct {
 
     const PermissionObservation = struct {
         turn: *TurnContext,
-        stable_id: [64]u8,
+        child_id: []const u8,
+        work_id: []const u8,
+        stable_id: [64]u8 = undefined,
         /// The exact call the request is for, which the parent's answer checks.
         call: types.ToolCall,
         /// Set when the note to the parent could not be posted, so the refusal
@@ -633,6 +631,8 @@ pub const TurnContext = struct {
             PermissionCapacityExceeded,
         }!void {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            // Only now has the worker numbered the request.
+            self.stable_id = approval_registry_mod.stableApprovalId(self.child_id, self.work_id, approval_registry_mod.preparedRequestFingerprint(request));
             self.turn.registerApproval(
                 self.turn.alloc,
                 &self.stable_id,

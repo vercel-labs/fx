@@ -650,11 +650,14 @@ pub const Registry = struct {
     }!void {}
 };
 
+/// Holds the request's number, so an answer checked for one request never
+/// reaches the subagent's next one of the same kind.
 pub fn preparedRequestFingerprint(
     request: permission_request.PermissionRequest,
 ) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx.subagent.approval.v1\x00");
+    hash.update(std.mem.asBytes(&request.id));
     hashString(&hash, request.label);
     hashOptional(&hash, request.explanation);
     hashOptional(&hash, request.tool_arguments_preview);
@@ -695,6 +698,9 @@ test "approval identity is deterministic" {
         stableApprovalId("child", "work", prepared),
         stableApprovalId("child", "work", prepared),
     );
+    // The next request of the same kind is another one.
+    const next = preparedRequestFingerprint(.{ .id = request.id + 1, .label = request.label });
+    try std.testing.expect(!std.mem.eql(u8, &stableApprovalId("child", "work", prepared), &stableApprovalId("child", "work", next)));
 }
 
 test "a command approval's identity and grant target keep the bytes an earlier fx gave them" {

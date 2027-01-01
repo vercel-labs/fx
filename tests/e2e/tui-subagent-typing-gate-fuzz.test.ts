@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   shellQuote,
   startDynamicFakeGateway,
@@ -170,9 +171,12 @@ async function withAskingSubagents(
     ws: string;
     results: Record<string, string[]>;
     statuses: string[];
+    reviews: () => number;
     onDone: (name: string, act: (body: string) => Response | null) => void;
   }) => Promise<void>,
-  hold: Record<string, Promise<void>> = {},
+  // `hold` holds a subagent's model before a step, and `review` every safety
+  // review. With `launched`, the subagents belong to a second instance.
+  { hold = {}, review, mode = "ask", launched = false }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean } = {},
 ) {
   const proxy = await startWatchProxy();
   const home = createIsolatedTestHome();
@@ -230,16 +234,24 @@ async function withAskingSubagents(
       ]);
     }
     return sseText(`main_${Math.random()}`, "MAIN_LEAVES_IT");
-  }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }] });
+  }, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: review ? [async () => { await review; return fakeGatewayPermissionDecision("clear"); }] : [],
+  });
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
       cmd: shellQuote(FX_BIN), cwd: ws, stderrPath, width: 110, height: 40,
-      env: fxEnv(home, fxHome, gw, proxy.url, tracePath, "ask"),
+      env: fxEnv(home, fxHome, gw, proxy.url, tracePath, mode),
     });
     await session.waitForComposer(20_000);
+    if (launched) {
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+      await session.waitForComposer(15_000);
+    }
     await session.sendText("START_LENT");
-    await run({ session, ws, results, statuses, onDone: (name, act) => { acts[name] = act; } });
+    await run({ session, ws, results, statuses, reviews: () => gw.classifierRequests.length, onDone: (name, act) => { acts[name] = act; } });
     for (const [name, steps] of Object.entries(work)) {
       const said = results[name]!.filter((result) => result.includes("user_denied")).length;
       expect(said, `${name} reads a no only where the person gave one`).toBe(steps.slice(0, results[name]!.length - 1).filter((step) => !step.done).length);
@@ -656,8 +668,53 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       await session.waitForPane((pane) => closed && !askingName(pane) && stripAnsi(pane).includes("MAIN_LEAVES_IT"), 25_000);
       expect(existsSync(join(ws, "alpha-1.txt"))).toBe(false);
       expect(existsSync(join(ws, "beta-1.txt"))).toBe(true);
-    }, { beta0: other.promise });
+    }, { hold: { beta0: other.promise } });
   }, TIMEOUT_MS);
+
+  test("a second instance's subagent asks again after an answer on that instance's screen", async () => {
+    const steps = EVERY_ANSWER.slice(0, 4);
+    await withAskingSubagents({ asker: steps }, async ({ session, ws, results }) => {
+      for (const [n, step] of steps.entries()) await answer(session, "asker", n, step.key, results);
+      expectWorkDone(ws, "asker", steps);
+    }, { launched: true });
+  }, TIMEOUT_MS);
+
+  for (const key of ["1", "3"]) {
+    test(`main's approve of a question the person answered first with ${key} never allows the next one`, async () => {
+      const review = deferred(), other = deferred();
+      // A command, since main's own check of it needs the reviewer.
+      const steps: Step[] = [{ tool: "shell", key, done: key === "1" }, { tool: "shell", key: "3", done: false }];
+      await withAskingSubagents({ alpha: steps, beta: [] }, async ({ session, ws, results, reviews, onDone }) => {
+        try {
+          await nextQuestion(session, results, { alpha: 0 });
+          // Beta's report starts the turn in which main approves alpha's
+          // question; main's safety review of it hangs.
+          let approved = false;
+          let told = "";
+          onDone("beta", (body) => {
+            told = toolResults(body).find((result) => result.includes('"approve_alpha"')) ?? told;
+            if (approved) return null;
+            approved = true;
+            return toolCall("approve_alpha", "subagent", { request: { action: "approve", agent: "alpha" } });
+          });
+          other.resolve();
+          await session.waitForPane(() => reviews() > 0, 25_000);
+          await answer(session, "alpha", 0, key, results);
+          // The second question waits before main's check of the first ends.
+          await session.waitForPane((pane) => stripAnsi(pane).includes("alpha") && (results.alpha ?? []).length === 2, 10_000);
+          await Bun.sleep(500);
+          review.resolve();
+          await session.waitForPane(() => told !== "", 25_000);
+          expect(told).toContain("no longer waiting");
+          await answer(session, "alpha", 1, "3", results);
+          expectWorkDone(ws, "alpha", steps);
+        } finally {
+          other.resolve();
+          review.resolve();
+        }
+      }, { hold: { beta0: other.promise }, review: review.promise, mode: "auto" });
+    }, TIMEOUT_MS);
+  }
 
   // One fx for each seed: one or two subagents, and for each a random order of
   // tools and answers. "2" allows the rest of its kind, so it comes last.

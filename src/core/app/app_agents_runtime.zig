@@ -4299,8 +4299,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The person answered a subagent's request on its own screen, or on
         /// the instance's screen it was lent to, so the registry binding goes
-        /// with it: left behind, it would refuse the subagent's next request of
-        /// the same kind. An agent with no subagent's request does nothing.
+        /// with it. An agent with no subagent's request does nothing.
         pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent, request_id: u64) void {
             const child = lentApproval(app, agent) orelse hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
