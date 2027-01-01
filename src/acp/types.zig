@@ -541,8 +541,17 @@ pub fn writeSessionInfoUpdate(w: *std.Io.Writer, title: []const u8, updated_at: 
     try w.writeAll("}");
 }
 
-pub fn writeUsageUpdate(w: *std.Io.Writer, used: u64, size: u64) !void {
-    try w.print("{{\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":{d}}}", .{ used, size });
+/// A `usage_update` with the context's use and size and, when it is known,
+/// the session's cost in USD: `cost_usd` is the amount's exact decimal text,
+/// which is a JSON number as it stands.
+pub fn writeUsageUpdate(w: *std.Io.Writer, used: u64, size: u64, cost_usd: ?[]const u8) !void {
+    try w.print("{{\"sessionUpdate\":\"usage_update\",\"used\":{d},\"size\":{d}", .{ used, size });
+    if (cost_usd) |amount| {
+        try w.writeAll(",\"cost\":{\"amount\":");
+        try w.writeAll(amount);
+        try w.writeAll(",\"currency\":\"USD\"}");
+    }
+    try w.writeByte('}');
 }
 
 test "writeAgentMessageChunk produces valid json" {
@@ -938,15 +947,35 @@ test "writeUserMessageChunk produces valid json" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "User says hello") != null);
 }
 
-test "writeUsageUpdate reports context used and size" {
+test "writeUsageUpdate reports context used and size, and a known cost as ACP v1's Cost" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeUsageUpdate(&out.writer, 8, 128_000);
+    try writeUsageUpdate(&out.writer, 8, 128_000, null);
     try std.testing.expectEqualStrings(
         "{\"sessionUpdate\":\"usage_update\",\"used\":8,\"size\":128000}",
         out.writer.buffered(),
     );
+    out.clearRetainingCapacity();
+    try writeUsageUpdate(&out.writer, 214, 128_000, "0.016");
+    try std.testing.expectEqualStrings(
+        "{\"sessionUpdate\":\"usage_update\",\"used\":214,\"size\":128000,\"cost\":{\"amount\":0.016,\"currency\":\"USD\"}}",
+        out.writer.buffered(),
+    );
+
+    // ACP v1's own schema reads it.
+    const acp = @import("protocol").acp;
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), out.writer.buffered(), .{});
+    var update: acp.types.SessionUpdate = .{};
+    try acp.decode(arena.allocator(), acp.types.SessionUpdate.table, std.mem.asBytes(&update), value);
+    try std.testing.expectEqual(acp.types.SessionUpdate.Kind.usage_update, update.kind);
+    const usage = update.value.usage_update;
+    try std.testing.expectEqual(@as(u64, 214), usage.used);
+    try std.testing.expectEqual(@as(u64, 128_000), usage.size);
+    try std.testing.expectEqual(@as(f64, 0.016), usage.cost.?.amount);
+    try std.testing.expectEqualStrings("USD", usage.cost.?.currency);
 }
 
 test "writeSessionUpdate wraps update with sessionId" {

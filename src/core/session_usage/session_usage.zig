@@ -22,6 +22,8 @@ const decimal = @import("decimal.zig");
 
 pub const Decimal = decimal.Decimal;
 pub const parseDecimal = decimal.parse;
+pub const formatDecimal = decimal.format;
+pub const max_decimal_text_bytes = decimal.max_text_bytes;
 
 /// The most provider and billing pairs a session keeps apart: each of the 4
 /// built-in providers in every billing mode, unknown included, and each of
@@ -416,6 +418,30 @@ pub fn recordReply(totals: *Usage, saved: *Saved, reply: Reply) Ledger.Outcome {
     };
     totals.move(recorded.before, recorded.after);
     return recorded.outcome;
+}
+
+/// The session's whole cost in USD, when the providers reported all of it:
+/// every request the D92 `totals` count is in the ledger, billed per
+/// request, with its charge reported in USD. Null otherwise, never a
+/// subtotal: a request whose price is pending, estimated, partial,
+/// unavailable, or in credits, a request of a subscription or of an unknown
+/// billing mode, and usage the ledger does not hold (a cache-warming ping,
+/// a pair past the row limit, or usage saved before the record) each leave
+/// the cost unknown. A ledger with no request has no cost either.
+pub fn confirmedUsd(totals: Usage, saved: *const Saved) ?Decimal {
+    const ledger = switch (saved.*) {
+        .ledger => |*ledger| ledger,
+        .absent, .foreign => return null,
+    };
+    var sum: Tally = .{};
+    for (ledger.rows(), 0..) |*row, index| {
+        if (row.billing != .metered) return null;
+        sum.add(ledger.total(index));
+    }
+    if (sum.requests == 0 or sum.credits != null or sum.costStatus() != .reported) return null;
+    // Usage the ledger does not hold counts in the totals alone.
+    if (!std.meta.eql(sum.usage, totals)) return null;
+    return sum.usd;
 }
 
 /// The providers' record a `set usage` value holds.
@@ -936,6 +962,171 @@ test "a repeated request's newer counts replace its older ones in the ledger and
     _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 90 }, .source = refined });
     try std.testing.expectEqual(Usage{ .input_tokens = 97, .output_tokens = 25 }, totals);
     try std.testing.expectEqual(Usage{ .input_tokens = 90, .output_tokens = 25 }, saved.ledger.total(0).usage);
+}
+
+fn expectConfirmed(expected: ?[]const u8, totals: Usage, saved: *const Saved) !void {
+    const amount = confirmedUsd(totals, saved);
+    if (expected) |text| return expectAmount(text, amount);
+    try std.testing.expect(amount == null);
+}
+
+test "a session's cost is the sum of its reported charges, and the same confirmation twice adds nothing" {
+    var totals: Usage = .{};
+    var saved: Saved = .{ .ledger = .{} };
+    try expectConfirmed(null, totals, &saved);
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100, .output_tokens = 7 }, .source = withId(gateway, "gen_1", .{ .reported = usd("0.012") }) });
+    try expectConfirmed("0.012", totals, &saved);
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100, .output_tokens = 7 }, .source = withId(gateway, "gen_1", .{ .reported = usd("0.012") }) });
+    try expectConfirmed("0.012", totals, &saved);
+    // A request with no id counts once each time, and so does its charge.
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 50 }, .source = .{ .provider = "gateway", .billing = .metered, .price = .{ .reported = usd("0.004") } } });
+    try expectConfirmed("0.016", totals, &saved);
+    // A confirmed zero is a price.
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 1 }, .source = withId(gateway, "gen_2", .{ .reported = usd("0") }) });
+    try expectConfirmed("0.016", totals, &saved);
+}
+
+test "a session's cost is unknown while any request's charge is, and known again once it is confirmed" {
+    var totals: Usage = .{};
+    var saved: Saved = .{ .ledger = .{} };
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100 }, .source = withId(gateway, "gen_1", .{ .reported = usd("0.012") }) });
+    const unknown = [_]Price{ .pending, .unavailable, .{ .estimated = usd("0.01") }, .{ .partial = usd("0.01") }, .{ .reported = .{ .unit = .credits, .value = decimal.parse("1") catch unreachable } } };
+    for (unknown) |price| {
+        var next_totals = totals;
+        var next = saved;
+        _ = recordReply(&next_totals, &next, .{ .usage = .{ .input_tokens = 10 }, .source = withId(gateway, "gen_2", price) });
+        try expectConfirmed(null, next_totals, &next);
+        // The gateway's later confirmation of the same request replaces it.
+        _ = recordReply(&next_totals, &next, .{ .usage = .{ .input_tokens = 10 }, .source = withId(gateway, "gen_2", .{ .reported = usd("0.002") }) });
+        try expectConfirmed("0.014", next_totals, &next);
+    }
+}
+
+test "a subscription's, an unknown billing mode's, or unattributed usage leaves the cost unknown" {
+    const others = [_]Reply{
+        .{ .usage = .{ .input_tokens = 10 }, .source = withId(.{ .provider = "codex", .billing = .subscription }, "resp_1", .unavailable) },
+        .{ .usage = .{ .input_tokens = 10 }, .source = .{ .provider = "local", .price = .{ .reported = usd("0.001") } } },
+        // A cache-warming ping is tied to no request.
+        .{ .usage = .{ .cache_read_tokens = 90_000 } },
+        .{ .usage = .{ .input_tokens = 10 }, .source = .{ .provider = "", .billing = .metered, .price = .{ .reported = usd("0.001") } } },
+    };
+    for (others) |other| {
+        var totals: Usage = .{};
+        var saved: Saved = .{ .ledger = .{} };
+        _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100 }, .source = withId(gateway, "gen_1", .{ .reported = usd("0.012") }) });
+        _ = recordReply(&totals, &saved, other);
+        try expectConfirmed(null, totals, &saved);
+    }
+    // Totals saved before the record, or a record this fx cannot read.
+    const absent: Saved = .absent;
+    try expectConfirmed(null, .{ .input_tokens = 3 }, &absent);
+    const foreign: Saved = .{ .foreign = "{\"v\":2}" };
+    try expectConfirmed(null, .{ .input_tokens = 3 }, &foreign);
+    var saved: Saved = .{ .ledger = .{} };
+    var totals: Usage = .{ .input_tokens = 3 };
+    _ = recordReply(&totals, &saved, .{ .usage = .{ .input_tokens = 100 }, .source = withId(gateway, "gen_1", .{ .reported = usd("0.012") }) });
+    try expectConfirmed(null, totals, &saved);
+}
+
+test "over random replies, the cost is known exactly when every request's newest charge is a reported metered USD one, and is their sum" {
+    const Model = struct {
+        const ids = [_][]const u8{ "gen_0", "gen_1", "gen_2", "gen_3", "gen_4", "gen_5" };
+        const providers = [_][]const u8{ "gateway", "codex" };
+        /// Per provider and id: the billing it was first recorded under,
+        /// and its newest price.
+        const Slot = struct { seen: bool = false, billing: ?Billing = null, price: Price = .unavailable };
+        slots: [providers.len][ids.len]Slot = @splat(@splat(.{})),
+        /// Requests with no id, which each count once.
+        unnamed_unknown: bool = false,
+        unnamed_usd: Decimal = .{},
+        unnamed: u32 = 0,
+        /// Counts that no ledger row holds.
+        unattributed: bool = false,
+
+        fn cost(self: *const @This()) ?Decimal {
+            if (self.unattributed or self.unnamed_unknown) return null;
+            var sum = self.unnamed_usd;
+            var requests = self.unnamed;
+            for (self.slots) |row| for (row) |slot| {
+                if (!slot.seen) continue;
+                requests += 1;
+                if (slot.billing != .metered) return null;
+                switch (slot.price) {
+                    .reported => |amount| if (amount.unit == .usd) {
+                        sum = sum.plus(amount.value);
+                    } else return null,
+                    else => return null,
+                }
+            };
+            return if (requests == 0) null else sum;
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5e55_1017);
+    const random = prng.random();
+    for (0..400) |_| {
+        var totals: Usage = .{};
+        var saved: Saved = .{ .ledger = .{} };
+        var model: Model = .{};
+        for (0..random.intRangeAtMost(usize, 1, 24)) |_| {
+            const counts: Usage = .{
+                .input_tokens = if (random.boolean()) random.intRangeAtMost(u64, 0, 5000) else null,
+                .output_tokens = if (random.boolean()) random.intRangeAtMost(u64, 0, 500) else null,
+            };
+            const amount: Amount = .{ .unit = if (random.uintLessThan(u8, 8) == 0) .credits else .usd, .value = .{ .pico = random.intRangeAtMost(u128, 0, 50_000_000_000) } };
+            const price: Price = switch (random.uintLessThan(u8, 8)) {
+                0 => .pending,
+                1 => .unavailable,
+                2 => .{ .estimated = amount },
+                else => .{ .reported = amount },
+            };
+            const billing: ?Billing = switch (random.uintLessThan(u8, 10)) {
+                0 => .subscription,
+                1 => null,
+                else => .metered,
+            };
+            const provider_index = if (random.uintLessThan(u8, 6) == 0) @as(usize, 1) else 0;
+            const kind = random.uintLessThan(u8, 12);
+            const reply: Reply = if (kind == 0)
+                // A cache-warming ping.
+                .{ .usage = counts }
+            else if (kind == 1)
+                .{ .usage = counts, .source = .{ .provider = Model.providers[provider_index], .billing = billing, .price = price } }
+            else blk: {
+                const id_index = random.uintLessThan(usize, Model.ids.len);
+                break :blk .{ .usage = counts, .source = .{ .provider = Model.providers[provider_index], .billing = billing, .request_id = Model.ids[id_index], .price = price } };
+            };
+            _ = recordReply(&totals, &saved, reply);
+
+            if (reply.source) |source| {
+                if (source.request_id) |id| {
+                    const index = for (Model.ids, 0..) |known, at| {
+                        if (std.mem.eql(u8, known, id)) break at;
+                    } else unreachable;
+                    const slot = &model.slots[provider_index][index];
+                    if (!slot.seen) slot.* = .{ .seen = true, .billing = source.billing };
+                    slot.price = source.price;
+                } else {
+                    model.unnamed += 1;
+                    switch (source.price) {
+                        .reported => |reported| if (reported.unit == .usd and source.billing == .metered) {
+                            model.unnamed_usd = model.unnamed_usd.plus(reported.value);
+                        } else {
+                            model.unnamed_unknown = true;
+                        },
+                        else => model.unnamed_unknown = true,
+                    }
+                }
+            } else if (!std.meta.eql(counts, Usage{})) {
+                model.unattributed = true;
+            }
+
+            const expected = model.cost();
+            const actual = confirmedUsd(totals, &saved);
+            try std.testing.expectEqual(expected == null, actual == null);
+            if (expected) |value| try std.testing.expectEqual(value.pico, actual.?.pico);
+        }
+    }
 }
 
 /// The most bytes the fuzz test reads as one saved value.

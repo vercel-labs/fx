@@ -3400,6 +3400,7 @@ pub fn handlePromptWithInputId(
 
     // A turn whose completions report no tokens sends no `usage_update`.
     session.context_used.store(0, .release);
+    session.usage_sent = .{};
     var deps = agentRuntimeDeps(&ctx);
     deps.cache_warmer_epoch = sign_in.warming_epoch;
     var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
@@ -3518,7 +3519,7 @@ fn endPrompt(
     prompt_input.retainImageSnapshots();
     completeAcpTitleTask(state, session);
     try sessions.sendActiveSessionInfoUpdate(state, alloc);
-    try sessions.sendActiveSessionUsageUpdate(state, alloc);
+    try sessions.sendActiveSessionUsageUpdate(state, alloc, .changed);
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
     if (state.cfg.minimalKernel()) server.releaseSteeringInterrupt(state);
@@ -4895,6 +4896,14 @@ fn reportUsage(raw_ctx: *anyopaque, usage: types.Usage) void {
     const output = usage.output_tokens orelse return;
     const used = std.math.add(u64, input, output) catch return;
     active.context_used.store(std.math.cast(usize, used) orelse std.math.maxInt(usize), .release);
+    // The client sees the context and the cost move after each model step,
+    // not only when the prompt ends. The step's request is already recorded
+    // (`record_usage`), so its confirmed charge is in the cost. Dev-only
+    // until it graduates (RULES H4).
+    if (comptime !experiment_build.included) return;
+    sessions.sendActiveSessionUsageUpdate(ctx.state, ctx.alloc, .changed) catch |err| {
+        debug_trace.logf("acp", "event=usage_update_failed session={s} err={t}", .{ ctx.session_id, err });
+    };
 }
 
 fn modelCatalogFailure(raw_ctx: *anyopaque) ?gateway_model_catalog.FailureCategory {

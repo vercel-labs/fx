@@ -293,6 +293,10 @@ pub const ActiveSessionState = struct {
     /// context `usage_update` reports; 0 until a completion reports both.
     /// `usize` keeps it atomic on wasm32.
     context_used: std.atomic.Value(usize) = .init(0),
+    /// The running prompt's last `usage_update`, so a step that changes
+    /// neither the context nor the cost sends none. Cleared as each prompt
+    /// starts; read and written only on the prompt's thread.
+    usage_sent: sessions.UsageReport = .{},
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
     mode: []const u8,

@@ -5695,6 +5695,26 @@ pub const Session = struct {
         if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
+    /// What the session cost in USD, when the providers reported every
+    /// charge of its requests (`session_usage.confirmedUsd`), from the
+    /// record `recordUsage` keeps. Null while `experimental.provider_usage`
+    /// is off, and once the session has a subagent: a child's requests are
+    /// in its own log, so this log alone would hold a subtotal.
+    pub fn confirmedUsd(self: *Session) !?session_usage.Decimal {
+        if (!@import("../config/experiment_build.zig").included or !experiments.on(.provider_usage)) return null;
+        if (self.handle.reportsStart().has_children) return null;
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer mem_utils.deinit_arena_ref(&scratch);
+        const sa = scratch.allocator();
+        // Kept as `recordUsage` keeps them, so each step reads the log once.
+        const totals = self.usage orelse try self.savedUsage(sa);
+        self.usage = totals;
+        const record = self.providers orelse try self.savedProviders(sa);
+        return session_usage.confirmedUsd(totals, record);
+    }
+
     /// The providers record the log's newest `set usage` holds, now owned
     /// by the session. A value with none starts an empty ledger, so the
     /// totals it already holds stay unattributed (D121).
@@ -13508,6 +13528,47 @@ test "a session keeps each provider's requests across a stop and a resume, and t
     try testing.expectEqual(@as(u32, 2), after_resume.saved.ledger.total(0).requests);
     try testing.expectEqual(@as(?session_usage.Billing, .subscription), after_resume.saved.ledger.rows()[1].billing);
     try testing.expectEqual(@as(?u64, 12_000), after_resume.saved.ledger.total(1).usage.input_tokens);
+}
+
+test "a session's confirmed cost reads back after a resume, and is unknown with the experiment off or once a subagent ran (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const gateway: session_usage.Source = .{ .provider = "gateway", .billing = .metered };
+    var first = gateway;
+    first.request_id = "gen_1";
+    first.price = .{ .reported = .{ .unit = .usd, .value = try session_usage.parseDecimal("0.012") } };
+    var second = gateway;
+    second.request_id = "gen_2";
+    second.price = .{ .reported = .{ .unit = .usd, .value = try session_usage.parseDecimal("0.004") } };
+
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    try testing.expectEqual(@as(?session_usage.Decimal, null), try s.confirmedUsd());
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 100, .output_tokens = 7 }, .source = first });
+    try testing.expectEqual(@as(u128, 12_000_000_000), (try s.confirmedUsd()).?.pico);
+    try s.commitTurn(assistantTurn("first question", "first answer"), types.ConversationLanguage.default());
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    // A new process reads the cost from the log, before any reply of its own.
+    const resumed = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer resumed.close();
+    try testing.expectEqual(@as(u128, 12_000_000_000), (try resumed.confirmedUsd()).?.pico);
+    try resumed.recordUsage(.{ .usage = .{ .input_tokens = 200, .output_tokens = 9 }, .source = second });
+    // The same confirmation again adds nothing.
+    try resumed.recordUsage(.{ .usage = .{ .input_tokens = 200, .output_tokens = 9 }, .source = second });
+    try testing.expectEqual(@as(u128, 16_000_000_000), (try resumed.confirmedUsd()).?.pico);
+
+    experiments.forceForTest(.provider_usage, false);
+    defer experiments.forceForTest(.provider_usage, true);
+    try testing.expectEqual(@as(?session_usage.Decimal, null), try resumed.confirmedUsd());
+    experiments.forceForTest(.provider_usage, true);
+
+    // A child's requests are in its own log, so the parent's is a subtotal.
+    try resumed.appendChildLines(&.{.{ .spawned = .{ .child = "1786460757753-kid", .work_id = "w1" } }});
+    try testing.expectEqual(@as(?session_usage.Decimal, null), try resumed.confirmedUsd());
 }
 
 test "with experimental.provider_usage off, a session saves its D92 totals as before" {
