@@ -1035,7 +1035,7 @@ fn fuzzAddReaderAgree(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files" {
+test "an add the reader check accepts is loaded by the reader entry points, for fuzzed entries and files" {
     const fuzz_seed = @import("fuzz_seed");
     const yes = comptime fuzz_seed.value(bool, true);
     const no = comptime fuzz_seed.value(bool, false);

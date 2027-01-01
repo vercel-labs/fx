@@ -1531,7 +1531,7 @@ fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
+test "tool images reach a Gemini request whole, in order, and only of a type Google takes" {
     // Two calls: one with a PNG and a GIF, and one that failed with a denial's text, a GIF, and a PNG.
     const reads: []const []const @import("fuzz_seed").Read = &.{
         &.{},

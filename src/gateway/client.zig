@@ -8823,7 +8823,7 @@ fn fuzzInitialPromptTokens(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes" {
+test "a finish frame initialPromptTokenCount validates or fails closed on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzInitialPromptTokens, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"usage\":{\"inputTokens\":{\"total\":91394,\"cacheRead\":70000}},\"providerMetadata\":{\"google\":{\"initialPromptTokenCount\":13600}}}",

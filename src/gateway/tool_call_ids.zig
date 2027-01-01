@@ -463,7 +463,7 @@ fn fuzzReplyIds(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-test "reply call ids stay usable, new, and the provider's own when they can" {
+test "reply call ids stay usable, new, and keep the provider id when they can" {
     const fuzz_seed = @import("fuzz_seed");
     const some = comptime fuzz_seed.value(bool, true);
     const none = comptime fuzz_seed.value(bool, false);

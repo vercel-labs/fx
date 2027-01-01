@@ -119,7 +119,7 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     for (matcher.spelledNames()) |spelled| try testing.expect(whole.matches(spelled));
 }
 
-test "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
+test "hook stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes" {
     const fuzz_seed = @import("fuzz_seed");
     // Each stdout with no stderr and the first of each choice, then with stderr, a block on failure,
     // exit code 2 and the engine's default limit, then with empty stderr, a Stop and the larger limit.

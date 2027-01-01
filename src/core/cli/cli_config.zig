@@ -2232,7 +2232,7 @@ fn fuzzConfigAuthority(_: void, smith: *std.testing.Smith) !void {
     try checkAuthorityAgentInput(input[0..len]);
 }
 
-test "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes" {
+test "cli_config_authority: change and parseOverride never accept an authority key for the fx agent on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzConfigAuthority, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

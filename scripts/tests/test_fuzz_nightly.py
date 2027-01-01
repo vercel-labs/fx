@@ -279,6 +279,11 @@ class RegistryTests(unittest.TestCase):
             with self.subTest(target=target.name):
                 self.assertEqual([target.test], [name for name in names if target.test in name])
 
+    def test_every_target_test_name_has_no_apostrophe(self) -> None:
+        # Zig 0.17.1 response files (>= 30 KiB) leave `'` unescaped and split quoted `--test-filter` args on it.
+        offenders = [target.name for target in load_targets() if "'" in target.test]
+        self.assertEqual([], offenders)
+
 
 class ClassifyTests(unittest.TestCase):
     def test_clean_round_is_ok(self) -> None:

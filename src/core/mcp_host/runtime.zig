@@ -8238,7 +8238,7 @@ fn jsonEqual(x: std.json.Value, y: std.json.Value) bool {
     };
 }
 
-test "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes" {
+test "error data of a failed call is kept whole or cut at a character, within the cap, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzErrorData, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_error_data.*),
     });

@@ -588,6 +588,6 @@ fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(own.text, again.text);
 }
 
-test "a reply's own text is the same streamed and whole for fuzzed text parts" {
+test "the own text of a reply is the same streamed and whole for fuzzed text parts" {
     try std.testing.fuzz({}, fuzzOwnText, .{});
 }

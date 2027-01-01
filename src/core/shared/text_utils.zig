@@ -10171,7 +10171,7 @@ fn fuzzSecretCover(_: void, smith: *std.testing.Smith) !void {
     if (json) try std.testing.expect(try std.json.validate(arena, masked));
 }
 
-test "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values" {
+test "a secret cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values" {
     try std.testing.fuzz({}, fuzzSecretCover, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             // --password x

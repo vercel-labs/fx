@@ -225,7 +225,7 @@
     {
       "name": "mcp_add_reader_agree",
       "module": "fx",
-      "test": "an add the reader's check accepts is loaded by the reader's own entry points, for fuzzed entries and files",
+      "test": "an add the reader check accepts is loaded by the reader entry points, for fuzzed entries and files",
       "iterations": 60000
     },
     {
@@ -255,7 +255,7 @@
     {
       "name": "mcp_store_lock_wait",
       "module": "fx",
-      "test": "the store and refresh locks' wait rules hold for fuzzed stamps and times",
+      "test": "the store and refresh lock wait rules hold for fuzzed stamps and times",
       "iterations": 100000
     },
     {
@@ -279,7 +279,7 @@
     {
       "name": "agents_menu_selection",
       "module": "fx",
-      "test": "the agent list's highlight and the agent on screen hold for fuzzed steps",
+      "test": "the agent list highlight and the agent on screen hold for fuzzed steps",
       "iterations": 20000
     },
     {
@@ -297,13 +297,13 @@
     {
       "name": "subagent_report_row",
       "module": "fx",
-      "test": "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes",
+      "test": "turn text draws as a subagent row that shows no control character, on fuzzed bytes",
       "iterations": 500000
     },
     {
       "name": "subagent_report_sender",
       "module": "fx",
-      "test": "a turn's text names a report's sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes",
+      "test": "turn text names a report sender only in a report frame, and the sender fx writes reads back, on fuzzed bytes",
       "iterations": 500000
     },
     {
@@ -315,13 +315,13 @@
     {
       "name": "subagent_child_data",
       "module": "fx",
-      "test": "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same",
+      "test": "data in every saved child line reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same",
       "iterations": 40000
     },
     {
       "name": "subagent_folded_child",
       "module": "fx",
-      "test": "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it",
+      "test": "parent load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it",
       "iterations": 140000
     },
     {
@@ -357,7 +357,7 @@
     {
       "name": "image_route",
       "module": "fx",
-      "test": "the core keeps the model's laws on arbitrary event sequences",
+      "test": "the core keeps the model laws on arbitrary event sequences",
       "iterations": 5000000
     },
     {
@@ -435,13 +435,13 @@
     {
       "name": "mcp_model_view",
       "module": "fx",
-      "test": "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text",
+      "test": "the model view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text",
       "iterations": 20000
     },
     {
       "name": "mcp_command_data",
       "module": "fx",
-      "test": "a command's data is the whole envelope's data, the text items beside structured content, or too large, never cut, on fuzzed answers",
+      "test": "command data is the whole envelope data, the text items beside structured content, or too large, never cut, on fuzzed answers",
       "iterations": 20000
     },
     {
@@ -495,7 +495,7 @@
     {
       "name": "session_usage_value",
       "module": "fx",
-      "test": "a saved usage value's providers record reads or is kept on fuzzed bytes, and a ledger it reads writes back the same",
+      "test": "the providers record of a saved usage value reads or is kept on fuzzed bytes, and a ledger it reads writes back the same",
       "iterations": 400000
     },
     {
@@ -507,7 +507,7 @@
     {
       "name": "continued_crashes",
       "module": "fx",
-      "test": "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes",
+      "test": "a turn_continued marker crash count reads as fx wrote it or as none on fuzzed bytes",
       "iterations": 100000
     },
     {
@@ -537,7 +537,7 @@
     {
       "name": "session_fields_agree",
       "module": "session_manager",
-      "test": "the Fields fast path gives the strict parse's fields for every object that parse accepts",
+      "test": "the Fields fast path gives the strict parse fields for every object that parse accepts",
       "iterations": 100000
     },
     {
@@ -567,7 +567,7 @@
     {
       "name": "subagent_call_label",
       "module": "fx",
-      "test": "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes",
+      "test": "a subagent call label stays bounded, one line, and terminal-safe on fuzzed bytes",
       "iterations": 20000
     },
     {
@@ -627,7 +627,7 @@
     {
       "name": "fuzzy_match",
       "module": "fx",
-      "test": "fuzzy match keeps the model's laws on arbitrary bytes",
+      "test": "fuzzy match keeps the model laws on arbitrary bytes",
       "iterations": 300000
     },
     {
@@ -663,7 +663,7 @@
     {
       "name": "checkpoint_provider_block",
       "module": "fx",
-      "test": "a checkpoint's provider block survives a round trip on fuzzed bytes",
+      "test": "a checkpoint provider block survives a round trip on fuzzed bytes",
       "iterations": 1500000
     },
     {
@@ -765,13 +765,13 @@
     {
       "name": "gateway_charge",
       "module": "fx",
-      "test": "a finish frame's debit reads or is refused on fuzzed bytes",
+      "test": "a finish frame debit reads or is refused on fuzzed bytes",
       "iterations": 2000000
     },
     {
       "name": "gateway_initial_prompt_tokens",
       "module": "fx",
-      "test": "a finish frame's initialPromptTokenCount validates or fails closed on fuzzed bytes",
+      "test": "a finish frame initialPromptTokenCount validates or fails closed on fuzzed bytes",
       "iterations": 1000000
     },
     {
@@ -795,13 +795,13 @@
     {
       "name": "gemini_tool_images",
       "module": "fx",
-      "test": "a tool's images reach a Gemini request whole, in order, and only of a type Google takes",
+      "test": "tool images reach a Gemini request whole, in order, and only of a type Google takes",
       "iterations": 20000
     },
     {
       "name": "reply_call_ids",
       "module": "fx",
-      "test": "reply call ids stay usable, new, and the provider's own when they can",
+      "test": "reply call ids stay usable, new, and keep the provider id when they can",
       "iterations": 500000
     },
     {
@@ -825,7 +825,7 @@
     {
       "name": "configured_request_fragments",
       "module": "fx",
-      "test": "a model's request fields and effort levels reach the body as valid JSON on fuzzed settings",
+      "test": "model request fields and effort levels reach the body as valid JSON on fuzzed settings",
       "iterations": 400000
     },
     {
@@ -933,7 +933,7 @@
     {
       "name": "mcp_object_fields",
       "module": "fx",
-      "test": "the engine reads an object's field names as std.json decodes them",
+      "test": "the engine reads object field names as std.json decodes them",
       "iterations": 490000
     },
     {
@@ -969,7 +969,7 @@
     {
       "name": "mcp_elicitation_escapes",
       "module": "fx",
-      "test": "the engine's equality and length limits of a form's strings and an answer's match std.json's decoded strings",
+      "test": "engine equality and length limits for form and answer strings match std.json decoded strings",
       "iterations": 150000
     },
     {
@@ -1011,7 +1011,7 @@
     {
       "name": "cli_config_authority",
       "module": "fx",
-      "test": "cli_config_authority: change and parseOverride never accept an authority key for fx's own agent on fuzzed bytes",
+      "test": "cli_config_authority: change and parseOverride never accept an authority key for the fx agent on fuzzed bytes",
       "iterations": 400000
     },
     {
@@ -1023,13 +1023,13 @@
     {
       "name": "question_answers_saved",
       "module": "fx",
-      "test": "a question's saved result lists answers that are text, or none, on fuzzed bytes",
+      "test": "a saved question result lists answers that are text, or none, on fuzzed bytes",
       "iterations": 400000
     },
     {
       "name": "question_form_reply",
       "module": "fx",
-      "test": "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes",
+      "test": "a form reply reads as answers, a dismissal, or an error, on fuzzed bytes",
       "iterations": 300000
     },
     {
@@ -1059,7 +1059,7 @@
     {
       "name": "transcript_window",
       "module": "fx",
-      "test": "the transcript window keeps the model's laws on arbitrary event sequences",
+      "test": "the transcript window keeps the model laws on arbitrary event sequences",
       "iterations": 2000000
     },
     {
@@ -1077,7 +1077,7 @@
     {
       "name": "tool_streamed_arguments",
       "module": "fx",
-      "test": "a streaming call's row shows only a value the whole call will have, for fuzzed arguments",
+      "test": "a streaming call row shows only a value the whole call will have, for fuzzed arguments",
       "iterations": 5000
     },
     {
@@ -1149,19 +1149,19 @@
     {
       "name": "mcp_call_error_text",
       "module": "fx",
-      "test": "a reply's text reaches stderr terminal-safe whatever bytes the server sends",
+      "test": "reply text reaches stderr terminal-safe whatever bytes the server sends",
       "iterations": 150000
     },
     {
       "name": "unsupported_tool_name",
       "module": "fx",
-      "test": "an unsupported tool's name stays one run of visible text whatever bytes the model sends",
+      "test": "an unsupported tool name stays one run of visible text whatever bytes the model sends",
       "iterations": 300000
     },
     {
       "name": "mcp_tool_alias",
       "module": "fx",
-      "test": "an alias stays within 64 bytes of a function name's bytes, the same for the same identity, on fuzzed server and tool bytes",
+      "test": "an alias stays within 64 bytes of a function name, the same for the same identity, on fuzzed server and tool bytes",
       "iterations": 400000
     },
     {
@@ -1257,7 +1257,7 @@
     {
       "name": "mcp_error_data",
       "module": "fx",
-      "test": "a failed call's error data is kept whole or cut at a character, within the cap, on fuzzed bytes",
+      "test": "error data of a failed call is kept whole or cut at a character, within the cap, on fuzzed bytes",
       "iterations": 8000
     },
     {
@@ -1269,13 +1269,13 @@
     {
       "name": "mcp_json_depth",
       "module": "fx",
-      "test": "a server's JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes",
+      "test": "server JSON is refused past 128 levels and kept up to it, whatever its site, shape and depth, on fuzzed bytes",
       "iterations": 100000
     },
     {
       "name": "mcp_call_wire_lines",
       "module": "fx",
-      "test": "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws",
+      "test": "fx mcp call request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws",
       "iterations": 100000
     },
     {
@@ -1293,7 +1293,7 @@
     {
       "name": "mcp_oauth_answers",
       "module": "fx",
-      "test": "a token endpoint's answer is read within the OAuth rules on fuzzed bytes and statuses",
+      "test": "a token endpoint answer is read within the OAuth rules on fuzzed bytes and statuses",
       "iterations": 100000
     },
     {
@@ -1341,7 +1341,7 @@
     {
       "name": "secret_cover",
       "module": "fx",
-      "test": "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values",
+      "test": "a secret cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values",
       "iterations": 30000
     },
     {
@@ -1473,7 +1473,7 @@
     {
       "name": "hook_output_read",
       "module": "fx",
-      "test": "a hook's stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes",
+      "test": "hook stdout and exit code read as one answer or failure, borrowing from the output for fuzzed bytes",
       "iterations": 100000
     },
     {
@@ -1599,7 +1599,7 @@
     {
       "name": "owed_replies",
       "module": "fx",
-      "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes",
+      "test": "the owed reply match counts each owed reply at most once and only whole, in one paste suffix, and nothing after its end, on fuzzed bytes",
       "iterations": 200000
     },
     {
@@ -1695,7 +1695,7 @@
     {
       "name": "sgr_state",
       "module": "fx",
-      "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip",
+      "test": "the SGR tracker opens restore what it read from fuzzed text and fit their buffer, also after a theme flip",
       "iterations": 30000
     },
     {
@@ -1785,7 +1785,7 @@
     {
       "name": "imitated_turn",
       "module": "fx",
-      "test": "a reply's own text is the same streamed and whole for fuzzed text parts",
+      "test": "the own text of a reply is the same streamed and whole for fuzzed text parts",
       "iterations": 200000
     },
     {

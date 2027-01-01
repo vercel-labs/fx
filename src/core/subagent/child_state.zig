@@ -1895,7 +1895,7 @@ fn expectSameFailure(expected: ?[]const u8, found: ?types.ModelFailureDiagnostic
 /// started by the user, continuing work `w1` under a mode it ran in.
 const fuzz_spawn_line = "{\"agent\":\"reviewer\",\"fingerprint\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"profile\":\"main\",\"report\":\"final\",\"by\":\"user\",\"purpose\":\"Review the diff\",\"replaces\":\"w1\",\"permission_mode\":\"auto\"}";
 
-test "every saved child line's data reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same" {
+test "data in every saved child line reads without a crash on fuzzed bytes, and what each decoder reads fx writes back the same" {
     try std.testing.fuzz({}, fuzzChildData, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"failure\":\"start_failed: ReceiverRestarting\",\"report\":true,\"unrun\":2}",
@@ -3732,7 +3732,7 @@ fn fuzzFoldedChild(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a parent's load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it" {
+test "parent load of a child with fuzzed saved lines keeps the other child, and leaves out or lists that one as fx wrote it" {
     const fuzz_seed = @import("fuzz_seed");
     const fingerprint = text_utils.repeat("ab", 32);
     const spawn = "{\"agent\":\"reviewer\",\"fingerprint\":\"" ++ fingerprint ++ "\"}";

@@ -1662,7 +1662,7 @@ fn expectWithinLimits(metadata: ModelMetadata, owned: []const []const u8) !void 
     if (metadata.reasoning_efforts) |levels| try std.testing.expect(levels.len <= max_effort_levels);
 }
 
-test "a model's request fields and effort levels reach the body as valid JSON on fuzzed settings" {
+test "model request fields and effort levels reach the body as valid JSON on fuzzed settings" {
     try std.testing.fuzz({}, fuzzFragments, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"temperature\":0.2,\"top_p\":0.9}\x00{\"reasoning_effort\":\"high\",\"temperature\":0.7}",

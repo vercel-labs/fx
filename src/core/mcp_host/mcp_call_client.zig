@@ -850,7 +850,7 @@ test "a very long reply text prints whole, and a long run of escapes expands who
     }
 }
 
-test "a reply's text reaches stderr terminal-safe whatever bytes the server sends" {
+test "reply text reaches stderr terminal-safe whatever bytes the server sends" {
     try std.testing.fuzz({}, fuzzReplyText, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",

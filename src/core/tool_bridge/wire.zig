@@ -713,7 +713,7 @@ test "a reply header nested 64 levels still parses" {
     try std.testing.expectEqual(Status.ok, header.status);
 }
 
-test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws" {
+test "fx mcp call request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws" {
     try std.testing.fuzz({}, fuzzWireLines, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             callLine("{\"team\":\"ENG\"}"),

@@ -407,7 +407,7 @@ fn fuzzReply(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
-test "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes" {
+test "a form reply reads as answers, a dismissal, or an error, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzReply, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "{\"questions\":{\"action\":\"accept\",\"content\":{\"answer_1\":\"main\",\"answer_2\":\"No\"}}}",

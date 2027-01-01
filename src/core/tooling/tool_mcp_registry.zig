@@ -235,7 +235,7 @@ test "a toolbox run of an MCP tool that went away tells the person in words and 
     }
 }
 
-test "an unsupported tool's name stays one run of visible text whatever bytes the model sends" {
+test "an unsupported tool name stays one run of visible text whatever bytes the model sends" {
     try std.testing.fuzz({}, fuzzUnsupportedName, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
