@@ -17,7 +17,9 @@ the coverage map, the source files each check ran. A pull request then runs:
    every check when none does; a check the map does not hold yet runs for
    every changed Zig file under src/;
 4. every check, for any other changed file under src/ or tests/ that no check
-   owns, such as a fixture a test opens by its path;
+   owns (such as a fixture a test opens by its path), except the standalone
+   suites in `NON_E2E_TESTS`, which run only the matching `TEST_SOURCE_AUDITS`
+   checks (plus their own check groups, workflows, or always-on jobs);
 5. nothing more, for a file that no check reads (NOTHING: docs; and every
    AGENTS.md, LAWS.md, and README.md).
 
@@ -120,6 +122,16 @@ GUIDE_NAMES = ("AGENTS.md", "LAWS.md", "README.md")
 ALWAYS_GUIDE_NAMES = ("AGENTS.md", "LAWS.md")
 # Under these, a changed file no check owns could still change a check.
 GUARDED = ("src/", "tests/")
+# Standalone test suites under tests/ with their own check groups, workflows,
+# or always-on jobs. Files an E2E test imports (such as
+# tests/evals/eval-helpers.ts) still match `owners` before reaching this check.
+NON_E2E_TESTS = ("tests/tla/", "tests/sim/", "tests/evals/", "tests/fuzz/")
+# E2E checks that statically scan non-E2E test files from disk, matching the
+# directory walks in tests/e2e/tmux-helpers.test.ts and tests/e2e/ci-shards.test.ts.
+TEST_SOURCE_AUDITS = (
+    ("e2e:tmux-helpers.test.ts", ("tests/",), (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".tsx", ".sh")),
+    ("e2e:ci-shards.test.ts", ("tests/tla/",), (".ts", ".mjs", ".sh")),
+)
 # E2E checks that statically scan all src/**/*.zig from disk, so runtime
 # coverage in coverage-map.json is empty or misses unexecuted Zig files.
 ZIG_SOURCE_AUDITS = (
@@ -202,6 +214,11 @@ def select(
                 selection.add(check, f"it ran a file that imports {path}")
             continue
         if starts_with(path, NOTHING) or posixpath.basename(path) in GUIDE_NAMES or (path.endswith(".md") and not starts_with(path, GUARDED)):
+            continue
+        if starts_with(path, NON_E2E_TESTS):
+            for check, prefixes, suffixes in TEST_SOURCE_AUDITS:
+                if check in own_files and starts_with(path, prefixes) and path.endswith(suffixes):
+                    selection.add(check, f"it statically audits {path}")
             continue
         if starts_with(path, GUARDED):
             selection.all = True

@@ -117,6 +117,165 @@ class PlantedPullRequests(unittest.TestCase):
             self.assertIn(audit, checks)
             self.assertIn(audit.removeprefix("e2e:"), weighted)
 
+    def test_every_test_source_audit_exists_and_has_a_shard_weight(self) -> None:
+        checks = select_checks.checks_in(select_checks.REPO_ROOT)
+        manifest = json.loads((select_checks.REPO_ROOT / select_checks.WEIGHTS).read_text(encoding="utf-8"))
+        weighted = {entry["file"] for entry in manifest}
+        self.assertTrue(select_checks.TEST_SOURCE_AUDITS)
+        for audit, prefixes, suffixes in select_checks.TEST_SOURCE_AUDITS:
+            self.assertIn(audit, checks)
+            self.assertIn(audit.removeprefix("e2e:"), weighted)
+            self.assertTrue(prefixes)
+            self.assertTrue(suffixes)
+
+    def test_non_e2e_test_suites_avoid_all_e2e_while_keeping_static_audits(self) -> None:
+        own = {
+            **OWN,
+            "e2e:cli.test.ts": {"tests/e2e/cli.test.ts", "tests/evals/eval-helpers.ts"},
+            "e2e:tmux-helpers.test.ts": {"tests/e2e/tmux-helpers.test.ts", "tests/evals/live-vercel-runner.ts"},
+            "e2e:ci-shards.test.ts": {"tests/e2e/ci-shards.test.ts"},
+        }
+        # Non-script files in standalone suites run no E2E checks (even without a map).
+        for path in (
+            "tests/tla/mcp/Client.tla",
+            "tests/tla/unowned_model/Spec.cfg",
+            "tests/tla/session_manager/system-design.md",
+            "tests/sim/image/Dockerfile",
+            "tests/fuzz/targets.json",
+            "tests/fuzz/corpus/acp_decode/seed",
+            "tests/evals/prompt-suite/case.json",
+        ):
+            with self.subTest(non_script=path):
+                self.assertEqual(chosen([path], own=own), (False, []))
+                self.assertEqual(chosen([path], coverage=None, own=own), (False, []))
+
+        # TLA+ scripts/TS files run only the two static-audit E2E checks.
+        for path in (
+            "tests/tla/drivers/mcp/driver.ts",
+            "tests/tla/drivers/graph.mjs",
+            "tests/tla/lib/tlc.sh",
+        ):
+            with self.subTest(tla_script=path):
+                self.assertEqual(
+                    chosen([path], coverage=None, own=own),
+                    (False, ["e2e:ci-shards.test.ts", "e2e:tmux-helpers.test.ts"]),
+                )
+
+        # Other standalone-suite scripts/TS files run only tmux-helpers.test.ts.
+        for path in (
+            "tests/sim/stories/x.ts",
+            "tests/sim/report.sh",
+            "tests/evals/agent-quality-ab.test.ts",
+            "tests/evals/helper.mjs",
+            "tests/evals/helper.cjs",
+            "tests/evals/helper.mts",
+            "tests/evals/helper.cts",
+            "tests/evals/helper.tsx",
+            "tests/evals/helper.js",
+            "tests/tla/drivers/helper.cjs",
+        ):
+            with self.subTest(other_script=path):
+                self.assertEqual(chosen([path], coverage=None, own=own), (False, ["e2e:tmux-helpers.test.ts"]))
+
+        # E2E-imported files under tests/evals/ still trigger their importing checks.
+        self.assertEqual(chosen(["tests/evals/eval-helpers.ts"], own=own), (False, ["e2e:cli.test.ts"]))
+        self.assertEqual(chosen(["tests/evals/live-vercel-runner.ts"], own=own), (False, ["e2e:tmux-helpers.test.ts"]))
+
+        # src/, tests/e2e/, tests/fixtures/, and unknown tests/<dir>/ still stay guarded.
+        for path in (
+            "src/core/themes/dark.json",
+            "src/core/unreached.zig",
+            "tests/e2e/new-helper.ts",
+            "tests/e2e/fixtures/mcp-modern-stdio.mjs",
+            "tests/e2e/real-path-corpus/run.ts",
+            "tests/fixtures/v1-sessions/manifest.json",
+            "tests/new-suite/foo.ts",
+        ):
+            with self.subTest(guarded=path):
+                self.assertTrue(chosen([path], own=own)[0])
+        mapped = {**MAP, "e2e:tmux-helpers.test.ts": set(), "e2e:ci-shards.test.ts": set()}
+        self.assertEqual(
+            chosen(["src/core/session/session.zig"], coverage=mapped, own=own),
+            (False, ["e2e:resume.test.ts", "e2e:tmux-helpers.test.ts"]),
+        )
+
+    def test_real_repo_non_e2e_selection_and_group_triggers(self) -> None:
+        checks = select_checks.checks_in(select_checks.REPO_ROOT)
+        e2e_own = select_checks.own_files_of(select_checks.REPO_ROOT, checks)
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+
+        # TLA+ and fuzz files skip E2E all=True while still selecting their own groups.
+        tla_sel = select_checks.select(["tests/tla/mcp/Client.tla"], e2e_own, {}, lambda _: set())
+        self.assertEqual((tla_sel.all, sorted(tla_sel.reasons)), (False, []))
+        self.assertIn("tla-mcp", select_checks.select_groups(["tests/tla/mcp/Client.tla"], groups, {}))
+
+        fuzz_sel = select_checks.select(["tests/fuzz/corpus/acp_decode/seed"], e2e_own, {}, lambda _: set())
+        self.assertEqual((fuzz_sel.all, sorted(fuzz_sel.reasons)), (False, []))
+        fuzz_groups = select_checks.select_groups(["tests/fuzz/corpus/acp_decode/seed"], groups, {})
+        self.assertIn("fuzz", fuzz_groups)
+        self.assertIn("fuzz:acp_decode", fuzz_groups)
+
+        # Real E2E-imported eval helpers still select importing E2E checks.
+        eval_sel = select_checks.select(["tests/evals/eval-helpers.ts"], e2e_own, {}, lambda _: set())
+        self.assertFalse(eval_sel.all)
+        self.assertGreater(len(eval_sel.reasons), 100)
+        self.assertIn("e2e:tmux-helpers.test.ts", eval_sel.reasons)
+
+        live_sel = select_checks.select(["tests/evals/live-vercel-runner.ts"], e2e_own, {}, lambda _: set())
+        self.assertEqual((live_sel.all, sorted(live_sel.reasons)), (False, ["e2e:tmux-helpers.test.ts"]))
+
+    def test_fuzz_non_e2e_test_suite_selection(self) -> None:
+        rng = random.Random(0x20261230)
+        own = {
+            **OWN,
+            "e2e:cli.test.ts": {"tests/e2e/cli.test.ts", "tests/evals/eval-helpers.ts"},
+            "e2e:tmux-helpers.test.ts": {"tests/e2e/tmux-helpers.test.ts"},
+            "e2e:ci-shards.test.ts": {"tests/e2e/ci-shards.test.ts"},
+        }
+        non_e2e_pool = [
+            "tests/tla/a/Spec.tla",
+            "tests/tla/a/Spec.cfg",
+            "tests/tla/a/DESIGN.md",
+            "tests/tla/a/README.md",
+            "tests/tla/drivers/a/driver.ts",
+            "tests/tla/drivers/a/run.sh",
+            "tests/tla/drivers/a/graph.mjs",
+            "tests/sim/stories/a.ts",
+            "tests/sim/image/Dockerfile",
+            "tests/evals/a.test.ts",
+            "tests/evals/prompt-suite/a.json",
+            "tests/fuzz/targets.json",
+            "tests/fuzz/corpus/x/0001",
+            "tests/fuzz/AGENTS.md",
+        ]
+        guarded_pool = [
+            "tests/e2e/new-helper.ts",
+            "tests/e2e/fixtures/mcp-modern-stdio.mjs",
+            "tests/fixtures/v1-sessions/manifest.json",
+            "tests/unknown/a.ts",
+            "src/core/themes/dark.json",
+        ]
+        for case_idx in range(300):
+            changed = rng.sample(non_e2e_pool, rng.randint(1, 5))
+            if case_idx % 4 == 0:
+                changed.append("tests/evals/eval-helpers.ts")
+            if case_idx % 5 == 0:
+                changed.append(rng.choice(guarded_pool))
+            cov = None if case_idx % 2 == 0 else MAP
+            selection = select_checks.select(changed, own, cov, importers_of)
+            expect_all = any(p in guarded_pool for p in changed)
+            self.assertEqual(selection.all, expect_all, f"case={case_idx} changed={changed}")
+            if not expect_all:
+                want_tmux = any(
+                    p.endswith((".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".tsx", ".sh")) and p != "tests/evals/eval-helpers.ts"
+                    for p in changed
+                )
+                want_shards = any(p.startswith("tests/tla/") and p.endswith((".ts", ".mjs", ".sh")) for p in changed)
+                want_cli = "tests/evals/eval-helpers.ts" in changed
+                self.assertEqual("e2e:tmux-helpers.test.ts" in selection.reasons, want_tmux, changed)
+                self.assertEqual("e2e:ci-shards.test.ts" in selection.reasons, want_shards, changed)
+                self.assertEqual("e2e:cli.test.ts" in selection.reasons, want_cli, changed)
+
     def test_fuzz_zig_source_audits_selection(self) -> None:
         rng = random.Random(0x20261229)
         audits = ("e2e:tmux-helpers.test.ts", "e2e:tui-direct-write-audit.test.ts")
@@ -623,6 +782,22 @@ class GroupTests(unittest.TestCase):
         all_group_jobs = {job for group in groups for job in group.jobs}
         self.assertNotIn("sdk-wasm", all_group_jobs)
         self.assertNotIn("sdk-napi", all_group_jobs)
+
+    def test_shell_command_driver_files_do_not_fan_out_to_lib_groups(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        tracked = [line for line in select_checks.git("ls-files", "-z").split("\0") if line]
+        own = select_checks.group_own_files(select_checks.REPO_ROOT, groups, tracked)
+        for path in (
+            "tests/tla/drivers/shell_command/bridge.ts",
+            "tests/tla/drivers/shell_command/scenarios.ts",
+        ):
+            with self.subTest(path=path):
+                owners = sorted(name for name, files in own.items() if path in files)
+                self.assertEqual(owners, [])
+        self.assertEqual(
+            select_checks.ts_imports(select_checks.REPO_ROOT, "tests/tla/drivers/lib/context.test.ts"),
+            ["tests/tla/drivers/lib/context.ts"],
+        )
 
 
 class CliAllTests(unittest.TestCase):
