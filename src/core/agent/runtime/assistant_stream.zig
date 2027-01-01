@@ -4671,8 +4671,8 @@ test "held block progress resets when a block closes and another opens in the sa
         try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), h.updates.items[1].progress);
         try std.testing.expect(h.updates.items[2].reset);
         try std.testing.expectEqual(@as(?types.HeldBlockProgress.Kind, .table), h.kind);
-        try std.testing.expect(std.mem.indexOf(u8, h.committed.items, "NameCol") != null);
-        try std.testing.expect(std.mem.indexOf(u8, h.committed.items, "| K |") == null);
+        try std.testing.expect(std.mem.find(u8, h.committed.items, "NameCol") != null);
+        try std.testing.expect(std.mem.find(u8, h.committed.items, "| K |") == null);
         try h.expectMatchesRaw(alloc, &ctx);
     }
 
