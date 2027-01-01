@@ -9779,7 +9779,7 @@ test "only a cursor in the first row means the screen was cleared" {
         try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 
         var reply: [32]u8 = undefined;
-        for (try std.fmt.bufPrint(&reply, "\x1b[{d};1R\x1b[{d};2R", .{ observed, observed })) |byte| {
+        for (try std.mem.print(&reply, "\x1b[{d};1R\x1b[{d};2R", .{ observed, observed })) |byte| {
             try app.handleAfterLaunchCursorByte(byte);
         }
         try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
