@@ -2771,6 +2771,136 @@ describe("auto-mode git environment and command regressions", () => {
   );
 
   test(
+    "outside fuzz (fixed seeds): random direct git log forms match real git byte-for-byte",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        full_output_handle?: string;
+        output_delta?: string;
+      };
+      const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
+        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
+        const stdout: Buffer[] = [];
+        for (let offset = 8; offset < blob.length; ) {
+          const length = Number(blob.readBigUInt64LE(offset + 1));
+          if (blob[offset] === 0) stdout.push(blob.subarray(offset + 9, offset + 9 + length));
+          offset += 9 + length;
+        }
+        return Buffer.concat(stdout).toString("utf8");
+      };
+      const mulberry32 = (seed: number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+
+      const base = makeRepo("git-log-fuzz-repo");
+      const r = join(base.fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      const sentinel = join(base.fixture.base, "fuzz-prog.sh");
+      writeFileSync(sentinel, `#!/bin/sh\necho fired >> '${base.fixture.log}'\nexit 0\n`);
+      chmodSync(sentinel, 0o755);
+      runGitIn(r, base.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      const stream: string[] = [];
+      for (let i = 0; i < 180; i += 1) {
+        const f = i % 2 === 0 ? "a.txt" : "b.txt";
+        stream.push(
+          `commit refs/heads/main\nmark :${i + 1}\ncommitter Sam <sam@example.invalid> ${1700000000 + i * 60} +0000\ndata <<EOF\nfuzz-${String(i).padStart(3, "0")}\nEOF\n` +
+            (i > 0 ? `from :${i}\n` : "") +
+            `M 100644 inline ${f}\ndata <<EOF\nv${i}\nEOF\n\n`,
+        );
+      }
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: r,
+        input: stream.join(""),
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: base.fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+      });
+      runGitIn(r, base.fixture.home, ["reset", "-q", "--hard", "main"]);
+      runGitIn(r, base.fixture.home, ["config", "core.fsmonitor", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "diff.external", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "gpg.program", sentinel]);
+      runGitIn(r, base.fixture.home, ["config", "format.pretty", "format:%G? %s"]);
+      rmSync(base.fixture.log, { force: true });
+
+      const flags = ["--oneline", "--stat", "--shortstat", "--name-only", "--name-status", "--no-merges", "--decorate", "--decorate=short", "--decorate=no"];
+      const counts = [0, 1, 5, 50, 99, 100, 101, 120, 150, 180, 500];
+      const seeds = Array.from({ length: 20 }, (_, i) => (0x6c6f6701 + i) >>> 0);
+      const expectedCache = new Map<string, { code: number; out: string }>();
+      const gitExpected = (args: string[]) => {
+        const key = args.join("\0");
+        const hit = expectedCache.get(key);
+        if (hit !== undefined) return hit;
+        const g = Bun.spawnSync(
+          [
+            "git", "-c", "core.fsmonitor=false", "-c", "color.ui=false", "-c", "format.pretty=medium",
+            "log", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", ...args,
+          ],
+          { cwd: r, env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: base.fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" } },
+        );
+        const val = { code: g.exitCode, out: g.stdout.toString() + g.stderr.toString() };
+        expectedCache.set(key, val);
+        return val;
+      };
+
+      const failures: string[] = [];
+      const runSeed = async (seed: number) => {
+        const rng = mulberry32(seed);
+        const cmds: Array<{ id: string; args: string[]; cmd: string }> = [];
+        for (let j = 0; j < 8; j += 1) {
+          const args: string[] = [];
+          const nf = Math.floor(rng() * 4);
+          for (let k = 0; k < nf; k += 1) args.push(flags[Math.floor(rng() * flags.length)]!);
+          const cm = rng();
+          if (cm < 0.17) args.push("-n", String(counts[Math.floor(rng() * counts.length)]!));
+          else if (cm < 0.34) args.push(`--max-count=${counts[Math.floor(rng() * counts.length)]!}`);
+          const pm = rng();
+          if (pm < 0.15) args.push("--", "a.txt");
+          else if (pm < 0.25) args.push("--", "b.txt");
+          else if (pm < 0.35) args.push("--", ".");
+          else if (pm < 0.42) args.push("--", "a.txt", ".");
+          cmds.push({ id: `s_${seed.toString(16)}_${j}`, args, cmd: ["git", "log", ...args].join(" ") });
+        }
+        const runRepo = makeRepo(`git-log-fuzz-${seed.toString(16)}`);
+        const gw = startReviewGateway([...cmds.map((c) => shellCall(c.id, c.cmd)), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run fuzzed git log."], {
+          cwd: r,
+          env: envFor(runRepo, gw, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=0x${seed.toString(16)} code=${res.code} trace=${runRepo.tracePath}`;
+        if (res.code !== 0 || gw.classifierRequests.length !== 0) {
+          failures.push(`${diag} clf=${gw.classifierRequests.length} stderr=${res.stderr.slice(0, 200)}`);
+          return;
+        }
+        const sid = onlySessionId(runRepo.fixture.home);
+        const last = gw.requests.at(-1)!.body as string;
+        for (const c of cmds) {
+          const out = parseShellResult(toolOutputEntry(last, c.id).text) as ShellSnapshot;
+          const want = gitExpected(c.args);
+          const got = out.full_output_handle ? decodeReplayStdout(runRepo.fixture.home, sid, out.full_output_handle) : (out.output_delta ?? "");
+          if (out.state !== "completed" || out.exit_code !== want.code || got !== want.out) {
+            failures.push(`${diag} cmd="${c.cmd}" state=${out.state} ec=${out.exit_code}/${want.code} gotLen=${got.length} wantLen=${want.out.length}`);
+            break;
+          }
+        }
+      };
+
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+      expect(existsSync(base.fixture.log), `repo git program sentinel fired (${base.tracePath})`).toBe(false);
+      expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
     "fx ask strips plain SGR and escapes terminal controls on stderr for cat and git diff while keeping saved replay raw and normal output byte-identical",
     async () => {
       type ShellSnapshot = {
