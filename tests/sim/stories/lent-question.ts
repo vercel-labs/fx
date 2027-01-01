@@ -44,10 +44,12 @@ export default [{
     await fx.until("trace.approval_lent", 1, 10);
     await fx.shows("Apply this change", 10);
     const second = (await fx.screen()).includes("a.txt  ·  Apply this change") ? "b" : "a";
-    await fx.press("3");
-    check.way("the other question is on main's screen", await fx.shows(`${second}.txt  ·  Apply this change`, 10));
-    await fx.press("Enter");
-    await fx.until("trace.approval_answered", 2, 2);
+    // One command in the box, so the Enter comes as soon as the other question
+    // shows, on a slow machine too.
+    const quick = `tmux send-keys -t fx 3; for n in $(seq 100); do tmux capture-pane -p -t fx | grep -q '${second}.txt  ·' && break; sleep 0.01; done; tmux send-keys -t fx Enter`;
+    await fx.box.run(quick);
+    check.way("the other question is on main's screen", await fx.until("trace.approval_lent", 2, 10));
+    check.way("the Enter answered nothing", !(await fx.until("trace.approval_answered", 2, 2)));
     check.result("no file was written", (await files()) === 0);
     await fx.press("1");
     check.way("the later 1 answered it", await fx.until("trace.approval_answered", 2, 10));
