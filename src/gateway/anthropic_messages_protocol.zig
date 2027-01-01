@@ -2354,3 +2354,80 @@ test "anthropic messages reports complete tool_use blocks and input progress onc
     try std.testing.expectError(error.InvalidToolName, test_consume(alloc, empty_wire, test_tool_request(), .{ .context = &empty_sink, .emit_fn = Sink.emit }));
     try std.testing.expectEqualStrings("", empty_sink.started.items);
 }
+
+/// The most bytes of an input that `fuzzConsumeStream` reads. A saved input past it
+/// reads as empty.
+const anthropic_messages_stream_buffer_bytes = 8192;
+
+fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [anthropic_messages_stream_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&input_buf);
+    const bytes = input_buf[0..len];
+    var read_buf: [64]u8 = undefined;
+    const buf_len: usize = @intCast(smith.valueRangeAtMost(u8, 1, @intCast(read_buf.len)));
+    var fixed = std.Io.Reader.fixed(bytes);
+    var source = fixed.limited(.unlimited, read_buf[0..buf_len]);
+    const cancelled = std.atomic.Value(bool).init(false);
+    const alloc = std.testing.allocator;
+    const limits: Limits = .{
+        .event_bytes = 4096,
+        .total_wire_bytes = 8192,
+        .events = 64,
+        .blocks = 16,
+        .tool_calls = 8,
+        .identity_bytes = 256,
+        .arguments_bytes = 4096,
+        .content_bytes = 4096,
+        .reasoning_bytes = 4096,
+    };
+    var result = consume_stream(alloc, &source.interface, test_tool_request(), limits, null, &cancelled, null) catch return;
+    defer result.deinit(alloc);
+    switch (result) {
+        .completed => |completed| {
+            const completion = completed.completion;
+            if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.provider_state_json) |state| {
+                try std.testing.expect(state.len <= limits.reasoning_bytes);
+                var parsed = try parse_replay(alloc, state);
+                parsed.deinit();
+            }
+            try std.testing.expect(completion.tool_calls.len <= limits.tool_calls);
+            for (completion.tool_calls) |call| {
+                try std.testing.expect(call.id.len > 0);
+                try std.testing.expect(call.name.len > 0);
+                try std.testing.expect(call.arguments_json.len <= limits.arguments_bytes);
+            }
+        },
+        .failed => {},
+    }
+}
+
+test "anthropic messages consume_stream parses or refuses fuzzed SSE bytes cleanly" {
+    // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
+    const ping_and_error =
+        ": keep-alive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: error\ndata: " ++ capture_unknown_model ++ "\n\n";
+    const start_input_tool = comptime sse_wire(&.{
+        test_start,
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"read_file\",\"input\":{\"path\":\"a\"}}}",
+        test_stop_0,
+        test_tool_use_stop,
+        test_message_stop,
+    });
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        capture_text,
+        capture_tool_call,
+        test_thinking_wire,
+        ping_and_error,
+        start_input_tool,
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\"}\n\n",
+        "data: " ++ test_start ++ "\n\ndata: " ++ test_text_start,
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzConsumeStream, &seeds);
+    try std.testing.fuzz({}, fuzzConsumeStream, .{ .corpus = &(seeds ++ @import("fuzz_corpus").anthropic_messages_stream.*) });
+}
+
+test "every saved input of the anthropic_messages_stream fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").anthropic_messages_stream, anthropic_messages_stream_buffer_bytes);
+}
