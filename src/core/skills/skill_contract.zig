@@ -186,6 +186,10 @@ pub const RootPolicy = struct {
     /// A null source excludes that directory from the policy.
     managed_root_source: ?SkillSource,
     global_roots: []const RootSpec = &.{},
+    /// Canonical absolute folders whose own `workspace_roots` are scanned,
+    /// in this order, after the workspace's roots and before the user's.
+    /// Their parent folders are not scanned.
+    additional_directories: []const []const u8 = &.{},
 };
 
 pub const InvalidMetadataCause = enum {

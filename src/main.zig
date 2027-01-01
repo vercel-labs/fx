@@ -1127,6 +1127,9 @@ const App = struct {
                 launch.modifiers.saved_directories_suppressed,
             );
         }
+        if (launch.modifiers.additional_directories.len > 0 or launch.modifiers.saved_directories_suppressed) {
+            app.refreshSkillsForWorkspaceChange();
+        }
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
             if (app.provider_selection.selection().provider == .gateway) {
@@ -3796,12 +3799,23 @@ const App = struct {
     pub fn requestSkillsRefresh(self: *App) !u64 {
         const home = try skill_loading.resolveSkillsHome(std.heap.c_allocator);
         defer if (home) |value| std.heap.c_allocator.free(value);
+        var additional: skill_runtime.AdditionalDirectories = .{};
         return self.skills.requestRefresh(
             std.heap.c_allocator,
             self.workspace_root,
             home,
-            builtin_skills.root_policy,
+            additional.policy(builtin_skills.root_policy, self.workspace.access.entries),
         );
+    }
+
+    /// Reads the skills again once the additional directories changed.
+    fn refreshSkillsForWorkspaceChange(self: *App) void {
+        if (comptime !experiment_build.native or host_target.is_wasm) return;
+        if (self.skills.dir.len == 0) return;
+        _ = self.requestSkillsRefresh() catch |err| {
+            // Safe to skip: the next prompt starts a refresh of its own.
+            debug_trace.logf("skills", "refresh after a workspace change not started err={t}", .{err});
+        };
     }
 
     /// Holds the first prompt of a session while the Token Pass check that
@@ -3850,10 +3864,11 @@ const App = struct {
     }
 
     fn pollSkillsRefresh(self: *App) !skill_runtime.RefreshCompletion {
+        var additional: skill_runtime.AdditionalDirectories = .{};
         const completion = try self.skills.pollRefresh(
             std.heap.c_allocator,
             self.workspace_root,
-            builtin_skills.root_policy,
+            additional.policy(builtin_skills.root_policy, self.workspace.access.entries),
         );
         if (completion == .adopted) {
             skill_runtime.traceDiagnostics(
@@ -4239,11 +4254,15 @@ const App = struct {
     }
 
     pub fn installWorkspaceAccess(self: *App, access: *app_workspace_runtime.Access) bool {
-        return WorkspaceAppRuntime.install(self, access);
+        const changed = WorkspaceAppRuntime.install(self, access);
+        if (changed) self.refreshSkillsForWorkspaceChange();
+        return changed;
     }
 
     pub fn refreshWorkspaceAccess(self: *App) app_workspace_runtime.Error!bool {
-        return WorkspaceAppRuntime.refreshAvailability(self);
+        const changed = try WorkspaceAppRuntime.refreshAvailability(self);
+        if (changed) self.refreshSkillsForWorkspaceChange();
+        return changed;
     }
 
     pub fn isCurrentFileCompletion(

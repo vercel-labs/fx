@@ -66,6 +66,7 @@ const subagent_authority = @import("../core/subagent/authority.zig");
 const types = @import("../core/shared/types.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const workspace_access = @import("../core/workspace/workspace_access.zig");
+const workspace_binding = @import("workspace_binding.zig");
 const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
 const elicitation = @import("../core/mcp/elicitation.zig");
@@ -434,6 +435,9 @@ pub const ServerState = struct {
     /// opens here (D112).
     launch_workspace_root: []u8 = &.{},
     workspace_access: workspace_access.WorkspaceAccess = .{},
+    /// Whether `workspace_access` holds directories a client's request named
+    /// (`workspace_binding.zig`).
+    requested_directories_bound: bool = false,
     api_key: []u8 = &.{},
     credential_source: ?types.CredentialSource = null,
     gateway_source_preference: ?types.CredentialSource = null,
@@ -5172,6 +5176,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     state.workspace_root = startup.takeWorkspaceRoot();
     state.workspace_access.deinit(state.alloc);
     state.workspace_access = startup.takeWorkspaceAccess();
+    state.requested_directories_bound = false;
 
     if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.user_hooks) |*old| old.deinit();
@@ -5415,6 +5420,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         .mcp_servers = state.cfg.allowsAcpMcp(),
         .steering = !host_target.is_wasm and !state.cfg.minimalKernel(),
         .system_prompt = !host_target.is_wasm and !state.cfg.minimalKernel(),
+        .additional_directories = workspace_binding.acceptsAdditionalDirectories(state),
         .history_pages = session_sink.hostReadsHistoryPages(),
         .session_usage = state.cfg.google_usage != null and state.cfg.auth_mode == .local,
         // A host that manages auth supplies the credential itself, so the
@@ -5765,7 +5771,12 @@ fn dropStartupCredential(state: *ServerState) void {
 /// The newest folder wins: a load still running scans this folder as soon as
 /// its own scan ends, on the load's thread, so a session's skills load before
 /// its first prompt even when no other request comes.
-pub fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
+fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
+    return startSkillsLoadFor(state, workspace_root, state.workspace_access.entries);
+}
+
+/// `startSkillsLoad` for a workspace whose additional directories are `entries`.
+pub fn startSkillsLoadFor(state: *ServerState, workspace_root: []const u8, entries: []const workspace_access.Entry) !void {
     if (state.cfg.minimalKernel()) return;
     // A load that cannot start leaves the prompt to load the skills itself.
     errdefer state.skills_load_failed = true;
@@ -5781,7 +5792,8 @@ pub fn startSkillsLoad(state: *ServerState, workspace_root: []const u8) !void {
     }
     const home = try skill_loading.resolveSkillsHome(alloc);
     defer if (home) |value| alloc.free(value);
-    _ = try state.skills.requestWorkspaceRefresh(alloc, workspace_root, home, builtin_skills.root_policy);
+    var additional: skill_runtime.AdditionalDirectories = .{};
+    _ = try state.skills.requestWorkspaceRefresh(alloc, workspace_root, home, additional.policy(builtin_skills.root_policy, entries));
 }
 
 /// Waits for the skills load that `startSkillsLoad` started, so a prompt sees
@@ -5793,8 +5805,10 @@ fn awaitSkills(state: *ServerState) !void {
     if (comptime host_target.is_wasm) return;
     if (state.cfg.minimalKernel()) return;
     const alloc = state.alloc;
+    var additional: skill_runtime.AdditionalDirectories = .{};
+    const policy = additional.policy(builtin_skills.root_policy, state.workspace_access.entries);
     while (state.skills.refreshActive()) {
-        switch (try state.skills.awaitRefresh(alloc, state.workspace_root, builtin_skills.root_policy)) {
+        switch (try state.skills.awaitRefresh(alloc, state.workspace_root, policy)) {
             .adopted => {
                 state.skills_load_failed = false;
                 skill_runtime.traceDiagnostics("acp_skills", state.skills.diagnostics);
@@ -5807,7 +5821,7 @@ fn awaitSkills(state: *ServerState) !void {
     // Only once no load runs, so this never scans a folder a load also scans.
     if (!state.skills_load_failed) return;
     debug_trace.logf("skills", "acp skills load failed; loading them before the prompt", .{});
-    var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
+    var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, policy);
     errdefer loaded.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
     try state.skills.replaceLoaded(alloc, loaded.dir, loaded.skills, loaded.diagnostics);
@@ -9610,6 +9624,76 @@ test "a session whose skills load cannot start gets its own folder's skills at t
     try awaitSkills(&state);
     try std.testing.expect(hasSkillForTest(&state, "session-skill"));
     try std.testing.expect(!hasSkillForTest(&state, "launch-skill"));
+}
+
+/// Tests only: binds the workspace `params` asks for, as a session setup does.
+fn bindForTest(state: *ServerState, params: []const u8) !bool {
+    var binding = (try workspace_binding.prepare(state, state.alloc, params)) orelse return false;
+    defer binding.deinit(state.alloc);
+    try workspace_binding.commit(state, &binding);
+    return true;
+}
+
+test "each session's additionalDirectories give that session alone their skills" {
+    const alloc = std.testing.allocator;
+    var home = std.testing.tmpDir(.{});
+    defer home.cleanup();
+    for ([_][]const u8{ "work", "one", "two" }) |folder| try writeFolderSkillForTest(home.dir, folder);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home_path = try io_mod.dirRealpathAlloc(arena, home.dir, ".");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_path);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.init(),
+        .workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "work"),
+        .launch_workspace_root = try io_mod.dirRealpathAlloc(alloc, home.dir, "work"),
+    };
+    defer state.deinit();
+    const none = try arena.print("{{\"cwd\":\"{s}/work\"}}", .{home_path});
+    const one = try arena.print("{{\"cwd\":\"{s}/work\",\"additionalDirectories\":[\"{s}/one\"]}}", .{ home_path, home_path });
+    const two = try arena.print("{{\"additionalDirectories\":[\"{s}/two\"]}}", .{home_path});
+
+    try std.testing.expect(workspace_binding.acceptsAdditionalDirectories(&state));
+    try std.testing.expect(!try bindForTest(&state, none));
+    try startSkillsLoad(&state, state.workspace_root);
+    try std.testing.expect(try bindForTest(&state, one));
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "work-skill") and hasSkillForTest(&state, "one-skill"));
+    try std.testing.expect(state.workspace_access.scope(state.workspace_root).contains(try arena.print("{s}/one/file", .{home_path})));
+    // The same list keeps the workspace.
+    try std.testing.expect(!try bindForTest(&state, one));
+
+    // A load that fails falls back to the same directories.
+    var failing: skill_runtime.FailingDiscovery = .{ .remaining = .init(1) };
+    failing.install();
+    defer skill_runtime.FailingDiscovery.uninstall();
+    try std.testing.expect(try bindForTest(&state, two));
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "two-skill") and !hasSkillForTest(&state, "one-skill"));
+
+    // A restore whose cwd is gone takes its own list.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, one, .{});
+    var launch = (try workspace_binding.prepareLaunchFolder(&state, alloc, parsed)).?;
+    defer launch.deinit(alloc);
+    try workspace_binding.commit(&state, &launch);
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "one-skill") and !hasSkillForTest(&state, "two-skill"));
+
+    try std.testing.expect(try bindForTest(&state, none));
+    try awaitSkills(&state);
+    try std.testing.expect(hasSkillForTest(&state, "work-skill") and !hasSkillForTest(&state, "one-skill"));
+    try std.testing.expectEqual(@as(usize, 0), state.workspace_access.entries.len);
+
+    state.cfg.workspace_root_override = home_path;
+    try std.testing.expect(!workspace_binding.acceptsAdditionalDirectories(&state));
+    try std.testing.expect(!try bindForTest(&state, one));
 }
 
 test "startSkillsLoad under the minimal kernel starts no load and touches no skills" {

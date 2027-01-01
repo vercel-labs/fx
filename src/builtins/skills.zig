@@ -10,6 +10,7 @@ const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,14 +39,16 @@ pub fn loadVisibleSkillsForTool(
     alloc: Allocator,
     workspace_root: []const u8,
     skills_dir: []const u8,
+    access_scope: ?workspace_access.AccessScope,
 ) !skill_runtime.SkillDiscovery {
     const home = io_mod.homeDir() orelse skill_runtime.homeFromSkillsDir(skills_dir);
+    var additional: skill_runtime.AdditionalDirectories = .{};
     return skill_runtime.loadVisibleSkills(
         alloc,
         workspace_root,
         home,
         skills_dir,
-        root_policy,
+        additional.policy(root_policy, if (access_scope) |scope| scope.additional_directories else &.{}),
     );
 }
 

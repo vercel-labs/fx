@@ -33,6 +33,7 @@ const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
+const workspace_access = @import("../workspace/workspace_access.zig");
 const skill_loading = @import("../skills/skill_loading.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -271,7 +272,19 @@ pub fn collect(
     if (experiment_build.included and areas.contains(.config) and experiments.on(.live_steering) and snapshot.model.len > 0) {
         try appendFastTalkerCheck(&checks, alloc, &detailed.settings.fast_talker, snapshot.provider, snapshot.model);
     }
-    try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
+    var access: workspace_access.WorkspaceAccess = .{};
+    defer access.deinit(alloc);
+    var additional: skill_runtime.AdditionalDirectories = .{};
+    var workspace_options = options;
+    if (comptime experiment_build.native) if (areas.contains(.skills)) {
+        // Directories fx can't use stop startup, so they contribute no skills.
+        access = workspace_access.WorkspaceAccess.init(alloc, snapshot.workspace_root, detailed.additional_directory_sources orelse &.{}, &.{}, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => .{},
+        };
+        workspace_options.skill_root_policy = additional.policy(options.skill_root_policy, access.entries);
+    };
+    try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, workspace_options);
 
     snapshot.checks = try checks.toOwnedSlice(alloc);
     return snapshot;

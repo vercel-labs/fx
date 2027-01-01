@@ -526,6 +526,19 @@
       ],
       "why": "LLVM 22 split-opt IR and outliner-suffix pass tests (and native Zig-compiled inflate/helper checks) when split-opt files or pgso_inflate.zig change."
     },
+    "fuzz:acp_additional_directories": {
+      "covers": [
+        "src/acp/workspace_binding.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_additional_directories/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_additional_directories"
+      },
+      "why": "Fuzz target acp_additional_directories covering src/acp/workspace_binding.zig."
+    },
     "fuzz:acp_command_output_utf8": {
       "covers": [
         "src/acp/command_output_text.zig"

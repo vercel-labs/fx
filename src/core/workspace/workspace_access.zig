@@ -157,6 +157,26 @@ pub const WorkspaceAccess = struct {
         return result;
     }
 
+    /// Adds the directories a client asked for one session, after the ones
+    /// held, as launch directories. A repeat and the primary directory add
+    /// nothing. On error `self` may hold some of them, so the caller drops it.
+    pub fn addRequested(
+        self: *WorkspaceAccess,
+        alloc: Allocator,
+        primary_directory: []const u8,
+        directories: []const []const u8,
+    ) Error!void {
+        defer self.recomputeActive();
+        for (directories) |path| {
+            try validateStoredPath(path);
+            const canonical = canonicalExistingDirectory(alloc, primary_directory, path) catch |err| switch (err) {
+                error.PrimaryDirectory => continue,
+                else => return err,
+            };
+            try appendOwnedEntryOrMerge(alloc, self, canonical, false, true, true);
+        }
+    }
+
     pub fn deinit(self: *WorkspaceAccess, alloc: Allocator) void {
         freeEntries(alloc, self.entries);
         if (self.entries.len > 0) alloc.free(self.entries);
@@ -1669,4 +1689,33 @@ test "applyUpgradeLaunch rejects retargeted or non-canonical inherited command-l
         );
         try std.testing.expectEqual(@as(usize, 0), access.entries.len);
     }
+}
+
+test "requested additional directories join once, in order, after the held ones" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var paths: [3][]u8 = undefined;
+    for (&paths, [_][]const u8{ "primary", "held", "asked" }) |*path, name| {
+        try tmp.dir.createDir(std.testing.io, name, .default_dir);
+        path.* = try io_mod.dirRealpathAlloc(arena, tmp.dir, name);
+    }
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "file", .data = "x" });
+    const file = try io_mod.dirRealpathAlloc(arena, tmp.dir, "file");
+
+    var access = try WorkspaceAccess.init(alloc, paths[0], &.{paths[1]}, &.{}, true);
+    defer access.deinit(alloc);
+    try access.addRequested(alloc, paths[0], &.{ paths[2], paths[0], paths[2], paths[1] });
+    try std.testing.expectEqual(@as(usize, 2), access.entries.len);
+    try std.testing.expectEqualStrings(paths[1], access.entries[0].path);
+    try std.testing.expectEqualStrings(paths[2], access.entries[1].path);
+    // A suppressed saved directory that the client asks for is active.
+    try std.testing.expect(access.entries[0].active and access.entries[1].active);
+
+    try std.testing.expectError(error.InvalidPath, access.addRequested(alloc, paths[0], &.{"asked"}));
+    try std.testing.expectError(error.NotDirectory, access.addRequested(alloc, paths[0], &.{file}));
+    try std.testing.expectError(error.PathNotFound, access.addRequested(alloc, paths[0], &.{try std.Io.Dir.path.join(arena, &.{ paths[0], "missing" })}));
 }

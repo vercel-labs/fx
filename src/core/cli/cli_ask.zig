@@ -2988,10 +2988,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.authorized_image_catalog = authorized_image_catalog;
 
     try ctx.checkCancellation();
+    var additional_skill_directories: skill_runtime.AdditionalDirectories = .{};
     ctx.loaded_skills = try options.deps.load_skills(
         alloc,
         startup.workspace_root,
-        cfg.skill_root_policy,
+        additional_skill_directories.policy(cfg.skill_root_policy, ctx.workspace_access.entries),
     );
     const loaded_skills = &ctx.loaded_skills;
     try ctx.checkCancellation();
