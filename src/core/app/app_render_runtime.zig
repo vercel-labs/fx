@@ -11354,6 +11354,50 @@ test "flushOwedTranscriptForExit still replays primary rows after closing Ctrl+O
         R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
         try std.testing.expectEqual(@as(usize, 0), app.flush_calls);
     }
+    // 3. Exiting from Ctrl+O after a settled resize with unchanged content skips closing
+    // Ctrl+O and avoids flushing a reset frame, even when deferred invalidation set
+    // history_catchup_pending on the committed stable anchor.
+    {
+        const alloc = std.testing.allocator;
+        var app: FakeExitApp = .{ .alloc = alloc };
+        defer app.shell.deinit(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.shadow_vt_alloc = alloc;
+        app.shell.layout = layout;
+        app.shell.committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24 };
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "committed line\n", .unknown_raw);
+        app.shell.flow_unwritten = false;
+        var source = try app.shell.prepareTranscriptSource(alloc, null);
+        defer source.deinit(alloc);
+        try source.ensureLineIndex(alloc);
+        const RetentionIdentity = @TypeOf(app.shell.committedRetentionIdentity().?);
+        app.shell.transcript_commit_state = .{ .stable = blk: {
+            var identity = try RetentionIdentity.capture(&app.shell, alloc, &source);
+            errdefer identity.deinit(alloc);
+            break :blk .{
+                .selection = .{ .top_row = 1, .bottom_row = 1, .start_line = 0, .partial_skip_rows = 0, .line_count = 1 },
+                .visual_offset = 0,
+                .history_visual_offset = 0,
+                .total_visual_rows = 1,
+                .flow = try alloc.dupe(u8, source.bytes),
+                .retention_identity = identity,
+                .cursor_row = 2,
+                .cursor_col = 1,
+                .occupied_last_row = 1,
+                .occupied_last_row_blank = false,
+                .layout_id = 1,
+                .normal_buffer_recovery_pending = false,
+                .history_catchup_pending = false,
+            };
+        } };
+        try std.testing.expect(app.shell.setTranscriptPresentationDepth(.full));
+        app.shell.layout = .{ .rows = 12, .cols = 54, .content_bottom = 8, .divider_top_row = 9, .input_row = 10 };
+        try app.shell.requestTerminalResetAfterResize(&app.metrics, null);
+        try std.testing.expect(app.shell.historyCatchupPending());
+        R.flushOwedTranscriptForExit(&app, FakeExitApp.flushFrame);
+        try std.testing.expectEqual(@as(usize, 0), app.flush_calls);
+        try std.testing.expect(app.shell.fullTranscriptActive());
+    }
 }
 
 test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional tail and flushes held rows on 30x8" {

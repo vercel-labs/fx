@@ -4512,6 +4512,277 @@ test "fullTranscriptOwesPrimaryRows requires new content or unwritten flow, not 
     try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
 }
 
+fn testInstallStableRetentionAnchor(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    with_retention_lines: bool,
+    history_catchup_pending: bool,
+) !void {
+    runtime.resetTranscriptAnchor("test_setup");
+    var flow = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
+    defer flow.deinit(alloc);
+    var identity: source_preparation.RetentionIdentity = .{};
+    if (with_retention_lines) {
+        try flow.ensureLineIndex(alloc);
+        identity = try source_preparation.RetentionIdentity.capture(runtime, alloc, &flow);
+    }
+    errdefer identity.deinit(alloc);
+    const owned_flow = try alloc.dupe(u8, flow.bytes);
+    errdefer alloc.free(owned_flow);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 1,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = 1,
+        },
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = 1,
+        .flow = owned_flow,
+        .retention_identity = identity,
+        .cursor_row = 2,
+        .cursor_col = 1,
+        .occupied_last_row = 1,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = history_catchup_pending,
+    } };
+}
+
+test "fullTranscriptOwesPrimaryRows ignores deferred catch-up queued by terminal reset" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+        },
+        .has_committed_frame = true,
+        .shadow_vt_alloc = alloc,
+        .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24 },
+    };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "committed row\n", .unknown_raw);
+    runtime.flow_unwritten = false;
+    var metrics = Metrics{};
+
+    // Open Ctrl+O cleanly on a stable anchor with retention lines.
+    try testInstallStableRetentionAnchor(&runtime, alloc, true, false);
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+    try std.testing.expect(runtime.full_transcript_open_content_revision != null);
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+
+    // A settled resize while Ctrl+O is open calls requestTerminalResetAfterResize,
+    // which defers invalidation on the stable anchor and sets history_catchup_pending.
+    // Because terminal_reset_pending owns that reset and content is unchanged,
+    // exit must not claim primary rows are owed while interactive close still repaints.
+    runtime.layout.cols = 54;
+    runtime.layout.rows = 12;
+    runtime.layout.content_bottom = 8;
+    runtime.layout.divider_top_row = 9;
+    runtime.layout.input_row = 10;
+    try runtime.requestTerminalResetAfterResize(&metrics, null);
+    try std.testing.expect(runtime.terminal_reset_pending);
+    try std.testing.expect(runtime.historyCatchupPending());
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+    try std.testing.expectEqual(FullTranscriptPrimaryRestore.resized, runtime.fullTranscriptPrimaryRestore());
+
+    // Rebasing the pending resize keeps primary rows unowed.
+    runtime.layout.cols = 120;
+    runtime.layout.rows = 35;
+    runtime.layout.content_bottom = 31;
+    runtime.layout.divider_top_row = 32;
+    runtime.layout.input_row = 33;
+    try runtime.rebaseTerminalResetAfterResize(&metrics, -2);
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+
+    // New content (or a theme/style dirty bump) while reset is pending owes rows.
+    runtime.markTranscriptContentDirty();
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    // Theme/style dirty bump followed by reset also owes rows.
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.inline_mode));
+    runtime.terminal_reset_pending = false;
+    try testInstallStableRetentionAnchor(&runtime, alloc, true, false);
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+    runtime.markTranscriptContentDirty();
+    try runtime.requestTerminalReset(&metrics);
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    // Opening Ctrl+O while history catch-up is already pending records a null open
+    // revision, so a subsequent terminal reset still owes primary rows.
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.inline_mode));
+    runtime.terminal_reset_pending = false;
+    try testInstallStableRetentionAnchor(&runtime, alloc, true, true);
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+    try std.testing.expectEqual(@as(?u64, null), runtime.full_transcript_open_content_revision);
+    try runtime.requestTerminalResetAfterResize(&metrics, null);
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    // Non-reset history catch-up without terminal_reset_pending still owes rows.
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.inline_mode));
+    runtime.terminal_reset_pending = false;
+    try testInstallStableRetentionAnchor(&runtime, alloc, true, false);
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+    runtime.transcript_commit_state.stable.history_catchup_pending = true;
+    try std.testing.expect(!runtime.terminal_reset_pending);
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+
+    // Job-control resume reanchor while Ctrl+O is open does not owe rows until
+    // content changes (both after a pending resize reset and directly).
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.inline_mode));
+    runtime.terminal_reset_pending = false;
+    try testInstallStableRetentionAnchor(&runtime, alloc, true, false);
+    try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+    try runtime.requestTerminalResetAfterResize(&metrics, null);
+    try runtime.reanchorAfterJobControlResume(&metrics, 1);
+    try std.testing.expect(!runtime.terminal_reset_pending);
+    try std.testing.expect(!runtime.historyCatchupPending());
+    try std.testing.expect(!runtime.fullTranscriptOwesPrimaryRows());
+    runtime.markTranscriptContentDirty();
+    try std.testing.expect(runtime.fullTranscriptOwesPrimaryRows());
+}
+
+test "fullTranscriptOwesPrimaryRows matches contract across randomized sequences" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    const dims = [_][2]u16{
+        .{ 80, 24 },
+        .{ 54, 12 },
+        .{ 120, 35 },
+        .{ 15, 3 },
+        .{ 100, 30 },
+        .{ 45, 12 },
+    };
+
+    var seed: u64 = 1;
+    while (seed <= 64) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(0x9e37_79b9_7f4a_7c15 ^ seed);
+        const rand = prng.random();
+        var runtime = TranscriptRuntime{
+            .layout = .{
+                .rows = 24,
+                .cols = 80,
+                .content_bottom = 20,
+                .divider_top_row = 21,
+                .input_row = 22,
+            },
+            .has_committed_frame = true,
+            .shadow_vt_alloc = alloc,
+            .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24 },
+        };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row one\nrow two\n", .unknown_raw);
+        runtime.flow_unwritten = false;
+
+        var open_rev: ?u64 = null;
+        var reanchored = false;
+
+        var step: usize = 0;
+        while (step < 64) : (step += 1) {
+            const op = rand.intRangeLessThan(u8, 0, 10);
+            errdefer std.debug.print(
+                "seed={d} step={d} op={d} active={} open_rev={?d} rev={d} unwritten={} reanchored={} reset={} catchup={}\n",
+                .{
+                    seed,
+                    step,
+                    op,
+                    runtime.fullTranscriptActive(),
+                    open_rev,
+                    runtime.notebook.full_transcript_content_revision,
+                    runtime.flow_unwritten,
+                    reanchored,
+                    runtime.terminal_reset_pending,
+                    runtime.historyCatchupPending(),
+                },
+            );
+            switch (op) {
+                0 => {
+                    if (!runtime.fullTranscriptActive()) {
+                        open_rev = if (runtime.flow_unwritten or runtime.historyCatchupPending())
+                            null
+                        else
+                            runtime.notebook.full_transcript_content_revision;
+                        reanchored = false;
+                        try std.testing.expect(runtime.setTranscriptPresentationDepth(.full));
+                    } else {
+                        open_rev = null;
+                        reanchored = false;
+                        try std.testing.expect(runtime.setTranscriptPresentationDepth(.inline_mode));
+                    }
+                },
+                1 => {
+                    try testInstallStableRetentionAnchor(&runtime, alloc, rand.boolean(), rand.boolean());
+                },
+                2 => {
+                    runtime.resetTranscriptAnchor("fuzz_reset");
+                },
+                3 => {
+                    const pair = dims[rand.intRangeLessThan(usize, 0, dims.len)];
+                    runtime.layout.cols = pair[0];
+                    runtime.layout.rows = pair[1];
+                    runtime.layout.content_bottom = pair[1] -| 4;
+                    runtime.layout.divider_top_row = pair[1] -| 3;
+                    runtime.layout.input_row = pair[1] -| 2;
+                    try runtime.requestTerminalReset(&metrics);
+                },
+                4 => {
+                    const pair = dims[rand.intRangeLessThan(usize, 0, dims.len)];
+                    runtime.layout.cols = pair[0];
+                    runtime.layout.rows = pair[1];
+                    runtime.layout.content_bottom = pair[1] -| 4;
+                    runtime.layout.divider_top_row = pair[1] -| 3;
+                    runtime.layout.input_row = pair[1] -| 2;
+                    if (runtime.terminal_reset_pending) {
+                        const delta: ?i32 = if (rand.boolean()) rand.intRangeAtMost(i32, -5, 5) else null;
+                        try runtime.rebaseTerminalResetAfterResize(&metrics, delta);
+                    } else {
+                        try runtime.requestTerminalResetAfterResize(&metrics, null);
+                    }
+                },
+                5 => {
+                    runtime.markTranscriptContentDirty();
+                },
+                6 => {
+                    runtime.flow_unwritten = rand.boolean();
+                },
+                7 => {
+                    const start_row = rand.intRangeAtMost(u16, 1, @max(@as(u16, 1), runtime.layout.rows));
+                    try runtime.reanchorAfterJobControlResume(&metrics, start_row);
+                    if (runtime.fullTranscriptActive()) reanchored = true;
+                },
+                8 => {
+                    if (runtime.transcript_commit_state == .stable) {
+                        runtime.transcript_commit_state.stable.history_catchup_pending = rand.boolean();
+                    }
+                },
+                9 => {
+                    if (!runtime.fullTranscriptActive()) {
+                        runtime.terminal_reset_pending = false;
+                    }
+                },
+                else => unreachable,
+            }
+
+            if (runtime.fullTranscriptActive()) {
+                const rev_owed = if (open_rev) |rev|
+                    rev != runtime.notebook.full_transcript_content_revision
+                else
+                    true;
+                const expected = rev_owed or
+                    (runtime.flow_unwritten and !reanchored) or
+                    (runtime.historyCatchupPending() and !runtime.terminal_reset_pending);
+                try std.testing.expectEqual(expected, runtime.fullTranscriptOwesPrimaryRows());
+            }
+        }
+    }
+}
+
 test "full transcript resized close queues primary recovery" {
     var runtime = TranscriptRuntime{ .layout = .{
         .rows = 24,
@@ -11092,7 +11363,7 @@ pub const TranscriptRuntime = struct {
     /// primary screen intact without clearing row 1 or duplicating rows that
     /// were already committed above the shell (UI-7.1, RULES A4).
     pub fn fullTranscriptOwesPrimaryRows(self: *const TranscriptRuntime) bool {
-        if (self.historyCatchupPending()) return true;
+        if (self.historyCatchupPending() and !self.terminal_reset_pending) return true;
         const open_revision = self.full_transcript_open_content_revision orelse return true;
         if (open_revision != self.notebook.full_transcript_content_revision) return true;
         return self.flow_unwritten and !self.full_transcript_primary_reanchored;
