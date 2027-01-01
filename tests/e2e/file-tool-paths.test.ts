@@ -367,6 +367,7 @@ async function runFirstCallToolScenario(args: {
 async function runToolSequence(
   root: ReturnType<typeof createIsolatedRoot>,
   calls: Array<{ name: string; input: object; status?: "success" | "error" }>,
+  options: { env?: Record<string, string | undefined>; bin?: string } = {},
 ): Promise<string[]> {
   const outputs: string[] = [];
   const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
@@ -381,7 +382,12 @@ async function runToolSequence(
   try {
     const result = await runFx(
       ["ask", "--auto", "--json", "--no-save", "Run the requested searches."],
-      { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+      {
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, root.home, options.env),
+        timeoutMs: TIMEOUT,
+        bin: options.bin,
+      },
     );
     const json = parseFxJson(result);
     expect(gateway.requests).toHaveLength(calls.length + 1);
@@ -3720,6 +3726,259 @@ describe("filesystem path handling", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "grep_files files_with_matches skips binary files whose non-text bytes follow a match",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.home, "grep-binary-trace.log");
+      try {
+        const coreDir = join(root.workspace, "core");
+        const extraDir = join(root.workspace, "extra");
+        mkdirSync(coreDir, { recursive: true });
+        mkdirSync(extraDir, { recursive: true });
+
+        writeFileSync(
+          join(coreDir, "doc.pdf"),
+          Buffer.concat([
+            Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x25, 0xe2, 0xe3, 0xcf, 0xd3, 0x0a]),
+            Buffer.from("1 0 obj\n%%EOF\n"),
+          ]),
+        );
+        writeFileSync(join(coreDir, "tiny.bin"), Buffer.from("MATCH_LINE\n\x00\n", "latin1"));
+        writeFileSync(
+          join(coreDir, "tiny_badutf8.bin"),
+          Buffer.concat([Buffer.from("MATCH_LINE\n"), Buffer.from([0xff, 0xfe, 0x0a])]),
+        );
+        writeFileSync(
+          join(coreDir, "late_nul.txt"),
+          Buffer.concat([
+            Buffer.from("LATE_NUL_HIT\n"),
+            Buffer.alloc(5 * 1024 * 1024, 0x61),
+            Buffer.from([0x00, 0x0a]),
+          ]),
+        );
+        writeFileSync(join(coreDir, "good.txt"), "MATCH_LINE\n");
+
+        const chunkBytes = 64 * 1024;
+        writeFileSync(
+          join(extraDir, "long_nul.txt"),
+          Buffer.concat([Buffer.from("MATCH_LINE "), Buffer.alloc(chunkBytes + 4096, 0x61), Buffer.from([0x00, 0x62, 0x0a])]),
+        );
+        writeFileSync(
+          join(extraDir, "long_badutf8.txt"),
+          Buffer.concat([Buffer.from("MATCH_LINE "), Buffer.alloc(chunkBytes + 4096, 0x61), Buffer.from([0xff, 0x62, 0x0a])]),
+        );
+        writeFileSync(
+          join(extraDir, "long_line2_nul.txt"),
+          Buffer.concat([Buffer.from("MATCH_LINE\n"), Buffer.alloc(chunkBytes + 4096, 0x61), Buffer.from([0x00, 0x62, 0x0a])]),
+        );
+        writeFileSync(
+          join(extraDir, "long_line2_badutf8.txt"),
+          Buffer.concat([Buffer.from("MATCH_LINE\n"), Buffer.alloc(chunkBytes + 4096, 0x61), Buffer.from([0xff, 0x62, 0x0a])]),
+        );
+        writeFileSync(
+          join(extraDir, "eof_trunc_utf8.bin"),
+          Buffer.concat([Buffer.from("MATCH_LINE\n"), Buffer.from([0xe2, 0x82])]),
+        );
+        writeFileSync(
+          join(extraDir, "long_split_utf8_good.txt"),
+          `MATCH_LINE ${"a".repeat(chunkBytes - 12)}\u00e9b\n`,
+        );
+        writeFileSync(join(extraDir, "utf8_good.txt"), "MATCH_LINE caf\u00e9 \u{1f600}\n");
+
+        const outputs = await runToolSequence(
+          root,
+          [
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "core", mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "core", mode: "matches" } },
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "core", mode: "count" } },
+            { name: "grep_files", input: { pattern: "match_line", path: "core", case_insensitive: true, mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "match_line", path: "core", case_insensitive: true, mode: "count" } },
+            { name: "grep_files", input: { pattern: "%PDF-1.4", path: "core/doc.pdf", mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "%PDF-1.4", path: "core/doc.pdf", mode: "matches" } },
+            { name: "grep_files", input: { pattern: "%PDF-1.4", path: "core/doc.pdf", mode: "count" } },
+            { name: "grep_files", input: { pattern: "LATE_NUL_HIT", path: "core/late_nul.txt", mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "LATE_NUL_HIT", path: "core/late_nul.txt", mode: "matches" } },
+            { name: "grep_files", input: { pattern: "LATE_NUL_HIT", path: "core/late_nul.txt", mode: "count" } },
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "core/good.txt", mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "extra", mode: "files_with_matches" } },
+            { name: "grep_files", input: { pattern: "MATCH_LINE", path: "extra", mode: "count" } },
+            { name: "grep_files", input: { pattern: "match_line", path: "extra", case_insensitive: true, mode: "files_with_matches" } },
+          ],
+          {
+            env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,tool" },
+            bin: process.env.FX_TEST_BIN || undefined,
+          },
+        );
+
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        const label = `trace=${tracePath}`;
+        const checks: Array<[string, string | undefined, string]> = [
+          ["core files_with_matches", outputs[0], "[grep] 1 files with matches for MATCH_LINE\n - core/good.txt\n"],
+          ["core count", outputs[2], "[grep] count 1 matching lines in 1 files for MATCH_LINE\n"],
+          ["core ci files_with_matches", outputs[3], "[grep] 1 files with matches for match_line\n - core/good.txt\n"],
+          ["core ci count", outputs[4], "[grep] count 1 matching lines in 1 files for match_line\n"],
+          ["doc.pdf files_with_matches", outputs[5], "[grep] no files with matches for %PDF-1.4\n"],
+          ["doc.pdf matches", outputs[6], "[grep] no matches for %PDF-1.4\n"],
+          ["doc.pdf count", outputs[7], "[grep] count 0 matching lines in 0 files for %PDF-1.4\n"],
+          ["late_nul files_with_matches", outputs[8], "[grep] no files with matches for LATE_NUL_HIT\n"],
+          ["late_nul matches", outputs[9], "[grep] no matches for LATE_NUL_HIT\n"],
+          ["late_nul count", outputs[10], "[grep] count 0 matching lines in 0 files for LATE_NUL_HIT\n"],
+          ["good.txt files_with_matches", outputs[11], "[grep] 1 files with matches for MATCH_LINE\n - core/good.txt\n"],
+          [
+            "extra files_with_matches",
+            outputs[12],
+            "[grep] 2 files with matches for MATCH_LINE\n - extra/long_split_utf8_good.txt\n - extra/utf8_good.txt\n",
+          ],
+          ["extra count", outputs[13], "[grep] count 2 matching lines in 2 files for MATCH_LINE\n"],
+          [
+            "extra ci files_with_matches",
+            outputs[14],
+            "[grep] 2 files with matches for match_line\n - extra/long_split_utf8_good.txt\n - extra/utf8_good.txt\n",
+          ],
+        ];
+        const failures: string[] = [];
+        for (const [name, actual, expected] of checks) {
+          if (actual !== expected) {
+            failures.push(`${name}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+          }
+        }
+        if (!outputs[1]?.includes("core/good.txt") || outputs[1].includes("tiny.bin") || outputs[1].includes("tiny_badutf8.bin")) {
+          failures.push(`core matches unexpected: ${JSON.stringify(outputs[1])}`);
+        }
+        if (!trace.includes("grep_files skipped non-text file") || !trace.includes("reason=contains_nul") || !trace.includes("reason=invalid_utf8")) {
+          failures.push(`trace missing non-text skip entries (${label}): ${JSON.stringify(trace.slice(0, 1000))}`);
+        }
+        expect(failures, label).toEqual([]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "grep_files files_with_matches agrees with count and text oracle across fixed-seed binary and UTF-8 files",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.home, "grep-binary-fuzz-trace.log");
+      try {
+        const needle = "NEEDLE_MARK";
+        const needleBytes = Buffer.from(needle);
+        const chunkBytes = 64 * 1024;
+        const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+        const utf8Tokens = [
+          Buffer.from("alpha "),
+          Buffer.from("beta\n"),
+          Buffer.from("gamma\r\n"),
+          Buffer.from("caf\u00e9 "),
+          Buffer.from("\u20ac"),
+          Buffer.from("\u{1f600}"),
+          Buffer.from("\n"),
+          Buffer.alloc(256, 0x78),
+        ];
+
+        let state = 0x5f3759df;
+        const nextU32 = () => {
+          state = (state + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return (t ^ (t >>> 14)) >>> 0;
+        };
+        const randInt = (max: number) => nextU32() % max;
+
+        const isModelSafeText = (buf: Buffer): boolean => {
+          if (buf.includes(0)) return false;
+          try {
+            utf8Decoder.decode(buf);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        const filenames: string[] = [];
+        const oracleExpected: string[] = [];
+        for (let i = 0; i < 24; i += 1) {
+          const name = `f${String(i).padStart(2, "0")}.dat`;
+          filenames.push(name);
+          const large = i % 2 === 1;
+          const targetLen = large ? chunkBytes + 64 + randInt(72 * 1024) : 16 + randInt(2048);
+          const parts: Buffer[] = [];
+          let len = 0;
+          while (len < targetLen) {
+            const token = large && randInt(3) === 0
+              ? Buffer.alloc(1024, 0x78)
+              : utf8Tokens[randInt(utf8Tokens.length)]!;
+            parts.push(token);
+            len += token.length;
+          }
+
+          let needleIndex = -1;
+          if (randInt(5) !== 0) {
+            needleIndex = randInt(parts.length + 1);
+            parts.splice(needleIndex, 0, needleBytes);
+          }
+
+          const poison = randInt(4);
+          if (poison === 1 || poison === 2) {
+            const bad = poison === 1 ? Buffer.from([0x00]) : randInt(2) === 0 ? Buffer.from([0xff]) : Buffer.from([0xe2, 0x82]);
+            const place = randInt(3);
+            if (place === 0) {
+              parts.unshift(bad);
+            } else if (place === 1 && needleIndex >= 0 && needleIndex + 1 < parts.length) {
+              const at = needleIndex + 1 + randInt(parts.length - needleIndex - 1);
+              parts.splice(at, 0, bad);
+            } else {
+              parts.push(bad);
+            }
+          }
+
+          const content = Buffer.concat(parts);
+          writeFileSync(join(root.workspace, name), content);
+          if (isModelSafeText(content) && content.toString("utf8").includes(needle)) {
+            oracleExpected.push(name);
+          }
+        }
+        oracleExpected.sort();
+
+        const calls: Array<{ name: string; input: object }> = [
+          { name: "grep_files", input: { pattern: needle, mode: "files_with_matches" } },
+          { name: "grep_files", input: { pattern: needle, mode: "count" } },
+          ...filenames.map((name) => ({ name: "grep_files", input: { pattern: needle, path: name, mode: "count" } })),
+        ];
+        const outputs = await runToolSequence(root, calls, {
+          env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,tool" },
+          bin: process.env.FX_TEST_BIN || undefined,
+        });
+
+        const filesOut = outputs[0] ?? "";
+        const actualFiles = filesOut
+          .split("\n")
+          .filter((line) => line.startsWith(" - "))
+          .map((line) => line.slice(3))
+          .sort();
+        const countFiles: string[] = [];
+        for (let i = 0; i < filenames.length; i += 1) {
+          const out = outputs[2 + i] ?? "";
+          if (!out.startsWith("[grep] count 0 matching lines in 0 files ")) {
+            countFiles.push(filenames[i]!);
+          }
+        }
+        countFiles.sort();
+
+        const label = `trace=${tracePath} filesOut=${JSON.stringify(filesOut)} countOut=${JSON.stringify(outputs[1])}`;
+        expect(oracleExpected.length, label).toBeGreaterThan(0);
+        expect(oracleExpected.length, label).toBeLessThan(filenames.length);
+        expect(actualFiles, label).toEqual(countFiles);
+        expect(actualFiles, label).toEqual(oracleExpected);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
   );
 
   test(

@@ -828,8 +828,8 @@ fn resolveDirectoryEntryTarget(arena: Allocator, workspace_root: []const u8, abs
     return resolved;
 }
 
-/// Returns whether `file` contains at least one matching line, stopping on the
-/// first match so large files are not read past it.
+/// Returns whether `file` is model-safe text containing at least one matching
+/// line, scanning through EOF so later binary bytes still skip it.
 fn fileHasMatchAt(
     scratch: Allocator,
     display_path: []const u8,
@@ -846,7 +846,7 @@ fn fileHasMatchAt(
             _ = number;
             _ = text;
             self.matched = true;
-            return true;
+            return false;
         }
     } = .{};
     return switch (try scanLines(scratch, display_path, file, pattern, case_insensitive, cancel, buffers, &finder)) {
@@ -1632,11 +1632,117 @@ test "grep search skips a file whose NUL byte comes after a match" {
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
     const counted = try countRegularFileRoot(arena_state.allocator(), workspace, binary, "needle", false, null, null);
     try std.testing.expectEqual(@as(usize, 0), counted.matching_lines);
+    const matched_files = try collectRegularFileRootMatch(arena_state.allocator(), workspace, binary, "needle", false, null, null);
+    try std.testing.expectEqual(@as(usize, 0), matched_files.files.len);
 
     const trace = try readTrace(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "grep_files skipped non-text file path=") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=contains_nul") != null);
+}
+
+test "grep search files_with_matches skips binary and invalid UTF-8 files after a match" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const doc_pdf = try writeTempFile(alloc, &tmp, "scan/doc.pdf", "\x25PDF-1.4\n\x25\xe2\xe3\xcf\xd3\n1 0 obj\n%%EOF\n");
+    defer alloc.free(doc_pdf);
+    const tiny_bin = try writeTempFile(alloc, &tmp, "scan/tiny.bin", "MATCH_LINE\n\x00\n");
+    defer alloc.free(tiny_bin);
+    const tiny_badutf8 = try writeTempFile(alloc, &tmp, "scan/tiny_badutf8.bin", "MATCH_LINE\n\xff\xfe\n");
+    defer alloc.free(tiny_badutf8);
+    const eof_trunc = try writeTempFile(alloc, &tmp, "scan/eof_trunc_utf8.bin", "MATCH_LINE\n\xe2\x82");
+    defer alloc.free(eof_trunc);
+
+    const late_nul_buf = try contentWithPrefix(alloc, 2 * chunk_bytes + 64, "LATE_NUL_HIT\n");
+    defer alloc.free(late_nul_buf);
+    late_nul_buf[late_nul_buf.len - 2] = 0;
+    late_nul_buf[late_nul_buf.len - 1] = '\n';
+    const late_nul = try writeTempFile(alloc, &tmp, "scan/late_nul.txt", late_nul_buf);
+    defer alloc.free(late_nul);
+
+    const long_same_nul_buf = try contentWithPrefix(alloc, chunk_bytes + 128, "MATCH_LINE ");
+    defer alloc.free(long_same_nul_buf);
+    long_same_nul_buf[long_same_nul_buf.len - 2] = 0;
+    long_same_nul_buf[long_same_nul_buf.len - 1] = '\n';
+    const long_same_nul = try writeTempFile(alloc, &tmp, "scan/long_same_nul.txt", long_same_nul_buf);
+    defer alloc.free(long_same_nul);
+
+    const long_same_bad_buf = try contentWithPrefix(alloc, chunk_bytes + 128, "MATCH_LINE ");
+    defer alloc.free(long_same_bad_buf);
+    long_same_bad_buf[long_same_bad_buf.len - 2] = 0xff;
+    long_same_bad_buf[long_same_bad_buf.len - 1] = '\n';
+    const long_same_bad = try writeTempFile(alloc, &tmp, "scan/long_same_badutf8.txt", long_same_bad_buf);
+    defer alloc.free(long_same_bad);
+
+    const long_next_nul_buf = try contentWithPrefix(alloc, chunk_bytes + 128, "MATCH_LINE\n");
+    defer alloc.free(long_next_nul_buf);
+    long_next_nul_buf[long_next_nul_buf.len - 2] = 0;
+    long_next_nul_buf[long_next_nul_buf.len - 1] = '\n';
+    const long_next_nul = try writeTempFile(alloc, &tmp, "scan/long_next_nul.txt", long_next_nul_buf);
+    defer alloc.free(long_next_nul);
+
+    const long_next_bad_buf = try contentWithPrefix(alloc, chunk_bytes + 128, "MATCH_LINE\n");
+    defer alloc.free(long_next_bad_buf);
+    long_next_bad_buf[long_next_bad_buf.len - 2] = 0xff;
+    long_next_bad_buf[long_next_bad_buf.len - 1] = '\n';
+    const long_next_bad = try writeTempFile(alloc, &tmp, "scan/long_next_badutf8.txt", long_next_bad_buf);
+    defer alloc.free(long_next_bad);
+
+    var split_utf8: std.ArrayList(u8) = .empty;
+    defer split_utf8.deinit(alloc);
+    try split_utf8.appendSlice(alloc, "MATCH_LINE\na");
+    try split_utf8.appendNTimes(alloc, 'x', chunk_bytes - 1);
+    try split_utf8.appendSlice(alloc, "\u{e9}b\n");
+    const long_split_good = try writeTempFile(alloc, &tmp, "scan/long_split_utf8_good.txt", split_utf8.items);
+    defer alloc.free(long_split_good);
+
+    const utf8_good = try writeTempFile(alloc, &tmp, "scan/utf8_good.txt", "MATCH_LINE caf\u{e9} \u{1f600}\n");
+    defer alloc.free(utf8_good);
+
+    const scan_dir = try std.Io.Dir.path.join(alloc, &.{ workspace, "scan" });
+    defer alloc.free(scan_dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "files-only-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Regular-file root checks (trace stays strictly from files_with_matches).
+    try std.testing.expectEqual(@as(usize, 0), (try collectRegularFileRootMatch(arena, workspace, doc_pdf, "%PDF-1.4", false, null, null)).files.len);
+    try std.testing.expectEqual(@as(usize, 0), (try collectRegularFileRootMatch(arena, workspace, late_nul, "LATE_NUL_HIT", false, null, null)).files.len);
+
+    const trace = try readTrace(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=invalid_utf8") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reason=contains_nul") != null);
+    debug_trace.resetForTest();
+
+    for ([_][]const u8{ tiny_bin, tiny_badutf8, eof_trunc, long_same_nul, long_same_bad, long_next_nul, long_next_bad }) |bad_path| {
+        try std.testing.expectEqual(@as(usize, 0), (try collectRegularFileRootMatch(arena, workspace, bad_path, "MATCH_LINE", false, null, null)).files.len);
+        try std.testing.expectEqual(@as(usize, 0), (try collectRegularFileRootMatch(arena, workspace, bad_path, "match_line", true, null, null)).files.len);
+    }
+    try std.testing.expectEqual(@as(usize, 1), (try collectRegularFileRootMatch(arena, workspace, long_split_good, "MATCH_LINE", false, null, null)).files.len);
+    try std.testing.expectEqual(@as(usize, 1), (try collectRegularFileRootMatch(arena, workspace, utf8_good, "match_line", true, null, null)).files.len);
+
+    // Directory root checks across case-sensitive and case-insensitive queries.
+    for ([_]struct { pattern: []const u8, ci: bool }{
+        .{ .pattern = "MATCH_LINE", .ci = false },
+        .{ .pattern = "match_line", .ci = true },
+    }) |query| {
+        const dir_res = try collectDirectoryFilesWithIgnored(alloc, arena, workspace, scan_dir, query.pattern, query.ci, &.{}, null, null);
+        try std.testing.expectEqual(@as(usize, 2), dir_res.files.len);
+        try std.testing.expectEqualStrings("long_split_utf8_good.txt", std.Io.Dir.path.basename(dir_res.files[0]));
+        try std.testing.expectEqualStrings("utf8_good.txt", std.Io.Dir.path.basename(dir_res.files[1]));
+    }
 }
 
 test "grep search skips a file without a match before checking it as text" {
@@ -2236,4 +2342,137 @@ test "grep helper threads keep the calling thread's dataless read policy" {
     _ = try collectDirectoryMatches(alloc, arena_state.allocator(), root, root, "needle", false, null);
     probe.Probe.stop();
     try probe.Probe.verify(true);
+}
+
+test "grep search files_with_matches fixed-seed fuzz" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    var prng = std.Random.DefaultPrng.init(0x5f3759df);
+    const rng = prng.random();
+
+    const tokens = [_][]const u8{
+        "alpha ",
+        "beta\n",
+        "gamma\r\n",
+        "\n",
+        "\r",
+        "needle",
+        "NEEDLE",
+        "caf\u{e9}",
+        "\u{20ac}",
+        "\u{1f600}",
+        "\x00",
+        "\xe2\x82",
+    };
+
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    const single_path = try writeTempFile(alloc, &tmp, "case.dat", "");
+    defer alloc.free(single_path);
+
+    for (0..250) |iter| {
+        content.clearRetainingCapacity();
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+
+        const long_case = iter % 10 == 0;
+        const target_len: usize = if (long_case)
+            chunk_bytes + rng.uintLessThan(usize, chunk_bytes + 128) -| 4
+        else
+            rng.uintLessThan(usize, 512);
+
+        while (content.items.len < target_len) {
+            if (long_case and rng.uintLessThan(u8, 4) == 0) {
+                try content.appendNTimes(alloc, 'x', 1 + rng.uintLessThan(usize, 2048));
+                continue;
+            }
+            const pick = rng.uintLessThan(usize, tokens.len + 2);
+            if (pick < tokens.len) {
+                // Keep random NUL/invalid bytes rare enough that ~half of files remain valid text.
+                if (pick >= 10 and rng.uintLessThan(u8, 12) != 0) continue;
+                try content.appendSlice(alloc, tokens[pick]);
+            } else if (pick == tokens.len) {
+                try content.append(alloc, if (rng.boolean()) 'a' else 'z');
+            } else if (rng.uintLessThan(u8, 16) == 0) {
+                try content.append(alloc, rng.intRangeAtMost(u8, 0x80, 0xff));
+            }
+        }
+        // Bias toward placing a match early followed by an optional late binary byte.
+        if (rng.uintLessThan(u8, 3) != 0) {
+            const early = if (rng.boolean()) "needle\n" else "NEEDLE\n";
+            try content.insertSlice(alloc, 0, early);
+        }
+        if (rng.uintLessThan(u8, 3) == 0) {
+            switch (rng.uintLessThan(u8, 3)) {
+                0 => try content.append(alloc, 0x00),
+                1 => try content.append(alloc, rng.intRangeAtMost(u8, 0x80, 0xff)),
+                else => try content.appendSlice(alloc, "\xe2\x82"),
+            }
+        }
+
+        const written = try writeTempFile(alloc, &tmp, "case.dat", content.items);
+        alloc.free(written);
+
+        const safe = text_utils.isModelSafeText(content.items);
+        for ([_]bool{ false, true }) |ci| {
+            const oracle = safe and lineMatchesPattern(content.items, "needle", ci);
+            const has = try collectRegularFileRootMatch(arena, workspace, single_path, "needle", ci, null, null);
+            const counted = try countRegularFileRoot(arena, workspace, single_path, "needle", ci, null, null);
+            try std.testing.expectEqual(oracle, has.files.len == 1);
+            try std.testing.expectEqual(oracle, counted.matching_lines > 0);
+        }
+    }
+
+    // Also verify directory-level scan matches per-file count and oracle.
+    var expected_names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (expected_names.items) |name| alloc.free(name);
+        expected_names.deinit(alloc);
+    }
+    for (0..24) |i| {
+        content.clearRetainingCapacity();
+        if (rng.uintLessThan(u8, 5) != 0) {
+            try content.appendSlice(alloc, "needle early\n");
+        }
+        if (i % 2 == 1) {
+            try content.appendNTimes(alloc, 'x', chunk_bytes + rng.uintLessThan(usize, 4096));
+            try content.appendSlice(alloc, "caf\u{e9}\n");
+        } else {
+            try content.appendSlice(alloc, "plain \u{20ac} \u{1f600}\n");
+        }
+        switch (rng.uintLessThan(u8, 4)) {
+            0 => try content.append(alloc, 0x00),
+            1 => try content.append(alloc, 0xff),
+            2 => try content.appendSlice(alloc, "\xe2\x82"),
+            else => {},
+        }
+        var rel_buf: [32]u8 = undefined;
+        const rel = try std.mem.print(&rel_buf, "batch/f{d:0>2}.dat", .{i});
+        const full = try writeTempFile(alloc, &tmp, rel, content.items);
+        defer alloc.free(full);
+
+        _ = arena_state.reset(.retain_capacity);
+        const counted = try countRegularFileRoot(arena_state.allocator(), workspace, full, "needle", false, null, null);
+        const oracle = text_utils.isModelSafeText(content.items) and lineMatchesPattern(content.items, "needle", false);
+        try std.testing.expectEqual(oracle, counted.matching_lines > 0);
+        if (oracle) {
+            try expected_names.append(alloc, try alloc.dupe(u8, std.Io.Dir.path.basename(full)));
+        }
+    }
+
+    const batch_dir = try std.Io.Dir.path.join(alloc, &.{ workspace, "batch" });
+    defer alloc.free(batch_dir);
+    _ = arena_state.reset(.retain_capacity);
+    const dir_res = try collectDirectoryFilesWithIgnored(alloc, arena_state.allocator(), workspace, batch_dir, "needle", false, &.{}, null, null);
+    try std.testing.expectEqual(expected_names.items.len, dir_res.files.len);
+    for (expected_names.items, dir_res.files) |want, got| {
+        try std.testing.expectEqualStrings(want, std.Io.Dir.path.basename(got));
+    }
 }
