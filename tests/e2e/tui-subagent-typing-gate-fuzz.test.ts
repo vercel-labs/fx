@@ -313,8 +313,8 @@ async function answer(session: TmuxSession, name: string, step: number, key: str
   throw new Error(`${key} did not answer ${name}'s question ${step}:\n${await session.capturePane()}`);
 }
 
-// Every tool twice or more, and every way to answer: a second question of the
-// same tool in the same task has the same identity as the first
+// Every tool twice or more, and every way to answer: once, a second question of
+// the same tool in the same task had the same identity as the first
 // (`approval_registry.stableApprovalId`).
 const EVERY_ANSWER: Step[] = [
   { tool: "write", key: "1", done: true },
@@ -678,6 +678,33 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       expectWorkDone(ws, "asker", steps);
     }, { launched: true });
   }, TIMEOUT_MS);
+
+  for (const launched of [false, true]) {
+    test(`main's approve reaches the question that waits, not the one the person answered${launched ? ", in a second instance" : ""}`, async () => {
+      const other = deferred();
+      const write: Step = { tool: "write", key: "1", done: true };
+      await withAskingSubagents({ alpha: [write, write], beta: [] }, async ({ session, ws, results, onDone }) => {
+        try {
+          await answer(session, "alpha", 0, "1", results);
+          await nextQuestion(session, results, { alpha: 1 });
+          let told = "";
+          onDone("beta", (body) => {
+            const result = toolResults(body).find((each) => each.includes('"approve_alpha"'));
+            if (!result) return toolCall("approve_alpha", "subagent", { request: { action: "approve", agent: "alpha" } });
+            told = result;
+            return null;
+          });
+          other.resolve();
+          await session.waitForPane(() => told !== "", 25_000);
+          expect(told).toContain("Allowed alpha's request");
+          await session.waitForPane(() => (results.alpha ?? []).length === 3, 25_000);
+          expectWorkDone(ws, "alpha", [write, write]);
+        } finally {
+          other.resolve();
+        }
+      }, { hold: { beta0: other.promise }, mode: "auto", launched });
+    }, TIMEOUT_MS);
+  }
 
   for (const key of ["1", "3"]) {
     test(`main's approve of a question the person answered first with ${key} never allows the next one`, async () => {

@@ -7012,9 +7012,13 @@ const ApprovalAttentionTest = struct {
     /// does before it posts the note; `markNoted` then counts the note.
     fn register(self: *ApprovalAttentionTest, id: u64) !void {
         var key: [32]u8 = undefined;
+        try self.registerFor(self.child.id, try keyOf(&key, id), id);
+    }
+
+    fn registerFor(self: *ApprovalAttentionTest, child_id: []const u8, key: []const u8, id: u64) !void {
         try self.host.approvals.registerTool(
-            try keyOf(&key, id),
-            self.child.id,
+            key,
+            child_id,
             self.host.root_id,
             work_id,
             .{ .id = id, .label = "run ls" },
@@ -7103,6 +7107,9 @@ test "an answer on main's screen withdraws the lent request, and only that one" 
         try t.register(id);
         try t.markNoted(id);
     }
+    // Another subagent's worker counts its requests from 1 too.
+    try t.registerFor("child-2", "other-1", 1);
+    approvals.markNoted("other-1");
 
     // Main's own answer, with nothing lent, leaves the subagent's requests.
     Agents.withdrawAnsweredApproval(&t.app, &t.app.main_agent, 1);
@@ -7112,6 +7119,7 @@ test "an answer on main's screen withdraws the lent request, and only that one" 
     Agents.withdrawAnsweredApproval(&t.app, &t.app.main_agent, 1);
     try std.testing.expect(!approvals.waitsNoted(t.child.id, 1));
     try std.testing.expect(approvals.waitsNoted(t.child.id, 2));
+    try std.testing.expect(approvals.waitsNoted("child-2", 1));
     // The subagent's next request with the same identity is held again.
     try t.register(1);
 
