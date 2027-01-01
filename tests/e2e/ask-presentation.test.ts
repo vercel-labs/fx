@@ -4326,9 +4326,17 @@ describe("fx ask presentation", () => {
       const outputPath = join(root.root, "pane-output.bin");
       session.startPaneOutputCapture(outputPath);
 
-      await session.waitForText("Enter a value:", MCP_TIMEOUT);
+      await session.waitForText("Enter a value:", 35_000);
       await session.sendKeys("C-c");
-      await session.waitForText("Pane is dead", MCP_TIMEOUT);
+      // On Linux, tmux < 3.6 with libutempter can miss SIGCHLD while removing
+      // the pane's utmp record (tmux/tmux#4559), leaving a dead pane without
+      // its banner; polling paneStatus() lets the helper nudge this session's
+      // isolated server to reap the exited pane.
+      await session.waitForPane((pane) => {
+        if (pane.includes("Pane is dead")) return true;
+        session.paneStatus();
+        return false;
+      }, 15_000);
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(/^MCP server fixture requests Release note \(required\)\s*$/m);

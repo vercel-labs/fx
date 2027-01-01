@@ -216,10 +216,46 @@ export function tmuxReportsServerGone(stderr: string): boolean {
   return /^no server running on |^error connecting to .* \((?:No such file or directory|Connection refused)\)$/m.test(stderr);
 }
 
-const PANE_STATUS_FORMAT = "#{pane_id}:#{pane_dead}:#{pane_dead_status}";
+const PANE_STATUS_FORMAT =
+  "#{pane_id}:#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}:#{pane_dead_time}:#{pid}";
 
 /// What tmux answered for `PANE_STATUS_FORMAT`, or the error it printed.
 export type PaneStatusReply = { output: string } | { error: string };
+
+/// The session's tmux server PID when a Linux tmux pane is marked dead after
+/// PTY EOF but has no reaped exit status, signal, or exit time yet (as when
+/// tmux < 3.6 with libutempter loses SIGCHLD during utmp removal,
+/// tmux/tmux#4559), or null otherwise.
+export function unreapedDeadPaneServerPid(
+  reply: PaneStatusReply,
+  expectedServerPid: number | null,
+  selfPid: number,
+  platform: string,
+): number | null {
+  if (platform !== "linux" || "error" in reply) return null;
+  if (
+    expectedServerPid === null ||
+    !Number.isSafeInteger(expectedServerPid) ||
+    expectedServerPid <= 1 ||
+    expectedServerPid === selfPid
+  ) {
+    return null;
+  }
+  const parts = reply.output.trim().split(":");
+  if (parts.length !== 6) return null;
+  const [paneId, dead, status, signal, deadTime, rawPid] = parts;
+  if (
+    !/^%\d+$/.test(paneId) ||
+    dead !== "1" ||
+    status !== "" ||
+    signal !== "" ||
+    deadTime !== "" ||
+    rawPid !== String(expectedServerPid)
+  ) {
+    return null;
+  }
+  return expectedServerPid;
+}
 
 /// Whether the pane at `target` is dead, and its command's exit status when
 /// known, from tmux's `reply`. A pane whose session or whole server is gone
@@ -1374,6 +1410,7 @@ export class TmuxSession {
   private readonly exitStatusPath: string;
   private readonly launchScriptPath: string;
   private readonly stderrPath?: string;
+  private serverPid: number | null = null;
   private killed = false;
 
   private constructor(
@@ -1669,6 +1706,24 @@ export class TmuxSession {
 
       if (paneBackground !== undefined) {
         execFileSync("tmux", [...tmuxPrefix, "select-pane", "-t", `${name}:0`, "-P", `bg=${paneBackground}`], { stdio: "pipe" });
+      }
+
+      if (isolated && socketName === undefined && process.platform === "linux") {
+        try {
+          const rawServerPid = execFileSync(
+            "tmux",
+            session.tmuxArgs(["display-message", "-t", name, "-p", "#{pid}"]),
+            { stdio: "pipe", encoding: "utf-8" },
+          ).trim();
+          if (/^\d+$/.test(rawServerPid)) {
+            const parsed = Number(rawServerPid);
+            if (Number.isSafeInteger(parsed) && parsed > 1 && parsed !== process.pid) {
+              session.serverPid = parsed;
+            }
+          }
+        } catch {
+          // Best-effort: if the server already exited or lookup fails, serverPid stays null and no SIGCHLD is ever sent.
+        }
       }
 
       if (gatedLaunch) {
@@ -2061,6 +2116,24 @@ export class TmuxSession {
       const stderr = String((err as { stderr?: unknown }).stderr ?? "").trim();
       reply = { error: stderr || String(err) };
     }
+    if (!this.killed && this.serverPid !== null) {
+      const nudgePid = unreapedDeadPaneServerPid(
+        reply,
+        this.serverPid,
+        process.pid,
+        process.platform,
+      );
+      if (nudgePid !== null) {
+        try {
+          if (readFileSync(`/proc/${nudgePid}/comm`, "utf8").trim().startsWith("tmux")) {
+            process.kill(nudgePid, "SIGCHLD");
+          }
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code !== "ENOENT" && code !== "ESRCH") throw err;
+        }
+      }
+    }
     return paneStatusFromTmux(target, reply, () => this.recordedExitStatus());
   }
 
@@ -2145,7 +2218,7 @@ export class TmuxSession {
     let lastPane = "";
     while (Date.now() - start < timeoutMs) {
       const pane = await this.capturePane();
-      lastPane = pane;
+      if (pane.length > 0 || !this.killed) lastPane = pane;
       if (predicate(pane)) return pane;
       await sleep(25);
     }
@@ -2368,6 +2441,7 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
+    this.serverPid = null;
     if (this.killed) {
       liveSessions.delete(this);
       return;
@@ -2405,6 +2479,7 @@ export class TmuxSession {
       running.set(this.server, names);
     }
     if (names === null || names.has(this.name)) return this.kill();
+    this.serverPid = null;
     liveSessions.delete(this);
     this.killed = true;
     rmSync(this.exitStatusPath, { force: true });
@@ -2415,6 +2490,7 @@ export class TmuxSession {
   /// tmux stops a server with its last session, so this stops the shared
   /// test server or an isolated one only when nothing else runs on it.
   endAfterFailedKill(): void {
+    this.serverPid = null;
     liveSessions.delete(this);
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
