@@ -7769,6 +7769,197 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  describe("ACP usage updates during a turn", () => {
+    // AI Gateway's generation ids and the debit each finish frame names
+    // (`src/gateway/gateway_charge.zig`).
+    const generation = (n: number) => `gen_01JC7P5XQ2M8VZ${String(n).padStart(12, "0")}`;
+    const debit = (n: number, gatewayCost?: string) => ({ generationId: generation(n), ...(gatewayCost === undefined ? {} : { gatewayCost }) });
+    const finish = (reason: "stop" | "tool-calls", input: number, output: number, gateway: Record<string, unknown>) => ({
+      type: "finish",
+      finishReason: { unified: reason, raw: reason },
+      usage: { inputTokens: { total: input }, outputTokens: { total: output } },
+      providerMetadata: { gateway },
+    });
+    const readNotes = (id: string, input: number, output: number, gateway: Record<string, unknown>, ...more: object[]) => fakeGatewaySse([
+      { type: "tool-call", toolCallId: id, toolName: "read_file", input: { path: "notes.md" } },
+      finish("tool-calls", input, output, gateway),
+      ...more,
+    ]);
+    const answer = (text: string, input: number, output: number, gateway: Record<string, unknown>) => fakeGatewaySse([
+      { type: "text-delta", id: "answer", delta: text },
+      finish("stop", input, output, gateway),
+    ]);
+    const models = [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }];
+    const usageUpdates = (messages: any[]) => messages.flatMap((message, index) =>
+      message.method === "session/update" && message.params?.update?.sessionUpdate === "usage_update"
+        ? [{ index, sessionId: message.params.sessionId, update: message.params.update }]
+        : []);
+    const indexOf = (messages: any[], found: (update: any) => boolean) =>
+      messages.findIndex((message) => message.method === "session/update" && found(message.params?.update ?? {}));
+    const usageRoot = (label: string, providerUsage: boolean) => {
+      const root = createIsolatedRoot(label);
+      writeFileSync(join(root.workspace, "notes.md"), "The project needs pnpm 10.\n");
+      if (providerUsage) writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { provider_usage: true } }));
+      return root;
+    };
+
+    test(
+      "ACP sends a usage_update after each model step of a tool turn, before the prompt answers",
+      async () => {
+        const root = usageRoot("fx-acp-usage-steps-", false);
+        const gateway = startFakeGateway([
+          readNotes("notes_1", 100, 7, debit(1, "0.012")),
+          answer("USAGE_STEP_TWO", 200, 9, debit(2, "0.004")),
+        ], { models });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          const sessionId = await startAutoSession(client);
+          const result = await runPrompt(client, "Read notes.md, then answer.", TIMEOUT);
+          expect(result.promptResult.result.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(2);
+          const toolDone = indexOf(result.messages, (update) => update.sessionUpdate === "tool_call_update" && update.status === "completed");
+          const answered = indexOf(result.messages, (update) => update.sessionUpdate === "agent_message_chunk" && JSON.stringify(update).includes("USAGE_STEP_TWO"));
+          expect(toolDone).toBeGreaterThan(-1);
+          expect(answered).toBeGreaterThan(toolDone);
+          const updates = usageUpdates(result.messages);
+          expect(updates.every((update) => update.sessionId === sessionId)).toBe(true);
+          // Without experimental.provider_usage, no update names a cost,
+          // though the Gateway confirmed each charge.
+          if (buildChannel === "dev") {
+            // One as each step ends, before the tool runs and before the
+            // answer; the prompt's end repeats neither.
+            expect(updates.map((update) => update.update)).toEqual([
+              { sessionUpdate: "usage_update", used: 107, size: 128_000 },
+              { sessionUpdate: "usage_update", used: 209, size: 128_000 },
+            ]);
+            expect(updates[0]!.index).toBeLessThan(toolDone);
+            expect(updates[1]!.index).toBeGreaterThan(answered);
+          } else {
+            // Stable keeps one update as the prompt ends.
+            expect(updates.map((update) => update.update)).toEqual([{ sessionUpdate: "usage_update", used: 209, size: 128_000 }]);
+            expect(updates[0]!.index).toBeGreaterThan(answered);
+          }
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(buildChannel !== "dev")(
+      "[dev-experiment:provider_usage] ACP usage_update carries the session's confirmed Gateway cost, counts a repeated confirmation once, and leaves the cost out while a charge is unconfirmed",
+      async () => {
+        const root = usageRoot("fx-acp-usage-cost-", true);
+        const gateway = startFakeGateway([
+          // A second finish frame that names the same generation adds nothing.
+          readNotes("notes_1", 100, 7, debit(1, "0.012"), finish("tool-calls", 100, 7, debit(1, "0.5"))),
+          answer("COST_TURN_ONE", 200, 9, debit(2, "0.004")),
+          // A generation id with no debit: the charge is pending.
+          answer("COST_TURN_TWO", 300, 5, debit(3)),
+          // A confirmed charge after it still leaves the total unknown.
+          answer("COST_TURN_THREE", 400, 5, debit(4, "0.002")),
+        ], { models });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await startAutoSession(client);
+          const first = await runPrompt(client, "Read notes.md, then answer.", TIMEOUT);
+          expect(first.promptResult.result.stopReason).toBe("end_turn");
+          expect(usageUpdates(first.messages).map((update) => update.update)).toEqual([
+            { sessionUpdate: "usage_update", used: 107, size: 128_000, cost: { amount: 0.012, currency: "USD" } },
+            { sessionUpdate: "usage_update", used: 209, size: 128_000, cost: { amount: 0.016, currency: "USD" } },
+          ]);
+          // The amount goes out as the exact decimal the Gateway sent.
+          expect(client.rawLines.some((line) => line.includes("\"cost\":{\"amount\":0.016,\"currency\":\"USD\"}"))).toBe(true);
+
+          const pending = await runPrompt(client, "And the lockfile?", TIMEOUT);
+          expect(pending.promptResult.result.stopReason).toBe("end_turn");
+          expect(usageUpdates(pending.messages).map((update) => update.update)).toEqual([
+            { sessionUpdate: "usage_update", used: 305, size: 128_000 },
+          ]);
+          const later = await runPrompt(client, "And the engines field?", TIMEOUT);
+          expect(later.promptResult.result.stopReason).toBe("end_turn");
+          expect(usageUpdates(later.messages).map((update) => update.update)).toEqual([
+            { sessionUpdate: "usage_update", used: 405, size: 128_000 },
+          ]);
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+
+    test.skipIf(buildChannel !== "dev")(
+      "[dev-experiment:provider_usage] ACP keeps a cancelled turn's confirmed cost once across a new process's load and an open session's resume",
+      async () => {
+        const root = usageRoot("fx-acp-usage-resume-", true);
+        let secondArrived = () => {};
+        const second = new Promise<void>((resolve) => { secondArrived = resolve; });
+        let releaseHeld = (_reply: Response) => {};
+        const held = new Promise<Response>((resolve) => { releaseHeld = resolve; });
+        const replies: Array<() => Response | Promise<Response>> = [
+          () => readNotes("notes_1", 100, 7, debit(1, "0.012")),
+          // The turn's second step never answers: the client stops the turn.
+          () => { secondArrived(); return held; },
+          () => answer("RESUMED_ANSWER", 300, 5, debit(3, "0.001")),
+        ];
+        const gateway = startDynamicFakeGateway(() => replies.shift()?.() ?? new Response("unexpected request", { status: 500 }), { models });
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          const sessionId = await startAutoSession(client);
+          const promptId = 4101;
+          client.send({ jsonrpc: "2.0", id: promptId, method: "session/prompt", params: { prompt: [{ type: "text", text: "Read notes.md, then answer." }] } });
+          await second;
+          client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+          const cancelled = await readUntilResponses(client, [promptId]);
+          expect(cancelled.responses.get(promptId).result.stopReason).toBe("cancelled");
+          expect(usageUpdates(cancelled.messages).map((update) => update.update)).toEqual([
+            { sessionUpdate: "usage_update", used: 107, size: 128_000, cost: { amount: 0.012, currency: "USD" } },
+          ]);
+          await client.close();
+
+          // A new process doesn't know the context's use until a step
+          // reports it, so its load sends no usage_update.
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          client.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+          const loaded = await readUntilResponses(client, [2]);
+          expect(loaded.responses.get(2).error).toBeUndefined();
+          expect(usageUpdates(loaded.messages)).toEqual([]);
+
+          // The cancelled turn's charge counts once, and the request it
+          // stopped none.
+          const resumed = await runPrompt(client, "Answer now.", TIMEOUT);
+          expect(resumed.promptResult.result.stopReason).toBe("end_turn");
+          expect(usageUpdates(resumed.messages).map((update) => update.update)).toEqual([
+            { sessionUpdate: "usage_update", used: 305, size: 128_000, cost: { amount: 0.013, currency: "USD" } },
+          ]);
+
+          // A resume of the session this process has open gives the client
+          // what it knows before the response.
+          client.send({ jsonrpc: "2.0", id: 3, method: "session/resume", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+          const reopened = await readUntilResponses(client, [3]);
+          expect(reopened.responses.get(3).error).toBeUndefined();
+          expect(usageUpdates(reopened.messages).map((update) => ({ sessionId: update.sessionId, ...update.update }))).toEqual([
+            { sessionId, sessionUpdate: "usage_update", used: 305, size: 128_000, cost: { amount: 0.013, currency: "USD" } },
+          ]);
+          expect(client.stderr).toBe("");
+        } finally {
+          releaseHeld(new Response("stopped", { status: 503 }));
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  });
+
   test(
     "ACP compacts automatically at the configured percent",
     async () => {

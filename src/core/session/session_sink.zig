@@ -695,6 +695,15 @@ pub const SessionSink = union(enum) {
         }
     }
 
+    /// What the session cost in USD, when every charge of it is confirmed
+    /// (`Session.confirmedUsd`); null for a store that keeps no usage.
+    pub fn confirmedUsd(self: SessionSink) !?session_usage.Decimal {
+        return switch (self) {
+            .none, .snapshot_store, .journal => null,
+            .v2 => |log| try log.confirmedUsd(),
+        };
+    }
+
     /// Every line written so far, on disk. The other stores keep their own
     /// commit points.
     pub fn syncWritten(self: SessionSink) !void {

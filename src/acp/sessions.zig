@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -29,6 +30,7 @@ const session_adapter = @import("../core/session/session_adapter.zig");
 const resume_folder = @import("../core/session/resume_folder.zig");
 const session_sink = @import("../core/session/session_sink.zig");
 const session_store_paths = @import("../core/session/session_store_paths.zig");
+const session_usage = @import("../core/session_usage/session_usage.zig");
 const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -726,6 +728,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
             defer scratch.deinit();
             for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(.{ .state = state, .scratch = &scratch }, alloc, session_id, &sources, turn);
             try sendActiveSessionInfoUpdate(state, alloc);
+            if (comptime experiment_build.included) try sendActiveSessionUsageUpdate(state, alloc, .always);
             setObserverHooks(state, observer_hooks);
             return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks, null);
         }
@@ -1317,6 +1320,8 @@ fn reloadActiveSession(
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
+    // The session stayed open, so its context's use is still known (RULES H4).
+    if (comptime experiment_build.included) try sendActiveSessionUsageUpdate(state, alloc, .always);
     try sendAvailableCommandsForState(state, alloc, session_id);
     return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks, pages);
 }
@@ -2572,7 +2577,25 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator) !void {
+/// What a `usage_update` says: the context's use and size, and the
+/// session's cost in USD when every charge of it is confirmed.
+pub const UsageReport = struct {
+    used: u64 = 0,
+    size: u64 = 0,
+    cost: ?session_usage.Decimal = null,
+};
+
+const UsageSend = enum {
+    /// Only when it differs from the running prompt's last one: after each
+    /// model step, and as the prompt ends. Called on the prompt's thread.
+    changed,
+    /// Always, for a client that opens the session again.
+    always,
+};
+
+/// Sends the active session's `usage_update` once a completion reported
+/// the context's use and the model's context window is known.
+pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator, send: UsageSend) !void {
     const active = if (state.active_session) |*session| session else return;
     const used = active.context_used.load(.acquire);
     if (used == 0) return;
@@ -2581,16 +2604,24 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
         active.model,
         provider_bundle.fallbackModelCapabilities(active.model),
     );
-    const context_window = capabilities.context_window orelse return;
+    const report: UsageReport = .{
+        .used = used,
+        .size = capabilities.context_window orelse return,
+        // Only dev builds keep the providers record (RULES H4).
+        .cost = if (comptime experiment_build.included) try active.sink.confirmedUsd() else null,
+    };
+    if (send == .changed and std.meta.eql(report, active.usage_sent)) return;
 
+    var cost_text: [session_usage.max_decimal_text_bytes]u8 = undefined;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(active.session_id, &out.writer);
     try out.writer.writeAll(",\"update\":");
-    try acp_types.writeUsageUpdate(&out.writer, used, context_window);
+    try acp_types.writeUsageUpdate(&out.writer, report.used, report.size, if (report.cost) |cost| session_usage.formatDecimal(&cost_text, cost) else null);
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    if (send == .changed) active.usage_sent = report;
 }
 
 /// The time as ISO 8601 UTC, or null when it is outside the years 1970 to 9999.
