@@ -78,6 +78,11 @@ export class Fx {
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
+  /// Presses `key`, and `next` as soon as the screen shows `text`. It is one
+  /// command in the box, so the two come close together on a slow machine too.
+  async pressThen(key: string, text: string, next: string) {
+    await this.box.run(`tmux send-keys -t fx ${key}; for n in $(seq 100); do tmux capture-pane -p -t fx | grep -qF ${quote(text)} && break; sleep 0.01; done; tmux send-keys -t fx ${next}`);
+  }
   async screen() { return (await this.box.run("tmux capture-pane -p -t fx")).out; }
   /// Every screen that fx drew until now, from the bytes that it wrote. fx's own
   /// terminal emulator makes them, so no screen is missed, however short.
