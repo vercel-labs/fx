@@ -2349,9 +2349,9 @@ function parseDecisionTraces(tracePath: string): DecisionTrace[] {
 function measureGatewayBodyOutside(raw: string): { visibleTokens: number; opaqueBytes: number; imageCount: number } {
   let opaqueBytes = 0;
   let imageCount = 0;
-  let stripped = raw.replace(/"reasoningEncryptedContent":"(OPQ_[^"]*)"/g, (_m, val: string) => {
+  let stripped = raw.replace(/"(reasoningEncryptedContent|thoughtSignature)":"(OPQ_[^"]*)"/g, (_m, key: string, val: string) => {
     opaqueBytes += val.length;
-    return '"reasoningEncryptedContent":""';
+    return `"${key}":""`;
   });
   stripped = stripped.replace(/"data":\{"type":"data","data":"([A-Za-z0-9+/=]+)"\}/g, () => {
     imageCount += 1;
@@ -2370,6 +2370,7 @@ function isSummaryRequest(raw: string): boolean {
 function makeOpaqueSse(opts: {
   id: string;
   cipher?: string;
+  opaqueKind?: "openai" | "google" | "googleVertex";
   plainReasoning?: string;
   readPath?: string;
   text?: string;
@@ -2382,10 +2383,18 @@ function makeOpaqueSse(opts: {
     if (opts.plainReasoning) {
       events.push({ type: "reasoning-delta", id: `r_${opts.id}`, delta: opts.plainReasoning });
     }
+    const providerMetadata =
+      opts.cipher === undefined
+        ? undefined
+        : opts.opaqueKind === "google"
+          ? { google: { thoughtSignature: opts.cipher } }
+          : opts.opaqueKind === "googleVertex"
+            ? { googleVertex: { thoughtSignature: opts.cipher } }
+            : { openai: { reasoningEncryptedContent: opts.cipher } };
     events.push({
       type: "reasoning-end",
       id: `r_${opts.id}`,
-      ...(opts.cipher !== undefined ? { providerMetadata: { openai: { reasoningEncryptedContent: opts.cipher } } } : {}),
+      ...(providerMetadata ? { providerMetadata } : {}),
     });
   }
   const usage =
@@ -2703,7 +2712,7 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
   writeFileSync(join(cwd, "img.png"), Buffer.from(PNG_RED_1X1_BASE64, "base64"), { mode: 0o600 });
 
   const modelOpenAi = "openai/opaque-fuzz-oai";
-  const modelGemini = "openai/opaque-fuzz-gem";
+  const modelGemini = "google/opaque-fuzz-gem";
   const modelCompact = "openai/opaque-fuzz-cmp";
   const modelAlt = "openai/opaque-fuzz-alt";
 
@@ -2724,11 +2733,19 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
   );
 
   let passed = false;
+  let seenOpenAi = 0;
+  let seenGoogle = 0;
+  let seenGoogleVertex = 0;
+  let seenDenseGemini = 0;
+  let totalGeminiSigBytes = 0;
   try {
-    for (let trial = 0; trial < 20; trial++) {
+    for (let trial = 0; trial < 24; trial++) {
       const trialSeed = Math.floor(masterRng() * 0xffffffff) >>> 0;
       const rng = mulberry32(trialSeed);
       const billing: "openai" | "gemini" = trial % 2 === 0 ? "openai" : "gemini";
+      const opaqueKind: "openai" | "google" | "googleVertex" =
+        billing === "openai" ? "openai" : Math.floor(trial / 2) % 2 === 0 ? "google" : "googleVertex";
+      const geminiRate = billing === "gemini" && (trial === 3 || trial === 13) ? 4.676 : 5;
       const wantCompact = trial === 18 || trial === 19;
       const wantResume = trial === 4 || trial === 5;
       const wantSwitch = trial === 8 || trial === 9;
@@ -2772,7 +2789,19 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
       const installHandler = (obsSink: Obs[]) => {
         activeHandler = (raw: string) => {
           const m = measureGatewayBodyOutside(raw);
-          const real = billing === "openai" ? m.visibleTokens + m.imageCount * imgCost : m.visibleTokens + Math.ceil(m.opaqueBytes / 5) + m.imageCount * imgCost;
+          const real =
+            billing === "openai"
+              ? m.visibleTokens + m.imageCount * imgCost
+              : m.visibleTokens + Math.ceil(m.opaqueBytes / geminiRate) + m.imageCount * imgCost;
+          if (m.opaqueBytes > 0) {
+            if (opaqueKind === "openai" && raw.includes('"openai":{"reasoningEncryptedContent":"OPQ_')) seenOpenAi += 1;
+            if (opaqueKind === "google" && raw.includes('"google":{"thoughtSignature":"OPQ_')) seenGoogle += 1;
+            if (opaqueKind === "googleVertex" && raw.includes('"googleVertex":{"thoughtSignature":"OPQ_')) seenGoogleVertex += 1;
+            if (billing === "gemini") {
+              totalGeminiSigBytes += m.opaqueBytes;
+              if (geminiRate === 4.676) seenDenseGemini += 1;
+            }
+          }
           const obs: Obs = {
             step: allObs.length,
             real,
@@ -2787,7 +2816,7 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
           prevOpaque = m.opaqueBytes;
           prevImages = m.imageCount;
           const p = plan[planIdx++] ?? { text: `FUZZ_${trial}_EXTRA` };
-          return makeOpaqueSse({ id: `f_${trial}_${obs.step}`, ...p, inputTokens: real });
+          return makeOpaqueSse({ id: `f_${trial}_${obs.step}`, ...p, opaqueKind, inputTokens: real });
         };
       };
 
@@ -2795,7 +2824,8 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
         const decisions = parseDecisionTraces(tracePath);
         const sentDecisions = decisions.filter((d) => d.decision === "no_op");
         const compactDecisions = decisions.filter((d) => d.decision === "compact");
-        const diag = `seed=0x${trialSeed.toString(16)} trial=${trial} billing=${billing} trace=${tracePath}\nobs=${JSON.stringify(obsList)}\ndecisions=${decisions.map((d) => d.raw).join("\n")}`;
+        const steps = plan.map((p, idx) => ({ idx, opLen: p.cipher?.length ?? 0, readPath: p.readPath ?? null, text: p.text ?? null }));
+        const diag = `seed=0x${trialSeed.toString(16)} trial=${trial} billing=${billing} opaqueKind=${opaqueKind} rate=${billing === "gemini" ? geminiRate : 0} trace=${tracePath}\nsteps=${JSON.stringify(steps)}\nobs=${JSON.stringify(obsList)}\ndecisions=${decisions.map((d) => d.raw).join("\n")}`;
         if (!allowCompact) {
           for (const cd of compactDecisions) {
             const limit = cd.compact_at_tokens ?? Number.POSITIVE_INFINITY;
@@ -2810,12 +2840,13 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
           if (o.addedImage) continue;
           if (billing === "openai") {
             expect(Math.abs(d.estimated_tokens - o.real), `openai drift step=${o.step} est=${d.estimated_tokens} real=${o.real}: ${diag}`).toBeLessThanOrEqual(512);
+          } else if (geminiRate === 5) {
+            expect(Math.abs(d.estimated_tokens - o.real), `gemini drift (rate=5) step=${o.step} est=${d.estimated_tokens} real=${o.real}: ${diag}`).toBeLessThanOrEqual(512);
           } else {
             const unanchoredOpaque = d.prior_input_tokens === null ? o.opaqueBytes : o.newOpaqueBytes;
-            const maxUnder = Math.ceil(unanchoredOpaque / 5) + 512;
-            if (o.real > d.estimated_tokens) {
-              expect(o.real - d.estimated_tokens, `gemini underflow step=${o.step} est=${d.estimated_tokens} real=${o.real} maxUnder=${maxUnder}: ${diag}`).toBeLessThanOrEqual(maxUnder);
-            }
+            const maxUnder = Math.ceil(unanchoredOpaque / geminiRate) - Math.ceil(unanchoredOpaque / 5) + 512;
+            expect(o.real - d.estimated_tokens, `gemini underflow (rate=${geminiRate}) step=${o.step} est=${d.estimated_tokens} real=${o.real} maxUnder=${maxUnder}: ${diag}`).toBeLessThanOrEqual(maxUnder);
+            expect(d.estimated_tokens - o.real, `gemini overflow (rate=${geminiRate}) step=${o.step} est=${d.estimated_tokens} real=${o.real}: ${diag}`).toBeLessThanOrEqual(512);
           }
         }
         return compactDecisions.length;
@@ -2853,6 +2884,11 @@ test("opaque reasoning: outside fixed-seed fuzz stays bounded across billing mod
         expect(dSw[0]!.prior_input_tokens).toBeNull();
       }
     }
+    expect(seenOpenAi, "expected openai reasoningEncryptedContent observations").toBeGreaterThan(0);
+    expect(seenGoogle, "expected google thoughtSignature observations").toBeGreaterThan(0);
+    expect(seenGoogleVertex, "expected googleVertex thoughtSignature observations").toBeGreaterThan(0);
+    expect(seenDenseGemini, "expected 4.676 B/tok gemini thoughtSignature observations").toBeGreaterThan(0);
+    expect(totalGeminiSigBytes, "expected substantial gemini thoughtSignature bytes").toBeGreaterThan(100_000);
     passed = true;
   } finally {
     gateway.stop();
@@ -3052,6 +3088,70 @@ test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 o
       expect(summaryCalls, `gem-b expected overflow compaction summary trace=${traceB}`).toBeGreaterThanOrEqual(1);
       const dB = parseDecisionTraces(traceB);
       expect(dB.some((d) => d.decision === "compact" && d.overflow), `gem-b missing overflow compact decision: ${dB.map((d) => d.raw).join("\n")}`).toBe(true);
+    }
+
+    // Part C: pre-dedupe legacy saved session --resume where both googleVertex and vertex
+    // carry the same 120 KB thoughtSignature; both stay on the wire while counting once (~24k tok).
+    {
+      const home = join(root, "home-c");
+      mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+      writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+      summaryCalls = 0;
+      http400Count = 0;
+      extraDenseTokens = 0;
+      const sig120k = "GSIG_DUP_" + "K".repeat(119_991);
+      const seenBodies: string[] = [];
+      let step = 0;
+      handler = (raw, real) => {
+        step += 1;
+        seenBodies.push(raw);
+        if (step === 1) return makeOpaqueSse({ id: "c1", cipher: sig120k, opaqueKind: "googleVertex", text: "DUP_SEED_DONE", inputTokens: real });
+        return makeOpaqueSse({ id: "c2", text: "DUP_RESUME_DONE", inputTokens: real });
+      };
+
+      const trace1 = join(root, "trace-c1.log");
+      const r1 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace1, args: ["Reply once with a signature."], label: "gem-c1" });
+      expect(r1.code, `gem-c1 trace=${trace1} err=${r1.errText}`).toBe(0);
+      expect(r1.json.final_output ?? r1.json.output).toBe("DUP_SEED_DONE");
+      const d1 = parseDecisionTraces(trace1);
+      expect(d1.length, `gem-c1 decisions trace=${trace1}`).toBe(1);
+
+      let patchedReplay = 0;
+      rebuildLog(home, r1.json.session_id, (line) => {
+        if (line.kind !== "item" || line.type !== "assistant" || typeof line.data?.provider_replay?.parts_json !== "string") return line;
+        const parts = JSON.parse(line.data.provider_replay.parts_json) as Array<{ providerOptions?: Record<string, Record<string, unknown>> }>;
+        let changed = false;
+        for (const part of parts) {
+          if (part.providerOptions?.googleVertex?.thoughtSignature === sig120k) {
+            part.providerOptions.vertex = { thoughtSignature: sig120k };
+            changed = true;
+          }
+        }
+        if (!changed) return line;
+        patchedReplay += 1;
+        return { ...line, data: { ...line.data, provider_replay: { ...line.data.provider_replay, parts_json: JSON.stringify(parts) } } };
+      });
+      expect(patchedReplay, "gem-c expected exactly one assistant provider_replay patched").toBe(1);
+
+      const trace2 = join(root, "trace-c2.log");
+      const r2 = await runOpaqueAsk({ root, home, cwd, model, baseUrl: gateway.baseUrl, chatUrl: gateway.chatUrl, tracePath: trace2, args: ["--resume", r1.json.session_id, "Continue after duplicate signature resume."], label: "gem-c2" });
+      expect(r2.code, `gem-c2 trace=${trace2} err=${r2.errText}`).toBe(0);
+      expect(r2.json.final_output ?? r2.json.output).toBe("DUP_RESUME_DONE");
+      const d2 = parseDecisionTraces(trace2);
+      expect(d2.length, `gem-c2 decisions trace=${trace2}`).toBeGreaterThanOrEqual(1);
+      const deltaText = d2[0]!.text_tokens - d1[0]!.text_tokens;
+      const deltaEst = d2[0]!.estimated_tokens - d1[0]!.estimated_tokens;
+      expect(deltaText, `gem-c2 text_tokens delta expected ~24k (once, not 0, 48k, or 60k): ${d2[0]!.raw}`).toBeGreaterThanOrEqual(23_500);
+      expect(deltaText, `gem-c2 text_tokens delta expected ~24k (once, not 0, 48k, or 60k): ${d2[0]!.raw}`).toBeLessThanOrEqual(26_500);
+      expect(deltaEst, `gem-c2 estimated_tokens delta expected ~24k (once, not 0, 48k, or 60k): ${d2[0]!.raw}`).toBeGreaterThanOrEqual(23_500);
+      expect(deltaEst, `gem-c2 estimated_tokens delta expected ~24k (once, not 0, 48k, or 60k): ${d2[0]!.raw}`).toBeLessThanOrEqual(26_500);
+      expect(d2.length, `gem-c2 expected single no_op decision: ${d2.map((d) => d.raw).join("\n")}`).toBe(1);
+      expect(d2[0]!.decision, `gem-c2 expected no_op: ${d2[0]!.raw}`).toBe("no_op");
+      expect(http400Count, `gem-c2 unexpected 400 trace=${trace2}`).toBe(0);
+      expect(summaryCalls, `gem-c2 compacted early (duplicate legacy sig counted twice?) trace=${trace2}`).toBe(0);
+      expect(seenBodies.length, `gem-c2 expected 2 request bodies trace=${trace2}`).toBe(2);
+      expect(seenBodies[1], "gem-c2 wire body must keep googleVertex thoughtSignature").toContain(`"googleVertex":{"thoughtSignature":"${sig120k}"}`);
+      expect(seenBodies[1], "gem-c2 wire body must keep legacy vertex thoughtSignature").toContain(`"vertex":{"thoughtSignature":"${sig120k}"}`);
     }
 
     passed = true;
