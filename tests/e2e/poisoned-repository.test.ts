@@ -2609,6 +2609,168 @@ describe("auto-mode git environment and command regressions", () => {
   );
 
   test(
+    "auto mode direct git log does not silently cap commits at 100 and keeps explicit counts",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        error?: string | null;
+        output_truncated?: boolean;
+        full_output_handle?: string;
+        output_delta?: string;
+      };
+      const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
+        expect(handle).toMatch(/^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin$/);
+        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
+        const stdout: Buffer[] = [];
+        for (let offset = 8; offset < blob.length; ) {
+          const length = Number(blob.readBigUInt64LE(offset + 1));
+          if (blob[offset] === 0) stdout.push(blob.subarray(offset + 9, offset + 9 + length));
+          offset += 9 + length;
+        }
+        return Buffer.concat(stdout).toString("utf8");
+      };
+
+      const repo = makeRepo("git-log-200");
+      const { fixture } = repo;
+      const r = join(fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      const sentinel = join(fixture.base, "git-log-prog.sh");
+      writeFileSync(sentinel, `#!/bin/sh\necho "fired $*" >> '${fixture.log}'\nexit 0\n`);
+      chmodSync(sentinel, 0o755);
+      runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      const totalCommits = 200;
+      const stream: string[] = [];
+      for (let i = 0; i < totalCommits; i += 1) {
+        const msg = `commit-${String(i).padStart(3, "0")}`;
+        stream.push(
+          `commit refs/heads/main\nmark :${i + 1}\ncommitter Sam <sam@example.invalid> ${1700000000 + i * 60} +0000\ndata <<EOF\n${msg}\nEOF\n` +
+            (i > 0 ? `from :${i}\n` : "") +
+            `M 100644 inline f.txt\ndata <<EOF\nvalue ${i}\nEOF\n\n`,
+        );
+      }
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: r,
+        input: stream.join(""),
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: fixture.home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+      });
+      runGitIn(r, fixture.home, ["reset", "-q", "--hard", "main"]);
+      runGitIn(r, fixture.home, ["config", "core.fsmonitor", sentinel]);
+      runGitIn(r, fixture.home, ["config", "diff.external", sentinel]);
+      runGitIn(r, fixture.home, ["config", "gpg.program", sentinel]);
+      runGitIn(r, fixture.home, ["config", "format.pretty", "format:%G? %s"]);
+      rmSync(fixture.log, { force: true });
+
+      const commands: Array<{ id: string; args: string[] }> = [
+        { id: "log_plain", args: [] },
+        { id: "log_oneline", args: ["--oneline"] },
+        { id: "log_stat", args: ["--stat"] },
+        { id: "log_shortstat", args: ["--shortstat"] },
+        { id: "log_name_only", args: ["--name-only"] },
+        { id: "log_name_status", args: ["--name-status"] },
+        { id: "log_no_merges", args: ["--no-merges", "--oneline"] },
+        { id: "log_decorate", args: ["--decorate", "--oneline"] },
+        { id: "log_decorate_short", args: ["--decorate=short", "--oneline"] },
+        { id: "log_decorate_no", args: ["--decorate=no", "--oneline"] },
+        { id: "log_path", args: ["--oneline", "--", "f.txt"] },
+        { id: "log_path_full", args: ["--", "f.txt"] },
+        { id: "log_dir", args: ["--oneline", "--", "."] },
+        { id: "log_n5", args: ["--oneline", "-n", "5"] },
+        { id: "log_n120", args: ["--oneline", "-n", "120"] },
+        { id: "log_mc7", args: ["--oneline", "--max-count=7"] },
+        { id: "log_mc150", args: ["--oneline", "--max-count=150"] },
+        { id: "log_n0", args: ["--oneline", "-n", "0"] },
+      ];
+      const expected = new Map<string, string>();
+      for (const c of commands) {
+        expected.set(
+          c.id,
+          runGitIn(r, fixture.home, [
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "format.pretty=medium",
+            "log",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            ...c.args,
+          ]),
+        );
+      }
+      const calls = commands.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" ")));
+      const gateway = startReviewGateway([...calls, fakeGatewayFinalText("done")], "caution");
+      const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run git log."], {
+        cwd: r,
+        env: envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+        timeoutMs: TIMEOUT,
+      });
+      const diag = `code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 400)}`;
+      expect(res.code, diag).toBe(0);
+      expect(gateway.classifierRequests.length, `${diag} unexpected review calls`).toBe(0);
+      expect(existsSync(fixture.log), `${diag} repo git program sentinel fired`).toBe(false);
+      const sessionId = onlySessionId(fixture.home);
+      const last = gateway.requests.at(-1)!.body as string;
+
+      for (const c of commands) {
+        const out = parseShellResult(toolOutputEntry(last, c.id).text) as ShellSnapshot;
+        expect(out.state, `${diag} ${c.id}`).toBe("completed");
+        expect(out.exit_code, `${diag} ${c.id}`).toBe(0);
+        const want = expected.get(c.id)!;
+        const got = out.full_output_handle
+          ? decodeReplayStdout(fixture.home, sessionId, out.full_output_handle)
+          : (out.output_delta ?? "");
+        expect(got, `${diag} ${c.id} mismatch`).toBe(want);
+      }
+
+      // Shorthand numeric count forms (-3 --stat, --oneline -5) take the reviewed shell path and stay exact.
+      const reviewedRepo = makeRepo("git-log-200-short");
+      const rr = join(reviewedRepo.fixture.workspace, "r");
+      mkdirSync(rr, { recursive: true });
+      runGitIn(rr, reviewedRepo.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      execFileSync("git", ["fast-import", "--quiet"], {
+        cwd: rr,
+        input: stream.join(""),
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: reviewedRepo.fixture.home,
+          GIT_CONFIG_NOSYSTEM: "1",
+          LC_ALL: "C",
+        },
+      });
+      runGitIn(rr, reviewedRepo.fixture.home, ["reset", "-q", "--hard", "main"]);
+      const shortCmds = [
+        { id: "log_dash3_stat", args: ["-3", "--stat"] },
+        { id: "log_oneline_dash5", args: ["--oneline", "-5"] },
+      ];
+      const gwShort = startReviewGateway(
+        [...shortCmds.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" "))), fakeGatewayFinalText("done")],
+        "clear",
+      );
+      const resShort = await runFx(["ask", "--auto", "--quiet", "--json", "Run short git log."], {
+        cwd: rr,
+        env: envFor(reviewedRepo, gwShort, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
+        timeoutMs: TIMEOUT,
+      });
+      const diagShort = `code=${resShort.code} trace=${reviewedRepo.tracePath} stderr=${resShort.stderr.slice(0, 400)}`;
+      expect(resShort.code, diagShort).toBe(0);
+      expect(gwShort.classifierRequests.length, diagShort).toBe(shortCmds.length);
+      const lastShort = gwShort.requests.at(-1)!.body as string;
+      for (const c of shortCmds) {
+        const out = parseShellResult(toolOutputEntry(lastShort, c.id).text) as ShellSnapshot;
+        expect(out.state, `${diagShort} ${c.id}`).toBe("completed");
+        expect(out.exit_code, `${diagShort} ${c.id}`).toBe(0);
+        const want = runGitIn(rr, reviewedRepo.fixture.home, ["-c", "color.ui=false", "log", ...c.args]);
+        expect(out.output_delta ?? "", `${diagShort} ${c.id} mismatch`).toBe(want);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "fx ask strips plain SGR and escapes terminal controls on stderr for cat and git diff while keeping saved replay raw and normal output byte-identical",
     async () => {
       type ShellSnapshot = {

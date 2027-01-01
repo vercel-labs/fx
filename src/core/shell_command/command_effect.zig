@@ -740,7 +740,7 @@ fn planGitLog(
 ) std.mem.Allocator.Error!StageAdmission {
     var argv: std.ArrayList([]const u8) = .empty;
     try safe_git.appendCommand(alloc, &argv, ready, .log);
-    try argv.appendSlice(alloc, &.{ "--color=never", "--max-count=100" });
+    try argv.append(alloc, "--color=never");
 
     var index: usize = 0;
     while (index < arguments.len and !std.mem.eql(u8, arguments[index], "--")) : (index += 1) {
@@ -2428,5 +2428,104 @@ test "harden auto git routing: isRepoUnsafeRefusal classifies every safe_git.Ref
         var commit_adm = try planWithGit(alloc, "git commit -m hi", "/ws", false, .linux, source, &checked);
         defer commit_adm.deinit(alloc);
         try std.testing.expectEqual(ApprovalReason.command_owned_input, commit_adm.approval_required);
+    }
+}
+
+test "planGitLog omits default max-count and preserves explicit user counts across fuzzed flags" {
+    const alloc = std.testing.allocator;
+    const bare_commands = [_][]const u8{
+        "git log",
+        "git log --oneline",
+        "git log --stat",
+        "git log --shortstat",
+        "git log --name-only",
+        "git log --name-status",
+        "git log --no-merges",
+        "git log --decorate",
+        "git log --decorate=short",
+        "git log --decorate=no",
+        "git log --oneline -- .",
+        "git log -- a.txt b.txt",
+    };
+    for (bare_commands) |command| {
+        var admission = try expectDirect(command, .linux);
+        defer admission.deinit(alloc);
+        for (admission.direct_read_only.stages[0].argv) |arg| {
+            try std.testing.expect(!std.mem.eql(u8, arg, "-n"));
+            try std.testing.expect(!std.mem.startsWith(u8, arg, "--max-count"));
+        }
+    }
+
+    const flags = [_][]const u8{
+        "--oneline",
+        "--stat",
+        "--shortstat",
+        "--name-only",
+        "--name-status",
+        "--no-merges",
+        "--decorate",
+        "--decorate=short",
+        "--decorate=no",
+    };
+    var prng = std.Random.DefaultPrng.init(0x6769_746c_6f67_3031);
+    const rng = prng.random();
+    var cmd_buf: std.ArrayList(u8) = .empty;
+    defer cmd_buf.deinit(alloc);
+    var num_buf: [32]u8 = undefined;
+
+    for (0..2_000) |_| {
+        cmd_buf.clearRetainingCapacity();
+        try cmd_buf.appendSlice(alloc, "git log");
+        const count_flags = rng.intRangeAtMost(usize, 0, 4);
+        for (0..count_flags) |_| {
+            try cmd_buf.append(alloc, ' ');
+            try cmd_buf.appendSlice(alloc, flags[rng.uintLessThan(usize, flags.len)]);
+        }
+        const mode = rng.uintLessThan(u8, 4);
+        var expected_n: ?[]const u8 = null;
+        var expected_max: ?[]const u8 = null;
+        if (mode == 1) {
+            const k = rng.intRangeAtMost(usize, 0, max_git_log_count);
+            expected_n = std.mem.print(&num_buf, "{d}", .{k}) catch unreachable;
+            try cmd_buf.appendSlice(alloc, " -n ");
+            try cmd_buf.appendSlice(alloc, expected_n.?);
+        } else if (mode == 2) {
+            const k = rng.intRangeAtMost(usize, 0, max_git_log_count);
+            expected_max = std.mem.print(&num_buf, "--max-count={d}", .{k}) catch unreachable;
+            try cmd_buf.append(alloc, ' ');
+            try cmd_buf.appendSlice(alloc, expected_max.?);
+        } else if (mode == 3) {
+            const k = max_git_log_count + 1 + rng.uintLessThan(usize, 5_000);
+            const over = std.mem.print(&num_buf, " --max-count={d}", .{k}) catch unreachable;
+            try cmd_buf.appendSlice(alloc, over);
+            try expectApproval(cmd_buf.items, false, .linux, .unsupported_argument);
+            continue;
+        }
+        if (rng.boolean()) try cmd_buf.appendSlice(alloc, " -- .");
+
+        var admission = try expectDirect(cmd_buf.items, .macos);
+        defer admission.deinit(alloc);
+        const argv = admission.direct_read_only.stages[0].argv;
+        var saw_n: usize = 0;
+        var saw_max: usize = 0;
+        var saw_no_ext_diff = false;
+        var saw_color_never = false;
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            const arg = argv[i];
+            if (std.mem.eql(u8, arg, "--no-ext-diff")) saw_no_ext_diff = true;
+            if (std.mem.eql(u8, arg, "--color=never")) saw_color_never = true;
+            if (std.mem.eql(u8, arg, "-n")) {
+                saw_n += 1;
+                try std.testing.expect(i + 1 < argv.len);
+                try std.testing.expectEqualStrings(expected_n.?, argv[i + 1]);
+            } else if (std.mem.startsWith(u8, arg, "--max-count")) {
+                saw_max += 1;
+                try std.testing.expectEqualStrings(expected_max.?, arg);
+            }
+        }
+        try std.testing.expect(saw_no_ext_diff and saw_color_never);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected_n != null)), saw_n);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected_max != null)), saw_max);
     }
 }
