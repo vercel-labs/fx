@@ -1220,6 +1220,7 @@ fn deliverSemanticTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayLis
 
     const sink = stream_ctx.semantic_presentation orelse return error.MissingTableSink;
     try sink.table(sink.ctx, table);
+    publishHeldBlockProgress(stream_ctx, null);
     stream_ctx.recordSemanticBoundary();
 }
 
@@ -1234,6 +1235,7 @@ fn deliverSemanticCodeBlock(raw: *anyopaque, block: CodeBlockPayload, out: *std.
 
     const sink = stream_ctx.semantic_presentation orelse return error.MissingCodeBlockSink;
     try sink.code_block(sink.ctx, block);
+    publishHeldBlockProgress(stream_ctx, null);
     stream_ctx.recordSemanticBoundary();
 }
 
@@ -4477,4 +4479,424 @@ test "streaming repetition breaker: discardRepetitiveAttempt clears text and emi
     try stream_ctx.discardRepetitiveAttempt();
     noteProviderToolStart(&stream_ctx, "code_execution");
     try std.testing.expect(stream_ctx.saw_unrepeatable_provider_tool_start);
+}
+
+const HeldBlockTestHarness = struct {
+    inner: StreamCapture = .{},
+    updates: std.ArrayList(types.HeldBlockUpdate) = .empty,
+    kind: ?types.HeldBlockProgress.Kind = null,
+    language: std.ArrayList(u8) = .empty,
+    committed: std.ArrayList(u8) = .empty,
+    open_line: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *@This(), alloc: Allocator) void {
+        self.inner.deinit(alloc);
+        for (self.updates.items) |u| worker_runtime.freeHeldBlockUpdate(alloc, u);
+        self.updates.deinit(alloc);
+        self.language.deinit(alloc);
+        self.committed.deinit(alloc);
+        self.open_line.deinit(alloc);
+    }
+
+    fn clearMirror(self: *@This()) void {
+        self.kind = null;
+        self.language.clearRetainingCapacity();
+        self.committed.clearRetainingCapacity();
+        self.open_line.clearRetainingCapacity();
+    }
+
+    fn apply(self: *@This(), alloc: Allocator, update: types.HeldBlockUpdate) !void {
+        const progress = update.progress orelse {
+            self.clearMirror();
+            return;
+        };
+        if (update.reset or self.kind != progress.kind) {
+            self.clearMirror();
+            self.kind = progress.kind;
+            if (update.language.len > 0) try self.language.appendSlice(alloc, update.language);
+        }
+        if (update.committed_delta.len > 0) try self.committed.appendSlice(alloc, update.committed_delta);
+        self.open_line.clearRetainingCapacity();
+        if (update.open_line.len > 0) try self.open_line.appendSlice(alloc, update.open_line);
+    }
+
+    fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
+        defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (event == .turn_held_block_update) {
+            const duped = try worker_runtime.dupeHeldBlockUpdate(std.testing.allocator, event.turn_held_block_update.*);
+            errdefer worker_runtime.freeHeldBlockUpdate(std.testing.allocator, duped);
+            try self.updates.append(std.testing.allocator, duped);
+            try self.apply(std.testing.allocator, duped);
+        }
+    }
+
+    fn pushText(raw: *anyopaque, emission: runtime_deps.TextEmission) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try StreamCapture.captureText(&self.inner, emission);
+    }
+
+    fn pushLifecycle(raw: *anyopaque, event: types.ToolLifecycleEvent) !void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        try StreamCapture.captureToolLifecycle(&self.inner, event);
+    }
+
+    fn hooks(self: *@This()) AgentRuntimeDeps {
+        var h = self.inner.hooks();
+        h.ctx = self;
+        h.push_event = pushEvent;
+        h.push_text = pushText;
+        h.push_tool_lifecycle = pushLifecycle;
+        return h;
+    }
+
+    fn expectMatchesRaw(self: *const @This(), alloc: Allocator, stream_ctx: *const StreamChunkContext) !void {
+        var raw = try stream_ctx.markdown.heldBlockRaw(alloc);
+        defer if (raw) |*r| r.deinit(alloc);
+        if (raw) |r| {
+            try std.testing.expectEqual(@as(?types.HeldBlockProgress.Kind, r.kind), self.kind);
+            try std.testing.expectEqualStrings(r.language, self.language.items);
+            try std.testing.expectEqualStrings(r.committed, self.committed.items);
+            try std.testing.expectEqualStrings(r.open_line, self.open_line.items);
+        } else {
+            try std.testing.expectEqual(@as(?types.HeldBlockProgress.Kind, null), self.kind);
+            try std.testing.expectEqualStrings("", self.language.items);
+            try std.testing.expectEqualStrings("", self.committed.items);
+            try std.testing.expectEqualStrings("", self.open_line.items);
+        }
+    }
+
+    fn countNullUpdates(self: *const @This()) usize {
+        var n: usize = 0;
+        for (self.updates.items) |u| {
+            if (u.progress == null) n += 1;
+        }
+        return n;
+    }
+};
+
+test "held block progress resets when a block closes and another opens in the same chunk" {
+    const alloc = std.testing.allocator;
+
+    // 1. Longer second fenced code block in the same chunk that closes the first.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "Intro.\n\n```python\nFIRST_AAA\n");
+        try h.expectMatchesRaw(alloc, &ctx);
+        try std.testing.expectEqual(@as(usize, 1), h.updates.items.len);
+
+        try streamAssistantChunk(&ctx, "```\n\nMiddle.\n\n```rust\nSECOND_1111_2222_3333\nSECOND_LINE_TWO\n");
+        try std.testing.expectEqual(@as(usize, 1), h.inner.code_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 3), h.updates.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), h.updates.items[1].progress);
+        try std.testing.expect(h.updates.items[2].reset);
+        try std.testing.expectEqualStrings("rust", h.language.items);
+        try std.testing.expectEqualStrings("SECOND_1111_2222_3333\nSECOND_LINE_TWO\n", h.committed.items);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 2. Equal-length, equal-line-count second code block.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "Start.\n\n```python\nALPHA1234\n");
+        try streamAssistantChunk(&ctx, "```\n\nMid.\n\n```go\nOMEGA9876\n");
+        try std.testing.expectEqual(@as(usize, 1), h.inner.code_blocks.items.len);
+        try std.testing.expectEqualStrings("go", h.language.items);
+        try std.testing.expectEqualStrings("OMEGA9876\n", h.committed.items);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 3. Shorter second code block still emits a null clear before the new block.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "```python\nLONG_FIRST_LINE_123456\nSECOND\n");
+        try streamAssistantChunk(&ctx, "```\n\n```sh\nok\n");
+        try std.testing.expectEqual(@as(usize, 3), h.updates.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), h.updates.items[1].progress);
+        try std.testing.expect(h.updates.items[2].reset);
+        try std.testing.expectEqualStrings("sh", h.language.items);
+        try std.testing.expectEqualStrings("ok\n", h.committed.items);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 4. Longer second table in the same chunk that closes the first.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "Before.\n\n| K | V |\n|---|---|\n| a | 1 |\n");
+        try h.expectMatchesRaw(alloc, &ctx);
+
+        try streamAssistantChunk(&ctx, "\nBetween.\n\n| NameCol | ValueCol |\n|---------|----------|\n| zebra | 999 |\n| yak | 888 |\n");
+        try std.testing.expectEqual(@as(usize, 1), h.inner.tables.items.len);
+        try std.testing.expectEqual(@as(usize, 3), h.updates.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), h.updates.items[1].progress);
+        try std.testing.expect(h.updates.items[2].reset);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress.Kind, .table), h.kind);
+        try std.testing.expect(std.mem.indexOf(u8, h.committed.items, "NameCol") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h.committed.items, "| K |") == null);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 5. code -> complete table -> code inside a single chunk.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "```python\nFIRST_AAA\n");
+        try streamAssistantChunk(&ctx, "```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```zig\nconst answer = 42;\n");
+        try std.testing.expectEqual(@as(usize, 1), h.inner.code_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 1), h.inner.tables.items.len);
+        try std.testing.expectEqual(@as(usize, 1), h.countNullUpdates());
+        try std.testing.expectEqualStrings("zig", h.language.items);
+        try std.testing.expectEqualStrings("const answer = 42;\n", h.committed.items);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 6. Empty fence opened right after closing a non-empty block.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "```python\nFIRST_AAA\n");
+        try streamAssistantChunk(&ctx, "```\n\n```rust\n");
+        try std.testing.expectEqual(@as(usize, 1), h.inner.code_blocks.items.len);
+        try std.testing.expectEqualStrings("rust", h.language.items);
+        try std.testing.expectEqualStrings("", h.committed.items);
+        try std.testing.expectEqualStrings("", h.open_line.items);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .code, .lines = 0 }), ctx.published_held_block);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 7. Close-only chunk emits exactly one null update (no duplicate at chunk end or flush).
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "```python\nFIRST_AAA\n");
+        try streamAssistantChunk(&ctx, "```\nAfter.\n");
+        try flushAssistantStream(&ctx);
+        try std.testing.expectEqual(@as(usize, 1), h.countNullUpdates());
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress.Kind, null), h.kind);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+
+    // 8. Code block and table opened and closed within the same chunk emit no held-block updates.
+    {
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        try streamAssistantChunk(&ctx, "```python\nONE\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\nDone.\n");
+        try flushAssistantStream(&ctx);
+        try std.testing.expectEqual(@as(usize, 1), h.inner.code_blocks.items.len);
+        try std.testing.expectEqual(@as(usize, 1), h.inner.tables.items.len);
+        try std.testing.expectEqual(@as(usize, 0), h.updates.items.len);
+        try h.expectMatchesRaw(alloc, &ctx);
+    }
+}
+
+test "held block updates fuzz: arbitrary chunk splits match heldBlockRaw across 64 seeds" {
+    const alloc = std.testing.allocator;
+    const langs = [_][]const u8{ "", "python", "rust", "go", "zig", "sh", "ts" };
+    const code_lines = [_][]const u8{
+        "ALPHA1234",
+        "OMEGA9876",
+        "BETA56789",
+        "x = 1",
+        "const value = compute(a, b, c);",
+        "fmt.Println(\"ok\")",
+        "SHORT",
+    };
+    const cell_vals = [_][]const u8{ "a", "1", "zebra", "999", "yak", "888", "K", "V", "alpha", "omega" };
+
+    var seed: u64 = 0;
+    while (seed < 64) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(0x5eed_0000_0000_0001 +% seed);
+        const rng = prng.random();
+
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(alloc);
+        const segments = rng.intRangeAtMost(usize, 6, 18);
+        var seg: usize = 0;
+        while (seg < segments) : (seg += 1) {
+            switch (rng.uintLessThan(u8, 6)) {
+                0 => {
+                    try doc.appendSlice(alloc, "Prose line.\n");
+                    if (rng.boolean()) try doc.appendSlice(alloc, "\n");
+                },
+                1, 2 => {
+                    const fence = if (rng.boolean()) "```" else "~~~";
+                    const lang = langs[rng.uintLessThan(usize, langs.len)];
+                    try doc.appendSlice(alloc, fence);
+                    try doc.appendSlice(alloc, lang);
+                    try doc.append(alloc, '\n');
+                    const lines = rng.intRangeAtMost(usize, 0, 5);
+                    for (0..lines) |_| {
+                        try doc.appendSlice(alloc, code_lines[rng.uintLessThan(usize, code_lines.len)]);
+                        try doc.append(alloc, '\n');
+                    }
+                    const leave_open = (seg + 1 == segments) and rng.boolean();
+                    if (!leave_open) {
+                        try doc.appendSlice(alloc, fence);
+                        try doc.append(alloc, '\n');
+                        if (rng.boolean()) try doc.append(alloc, '\n');
+                    } else if (rng.boolean()) {
+                        try doc.appendSlice(alloc, code_lines[rng.uintLessThan(usize, code_lines.len)]);
+                    }
+                },
+                3 => {
+                    const rows = rng.intRangeAtMost(usize, 1, 4);
+                    try doc.appendSlice(alloc, "| ");
+                    try doc.appendSlice(alloc, cell_vals[rng.uintLessThan(usize, cell_vals.len)]);
+                    try doc.appendSlice(alloc, " | ");
+                    try doc.appendSlice(alloc, cell_vals[rng.uintLessThan(usize, cell_vals.len)]);
+                    try doc.appendSlice(alloc, " |\n|---|---|\n");
+                    for (0..rows) |_| {
+                        try doc.appendSlice(alloc, "| ");
+                        try doc.appendSlice(alloc, cell_vals[rng.uintLessThan(usize, cell_vals.len)]);
+                        try doc.appendSlice(alloc, " | ");
+                        try doc.appendSlice(alloc, cell_vals[rng.uintLessThan(usize, cell_vals.len)]);
+                        try doc.appendSlice(alloc, " |\n");
+                    }
+                    const leave_open = (seg + 1 == segments) and rng.boolean();
+                    if (!leave_open) try doc.append(alloc, '\n');
+                },
+                4 => {
+                    try doc.appendSlice(alloc, "    indented_a();\n");
+                    if (rng.boolean()) try doc.appendSlice(alloc, "    indented_b();\n");
+                    try doc.appendSlice(alloc, "\nAfter indent.\n\n");
+                },
+                else => {
+                    try doc.appendSlice(alloc, "| lonely | header |\nNot a table.\n---\n\n");
+                },
+            }
+        }
+
+        var h = HeldBlockTestHarness{};
+        defer h.deinit(alloc);
+        var hook_set = h.hooks();
+        var ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = h.inner.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer ctx.deinit();
+
+        var offset: usize = 0;
+        var step: usize = 0;
+        while (offset < doc.items.len) : (step += 1) {
+            const max_len: usize = switch (rng.uintLessThan(u8, 4)) {
+                0 => 3,
+                1 => 16,
+                2 => 64,
+                else => 192,
+            };
+            const remaining = doc.items.len - offset;
+            const take = @min(remaining, rng.intRangeAtMost(usize, 1, max_len));
+            const chunk = doc.items[offset .. offset + take];
+            offset += take;
+            try streamAssistantChunk(&ctx, chunk);
+
+            var raw = try ctx.markdown.heldBlockRaw(alloc);
+            defer if (raw) |*r| r.deinit(alloc);
+            const matches = if (raw) |r|
+                h.kind == r.kind and
+                    std.mem.eql(u8, h.language.items, r.language) and
+                    std.mem.eql(u8, h.committed.items, r.committed) and
+                    std.mem.eql(u8, h.open_line.items, r.open_line)
+            else
+                h.kind == null and h.language.items.len == 0 and h.committed.items.len == 0 and h.open_line.items.len == 0;
+            if (!matches) {
+                std.debug.print(
+                    "held-block fuzz mismatch seed={d} step={d} offset={d}/{d} mirror_kind={any} mirror_lang={s} mirror_committed={s} mirror_open={s}\n",
+                    .{ seed, step, offset, doc.items.len, h.kind, h.language.items, h.committed.items, h.open_line.items },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        try flushAssistantStream(&ctx);
+        try h.expectMatchesRaw(alloc, &ctx);
+
+        var prev_was_null = false;
+        for (h.updates.items) |u| {
+            const is_null = u.progress == null;
+            if (is_null and prev_was_null) {
+                std.debug.print("held-block fuzz duplicate null seed={d}\n", .{seed});
+                return error.TestUnexpectedResult;
+            }
+            prev_was_null = is_null;
+        }
+    }
 }
