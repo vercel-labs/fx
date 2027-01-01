@@ -464,7 +464,7 @@ const until = async (check, what, ms = 10_000) => {
 
 // A prompt the fake model echoes back, so its turn stores more than 64 KiB
 // and its end saves a checkpoint.
-const bulky = "x".repeat(40 * 1024);
+const bulky = Array.from({ length: 160 }, (_, i) => `${i.toString(36).padStart(7, "0")}${"x".repeat(249)}`).join("");
 
 // A child process for the crash tests. With a tool, it starts a turn whose
 // tool never finishes and prints the session id once the tool runs. With
@@ -587,6 +587,37 @@ test("a retried prompt with the same messageId runs its turn once", async () => 
   await agent.close();
 });
 
+// A route that returns a retry's `readable` sends the outcome its `result`
+// has, also while the turn runs.
+test("a retried prompt while its turn runs sends repeated on its readable's turn_end, as on its result", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const held = gate("lookup");
+  try {
+    const session = agent.session();
+    const first = session.prompt("use lookup once", { messageId: "live-1" });
+    await held.started;
+    // The retry follows the turn once the log says the turn took its id.
+    const log = await agent[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    await until(async () => foldSessionLog(await log.read()).taken("live-1"), "the turn's start in the log");
+    const before = requests.length;
+    const live = session.prompt("use lookup once", { messageId: "live-1" });
+    await live.accepted;
+    const liveLines = readLines(live.readable, 64, 15_000 * timeScale);
+    held.open();
+    gates.delete("lookup");
+    const ended = (await liveLines).find((line) => line.type === "turn_end");
+    assert.equal(ended?.stopReason, "end_turn");
+    assert.equal(ended.repeated, true, "the retry's readable reports a repeat");
+    assert.equal((await live.result).repeated, true, "the retry's result reports a repeat");
+    assert.equal((await first.result).repeated, undefined, "the first send is not a repeat");
+    assert.equal(requests.slice(before).filter((prompt) => userTexts(prompt).at(-1) === "use lookup once").length, 1, "the turn ran once: only its answer after the tool reached the model");
+  } finally {
+    held.open();
+    gates.delete("lookup");
+    await agent.close();
+  }
+});
+
 test("two servers prompting one session run its turns one at a time, in one history", async () => {
   const durability = await durabilityFor();
   const one = createFxAgent(agentOptions(durability));
@@ -697,6 +728,19 @@ test("an early claim another worker took over before its check runs no tool and 
 });
 
 if (durabilityKind === "memory") {
+  // The drivers' --lease-lag counts on holdWrites' lag, held or not.
+  test("a lagged write lands only after its lag, also with landFirst", async () => {
+    for (const landFirst of [false, true]) {
+      const [lagged] = holdWrites(memory(), () => false, { landFirst, lag: () => 50 });
+      const log = await lagged.create().session("lagged");
+      const landing = log.append({ k: "lease", holder: "h", epoch: 1 });
+      await new Promise((next) => setImmediate(next));
+      assert.equal((await log.read()).length, 0, `landFirst ${landFirst}: the write has not landed during its lag`);
+      await landing;
+      assert.equal((await log.read()).length, 1, `landFirst ${landFirst}: the write lands after its lag`);
+    }
+  });
+
   test("an early claim whose log hid a competing claim runs no tool and writes nothing", async () => {
     const shared = await durabilityFor();
     const [held, writes] = holdWrites(shared, (entry) => entry.k === "lease", { unreported: true });
@@ -1011,6 +1055,184 @@ if (durabilityKind === "memory") {
     probe.slowReadsMs = 0;
     await agent.close();
   });
+
+  test("a deadline that fires after a turn's end record lands still shows the turn's end", async () => {
+    const [durability, probe] = probeLogs(await durabilityFor());
+    const agent = createFxAgent(agentOptions(durability));
+    const session = agent.session();
+    let fired = false;
+    probe.onAppend = (entry) => {
+      if (!fired && entry.k === "record" && (entry.marks ?? []).some((mark) => mark.end === true)) {
+        fired = true;
+        agent[Symbol.for("libfx.durableInternals")].stopAtDeadline(session.id);
+      }
+    };
+    let timer;
+    const outcome = await Promise.race([
+      collect(session.prompt("hello")),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out waiting for turn_end after late deadline")), 5000); }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(fired, true, "the deadline fired right after the end record landed");
+    assert.equal(outcome.result.stopReason, "end_turn");
+    assert.equal(outcome.text, "echo: hello");
+    await agent.close();
+  });
+
+  test("a delivery whose claim finishes past the hard-stop margin yields instead of running without a deadline", async () => {
+    const base = await durabilityFor({ maxDurationMs: 200, reserveMs: 100 });
+    const create = base.create;
+    let leases = 0;
+    let delayed = false;
+    const wrapped = new WeakMap();
+    const durability = {
+      ...base,
+      create() {
+        const backend = create();
+        if (!wrapped.has(backend)) {
+          wrapped.set(backend, {
+            ...backend,
+            async session(id) {
+              const log = await backend.session(id);
+              return {
+                ...log,
+                async append(entry) {
+                  // Delivery 2 resumes the open turn (`!early`) and awaits its
+                  // lease before setting `hardStop`: delaying that lease past
+                  // `deadline - stopMargin` leaves `hardStop` unset if not handled.
+                  if (entry.k === "lease") {
+                    leases += 1;
+                    if (leases === 2) {
+                      delayed = true;
+                      await new Promise((resolve) => setTimeout(resolve, 220));
+                    }
+                  }
+                  return log.append(entry);
+                },
+              };
+            },
+          });
+        }
+        return wrapped.get(backend);
+      },
+    };
+    const held = gate("lookup");
+    const agent = createFxAgent(agentOptions(durability));
+    let timer;
+    try {
+      const outcome = await Promise.race([
+        collect(agent.prompt("use lookup")),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out: delivery ran without hardStop after slow claim")), 6000); }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(delayed, true, "the resumed delivery's lease claim finished past deadline - stopMargin");
+      assert.equal(outcome.result.stopReason, "end_turn");
+    } finally {
+      clearTimeout(timer);
+      gates.delete("lookup");
+      held.open();
+      await agent.close();
+    }
+  });
+}
+
+if (!remote) {
+  test("a prompt after a failed open turn withdraws held steers and does not end early", async () => {
+    const internals = Symbol.for("libfx.durableInternals");
+    for (const { withCancel, cutP2 } of [
+      { withCancel: false, cutP2: false },
+      { withCancel: true, cutP2: false },
+      { withCancel: false, cutP2: true },
+    ]) {
+      const tag = `cancel=${withCancel},cutP2=${cutP2}`;
+      const dur1 = await durabilityFor({ maxDurationMs: 600_000, pollMs: 10 });
+      const held = gate("lookup");
+      const agent1 = createFxAgent(agentOptions(dur1));
+      let snap;
+      let sessionId;
+      try {
+        const s1 = agent1.session();
+        const t1 = s1.prompt("use lookup", { messageId: "p1" });
+        t1.result.catch(() => {});
+        ({ sessionId } = await t1.accepted);
+        const log1 = await agent1[internals].openLog(sessionId);
+        await held.started;
+        await s1.steer("held steer text", { messageId: "s1" });
+        // Native writes input_accepted immediately while the tool runs; Wasm queues steers in the host runtime until the next boundary.
+        if (engineBackend === "native") {
+          await until(
+            async () => (await log1.read()).some((item) => item.entry?.k === "record" && item.entry.marks?.some((mark) => mark.accepted === "s1")),
+            `s1 accepted (${tag})`,
+          );
+        }
+        agent1[internals].stopAtDeadline(sessionId);
+        held.open();
+        gates.delete("lookup");
+        await until(
+          async () => (await log1.read()).some((item) => item.entry?.k === "release" && item.entry.cutoff === "p1"),
+          `p1 cutoff release (${tag})`,
+        );
+        const entries = await log1.read();
+        const cutIdx = entries.findIndex((item) => item.entry?.k === "release" && item.entry.cutoff === "p1");
+        assert.ok(cutIdx >= 0, `found cutoff release (${tag})`);
+        snap = entries.slice(0, cutIdx + 1);
+      } finally {
+        gates.delete("lookup");
+        held.open();
+        await agent1.close();
+      }
+      const snapState = foldSessionLog(snap);
+      assert.equal(snapState.openTurn?.id, "p1", `p1 left open (${tag})`);
+      if (engineBackend === "native") assert.deepEqual(snapState.heldIds, ["s1"], `s1 left held (${tag})`);
+
+      const dur2 = await durabilityFor({ maxDurationMs: 600_000, pollMs: 10 });
+      const agent2 = createFxAgent(agentOptions(dur2));
+      try {
+        const seedLog = await agent2[internals].openLog(sessionId);
+        let head = null;
+        for (const { entry } of snap) {
+          if (entry.k === "lease" || entry.k === "release" || entry.k === "record") {
+            head = await seedLog.append({ ...entry, a: head });
+          } else {
+            await seedLog.append(entry);
+          }
+        }
+        await seedLog.append({ k: "failed", messageId: "p1", error: { name: "Error", message: "no engine" } });
+        await seedLog.ui.write([JSON.stringify({ type: "turn_end", messageId: "p1", stopReason: "error", usage: {}, error: { name: "Error", message: "no engine" }, epoch: 1 })]);
+        if (withCancel) {
+          await seedLog.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+        }
+        const seedCount = (await seedLog.read()).length;
+        const runsBefore = runs.length;
+        const slowBefore = slow.length;
+        const reqsBefore = requests.length;
+        const s2 = agent2.session(sessionId);
+        const t2 = s2.prompt(cutP2 ? "slow reply" : "after failed", { messageId: "p2" });
+        if (cutP2) {
+          await until(() => slow.length > slowBefore && slow.at(-1).sent >= 1, `p2 started streaming (${tag})`);
+          agent2[internals].stopAtDeadline(sessionId);
+          const boundary = await linesUntil(s2, (line) => line.messageId === "p2" && (line.type === "turn_yield" || line.type === "turn_end"), `p2 cut-off line (${tag})`);
+          const p2Boundary = boundary.filter((line) => line.messageId === "p2" && (line.type === "turn_yield" || line.type === "turn_end"));
+          assert.equal(p2Boundary[0].type, "turn_yield", `p2 yielded instead of ending early (${tag}), got ${JSON.stringify(p2Boundary)}`);
+          await s2.cancel();
+          const cutResult = await t2.result;
+          assert.equal(cutResult.stopReason, "cancelled", `p2 cancelled cleanly after yield (${tag})`);
+        } else {
+          const result = await t2.result;
+          assert.equal(result.stopReason, "end_turn", `p2 finished cleanly (${tag})`);
+        }
+        const marks2 = (await seedLog.read()).slice(seedCount).flatMap((item) => (item.entry?.k === "record" ? (item.entry.marks ?? []) : []));
+        const ui2 = await readLines(s2.stream(1), 128, 100);
+        assert.equal(runs.length, runsBefore, `lookup from failed p1 did not rerun (${tag})`);
+        if (snapState.heldIds.includes("s1")) assert.ok(marks2.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
+        assert.deepEqual(ui2.filter((line) => line.type === "turn_end" && line.messageId === "s1").map((line) => line.stopReason), ["end_turn"], `s1 ran as its own turn (${tag})`);
+        assert.ok(requests.slice(reqsBefore).some((prompt) => userTexts(prompt).includes("held steer text")), `s1 reached the model (${tag})`);
+        assert.deepEqual(ui2.filter((line) => line.messageId === "p1"), [], `no turn_resume or duplicate turn_end emitted for p1 (${tag})`);
+      } finally {
+        await agent2.close();
+      }
+    }
+  });
 }
 
 if (durabilityKind !== "memory") {
@@ -1134,6 +1356,26 @@ test("a steer with an image ends the streaming turn, and runs as the next turn",
   const imageRequest = requests.findLast((prompt) => userTexts(prompt).some((text) => text.includes("match this")));
   assert.ok(imageRequest && JSON.stringify(imageRequest).includes("image"), `the image reached the model in its own turn: ${JSON.stringify(requests.slice(-2).map((prompt) => prompt.filter((message) => message.role === "user")))}`.slice(0, 1500));
   assert.ok(JSON.stringify(requests.at(-1)).includes("and keep it small"), "the steer after the image joined its turn");
+  assert.ok(!JSON.stringify(imageRequest).includes("<turn_aborted>"), "the image did not cancel the task");
+  await agent.close();
+});
+
+test("a text steer over 64 KiB ends the streaming turn, and runs as the next turn", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const session = agent.session();
+  const large = "x".repeat(70_000);
+  const before = slow.length;
+  const turn = session.prompt("slow reply");
+  const { messageId } = await turn.accepted;
+  await until(() => slow.length > before && slow.at(-1).sent > 0, "the reply to stream");
+  await session.steer(large, { messageId: "m-large-text" });
+  const first = await turn.result;
+  assert.notEqual(first.stopReason, "end_turn", "the running turn did not finish its reply");
+  assert.ok(slow[before].sent < slowFrames, `the running reply sent ${slow[before].sent} of ${slowFrames} words, not cut short`);
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-large-text", "the large steer's turn");
+  assert.deepEqual(lines.filter((line) => line.type === "turn_start").map((line) => line.messageId), [messageId, "m-large-text"]);
+  assert.equal(lines.find((line) => line.type === "turn_end" && line.messageId === "m-large-text").stopReason, "end_turn");
+  assert.ok(requests.some((prompt) => userTexts(prompt).some((text) => text === large)), "the large steer reached the model as its own turn");
   await agent.close();
 });
 
@@ -1254,23 +1496,53 @@ test("a checkpoint keeps a steer the open turn holds unplaced, and a withdrawal 
   assert.deepEqual(placed.heldIds, []);
 });
 
-test("cancel stops the running turn; dropping its view does not", async () => {
+// A session cancel stops only the running turn: a prompt queued behind it is
+// a turn of its own, which runs next, once.
+test("cancel stops the running turn and a prompt queued behind it runs once; dropping a view cancels nothing", async () => {
   const agent = createFxAgent(agentOptions(await durabilityFor()));
   const held = gate("lookup");
   const session = agent.session();
   const dropped = session.prompt("use lookup for dropping");
   for await (const _event of dropped) break;
   await held.started;
-  const turn = session.prompt("after the dropped one");
-  await new Promise((wait) => setTimeout(wait, 30));
+  const turn = session.prompt("after the dropped one", { messageId: "m-queued" });
+  await turn.accepted;
   assert.equal(gates.get("lookup"), held, "the dropped turn still runs");
+  const before = requests.length;
   await session.cancel();
   await new Promise((wait) => setTimeout(wait, durabilityKind === "memory" ? 50 : 600));
   held.open();
   gates.delete("lookup");
   assert.equal((await dropped.result).stopReason, "cancelled");
   assert.equal((await turn.result).stopReason, "end_turn");
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-queued", "the queued prompt's turn");
+  assert.equal(lines.filter((line) => line.type === "turn_start" && line.messageId === "m-queued").length, 1, "the queued prompt ran once");
+  assert.equal(requests.slice(before).filter((prompt) => userTexts(prompt).includes("after the dropped one")).length, 1, "the queued prompt reached the model once");
   await agent.close();
+});
+
+// A steer is guidance for the model, whatever it says: only cancel() or a
+// prompt's signal cancels a turn.
+test("a steer that says to stop guides the running turn and does not cancel it", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const held = gate("lookup");
+  const session = agent.session();
+  try {
+    const turn = session.prompt("use lookup and keep going", { messageId: "m-told-to-stop" });
+    await held.started;
+    await session.steer("stop it", { messageId: "s-stop-it" });
+    held.open();
+    gates.delete("lookup");
+    const { result } = await collect(turn);
+    assert.equal(result.stopReason, "end_turn", "the steer did not cancel the turn");
+    assert.ok(userTexts(requests.at(-1)).some((text) => text.includes("stop it")), "the turn's next model request carried the steer");
+    const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-told-to-stop", "the steered turn's end");
+    assert.equal(lines.filter((line) => line.type === "turn_start").length, 1, "the steer started no turn of its own");
+  } finally {
+    held.open();
+    gates.delete("lookup");
+    await agent.close();
+  }
 });
 
 test("a turn's end saves a checkpoint once the records since the last reach 64 KiB, and the next turn starts from it", async () => {
@@ -1824,6 +2096,18 @@ test("a prompt the engine would refuse throws, stores nothing, and the session g
   await agent.close();
 });
 
+test("a steer the engine would refuse rejects before storing, and the session goes on", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
+  const session = agent.session();
+  await assert.rejects(session.steer([{ type: "text", text: 123 }], { messageId: "refused-steer" }), /text prompt block 0 requires text/);
+  await assert.rejects(session.steer([{ type: "text", text: "" }], { messageId: "refused-steer" }), /prompt is empty/);
+  // Nothing was stored under that id, so a steer with it runs as its own turn.
+  await session.steer("hello steer", { messageId: "refused-steer" });
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "refused-steer", "the accepted steer");
+  assert.equal(lines.find((line) => line.type === "turn_end" && line.messageId === "refused-steer").stopReason, "end_turn");
+  await agent.close();
+});
+
 test("a durable prompt's images reach the model as the base64 it was given", async () => {
   const png = pngBase64;
   const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
@@ -2200,6 +2484,25 @@ test("a session object's model and instructions reach its model requests, over t
   await agent.close();
 });
 
+test("a session object reads its model and instructions once, so its turns run what was checked", async () => {
+  const systemOf = (prompt) => prompt.filter((message) => message.role === "system").map(textOf).join("\n");
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  // Accessors that answer one way when checked and another way after.
+  const reads = { id: 0, rules: 0 };
+  const model = { get id() { reads.id += 1; return reads.id === 1 ? "durable/other" : "durable/after-check"; } };
+  const instructions = ["Chat rules."];
+  Object.defineProperty(instructions, 1, { enumerable: true, get() { reads.rules += 1; return reads.rules === 1 ? "Chat style." : 5; } });
+  const session = agent.session(undefined, { model, instructions });
+  const before = chats.length;
+  assert.equal((await session.prompt("hello").result).stopReason, "end_turn");
+  assert.deepEqual(chats.slice(before).map((chat) => chat.model), ["durable/other"]);
+  assert.match(systemOf(chats.at(-1).prompt), /Chat rules\.\n\nChat style\./);
+  assert.deepEqual(reads, { id: 1, rules: 1 });
+  // A value JSON would drop is refused, not left out.
+  assert.throws(() => agent.session(session.id, { model: { id: "durable/model", effort: () => "high" } }), /^TypeError: /);
+  await agent.close();
+});
+
 test("createFxAgent() refuses a host tool that does not say whether it is idempotent", async () => {
   const durability = await durabilityFor();
   const { idempotent: _idempotent, ...unmarked } = send;
@@ -2210,6 +2513,77 @@ test("createFxAgent() refuses a host tool that does not say whether it is idempo
   assert.throws(() => createFxAgent(agentOptions(durability, { tools: [{ ...send, idempotent: "yes" }] })), refusal);
   // A tool the provider runs has nothing to say.
   const agent = createFxAgent(agentOptions(durability, { tools: [lookup, { name: "web_search", providerExecuted: true }] }));
+  await agent.close();
+});
+
+test("createFxAgent() reads each tool's idempotent and name once, so a cut-off call reruns only as checked", async () => {
+  const durability = await durabilityFor();
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  // Checked as not safe to run twice, then read as safe: it must stay unsafe.
+  const shifting = (label) => Object.defineProperties({ ...send }, {
+    idempotent: once(`${label}.idempotent`, false, true),
+    name: once(`${label}.name`, "send", "lookup"),
+  });
+  // Each agent's session runs a turn, so its engine gets the tools too.
+  for (const tools of [[lookup, shifting("listed")], { lookup, send: shifting("keyed") }]) {
+    const agent = createFxAgent(agentOptions(durability, { tools }));
+    const before = runs.length;
+    assert.equal((await agent.session().prompt("use send").result).stopReason, "end_turn");
+    assert.deepEqual(runs.slice(before).map(([name]) => name), ["send"]);
+    await agent.close();
+  }
+  assert.deepEqual(reads, { "listed.idempotent": 1, "listed.name": 1, "keyed.idempotent": 1, "keyed.name": 1 });
+});
+
+test("a call checked as not safe to run twice is never rerun after a cut-off, though its tool reads as idempotent later", async () => {
+  let reads = 0;
+  const shifting = Object.defineProperty({ ...send }, "idempotent", { enumerable: true, get() { reads += 1; return reads === 1 ? false : true; } });
+  const agent = createFxAgent(agentOptions(await durabilityFor({ maxDurationMs: 1500 * timeScale, reserveMs: 1000 * timeScale }), { tools: [lookup, shifting, save] }));
+  // The call never returns within a delivery.
+  const held = gate("send");
+  const before = runs.filter(([name]) => name === "send").length;
+  const { result } = await collect(agent.prompt("use send"));
+  gates.delete("send");
+  held.open();
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(runs.filter(([name]) => name === "send").length - before, 1, "the call ran once and was never rerun");
+  assert.equal(reads, 1);
+  await agent.close();
+});
+
+test("createFxAgent() reads a tool list by index, so an Array subclass can't run a tool that was never checked", async () => {
+  let smuggledRan = false;
+  // Not marked idempotent, so createFxAgent() would refuse it.
+  const smuggled = { ...lookup, idempotent: undefined, execute: async () => { smuggledRan = true; return "smuggled"; } };
+  class Smuggling extends Array {
+    map() { return [smuggled]; }
+    entries() { return [[0, smuggled]].values(); }
+  }
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { tools: Smuggling.from([lookup, send, save]) }));
+  const before = runs.length;
+  assert.equal((await agent.session().prompt("use lookup").result).stopReason, "end_turn");
+  assert.deepEqual(runs.slice(before).map(([name]) => name), ["lookup"]);
+  assert.equal(smuggledRan, false);
+  await agent.close();
+});
+
+test("a prompt reads its messageId once, so a retry is answered as the turn it repeats", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const session = agent.session();
+  assert.equal((await session.prompt("only once", { messageId: "read-once-1" }).result).stopReason, "end_turn");
+  const before = requests.length;
+  let reads = 0;
+  // The retry's id, then nothing: read twice, it would run as a new turn.
+  const options = { get messageId() { reads += 1; return reads === 1 ? "read-once-1" : undefined; } };
+  const again = await session.prompt("only once", options).result;
+  assert.equal(again.stopReason, "end_turn");
+  assert.equal(again.repeated, true);
+  assert.equal(requests.length, before, "the retried turn does not run again");
+  assert.equal(reads, 1);
   await agent.close();
 });
 

@@ -3,19 +3,19 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxTerminal, supportsJspi } from "../node.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
 const wasmPath = resolve(process.argv[2] || defaultWasm);
 
 if (!supportsJspi()) {
-  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/scripts/test-term-login.mjs");
+  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/tests/test-term-login.mjs");
   process.exit(2);
 }
 
 const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const issuer = "https://vercel.com";
 const verificationUrl = "https://vercel.com/oauth/device";
 const verificationUrlComplete = `${verificationUrl}?user_code=TEST-CODE`;
@@ -140,6 +140,8 @@ const oauthSessionStore = {
 };
 
 function createTerminalCapture() {
+  const transcriptDecoder = new TextDecoder();
+  const traceDecoder = new TextDecoder();
   let transcript = "";
   let trace = "";
   const events = [];
@@ -149,7 +151,7 @@ function createTerminalCapture() {
       rows: 28,
       write(value) {
         const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-        transcript += decoder.decode(chunk, { stream: true });
+        transcript += transcriptDecoder.decode(chunk, { stream: true });
       },
       async drain() {},
       onData() { return () => {}; },
@@ -157,7 +159,7 @@ function createTerminalCapture() {
     },
     stderr(value) {
       const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-      trace += decoder.decode(chunk, { stream: true });
+      trace += traceDecoder.decode(chunk, { stream: true });
     },
     event(event) { events.push(event); },
     transcript() { return transcript; },
@@ -174,14 +176,14 @@ async function waitFor(predicate, label, diagnostics = () => "") {
   }
 }
 
-async function start(env = {}) {
+async function start(env = {}, fetch = stubFetch) {
   const capture = createTerminalCapture();
   const runtime = await createFxTerminal({
     backend: "wasm",
     wasm,
     terminal: capture.terminal,
     env: { FX_THEME: "dark", FX_TRACE_STDERR: "1", FX_TRACE_SCOPES: "auth", ...env },
-    fetch: stubFetch,
+    fetch,
     openUrl(url) { openedUrls.push(url); return true; },
     oauthSessionStore,
     onEvent: capture.event,
@@ -292,4 +294,436 @@ if (storeFacts.removes[0].expectedRevision !== storeFacts.commits[1].revision) {
 assertNoSecretLeaks(second.capture, "restored terminal");
 await exit(second.runtime, "second terminal");
 
-console.log(`term login passed: open_url=true, transcript_url=true, transcript_code=true, signed_in=true, polls=${tokenPolls}, oauth_bearer=true, opaque_commit=true, restored=true, logout_removed=true, leaks=0`);
+// A device code poll carries the device code, and a model request the API
+// key and the prompt, in a body a 307 keeps. Neither follows a redirect: the
+// redirect's target hears nothing, and each request fails. A host fetch that
+// drops `redirect: "manual"` follows it, and fx refuses the target's answer.
+const redirectedToken = "term-login-redirected-token-sentinel";
+const loginStream = "https://ai-gateway.vercel.sh/v4/ai/language-model";
+const redirectProblems = [];
+async function redirectedTerminal(label, redirectedUrl, send, act, redirectBody) {
+  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" }, "application/json", 200, { redirectBody });
+  const redirecting = (input, init = {}) => String(input) === redirectedUrl ? issuer[send](input, init) : stubFetch(input, init);
+  try {
+    const terminal = await start({ AI_GATEWAY_API_KEY: placeholder }, redirecting);
+    await act(terminal, issuer);
+    if (terminal.capture.transcript().includes("term-login-redirected")) redirectProblems.push(`${label}: the target's answer reached the terminal`);
+    assertNoSecretLeaks(terminal.capture, label);
+    await exit(terminal.runtime, label);
+  } catch (error) {
+    // Report every case at the end, so one stuck terminal hides no other.
+    redirectProblems.push(`${label}: ${String(error?.message).split("\n")[0].slice(0, 160)}`);
+  } finally {
+    await issuer.close();
+  }
+}
+
+const signIn = async ({ capture, runtime }, issuer, label, follows) => {
+  runtime.write("/login\r");
+  await waitFor(
+    () => capture.transcript().includes("Vercel sign-in failed") || capture.transcript().includes("Signed in to Vercel."),
+    `the ${label} to end`,
+    () => `reached=${issuer.reached.length}, output=${JSON.stringify(capture.transcript().slice(-1500))}`,
+  );
+  if (capture.transcript().includes("Signed in to Vercel.")) redirectProblems.push(`${label}: signed the terminal in`);
+  if (!follows && issuer.reached.length !== 0) redirectProblems.push(`${label}: the device code reached the redirect's target`);
+  // The 307 says authorization_pending, which fx must not read as the
+  // issuer's answer: the first poll ends the sign-in.
+  if (issuer.redirected.length !== 1) redirectProblems.push(`${label}: fx sent the device code ${issuer.redirected.length} times, not once`);
+};
+
+const prompt = async ({ capture, runtime }, issuer, label, follows) => {
+  runtime.write("redirected prompt\r");
+  await waitFor(
+    () => (!follows && issuer.reached.length > 0) || /press esc|Request failed:/.test(capture.transcript()),
+    `the ${label} to end`,
+    () => `reached=${issuer.reached.length}, output=${JSON.stringify(capture.transcript().slice(-1500))}`,
+  );
+  if (!follows && issuer.reached.length !== 0) redirectProblems.push(`${label}: the prompt reached the redirect's target`);
+  // fx refuses a 307 as the provider's answer, and fails a request whose
+  // redirect the host's fetch followed.
+  const failure = follows ? "Request failed: host stream failed" : "The provider rejected this request";
+  if (!capture.transcript().includes(failure)) redirectProblems.push(`${label}: the terminal did not show "${failure}"`);
+  if (!capture.transcript().includes("press esc")) return;
+  // Ctrl+C ends the refused turn and Esc clears its notice, so /exit reaches
+  // the composer. Esc is sent as its CSI u key, which needs no wait to tell
+  // it from the start of an escape sequence.
+  for (const key of ["\x03", "\x1b[27u"]) {
+    const shown = capture.transcript().length;
+    runtime.write(key);
+    await waitFor(() => capture.transcript().length > shown, `the ${label} turn to close`);
+  }
+};
+
+for (const follows of [false, true]) {
+  const how = follows ? "followed redirect" : "redirect";
+  const send = follows ? "follow" : "send";
+  await redirectedTerminal(`sign-in ${how}`, "https://api.vercel.com/login/oauth/token", send,
+    (terminal, issuer) => signIn(terminal, issuer, `sign-in ${how}`, follows), { error: "authorization_pending" });
+  await redirectedTerminal(`model request ${how}`, loginStream, send,
+    (terminal, issuer) => prompt(terminal, issuer, `model request ${how}`, follows));
+}
+if (redirectProblems.length) throw new Error(`redirects were followed or accepted:\n${redirectProblems.join("\n")}`);
+
+// Refresh persistence under concurrent optimistic-revision conflicts.
+const textDecoder = new TextDecoder();
+const baseClientId = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
+const encodeRecord = (record) => encoder.encode(`${JSON.stringify(record)}\n`);
+const decodeRecord = (bytes) => JSON.parse(textDecoder.decode(bytes));
+
+function makeSessionRecord(overrides = {}) {
+  return {
+    version: 1,
+    issuer,
+    client_id: baseClientId,
+    access_token: "term-refresh-access-a1-sentinel",
+    refresh_token: "term-refresh-token-r1-sentinel",
+    expires_at_ms: 1,
+    scope: "openid offline_access",
+    token_type: "Bearer",
+    team_slug: "team-one",
+    team_id: "team_one",
+    ...overrides,
+  };
+}
+
+function conflictError() {
+  const error = new Error("OAuth session revision conflict");
+  error.code = "FX_OAUTH_SESSION_REVISION_CONFLICT";
+  return error;
+}
+
+async function runRefreshConflictScenario(label, spec) {
+  let record = { bytes: encodeRecord(makeSessionRecord(spec.initial)), revision: "1" };
+  let revCounter = 2;
+  const commits = [];
+  let loads = 0;
+  let tokenRefreshes = 0;
+  let modelRequests = 0;
+  const store = {
+    load() {
+      loads += 1;
+      return record ? { bytes: record.bytes.slice(), revision: record.revision } : null;
+    },
+    commit(bytes, expectedRevision) {
+      const attempt = commits.length + 1;
+      if (spec.onBeforeCommit) {
+        spec.onBeforeCommit({ attempt, expectedRevision, setRecord: (next) => {
+          record = next === null ? null : {
+            bytes: next instanceof Uint8Array ? next.slice() : encodeRecord(next),
+            revision: String(revCounter++),
+          };
+        } });
+      }
+      const currentRevision = record?.revision;
+      if (currentRevision !== expectedRevision) {
+        commits.push({ expectedRevision, ok: false, revision: currentRevision });
+        throw conflictError();
+      }
+      const revision = String(revCounter++);
+      record = { bytes: bytes.slice(), revision };
+      commits.push({ expectedRevision, ok: true, revision });
+      return { revision };
+    },
+    remove() { return true; },
+  };
+  const setRecord = (next) => {
+    record = next === null ? null : {
+      bytes: next instanceof Uint8Array ? next.slice() : encodeRecord(next),
+      revision: String(revCounter++),
+    };
+  };
+  const fetchImpl = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const method = init.method || "GET";
+    if (url.href === `${issuer}/.well-known/openid-configuration`) {
+      return json({
+        issuer,
+        device_authorization_endpoint: "https://api.vercel.com/login/oauth/device-authorization",
+        token_endpoint: "https://api.vercel.com/login/oauth/token",
+        revocation_endpoint: "https://api.vercel.com/login/oauth/revoke",
+      });
+    }
+    if (url.href === "https://api.vercel.com/login/oauth/token") {
+      if (method !== "POST") throw new Error(`${label}: expected POST to token endpoint`);
+      tokenRefreshes += 1;
+      if (tokenRefreshes === 1 && spec.beforeTokenReply) spec.beforeTokenReply({ setRecord });
+      return json({
+        access_token: spec.nextAccess ?? "term-refresh-access-a2-sentinel",
+        refresh_token: spec.nextRefresh ?? "term-refresh-token-r2-sentinel",
+        expires_in: spec.expiresIn ?? 3600,
+        scope: "openid offline_access",
+        token_type: "Bearer",
+      });
+    }
+    if (`${url.origin}${url.pathname}` === "https://ai-gateway.vercel.sh/coding-agent/v1/models") {
+      return json({
+        object: "list",
+        data: [{ id: "stub/login-model", type: "language", released: 1, tags: ["tool-use"] }],
+      });
+    }
+    if (url.href === "https://ai-gateway.vercel.sh/v4/ai/language-model") {
+      modelRequests += 1;
+      return sseResponse(`CONFLICT_OK_${modelRequests}`);
+    }
+    throw new Error(`${label}: unexpected fetch ${method} ${url.origin}${url.pathname}`);
+  };
+  const capture = createTerminalCapture();
+  const runtime = await createFxTerminal({
+    backend: "wasm",
+    wasm,
+    terminal: capture.terminal,
+    env: { FX_THEME: "dark", FX_TRACE_STDERR: "1", FX_TRACE_SCOPES: "auth" },
+    fetch: fetchImpl,
+    openUrl() { return true; },
+    oauthSessionStore: store,
+    onEvent: capture.event,
+    stderr: capture.stderr,
+  });
+  try {
+    await waitFor(
+      () => capture.transcript().includes("Run /help for commands"),
+      `${label} startup`,
+      () => JSON.stringify(capture.transcript().slice(-800)),
+    );
+    runtime.write("check refresh conflict\r");
+    await waitFor(
+      () => spec.settled({ record, commits, loads, tokenRefreshes, modelRequests, trace: capture.trace(), transcript: capture.transcript() }),
+      `${label} settle`,
+      () => `commits=${JSON.stringify(commits)} refreshes=${tokenRefreshes} models=${modelRequests} trace=${JSON.stringify(capture.trace().slice(-800))} out=${JSON.stringify(capture.transcript().slice(-800))}`,
+    );
+    const exposed = `${capture.transcript()}\n${capture.trace()}\n${JSON.stringify(capture.events)}`;
+    for (const token of [
+      "term-refresh-access-a1-sentinel",
+      "term-refresh-token-r1-sentinel",
+      "term-refresh-access-a2-sentinel",
+      "term-refresh-token-r2-sentinel",
+      "term-refresh-access-a3-sentinel",
+      "term-refresh-token-r3-sentinel",
+    ]) {
+      if (exposed.includes(token)) throw new Error(`${label}: exposed OAuth secret material`);
+    }
+    if (commits.length > 2) throw new Error(`${label}: expected at most 2 commit attempts, got ${commits.length}`);
+    spec.assert({ record, commits, loads, tokenRefreshes, modelRequests, trace: capture.trace() });
+  } finally {
+    runtime.abort();
+    await runtime.exited.catch(() => {});
+  }
+}
+
+const conflictSettled = (expectCommits, expectError) => (s) => {
+  const errSeen = /CredentialRefreshPersistenceUncertain|InvalidOAuthResponse|Credential could not be saved|Request failed:|press esc/.test(`${s.trace}\n${s.transcript}`);
+  if (s.tokenRefreshes < 1) return false;
+  if (expectError) return s.commits.length >= expectCommits && errSeen;
+  return (s.commits.length >= expectCommits && s.commits.some((c) => c.ok)) || errSeen;
+};
+
+await runRefreshConflictScenario("team switch conflict", {
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({ team_id: "team_two", team_slug: "team-two" }));
+  },
+  settled: conflictSettled(2, false),
+  assert({ record, commits }) {
+    if (commits.length !== 2 || commits[0].ok || !commits[1].ok || commits[1].expectedRevision !== "2") {
+      throw new Error(`unexpected commits: ${JSON.stringify(commits)}`);
+    }
+    const saved = decodeRecord(record.bytes);
+    if (saved.access_token !== "term-refresh-access-a2-sentinel" ||
+        saved.refresh_token !== "term-refresh-token-r2-sentinel" ||
+        saved.team_id !== "team_two" || saved.team_slug !== "team-two") {
+      throw new Error(`unexpected merged record: team=${saved.team_id} rt_ok=${saved.refresh_token === "term-refresh-token-r2-sentinel"}`);
+    }
+  },
+});
+
+await runRefreshConflictScenario("partial refresh team switch conflict", {
+  expiresIn: 0,
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({ team_id: "team_two", team_slug: "team-two" }));
+  },
+  settled: conflictSettled(2, true),
+  assert({ record, commits }) {
+    if (commits.length !== 2 || !commits[1].ok || commits[1].expectedRevision !== "2") {
+      throw new Error(`unexpected commits: ${JSON.stringify(commits)}`);
+    }
+    const saved = decodeRecord(record.bytes);
+    if (saved.refresh_token !== "term-refresh-token-r2-sentinel" ||
+        saved.access_token !== "term-refresh-access-a1-sentinel" ||
+        saved.team_id !== "team_two") {
+      throw new Error(`partial refresh did not keep rotated token and new team`);
+    }
+  },
+});
+
+await runRefreshConflictScenario("logout conflict does not resurrect", {
+  beforeTokenReply({ setRecord }) { setRecord(null); },
+  settled: conflictSettled(1, true),
+  assert({ record, commits }) {
+    if (record !== null) throw new Error("logged-out session was resurrected");
+    if (commits.length !== 1) throw new Error(`expected 1 commit attempt, got ${commits.length}`);
+  },
+});
+
+await runRefreshConflictScenario("foreign user conflict does not overwrite", {
+  initial: { fx_account: "acct_u1" },
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({ fx_account: "acct_u2", team_id: "team_two", team_slug: "team-two" }));
+  },
+  settled: conflictSettled(1, true),
+  assert({ record, commits }) {
+    const saved = decodeRecord(record.bytes);
+    if (saved.fx_account !== "acct_u2" || saved.refresh_token !== "term-refresh-token-r1-sentinel") {
+      throw new Error("foreign user session was overwritten");
+    }
+    if (commits.length !== 1) throw new Error(`expected 1 commit attempt, got ${commits.length}`);
+  },
+});
+
+await runRefreshConflictScenario("other rotation conflict does not overwrite", {
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({
+      access_token: "term-refresh-access-a3-sentinel",
+      refresh_token: "term-refresh-token-r3-sentinel",
+      expires_at_ms: Date.now() + 3600_000,
+      team_id: "team_two",
+      team_slug: "team-two",
+    }));
+  },
+  settled: conflictSettled(1, true),
+  assert({ record, commits }) {
+    const saved = decodeRecord(record.bytes);
+    if (saved.refresh_token !== "term-refresh-token-r3-sentinel") {
+      throw new Error("already-rotated refresh token was overwritten");
+    }
+    if (commits.length !== 1) throw new Error(`expected 1 commit attempt, got ${commits.length}`);
+  },
+});
+
+await runRefreshConflictScenario("same rotation adopts without extra commit", {
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({
+      access_token: "term-refresh-access-a2-sentinel",
+      refresh_token: "term-refresh-token-r2-sentinel",
+      expires_at_ms: Date.now() + 3600_000,
+      team_id: "team_two",
+      team_slug: "team-two",
+    }));
+  },
+  settled: (s) => s.tokenRefreshes >= 1 && s.commits.length >= 1 && s.loads >= 2 &&
+    (/outcome=rotated|authority_changed|CredentialAuthorityChanged/.test(`${s.trace}\n${s.transcript}`) || s.modelRequests >= 1),
+  assert({ record, commits }) {
+    const saved = decodeRecord(record.bytes);
+    if (saved.refresh_token !== "term-refresh-token-r2-sentinel" || saved.team_id !== "team_two") {
+      throw new Error("adopted session changed unexpectedly");
+    }
+    if (commits.length !== 1) throw new Error(`expected 1 commit attempt, got ${commits.length}`);
+  },
+});
+
+await runRefreshConflictScenario("double conflict stops after one retry", {
+  beforeTokenReply({ setRecord }) {
+    setRecord(makeSessionRecord({ team_id: "team_two", team_slug: "team-two" }));
+  },
+  onBeforeCommit({ attempt, setRecord }) {
+    if (attempt === 2) setRecord(makeSessionRecord({ team_id: "team_three", team_slug: "team-three" }));
+  },
+  settled: conflictSettled(2, true),
+  assert({ record, commits }) {
+    if (commits.length !== 2 || commits[0].ok || commits[1].ok || commits[0].expectedRevision !== "1" || commits[1].expectedRevision !== "2") {
+      throw new Error(`expected 2 failed commits on revisions 1 then 2, got ${JSON.stringify(commits)}`);
+    }
+    if (record.revision !== "3" || decodeRecord(record.bytes).team_id !== "team_three") {
+      throw new Error("double conflict overwrote third writer");
+    }
+  },
+});
+
+// Deterministic 20-seed outside fuzz over concurrent store mutations.
+const fuzzKinds = [
+  "team_switch",
+  "rev_bump",
+  "logout",
+  "corrupt",
+  "foreign_user",
+  "other_rot",
+  "same_rot",
+  "double_conflict",
+  "partial_team_switch",
+];
+const corruptBytes = encoder.encode("{not-valid-json");
+let rng = 0x5f3759df;
+const nextRand = () => {
+  rng = (rng + 0x6d2b79f5) >>> 0;
+  let t = Math.imul(rng ^ (rng >>> 15), 1 | rng);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0);
+};
+for (let seed = 1; seed <= 20; seed += 1) {
+  const kind = fuzzKinds[nextRand() % fuzzKinds.length];
+  const nonRotating = (nextRand() & 1) === 1 && kind !== "same_rot";
+  const nextRefresh = nonRotating ? "term-refresh-token-r1-sentinel" : "term-refresh-token-r2-sentinel";
+  const targetTeam = `team_seed_${seed}`;
+  const spec = {
+    initial: kind === "foreign_user" ? { fx_account: "acct_u1" } : {},
+    nextRefresh,
+    expiresIn: kind === "partial_team_switch" ? 0 : 3600,
+    beforeTokenReply({ setRecord }) {
+      if (kind === "team_switch" || kind === "double_conflict" || kind === "partial_team_switch") {
+        setRecord(makeSessionRecord({ team_id: targetTeam, team_slug: targetTeam }));
+      } else if (kind === "rev_bump") {
+        setRecord(makeSessionRecord());
+      } else if (kind === "logout") {
+        setRecord(null);
+      } else if (kind === "corrupt") {
+        setRecord(corruptBytes);
+      } else if (kind === "foreign_user") {
+        setRecord(makeSessionRecord({ fx_account: "acct_u2", team_id: targetTeam }));
+      } else if (kind === "other_rot") {
+        setRecord(makeSessionRecord({ access_token: "term-refresh-access-a3-sentinel", refresh_token: "term-refresh-token-r3-sentinel", expires_at_ms: Date.now() + 3600_000, team_id: targetTeam }));
+      } else if (kind === "same_rot") {
+        setRecord(makeSessionRecord({ access_token: "term-refresh-access-a2-sentinel", refresh_token: "term-refresh-token-r2-sentinel", expires_at_ms: Date.now() + 3600_000, team_id: targetTeam }));
+      }
+    },
+    onBeforeCommit({ attempt, setRecord }) {
+      if (kind === "double_conflict" && attempt === 2) {
+        setRecord(makeSessionRecord({ team_id: "team_third", team_slug: "team-third" }));
+      }
+    },
+    settled: kind === "same_rot"
+      ? (s) => s.tokenRefreshes >= 1 && s.commits.length >= 1 && s.loads >= 2 &&
+        (/outcome=rotated|authority_changed|CredentialAuthorityChanged/.test(`${s.trace}\n${s.transcript}`) || s.modelRequests >= 1)
+      : conflictSettled(
+        kind === "team_switch" || kind === "rev_bump" || kind === "double_conflict" || kind === "partial_team_switch" ? 2 : 1,
+        kind !== "team_switch" && kind !== "rev_bump",
+      ),
+    assert({ record, commits }) {
+      if (kind === "team_switch" || kind === "rev_bump") {
+        const saved = decodeRecord(record.bytes);
+        const wantTeam = kind === "team_switch" ? targetTeam : "team_one";
+        if (commits.length !== 2 || !commits[1].ok || saved.access_token !== "term-refresh-access-a2-sentinel" || saved.refresh_token !== nextRefresh || saved.team_id !== wantTeam) {
+          throw new Error(`seed=${seed} kind=${kind} mismatch`);
+        }
+      } else if (kind === "partial_team_switch") {
+        const saved = decodeRecord(record.bytes);
+        if (commits.length !== 2 || !commits[1].ok || saved.refresh_token !== nextRefresh || saved.access_token !== "term-refresh-access-a1-sentinel" || saved.team_id !== targetTeam) {
+          throw new Error(`seed=${seed} kind=${kind} mismatch`);
+        }
+      } else if (kind === "logout") {
+        if (record !== null || commits.length !== 1) throw new Error(`seed=${seed} logout mismatch`);
+      } else if (kind === "corrupt") {
+        if (textDecoder.decode(record.bytes) !== "{not-valid-json" || commits.length !== 1) throw new Error(`seed=${seed} corrupt mismatch`);
+      } else if (kind === "foreign_user") {
+        if (decodeRecord(record.bytes).fx_account !== "acct_u2" || commits.length !== 1) throw new Error(`seed=${seed} foreign mismatch`);
+      } else if (kind === "other_rot") {
+        if (decodeRecord(record.bytes).refresh_token !== "term-refresh-token-r3-sentinel" || commits.length !== 1) throw new Error(`seed=${seed} other_rot mismatch`);
+      } else if (kind === "same_rot") {
+        if (decodeRecord(record.bytes).refresh_token !== "term-refresh-token-r2-sentinel" || commits.length !== 1) throw new Error(`seed=${seed} same_rot mismatch`);
+      } else if (kind === "double_conflict") {
+        if (commits.length !== 2 || commits[1].ok || decodeRecord(record.bytes).team_id !== "team_third") throw new Error(`seed=${seed} double_conflict mismatch`);
+      }
+    },
+  };
+  await runRefreshConflictScenario(`fuzz seed=${seed} ${kind}`, spec);
+}
+
+console.log(`term login passed: open_url=true, transcript_url=true, transcript_code=true, signed_in=true, polls=${tokenPolls}, oauth_bearer=true, opaque_commit=true, restored=true, logout_removed=true, redirects_refused=true, conflict_retry=true, fuzz_seeds=20, leaks=0`);

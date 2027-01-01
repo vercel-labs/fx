@@ -5,20 +5,21 @@ const std = @import("std");
 const profiles = @import("../profiles/profiles.zig");
 const tool_set = @import("../tooling/tool_set.zig");
 const toolbox = @import("../tooling/toolbox.zig");
+const control_names = @import("../tooling/control_names.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const agents = @import("../agents/agents.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const mod_registry = @import("../mods/registry.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const ui_render = @import("../../ui/render.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const row_text = @import("../../ui/footer/row_text.zig");
 
 /// Decides tool membership for `tool_set.narrow` from a profile.
-pub const ProfileTools = struct {
+const ProfileTools = struct {
     profile: *const profiles.Profile,
-    role: profiles.Role,
     /// The built-in tools the run offers through toolbox.
     behind: []const []const u8,
 
@@ -55,7 +56,7 @@ pub fn failureReason(alloc: std.mem.Allocator, name: []const u8) !?[]u8 {
 /// A bounded snapshot of the profiles `/launch` can start. Loaded once on
 /// opening the selector and released when the composer leaves the command.
 pub const LaunchCompletion = struct {
-    entries: []const mod_registry.ArgumentCompletion = &.{},
+    entries: []const command_specs.ArgumentCompletion = &.{},
     arena: ?std.heap.ArenaAllocator = null,
     attempted: bool = false,
 
@@ -104,7 +105,7 @@ pub const LaunchCompletion = struct {
         var next: std.heap.ArenaAllocator = .init(alloc);
         const entries = build(alloc, next.allocator(), home, workspace_root, defaults) catch |err| {
             next.deinit();
-            debug_trace.logf("profile", "launch listing failed err={s}", .{@errorName(err)});
+            debug_trace.logf("profile", "launch listing failed err={t}", .{err});
             return false;
         };
         if (self.arena) |*old| old.deinit();
@@ -113,7 +114,7 @@ pub const LaunchCompletion = struct {
         return true;
     }
 
-    fn build(backing: std.mem.Allocator, arena: std.mem.Allocator, home: ?[]const u8, workspace_root: ?[]const u8, defaults: Defaults) ![]const mod_registry.ArgumentCompletion {
+    fn build(backing: std.mem.Allocator, arena: std.mem.Allocator, home: ?[]const u8, workspace_root: ?[]const u8, defaults: Defaults) ![]const command_specs.ArgumentCompletion {
         const roots = try profiles.Roots.init(arena, home, workspace_root);
         const listing = try profiles.listForCompletion(backing, roots);
         defer listing.deinit(backing);
@@ -131,7 +132,7 @@ pub const LaunchCompletion = struct {
             for (row.*, &widths) |cell, *width| width.* = @max(width.*, text_utils.terminalSafeVisibleWidth(cell));
         }
         const offset: usize = if (has_default) 0 else 1;
-        const out = try arena.alloc(mod_registry.ArgumentCompletion, listed.len + offset);
+        const out = try arena.alloc(command_specs.ArgumentCompletion, listed.len + offset);
         if (!has_default) out[0] = .{
             .full = try arena.print("/launch {s}", .{defaults.profile_name}),
             .description = if (listing.limited)
@@ -174,11 +175,15 @@ pub const LaunchCompletion = struct {
         // A named effort keeps its label inline, so it is copied from here.
         const effort_value = defaults.effort_override orelse entry.effort orelse defaults.effort;
         const effort = try cellText(arena, effort_value.displayLabel(), 16);
+        const source_text = switch (entry.source) {
+            .project => "project",
+            .home, .builtin => "",
+        };
         return .{
             model,
             effort,
             toolsText(entry),
-            if (entry.source == .project) "project" else "",
+            source_text,
         };
     }
 
@@ -281,6 +286,7 @@ test "a launch row shows the overrides fx started with, and a profile's control 
     const overridden = try LaunchCompletion.rowOf(arena, entry, .{ .model = "openai/gpt-5", .model_override = "openai/gpt-5.4-mini", .effort_override = .literal("low") });
     try std.testing.expectEqualStrings("gpt-5.4-mini", overridden[0]);
     try std.testing.expectEqualStrings("low", overridden[1]);
+    try std.testing.expectEqualStrings("project", overridden[3]);
 }
 
 test "launch completion lists profiles only while the composer holds /launch" {
@@ -328,7 +334,6 @@ pub fn Runtime(comptime App: type) type {
             const held = &agent.profile;
             agent.profile_tools = try tool_set.narrow(held.arena.?.allocator(), base_tools, ProfileTools{
                 .profile = &held.profile,
-                .role = .main,
                 .behind = if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
             });
         }
@@ -370,12 +375,24 @@ pub fn Runtime(comptime App: type) type {
 
         /// After startup has read the user's permission mode, applies the
         /// profile's own for this session. A profile without one keeps the
-        /// user's. Reports the launch profile here, because startup is what
-        /// turns tracing on.
+        /// user's, and a mode the launch named (`--ask`, `--permission-mode`)
+        /// wins over the profile's, so a profile, also one a resumed session
+        /// restores, never widens what the person chose. Reports the launch
+        /// profile here, because startup is what turns tracing on.
         pub fn applyLaunchMode(app: *App) !void {
             try reportProfile(app, &app.main_agent, "main");
+            try noticeProfileWarnings(app, &app.main_agent);
             const permission = app_permission_runtime.Runtime(App);
-            permission.initMode(app, &app.main_agent, profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent)));
+            const profile_mode = profileMode(&app.main_agent, "main", permission.modeOf(app, &app.main_agent));
+            permission.initMode(app, &app.main_agent, launchModeOver(app, profile_mode));
+        }
+
+        /// The launch's own permission mode when it named one, else `profile_mode`.
+        pub fn launchModeOver(app: *App, profile_mode: types.PermissionMode) types.PermissionMode {
+            if (comptime !@hasField(App, "launch_permission_override")) return profile_mode;
+            const explicit = app.launch_permission_override orelse return profile_mode;
+            if (explicit != profile_mode) debug_trace.eventf("profile", "profile_mode_launch_wins", .{}, "profile={s} launch={s}", .{ @tagName(profile_mode), @tagName(explicit) });
+            return explicit;
         }
 
         /// The permission mode `agent`'s profile gives it over `parent`, the
@@ -392,9 +409,28 @@ pub fn Runtime(comptime App: type) type {
             return mode;
         }
 
+        /// Shows one warning for each entry of `agent`'s profile's `tools`
+        /// that names a tool fx no longer uses, or no tool of fx at all
+        /// (`control_names.writeProfileWarning`).
+        pub fn noticeProfileWarnings(app: *App, agent: *AppAgent) !void {
+            if (comptime !@hasDecl(App, "baseToolSet")) return;
+            const held = &agent.profile;
+            const entries = held.profile.tools orelse return;
+            const registry = app.baseToolSet().registry;
+            var text: std.Io.Writer.Allocating = .init(app.alloc);
+            defer text.deinit();
+            for (entries) |entry| {
+                text.clearRetainingCapacity();
+                const warned = control_names.writeProfileWarning(&text.writer, held.profile.name, entry, registry) catch return error.OutOfMemory;
+                if (!warned) continue;
+                try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{ .topic = "profile", .tone = .warning, .body = text.written() });
+            }
+        }
+
         /// Traces how `agent`'s profile resolved: its ignored keys, prompt,
         /// and tools.
         pub fn reportProfile(app: *App, agent: *AppAgent, label: []const u8) !void {
+            if (!debug_trace.isScopeEnabled("profile")) return;
             const held = &agent.profile;
             for (held.profile.ignored) |ignored| {
                 debug_trace.eventf("profile", "profile_key_ignored", .{}, "name={s} key={s} reason={s}", .{
@@ -456,4 +492,42 @@ test "a limited launch listing keeps the default profile first" {
     try std.testing.expect(std.mem.find(u8, completion.entries[0].description.?, "list limited") != null);
     // Builtins remain usable even when no folder entries can be read.
     try std.testing.expectEqual(@as(usize, 3), completion.entries.len);
+}
+
+test "reportProfile skips allocation when profile scope is disabled or filtered out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
+    };
+    const Rt = Runtime(FakeApp);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    var failing_app: FakeApp = .{ .alloc = std.testing.failing_allocator };
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    try Rt.reportProfile(&failing_app, &failing_app.main_agent, "main");
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "profile");
+    var ok_app: FakeApp = .{ .alloc = alloc };
+    try Rt.reportProfile(&ok_app, &ok_app.main_agent, "main");
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[profile] event=profile_resolved agent=main name=main ") != null);
 }

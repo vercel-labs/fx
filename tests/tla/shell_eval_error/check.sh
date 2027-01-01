@@ -13,8 +13,8 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<EOT

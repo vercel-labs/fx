@@ -1,0 +1,43 @@
+%% One chat in LoginPerTeam.tla (design B, design-b-chat: PickScope "chat",
+%% RenewScope "key"), as the person sees it. The chat has its own login key,
+%% also beside other chats of one fx process. States that behave the same are
+%% merged; each arrow names an event. "k" is this chat's key, "j" another.
+%% The key per chat and the resume binding are planned in fx; until they land,
+%% fx keeps one login key per process, which every chat of a window shares.
+stateDiagram-v2
+    [*] --> Working: new chat opened from chat d, starts on d's key
+    [*] --> Working: new window or fx, starts on the key chosen last (index last)
+
+    Working --> Working: resume of a session saved on j, in this chat (only this chat moves to j)
+    Working --> Working: sign-in or team pick to j in this chat (only this chat moves; index last = j)
+    Working --> Working: sign-in, team pick, or resume in another chat of this fx (no change)
+    Working --> Working: a renewal of k (one per key per fx; the store's credential lock)
+    Working --> Working: a renewal or refusal of j (no change)
+    Working --> LoginEnded: renewal of k refused, or k signed out ("login ended" names k)
+    Working --> TeamLimit: k's team reaches its limit
+    LoginEnded --> Working: one sign-in for k, anywhere (watch, about 1 s)
+    LoginEnded --> LoginEnded: a sign-in for j, or a refusal of j
+    LoginEnded --> TeamLimit: login back, then the team reaches its limit (line moves at next watch)
+    TeamLimit --> Working: the reset time comes
+    TeamLimit --> Working: you press s or a and pick a team
+    TeamLimit --> LoginEnded: the login ends or is signed out
+
+    state "fx at 2d74228a: held (rule NoHeldChat)" as Held
+    Working --> Held: 2d74228a, a resume of j in a window with other chats
+    Held --> Working: 2d74228a, the window's process key becomes j again
+    state "Before the keyed store: login lost (rule NoLostLogin)" as Lost
+    Working --> Lost: before, another chat signs in to team B (the record is replaced)
+
+%% Planted bugs that break a rule here (TLC, mutant-b-* configs):
+%%   resume-moves-process, renewal-moves-other-chat, pick-moves-window: a
+%%     resume, a renewal, or a pick in another chat moves this chat
+%%     (NoSilentMove)
+%%   ended-reaches-other-key: a refusal of j shows "login ended" here
+%%     (EndedOnlyOwnKey)
+%% Shortest paths: current-hold breaks NoHeldChat after one resume (2
+%% states); resume-moves-process breaks NoSilentMove after one resume (2
+%% states); renewal-moves-other-chat after one renewal (3 states).
+%% Left out: Keychain timeouts (a read that fails changes nothing), the old
+%% fx's record and its move, Esc during a wait (the turn ends), and the
+%% compared designs PickScope "window" and RenewScope "chat"
+%% (design-b-window, design-b-chat-renew-chat).

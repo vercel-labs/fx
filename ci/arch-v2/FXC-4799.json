@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-4799",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "arch-move.py rewrites and stages a tracked file under a folder that the checkout's ignore rules cover, and a failed stage says what it left",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_arch_move", "-k", "IgnoreRulesTest"],
+      "passes": true
+    }
+  ]
+}

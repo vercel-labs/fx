@@ -13,7 +13,7 @@
   <form>
     <label for="prompt">Prompt</label><br>
     <textarea id="prompt" name="prompt" rows="3" cols="30" required maxlength="2000">Explain WebAssembly in two sentences.</textarea><br>
-    <button disabled>Send</button>
+    <button id="send" disabled>Send</button> <button id="stop" type="button" disabled>Stop</button>
   </form>
   <p role="status" id="status"></p>
   <label for="reply">Reply</label><br>

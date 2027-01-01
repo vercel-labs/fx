@@ -50,12 +50,9 @@ const FileTargetResolveError = error{
     NotLink,
     IsDir,
     PathAlreadyExists,
-    OperationUnsupported,
     UnsupportedReparsePointType,
     NoDevice,
     NetworkNotFound,
-    UnrecognizedVolume,
-    InputOutput,
     FileSystem,
     FileTooBig,
     NoSpaceLeft,
@@ -77,7 +74,7 @@ const FileTargetResolveError = error{
 const path_entry_whitespace = " \t\r\n";
 const max_symbolic_link_expansions: usize = 40;
 
-pub const FileIdentityError = error{
+const FileIdentityError = error{
     Unexpected,
     SystemResources,
     ProcessFdQuotaExceeded,
@@ -100,6 +97,46 @@ pub fn directoryIdentity(
 ) (FileIdentityError || std.Io.Dir.StatFileError)!file_mutation_contract.FileIdentity {
     const stat = try dir.statFile(io_mod.getIo(), ".", .{ .follow_symlinks = false });
     return fileIdentity(try descriptorDevice(dir.handle), stat);
+}
+
+pub const FileStamp = struct { identity: file_mutation_contract.FileIdentity, size: u64, mtime_ns: i96, ctime_ns: i96 };
+const StampChange = enum { missing, identity, size, mtime, ctime };
+pub fn stampChanged(before: FileStamp, after: ?FileStamp) ?StampChange {
+    const cur = after orelse return .missing;
+    if (!std.meta.eql(cur.identity, before.identity)) return .identity;
+    return if (cur.size != before.size) .size else if (cur.mtime_ns != before.mtime_ns) .mtime else if (cur.ctime_ns != before.ctime_ns) .ctime else null;
+}
+pub fn pathStampNoFollow(path: []const u8) std.Io.Dir.StatFileError!FileStamp {
+    return pathStampImpl(path, false);
+}
+fn fileStamp(device: u64, stat: std.Io.File.Stat) FileStamp {
+    return .{ .identity = fileIdentity(device, stat), .size = stat.size, .mtime_ns = stat.mtime.nanoseconds, .ctime_ns = stat.ctime.nanoseconds };
+}
+
+/// The identity of the file that `path` names, through any symlinks. Its device, inode, and
+/// kind come from one stat, so they describe one file, and the path is never opened.
+pub fn pathIdentity(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    return (try pathStampImpl(path, true)).identity;
+}
+
+pub fn pathIdentityNoFollow(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    return (try pathStampImpl(path, false)).identity;
+}
+
+fn pathStampImpl(path: []const u8, follow: bool) std.Io.Dir.StatFileError!FileStamp {
+    const io = io_mod.getIo();
+    const cwd = std.Io.Dir.cwd();
+    switch (builtin_mod.target.os.tag) {
+        .linux => {
+            const statx = try io_mod.linuxStatx(io, cwd.handle, path, follow);
+            return fileStamp(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
+        },
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+            const native = try io_mod.posixStat(io, cwd.handle, path, follow);
+            return fileStamp(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
+        },
+        else => return fileStamp(0, try io_mod.statFile(cwd, path, .{ .follow_symlinks = follow })),
+    }
 }
 
 pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
@@ -128,7 +165,7 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -181,7 +218,7 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -192,6 +229,11 @@ pub fn directoryEntryDevice(
         },
         else => 0,
     };
+}
+
+/// Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
+fn darwinDevice(dev: std.c.dev_t) u64 {
+    return @as(u32, @bitCast(dev));
 }
 
 fn linuxDevice(major: u32, minor: u32) u64 {
@@ -320,7 +362,7 @@ fn resolve_literal_path(
     const resolved = switch (mode) {
         .existing => try io_mod.realpathAlloc(arena, input.absolute),
         .create => if (scope == .workspace_or_external_create and input.external_intent)
-            try resolveAbsoluteCreateTargetPath(arena, input.absolute, 0)
+            try resolveAbsoluteCreateTargetPath(arena, input.absolute)
         else
             try resolveCreateTargetPath(arena, workspace_root, input.absolute),
     };
@@ -383,6 +425,19 @@ fn classifyExternalPathInput(cleaned: []const u8) error{InvalidPath}!ExternalPat
     }
     if (cleaned[0] == '~') return error.InvalidPath;
     return .{ .workspace_relative = cleaned };
+}
+
+/// The absolute path a file tool's `input_path` names before any symlink in it is followed: the workspace or home
+/// folder joined with it, `.` and `..` folded away, as `resolveFileMutationTargetBounded` starts from. The result is
+/// in `scratch`. The control-file check reads it so the place the agent named counts, whatever the links resolve to.
+pub fn fileTargetWrittenPath(
+    workspace_root: []const u8,
+    input_path: []const u8,
+    scratch: []u8,
+) FileTargetResolveError![]const u8 {
+    const cleaned = std.mem.trim(u8, input_path, path_entry_whitespace);
+    if (cleaned.len == 0) return error.InvalidPath;
+    return (try resolveBoundedFileTargetInput(workspace_root, cleaned, scratch)).absolute;
 }
 
 fn resolveBoundedFileTargetInput(
@@ -524,8 +579,12 @@ fn traverseBoundedAbsoluteFileTarget(
     }
 
     while (iter.next()) |component| {
+        if (std.mem.eql(u8, component, "..")) {
+            return .{ .restart_path_len = try climbFromRealFolder(path_scratch, path_len, absolute[iter.index..]) };
+        }
         const parent_path_end = path_len;
         const span = try appendBoundedPathComponent(path_scratch, &path_len, component);
+        if (comptime builtin_mod.is_test) if (io_mod.bounded_stat_check_for_test) |check| try check(path_scratch[0..path_len]);
         const is_final = !iter.hasNext();
 
         if (is_final) {
@@ -567,6 +626,9 @@ fn traverseBoundedAbsoluteFileTarget(
         const next_dir = openBoundedChildDirNoFollow(current_dir, component) catch |err| switch (err) {
             error.FileNotFound => {
                 if (mode == .existing) return error.FileNotFound;
+                if (hasParentPart(absolute[iter.index..])) {
+                    return .{ .restart_path_len = try foldBelowMissingFolder(path_scratch, parent_path_end, component, absolute[iter.index..]) };
+                }
                 try appendBoundedRelativeComponent(component_scratch, &component_count, span);
                 while (iter.next()) |missing_component| {
                     const missing_span = try appendBoundedPathComponent(path_scratch, &path_len, missing_component);
@@ -651,13 +713,85 @@ fn resolveBoundedIntermediateSymlink(
     } else parent_path_end;
 
     if (resolved_len > output_scratch.len) return error.InvalidPath;
-    try normalizeRelativePathPartInto(output_scratch, &resolved_len, link_target);
-    try normalizeRelativePathPartInto(
+    try appendUnfoldedPathPartInto(output_scratch, &resolved_len, link_target);
+    try appendUnfoldedPathPartInto(
         output_scratch,
         &resolved_len,
         pending_scratch[suffix_start .. suffix_start + suffix_len],
     );
     return resolved_len;
+}
+
+/// The restart path for a `..` met right after `real_folder_len` bytes of `scratch`, a folder with no symlink in it:
+/// its parent, climbed once more for each `..` that follows at once, then the rest as written. The system applies
+/// `..` only after it follows the links before it, and the traversal reaches `..` only past them, so the parent of the
+/// real folder is where the system goes, and that parent has no symlink in it either.
+fn climbFromRealFolder(scratch: []u8, real_folder_len: usize, rest: []const u8) FileTargetResolveError!usize {
+    var len = real_folder_len;
+    popNormalizedPathComponent(scratch, &len);
+    var parts = PathComponentIterator.init(rest);
+    var unread = rest;
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) {
+            popNormalizedPathComponent(scratch, &len);
+        } else if (!std.mem.eql(u8, part, ".")) {
+            break;
+        }
+        unread = rest[parts.index..];
+    }
+    try appendUnfoldedPathPartInto(scratch, &len, unread);
+    return len;
+}
+
+/// The restart path for `missing`, a folder that does not exist below the first `real_folder_len` bytes of `scratch`,
+/// followed by `rest`. A missing folder holds no symlink, so a `..` below it cancels the name before it, as written.
+/// Past the `..` that climbs back to the real folder, `rest` stays as written: it can lead through a symlink before a
+/// later `..`, which only the traversal reads right.
+fn foldBelowMissingFolder(scratch: []u8, real_folder_len: usize, missing: []const u8, rest: []const u8) FileTargetResolveError!usize {
+    var len = real_folder_len;
+    _ = try appendPathPart(scratch, &len, missing);
+    var names_below: usize = 1;
+    var parts = PathComponentIterator.init(rest);
+    while (parts.next()) |part| {
+        if (std.mem.findScalar(u8, part, 0) != null) return error.InvalidPath;
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (!std.mem.eql(u8, part, "..")) {
+            _ = try appendPathPart(scratch, &len, part);
+            names_below += 1;
+            continue;
+        }
+        popNormalizedPathComponent(scratch, &len);
+        names_below -= 1;
+        if (names_below == 0) {
+            try appendUnfoldedPathPartInto(scratch, &len, rest[parts.index..]);
+            return len;
+        }
+    }
+    return len;
+}
+
+/// Whether `path` has a `..` part.
+fn hasParentPart(path: []const u8) bool {
+    var parts = PathComponentIterator.init(path);
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
+/// Appends each part of `raw_path` to the path in `scratch`, leaving out empty and `.` parts but keeping `..`, which
+/// only the traversal may apply, once it has followed the links before it.
+fn appendUnfoldedPathPartInto(
+    scratch: []u8,
+    path_len: *usize,
+    raw_path: []const u8,
+) FileTargetResolveError!void {
+    var parts = PathComponentIterator.init(raw_path);
+    while (parts.next()) |part| {
+        if (std.mem.findScalar(u8, part, 0) != null) return error.InvalidPath;
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        _ = try appendPathPart(scratch, path_len, part);
+    }
 }
 
 const PathComponentIterator = struct {
@@ -774,12 +908,18 @@ fn appendBoundedPathComponent(
     path_len: *usize,
     component: []const u8,
 ) FileTargetResolveError!BoundedFileTargetComponent {
-    if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) {
-        return error.InvalidPath;
-    }
+    if (component.len == 0 or isDotPart(component)) return error.InvalidPath;
+    return appendPathPart(scratch, path_len, component);
+}
 
+/// Appends `part` to the path in `scratch` as it is, `..` included.
+fn appendPathPart(
+    scratch: []u8,
+    path_len: *usize,
+    part: []const u8,
+) FileTargetResolveError!BoundedFileTargetComponent {
     const needs_separator = path_len.* > 1;
-    const required_len = path_len.* + component.len + @intFromBool(needs_separator);
+    const required_len = path_len.* + part.len + @intFromBool(needs_separator);
     if (required_len > scratch.len) return error.InvalidPath;
 
     if (needs_separator) {
@@ -788,8 +928,8 @@ fn appendBoundedPathComponent(
     }
 
     const start = path_len.*;
-    @memcpy(scratch[start .. start + component.len], component);
-    path_len.* += component.len;
+    @memcpy(scratch[start .. start + part.len], part);
+    path_len.* += part.len;
     return .{ .start = start, .end = path_len.* };
 }
 
@@ -888,37 +1028,7 @@ fn mapReadLinkError(err: std.Io.Dir.ReadLinkError) FileTargetResolveError {
     };
 }
 
-pub fn resolveWorkspacePathEntry(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    input_path: []const u8,
-) ![]const u8 {
-    const parts = try resolveWorkspacePathEntryParts(arena, workspace_root, input_path);
-    const resolved_parent = try resolveWorkspacePath(arena, workspace_root, parts.parent, .existing);
-    return std.Io.Dir.path.join(arena, &.{ resolved_parent, parts.basename });
-}
-
-pub fn resolveWorkspacePathEntryExisting(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    input_path: []const u8,
-) ![]const u8 {
-    const target = try resolveWorkspacePathEntry(arena, workspace_root, input_path);
-    _ = try std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{ .follow_symlinks = false });
-    return target;
-}
-
-pub fn resolveWorkspacePathEntryCreate(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    input_path: []const u8,
-) ![]const u8 {
-    const parts = try resolveWorkspacePathEntryParts(arena, workspace_root, input_path);
-    const resolved_parent = try resolveWorkspacePathEntryCreateParent(arena, workspace_root, parts.parent);
-    return std.Io.Dir.path.join(arena, &.{ resolved_parent, parts.basename });
-}
-
-pub fn resolveCreateTargetPath(
+fn resolveCreateTargetPath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
@@ -929,12 +1039,15 @@ pub fn resolveCreateTargetPath(
     };
 }
 
+/// The most links and folds `resolveAbsoluteCreateTargetPath` follows from the path it is given.
+pub const max_create_target_links = 16;
+
 pub fn resolveCreateTargetFromNearestExisting(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
 ) ![]const u8 {
-    try ensureCreateTargetSymlinksInsideWorkspace(arena, workspace_root, absolute, 0);
+    try ensureCreateTargetSymlinksInsideWorkspace(arena, workspace_root, absolute);
 
     var missing_components: std.ArrayList([]const u8) = .empty;
     defer missing_components.deinit(arena);
@@ -971,23 +1084,270 @@ pub fn resolveCreateTargetFromNearestExisting(
     }
 }
 
-fn resolveAbsoluteCreateTargetPath(
-    arena: std.mem.Allocator,
-    absolute: []const u8,
-    depth: usize,
-) anyerror![]const u8 {
-    if (depth > 16) return error.PathOutsideWorkspace;
+/// Resolves `absolute`, which may not exist yet, through its nearest existing
+/// parent and every symlink on the way, with no workspace check. Links that
+/// come back to a path already resolved fail with `error.SymLinkLoop`, as the
+/// system would loop on them too. The result lives in `arena`.
+pub fn resolveAbsoluteCreateTargetPath(arena: std.mem.Allocator, absolute: []const u8) anyerror![]const u8 {
+    var trail: CreateTargetTrail = .{};
+    return resolveCreateTargetAlong(arena, absolute, &trail);
+}
 
+fn resolveCreateTargetAlong(arena: std.mem.Allocator, absolute: []const u8, trail: *CreateTargetTrail) anyerror![]const u8 {
+    try trail.add(absolute);
     return io_mod.realpathAlloc(arena, absolute) catch |err| switch (err) {
-        error.FileNotFound => try resolveAbsoluteCreateTargetFromNearestExisting(arena, absolute, depth),
+        error.FileNotFound => try resolveAbsoluteCreateTargetFromNearestExisting(arena, absolute, trail),
         else => return err,
     };
+}
+
+/// The paths one `resolveAbsoluteCreateTargetPath` call has resolved, the first one included, which tell links that
+/// loop from a long chain of them.
+const CreateTargetTrail = struct {
+    paths: [max_create_target_links + 1][]const u8 = undefined,
+    len: usize = 0,
+
+    /// Adds `path`, which must live as long as the trail. A path met again loops. Past the limit, fx cannot tell
+    /// where the links end, while the system may still follow them to a file, so the place stays one fx could not
+    /// check, with the error it had before loops were told apart, never one where no file can be.
+    fn add(self: *CreateTargetTrail, path: []const u8) !void {
+        for (self.paths[0..self.len]) |earlier| {
+            if (std.mem.eql(u8, earlier, path)) return error.SymLinkLoop;
+        }
+        if (self.len == self.paths.len) return error.PathOutsideWorkspace;
+        self.paths[self.len] = path;
+        self.len += 1;
+    }
+};
+
+/// Whether `err` from `resolveAbsoluteCreateTargetPath` means no file can be at the path: a file stands where a folder
+/// must be, its links loop, which the system refuses too, or no folder on it exists. Any other error, such as a folder
+/// fx may not search, leaves the place unknown.
+pub fn nothingCanBeThere(err: anyerror) bool {
+    return err == error.FileNotFound or err == error.NotDir or err == error.SymLinkLoop;
+}
+
+const max_symlink_hops_below_non_folder = 16;
+
+/// Resolves `absolute`, whose path runs through a part that is not a folder,
+/// so nothing can be there: the nearest part above it that exists, with every
+/// symlink resolved, also one that names a file, joined with the rest of the
+/// path as written. Permission rules match the result, so a link must never
+/// hide the folder it leads into. The result lives in `arena`.
+pub fn resolveBelowNonFolder(arena: std.mem.Allocator, absolute: []const u8) anyerror![]const u8 {
+    return resolveBelowNonFolderAtHop(arena, absolute, 0);
+}
+
+fn resolveBelowNonFolderAtHop(arena: std.mem.Allocator, absolute: []const u8, hop: usize) anyerror![]const u8 {
+    if (hop > max_symlink_hops_below_non_folder) return error.SymLinkLoop;
+    var rest: std.ArrayList([]const u8) = .empty;
+    defer rest.deinit(arena);
+    var current = absolute;
+    while (true) {
+        if (io_mod.realpathAlloc(arena, current)) |existing| {
+            if (!hasDotPart(rest.items)) return joinReversed(arena, existing, rest.items);
+            return resolveBelowNonFolderAtHop(arena, try foldBelowRealFolder(arena, existing, rest.items), hop + 1);
+        } else |err| switch (err) {
+            error.NotDir, error.FileNotFound => {
+                // A link that leads through a file or a missing part cannot be
+                // resolved by the system, so it is followed here. Nothing, so
+                // no link, can sit below a file.
+                const link_target = symlinkTargetAbsolute(arena, current) catch |link_err| switch (link_err) {
+                    error.NotDir => null,
+                    else => return link_err,
+                };
+                if (link_target) |target| {
+                    return resolveBelowNonFolderAtHop(arena, try joinReversed(arena, target, rest.items), hop + 1);
+                }
+                const parent = std.Io.Dir.path.dirname(current) orelse return err;
+                try rest.append(arena, std.Io.Dir.path.basename(current));
+                current = parent;
+            },
+            else => return err,
+        }
+    }
+}
+
+/// The path to resolve again for `real_folder`, a folder with no symlink in it, followed by `reversed_parts` from last
+/// to first, the rest of a path whose first part is missing or below a file. Nothing there is a symlink, so a `..`
+/// there cancels the name before it, as written. Past the first `..` that climbs back to `real_folder` or above it,
+/// the parts stay as written: they can lead through a symlink before a later `..`, which only resolving them again
+/// reads right. The result lives in `arena`.
+fn foldBelowRealFolder(arena: std.mem.Allocator, real_folder: []const u8, reversed_parts: []const []const u8) ![]const u8 {
+    var names_below: usize = 0;
+    var i = reversed_parts.len;
+    while (i > 0) {
+        i -= 1;
+        const part = reversed_parts[i];
+        if (std.mem.eql(u8, part, "..")) {
+            if (names_below == 0) {
+                const parent = std.Io.Dir.path.dirname(real_folder) orelse real_folder;
+                return joinReversed(arena, parent, reversed_parts[0..i]);
+            }
+            names_below -= 1;
+            if (names_below == 0) return joinReversed(arena, real_folder, reversed_parts[0..i]);
+        } else if (!std.mem.eql(u8, part, ".")) {
+            names_below += 1;
+        }
+    }
+    return std.Io.Dir.path.resolveAlloc(arena, &.{try joinReversed(arena, real_folder, reversed_parts)});
+}
+
+/// `base` joined with `reversed_parts` from last to first, in `arena`.
+fn joinReversed(arena: std.mem.Allocator, base: []const u8, reversed_parts: []const []const u8) ![]const u8 {
+    var joined = base;
+    var i = reversed_parts.len;
+    while (i > 0) {
+        i -= 1;
+        joined = try std.Io.Dir.path.join(arena, &.{ joined, reversed_parts[i] });
+    }
+    return joined;
+}
+
+test "a path below a file resolves through the nearest folder above it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "real");
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+    var file = try tmp.dir.createFile(io_mod.getIo(), "real/plain", .{});
+    file.close(io_mod.getIo());
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const below = try std.Io.Dir.path.join(arena, &.{ root, "link", "plain", "sub", "AGENTS.md" });
+
+    try std.testing.expectEqualStrings(
+        try std.Io.Dir.path.join(arena, &.{ root, "real", "plain", "sub", "AGENTS.md" }),
+        try resolveBelowNonFolder(arena, below),
+    );
+}
+
+test "a path below a symlink to a file resolves to the file the link names" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "secret");
+    try tmp.dir.createDirPath(io_mod.getIo(), "allowed");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "secret/plain", .{});
+    file.close(io_mod.getIo());
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain", "allowed/to_file", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "../secret/plain/inner", "allowed/through_file", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "../allowed/to_file", "allowed/chain", .{});
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const Case = struct { written: []const u8, resolved: []const u8 };
+    for ([_]Case{
+        .{ .written = "allowed/to_file/sub/AGENTS.md", .resolved = "secret/plain/sub/AGENTS.md" },
+        .{ .written = "allowed/to_file/AGENTS.md", .resolved = "secret/plain/AGENTS.md" },
+        .{ .written = "allowed/through_file/AGENTS.md", .resolved = "secret/plain/inner/AGENTS.md" },
+        .{ .written = "allowed/chain/sub/AGENTS.md", .resolved = "secret/plain/sub/AGENTS.md" },
+    }) |case| {
+        try std.testing.expectEqualStrings(
+            try std.Io.Dir.path.join(arena, &.{ root, case.resolved }),
+            try resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, case.written })),
+        );
+    }
+}
+
+test "a path below a symlink to a file whose target passes a symlinked folder before .. resolves as the system does" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // `allowed/sub` links to `deep/inner`, so the system reads `sub/..` as `deep`. A file of the same name beside
+    // the links is where a resolver that folds `sub/..` away would land.
+    try tmp.dir.createDirPath(io, "deep/inner");
+    try tmp.dir.createDirPath(io, "allowed");
+    for ([_][]const u8{ "deep/plain", "allowed/plain" }) |path| {
+        var file = try tmp.dir.createFile(io, path, .{});
+        file.close(io);
+    }
+    try tmp.dir.symLink(io, "../deep/inner", "allowed/sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "sub/../plain", "allowed/through_sub", .{});
+    try tmp.dir.symLink(io, "missing/../sub/../plain", "allowed/missing_then_sub", .{});
+    // The link's target goes on below the file it reaches.
+    try tmp.dir.symLink(io, "sub/../plain/inner", "allowed/through_sub_inner", .{});
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ root, "allowed/sub/../plain/inner" }), "allowed/absolute_inner", .{});
+
+    const Case = struct { written: []const u8, resolved: []const u8 };
+    for ([_]Case{
+        .{ .written = "allowed/through_sub/AGENTS.md", .resolved = "deep/plain/AGENTS.md" },
+        .{ .written = "allowed/missing_then_sub/AGENTS.md", .resolved = "deep/plain/AGENTS.md" },
+        .{ .written = "allowed/through_sub_inner/sub/AGENTS.md", .resolved = "deep/plain/inner/sub/AGENTS.md" },
+        .{ .written = "allowed/absolute_inner/sub/AGENTS.md", .resolved = "deep/plain/inner/sub/AGENTS.md" },
+    }) |case| {
+        errdefer std.debug.print("written {s}\n", .{case.written});
+        try std.testing.expectEqualStrings(
+            try std.Io.Dir.path.join(arena, &.{ root, case.resolved }),
+            try resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, case.written })),
+        );
+    }
+}
+
+test "a path below a symlink loop fails instead of resolving" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io_mod.getIo(), "loop_b/plain", "loop_a", .{});
+    try tmp.dir.symLink(io_mod.getIo(), "loop_a/plain", "loop_b", .{});
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    try std.testing.expectError(
+        error.SymLinkLoop,
+        resolveBelowNonFolder(arena, try std.Io.Dir.path.join(arena, &.{ root, "loop_a", "AGENTS.md" })),
+    );
+}
+
+test "a path below a chain of links through files resolves up to the hop limit and fails past it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    var file = try tmp.dir.createFile(io, "plain", .{});
+    file.close(io);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    // Each link leads through the next one and the last through `plain`, so the system
+    // fails on the file, not on the loop limit, and every link costs fx one hop.
+    for ([_]usize{ max_symlink_hops_below_non_folder, max_symlink_hops_below_non_folder + 1 }) |links| {
+        const prefix = try arena.print("chain{d}_", .{links});
+        for (0..links) |index| {
+            const next = if (index + 1 == links) "plain/x" else try arena.print("{s}{d}/x", .{ prefix, index + 1 });
+            try tmp.dir.symLink(io, next, try arena.print("{s}{d}", .{ prefix, index }), .{});
+        }
+        const written = try arena.print("{s}/{s}0/AGENTS.md", .{ root, prefix });
+        const resolved = resolveBelowNonFolder(arena, written);
+        if (links > max_symlink_hops_below_non_folder) {
+            try std.testing.expectError(error.SymLinkLoop, resolved);
+            continue;
+        }
+        var expected: std.ArrayList(u8) = .empty;
+        try expected.print(arena, "{s}/plain", .{root});
+        for (0..links) |_| try expected.appendSlice(arena, "/x");
+        try expected.appendSlice(arena, "/AGENTS.md");
+        try std.testing.expectEqualStrings(expected.items, try resolved);
+    }
 }
 
 fn resolveAbsoluteCreateTargetFromNearestExisting(
     arena: std.mem.Allocator,
     absolute: []const u8,
-    depth: usize,
+    trail: *CreateTargetTrail,
 ) anyerror![]const u8 {
     var missing_components: std.ArrayList([]const u8) = .empty;
     defer missing_components.deinit(arena);
@@ -1000,13 +1360,8 @@ fn resolveAbsoluteCreateTargetFromNearestExisting(
                 dir.close(io_mod.getIo());
             }
 
-            var resolved = existing;
-            var i = missing_components.items.len;
-            while (i > 0) {
-                i -= 1;
-                resolved = try std.Io.Dir.path.join(arena, &.{ resolved, missing_components.items[i] });
-            }
-            return resolved;
+            if (!hasDotPart(missing_components.items)) return joinReversed(arena, existing, missing_components.items);
+            return resolveCreateTargetAlong(arena, try foldBelowRealFolder(arena, existing, missing_components.items), trail);
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (try symlinkTargetAbsolute(arena, current)) |target| {
@@ -1016,7 +1371,7 @@ fn resolveAbsoluteCreateTargetFromNearestExisting(
                         i -= 1;
                         resolved_target = try std.Io.Dir.path.join(arena, &.{ resolved_target, missing_components.items[i] });
                     }
-                    return resolveAbsoluteCreateTargetPath(arena, resolved_target, depth + 1);
+                    return resolveCreateTargetAlong(arena, resolved_target, trail);
                 }
 
                 const basename = std.Io.Dir.path.basename(current);
@@ -1032,14 +1387,14 @@ fn resolveAbsoluteCreateTargetFromNearestExisting(
     }
 }
 
+/// Fails unless every dangling symlink on `absolute`, and the nearest part of it that exists, lead inside the
+/// workspace. A link's target is resolved whole, as the system would follow it, since a `..` in it after a missing or
+/// symlinked folder can leave the workspace however the target reads.
 fn ensureCreateTargetSymlinksInsideWorkspace(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
-    depth: usize,
 ) !void {
-    if (depth > 16) return error.PathOutsideWorkspace;
-
     var current = absolute;
     while (true) {
         if (io_mod.realpathAlloc(arena, current)) |existing| {
@@ -1048,7 +1403,7 @@ fn ensureCreateTargetSymlinksInsideWorkspace(
         } else |err| switch (err) {
             error.FileNotFound => {
                 if (try symlinkTargetAbsolute(arena, current)) |target| {
-                    try ensureCreateTargetSymlinksInsideWorkspace(arena, workspace_root, target, depth + 1);
+                    try ensurePathInsideWorkspace(workspace_root, try resolveAbsoluteCreateTargetPath(arena, target));
                 }
 
                 const basename = std.Io.Dir.path.basename(current);
@@ -1062,8 +1417,11 @@ fn ensureCreateTargetSymlinksInsideWorkspace(
     }
 }
 
-fn symlinkTargetAbsolute(arena: std.mem.Allocator, path: []const u8) !?[]const u8 {
-    const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+/// The place the symlink at `path` names, as an absolute path in `arena`, or null when `path` is not a symlink. The
+/// path is not folded: the system follows each link in it before it applies the `..` after that link, so `sub/..`
+/// leaves the folder `sub` leads to, and only a resolution by the system, such as `realpath`, reads it right.
+pub fn symlinkTargetAbsolute(arena: std.mem.Allocator, path: []const u8) !?[]const u8 {
+    const stat = io_mod.statFile(std.Io.Dir.cwd(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -1072,84 +1430,54 @@ fn symlinkTargetAbsolute(arena: std.mem.Allocator, path: []const u8) !?[]const u
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const len = try std.Io.Dir.readLinkAbsolute(io_mod.getIo(), path, &buf);
     const target = buf[0..len];
-    if (std.Io.Dir.path.isAbsolute(target)) {
-        return try std.Io.Dir.path.resolveAlloc(arena, &.{target});
-    }
+    if (std.Io.Dir.path.isAbsolute(target)) return try arena.dupe(u8, target);
 
     const parent = std.Io.Dir.path.dirname(path) orelse return error.PathOutsideWorkspace;
-    return try std.Io.Dir.path.resolveAlloc(arena, &.{ parent, target });
+    return try std.Io.Dir.path.join(arena, &.{ parent, target });
 }
 
-pub fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u8) !void {
+/// Whether `part` is `.` or `..`, which a path keeps only until it is folded.
+fn isDotPart(part: []const u8) bool {
+    return std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..");
+}
+
+/// Whether any of `parts` is `.` or `..`.
+fn hasDotPart(parts: []const []const u8) bool {
+    for (parts) |part| {
+        if (isDotPart(part)) return true;
+    }
+    return false;
+}
+
+fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u8) !void {
     if (workspace_root.len == 0) return error.WorkspaceUnavailable;
     if (!pathInside(workspace_root, absolute)) return error.PathOutsideWorkspace;
 }
 
+/// Search filters match this text, so out of memory is returned: the absolute
+/// path in its place would match other files.
 pub fn workspaceRelativePath(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
     absolute: []const u8,
 ) ![]const u8 {
     if (!pathInside(workspace_root, absolute)) return arena.dupe(u8, absolute);
-    return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute) catch try arena.dupe(u8, absolute);
+    return std.Io.Dir.path.relativeAlloc(arena, "/", null, workspace_root, absolute);
 }
 
-pub fn ensureParentDirectories(path_abs: []const u8) !void {
-    const parent = std.Io.Dir.path.dirname(path_abs) orelse return;
-
-    var root = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), "/", .{});
-    defer root.close(io_mod.getIo());
-
-    const relative_to_root = std.mem.trimStart(u8, parent, "/");
-    if (relative_to_root.len == 0) return;
-    try root.createDirPath(io_mod.getIo(), relative_to_root);
-}
-
-const PathEntryParts = struct {
-    parent: []const u8,
-    basename: []const u8,
-};
-
-fn resolveWorkspacePathEntryParts(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    input_path: []const u8,
-) !PathEntryParts {
-    const cleaned = std.mem.trim(u8, input_path, path_entry_whitespace);
-    if (cleaned.len == 0) return error.InvalidPath;
-
-    if (invalidPathEntryBasename(std.Io.Dir.path.basename(cleaned))) return error.InvalidPath;
-
-    const absolute = if (std.Io.Dir.path.isAbsolute(cleaned))
-        try std.Io.Dir.path.resolveAlloc(arena, &.{cleaned})
-    else
-        try std.Io.Dir.path.resolveAlloc(arena, &.{ workspace_root, cleaned });
-
-    const parent = std.Io.Dir.path.dirname(absolute) orelse return error.PathOutsideWorkspace;
-    const basename = std.Io.Dir.path.basename(absolute);
-    if (invalidPathEntryBasename(basename)) return error.InvalidPath;
-
-    return .{ .parent = parent, .basename = basename };
-}
-
-fn resolveWorkspacePathEntryCreateParent(
-    arena: std.mem.Allocator,
-    workspace_root: []const u8,
-    parent: []const u8,
-) ![]const u8 {
-    const resolved_parent = io_mod.realpathAlloc(arena, parent) catch |err| switch (err) {
-        error.FileNotFound => return resolveCreateTargetFromNearestExisting(arena, workspace_root, parent),
-        else => return err,
-    };
-
-    try ensurePathInsideWorkspace(workspace_root, resolved_parent);
-    var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), resolved_parent, .{});
-    dir.close(io_mod.getIo());
-    return resolved_parent;
-}
-
-fn invalidPathEntryBasename(basename: []const u8) bool {
-    return basename.len == 0 or std.mem.eql(u8, basename, ".") or std.mem.eql(u8, basename, "..");
+/// The nearest folder at or above `start` that holds a `.git` entry (the
+/// directory, or the file a linked worktree has), as a prefix of `start`, or
+/// null outside a repository. An entry that cannot be inspected counts as
+/// absent, so callers keep an out-of-memory-only error set.
+pub fn repositoryRoot(alloc: std.mem.Allocator, start: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    var current: ?[]const u8 = start;
+    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
+        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
+        defer alloc.free(marker);
+        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
+        return dir;
+    }
+    return null;
 }
 
 pub fn pathInside(root: []const u8, candidate: []const u8) bool {
@@ -1158,6 +1486,16 @@ pub fn pathInside(root: []const u8, candidate: []const u8) bool {
     if (root.len == 0) return false;
     if (root[root.len - 1] == std.Io.Dir.path.sep) return true;
     return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
+}
+
+/// True when `path` belongs to the project opened at `workspace_root`. A
+/// workspace that is or holds the home folder is no project: the person's own
+/// programs live there. Pass real paths, and a null `home` when it is unknown.
+pub fn insideProject(workspace_root: []const u8, home: ?[]const u8, path: []const u8) bool {
+    if (home) |home_path| {
+        if (pathInside(workspace_root, home_path)) return false;
+    }
+    return pathInside(workspace_root, path);
 }
 
 /// The model-visible form of `path`: relative to `workspace_root` when it lies
@@ -1183,6 +1521,20 @@ test "workspaceRelative shortens only paths inside the workspace" {
     try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("w/repo", "/w/repo/a"));
 }
 
+test "insideProject exempts only a workspace that is or holds the home folder" {
+    const home = "/Users/example";
+    const program = "/Users/example/Library/rex/bin/rex";
+    try std.testing.expect(!insideProject(home, home, program));
+    try std.testing.expect(!insideProject("/Users", home, program));
+    try std.testing.expect(!insideProject("/", home, program));
+
+    try std.testing.expect(insideProject("/Users/example/Library", home, program));
+    try std.testing.expect(insideProject("/Users/example/repo", home, "/Users/example/repo/bin/rex"));
+    try std.testing.expect(insideProject("/Users/example", "/Users/example2", program));
+    try std.testing.expect(insideProject(home, null, program));
+    try std.testing.expect(!insideProject("/Users/example/repo", home, program));
+}
+
 test "pathInside preserves exact child empty-root and prefix semantics" {
     try std.testing.expect(pathInside("/workspace", "/workspace"));
     try std.testing.expect(pathInside("/workspace", "/workspace/file.txt"));
@@ -1203,8 +1555,6 @@ fn writeTestFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
 }
 
 fn createTestSymlinkOrSkip(dir: std.Io.Dir, target_path: []const u8, link_path: []const u8, is_directory: bool) !void {
-    const builtin = @import("builtin");
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
     dir.symLink(io_mod.getIo(), target_path, link_path, .{ .is_directory = is_directory }) catch |err| {
         if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) {
             return error.SkipZigTest;
@@ -1410,9 +1760,6 @@ test "bounded resolver rejects component scratch overflow" {
 }
 
 test "bounded resolver resolves contained intermediate symlinks and preserves final symlink entry" {
-    const builtin = @import("builtin");
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1506,9 +1853,6 @@ test "bounded resolver resolves contained intermediate symlinks and preserves fi
 }
 
 test "bounded resolver reports intermediate symlink loops" {
-    const builtin = @import("builtin");
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1645,6 +1989,16 @@ test "workspaceRelativePath returns relative paths inside workspace and absolute
     const outside = try workspaceRelativePath(alloc, "/home/user/project", "/etc/passwd");
     defer alloc.free(outside);
     try std.testing.expectEqualStrings("/etc/passwd", outside);
+}
+
+fn checkWorkspaceRelativePathAllocationFailures(alloc: std.mem.Allocator) !void {
+    const relative = try workspaceRelativePath(alloc, "/home/user/project", "/home/user/project/src/main.zig");
+    defer alloc.free(relative);
+    try std.testing.expectEqualStrings("src/main.zig", relative);
+}
+
+test "out of memory while making a workspace path relative is returned, never the absolute path" {
+    try testing_allocator.expectEachAllocationFailureReturned(checkWorkspaceRelativePathAllocationFailures, .{});
 }
 
 test "resolveWorkspacePath rejects empty and whitespace-only inputs" {
@@ -2283,96 +2637,221 @@ test "resolveWorkspacePath create preserves dangling symlink targeting workspace
     try std.testing.expectEqualStrings(expected, resolved);
 }
 
-test "resolveWorkspacePathEntry rejects empty dot dotdot and collapsed final components" {
+test "device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
+    if (builtin_mod.target.os.tag != .macos) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var root = try std.Io.Dir.openDirAbsolute(zio, "/", .{});
+    defer root.close(zio);
+    var dev = try std.Io.Dir.openDirAbsolute(zio, "/dev", .{});
+    defer dev.close(zio);
+    var zero = try std.Io.Dir.openFileAbsolute(zio, "/dev/zero", .{ .mode = .read_only });
+    defer zero.close(zio);
+
+    const dev_device = try descriptorDevice(dev.handle);
+    try std.testing.expectEqual(dev_device, try directoryEntryDevice(root, "dev"));
+    try std.testing.expectEqual(dev_device, try descriptorDevice(dev.handle));
+
+    const zero_device = try descriptorDevice(zero.handle);
+    try std.testing.expectEqual(zero_device, try directoryEntryDevice(dev, "zero"));
+    try std.testing.expectEqual(dev_device, zero_device);
+}
+
+test "symlinkTargetAbsolute returns NotDir when parent or ancestor is a regular file" {
     const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/dir/plain.txt", .data = "ok" });
+    try tmp.dir.symLink(io, "plain.txt", "ws/dir/link.txt", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/blocker", .data = "x" });
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/dir");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
+    const ws = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws");
 
-    const invalid_paths = [_][]const u8{ "", "  \t", ".", "..", "/", "dir/.", "dir/.." };
-    for (invalid_paths) |input_path| {
-        const result = resolveWorkspacePathEntry(alloc, workspace, input_path);
-        try std.testing.expectError(error.InvalidPath, result);
+    const missing = try std.Io.Dir.path.join(arena, &.{ ws, "missing", "child" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try symlinkTargetAbsolute(arena, missing));
+
+    const plain = try std.Io.Dir.path.join(arena, &.{ ws, "dir", "plain.txt" });
+    const link = try std.Io.Dir.path.join(arena, &.{ ws, "dir", "link.txt" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try symlinkTargetAbsolute(arena, plain));
+    try std.testing.expectEqualStrings(plain, (try symlinkTargetAbsolute(arena, link)).?);
+
+    const parent_blocked = try std.Io.Dir.path.join(arena, &.{ ws, "blocker", "child" });
+    try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, parent_blocked));
+    try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, parent_blocked));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(arena, &.{ ws, "blocker", "sub", "child" });
+    try std.testing.expectError(error.NotDir, symlinkTargetAbsolute(arena, ancestor_blocked));
+    try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, ancestor_blocked));
+    try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, ancestor_blocked));
+}
+
+test "a dangling relative symlink with .. resolves from the folder its link really sits in" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `linked` is a symlink to `real/sub`, and the dangling link inside it names `../target.txt`: the system reads
+    // `..` from `real/sub`, the folder the link sits in, not from the path written through `linked`.
+    try tmp.dir.createDirPath(io, "real/sub");
+    try tmp.dir.symLink(io, "real/sub", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../target.txt", "real/sub/dangling", .{});
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const through_link = try std.Io.Dir.path.join(arena, &.{ top, "linked", "dangling" });
+    const expected = try std.Io.Dir.path.join(arena, &.{ top, "real", "target.txt" });
+    // The target stays unfolded, for the system to follow `linked` before it applies `..`.
+    const unfolded = try std.Io.Dir.path.join(arena, &.{ top, "linked", "../target.txt" });
+    try std.testing.expectEqualStrings(unfolded, (try symlinkTargetAbsolute(arena, through_link)).?);
+    try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, through_link));
+}
+
+test "a dangling symlink whose target passes a symlinked folder before .. resolves as the system does" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `fx/sub` links to `ws/deep`, so the system reads `sub/..` as `ws`, not as `fx`.
+    try tmp.dir.createDirPath(io, "fx");
+    try tmp.dir.createDirPath(io, "ws/deep");
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ top, "ws", "deep" }), "fx/sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "sub/../relative.json", "fx/relative", .{});
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ top, "fx", "sub", "..", "absolute.json" }), "fx/absolute", .{});
+    // A missing folder before `..` reads as a plain folder, and the rest still resolves through its links.
+    try tmp.dir.symLink(io, "missing/../sub/after-missing.json", "fx/through-missing", .{});
+    // Only `missing/..` folds away as written: `sub/..` after it still leaves the folder `sub` leads to.
+    try tmp.dir.symLink(io, "missing/../sub/../after-both.json", "fx/missing-then-link", .{});
+
+    const Case = struct { link: []const u8, expected: []const []const u8 };
+    const cases = [_]Case{
+        .{ .link = "relative", .expected = &.{ "ws", "relative.json" } },
+        .{ .link = "absolute", .expected = &.{ "ws", "absolute.json" } },
+        .{ .link = "through-missing", .expected = &.{ "ws", "deep", "after-missing.json" } },
+        .{ .link = "missing-then-link", .expected = &.{ "ws", "after-both.json" } },
+        // A path that goes on below the dangling link goes on from where the link leads.
+        .{ .link = "relative/sub/AGENTS.md", .expected = &.{ "ws", "relative.json", "sub", "AGENTS.md" } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("link {s}\n", .{case.link});
+        var expected_parts: [5][]const u8 = undefined;
+        expected_parts[0] = top;
+        for (case.expected, 1..) |part, index| expected_parts[index] = part;
+        const expected = try std.Io.Dir.path.join(arena, expected_parts[0 .. case.expected.len + 1]);
+        const link = try std.Io.Dir.path.join(arena, &.{ top, "fx", case.link });
+        try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, link));
     }
 }
 
-test "resolveWorkspacePathEntry rejects absolute paths outside the workspace" {
+test "a dangling workspace symlink whose target leaves through a symlinked folder before .. is outside the workspace" {
     const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // `ws/up` links to `outside/deep`, so `up/../escape.txt` is `outside/escape.txt`, though it reads as `ws/escape.txt`.
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside/deep");
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ top, "outside", "deep" }), "ws/up", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "up/../escape.txt", "ws/escape-link", .{});
+    const workspace = try std.Io.Dir.path.join(arena, &.{ top, "ws" });
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try tmp.dir.createDirPath(io_mod.getIo(), "external");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
-    defer alloc.free(external);
-    const outside_path = try std.Io.Dir.path.join(arena, &.{ external, "outside.txt" });
-
-    const result = resolveWorkspacePathEntry(arena, workspace, outside_path);
-    try std.testing.expectError(error.PathOutsideWorkspace, result);
+    try std.testing.expectError(error.PathOutsideWorkspace, resolveWorkspacePath(arena, workspace, "escape-link", .create));
 }
 
-test "resolveWorkspacePathEntryCreate uses nearest existing parent for missing nested paths" {
+test "a dangling workspace symlink whose target leaves through a missing folder before .. is outside the workspace" {
     const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // `missing` does not exist, so the system reads `missing/..` as `ws`: each link's target leaves the workspace,
+    // though no folder on the way to it exists for `realpath` to resolve.
+    try tmp.dir.createDirPath(io, "ws");
+    try tmp.dir.createDirPath(io, "outside/deep");
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    try tmp.dir.symLink(io, try std.Io.Dir.path.join(arena, &.{ top, "outside", "deep" }), "ws/up", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "missing/../../outside/escape.txt", "ws/climb-out", .{});
+    try tmp.dir.symLink(io, "missing/../up/../escape.txt", "ws/through-up", .{});
+    // A target that stays inside after `missing/..` is still a place to create.
+    try tmp.dir.symLink(io, "missing/../inside.txt", "ws/stays-in", .{});
+    const workspace = try std.Io.Dir.path.join(arena, &.{ top, "ws" });
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-
-    const resolved = try resolveWorkspacePathEntryCreate(arena, workspace, "missing/deeper/final.txt");
-    const expected = try std.Io.Dir.path.join(arena, &.{ workspace, "missing", "deeper", "final.txt" });
-
-    try ensurePathInsideWorkspace(workspace, resolved);
-    try std.testing.expectEqualStrings(expected, resolved);
+    for ([_][]const u8{ "climb-out", "through-up" }) |link| {
+        errdefer std.debug.print("link {s}\n", .{link});
+        try std.testing.expectError(error.PathOutsideWorkspace, resolveWorkspacePath(arena, workspace, link, .create));
+        try std.testing.expectError(error.PathOutsideWorkspace, resolveWorkspaceOrExternalCreatePath(arena, workspace, link));
+    }
+    const stays_in = try std.Io.Dir.path.join(arena, &.{ workspace, "stays-in" });
+    try std.testing.expectEqualStrings(stays_in, try resolveWorkspacePath(arena, workspace, "stays-in", .create));
 }
 
-test "resolveWorkspacePathEntryExisting preserves the final symlink entry" {
-    const builtin = @import("builtin");
-    if (comptime builtin.target.os.tag == .windows) return error.SkipZigTest;
-
+test "a dangling symlink that loops through a missing folder is a loop, where no file can be" {
     const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    // `missing/..` folds back to the folder the link sits in, so the link names itself again and again.
+    try tmp.dir.symLink(io, "missing/../loop.json", "loop.json", .{});
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const loop = try std.Io.Dir.path.join(arena, &.{ top, "loop.json" });
 
-    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
-    try writeTestFile(tmp.dir, "workspace/target.txt", "target\n");
-    tmp.dir.symLink(io_mod.getIo(), "target.txt", "workspace/link.txt", .{ .is_directory = false }) catch |err| {
-        if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) {
-            return error.SkipZigTest;
+    try std.testing.expectError(error.SymLinkLoop, resolveAbsoluteCreateTargetPath(arena, loop));
+}
+
+test "a dangling chain of links resolves up to the hop limit, and past it the place stays unknown, not empty" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    // No link in either chain comes back to one before it, and the system follows each one to `end.json`, so past
+    // fx's limit the place is one fx cannot check, never one where no file can be.
+    for ([_]usize{ max_create_target_links, max_create_target_links + 1 }) |links| {
+        const prefix = try arena.print("chain{d}_", .{links});
+        for (0..links) |index| {
+            const next = if (index + 1 == links) try arena.print("{s}end.json", .{prefix}) else try arena.print("{s}{d}", .{ prefix, index + 1 });
+            try tmp.dir.symLink(io, next, try arena.print("{s}{d}", .{ prefix, index }), .{});
         }
-        return err;
-    };
-
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
-    defer alloc.free(workspace);
-    const expected_link = try std.Io.Dir.path.join(arena, &.{ workspace, "link.txt" });
-    const followed_target = try io_mod.realpathAlloc(arena, expected_link);
-
-    const resolved = try resolveWorkspacePathEntryExisting(arena, workspace, "link.txt");
-
-    try std.testing.expectEqualStrings(expected_link, resolved);
-    try std.testing.expect(!std.mem.eql(u8, followed_target, resolved));
+        const first = try arena.print("{s}/{s}0", .{ top, prefix });
+        const resolved = resolveAbsoluteCreateTargetPath(arena, first);
+        if (links > max_create_target_links) {
+            try std.testing.expectError(error.PathOutsideWorkspace, resolved);
+            continue;
+        }
+        try std.testing.expectEqualStrings(try arena.print("{s}/{s}end.json", .{ top, prefix }), try resolved);
+    }
 }
 
-test "ensureParentDirectories creates missing absolute parent directories" {
+test "bounded resolver applies .. in an intermediate symlink's target after the links before it" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -2380,14 +2859,230 @@ test "ensureParentDirectories creates missing absolute parent directories" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const io = io_mod.getIo();
+    // `sub` links to `deep/inner`, so the system reads `sub/..` as `deep`. Both `deep/target-dir` and `target-dir`
+    // exist, so a resolver that folds `sub/..` away lands on a real folder too, only the wrong one.
+    for ([_][]const u8{ "workspace/deep/inner", "workspace/deep/target-dir", "workspace/target-dir", "external" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+    }
+    try createTestSymlinkOrSkip(tmp.dir, "deep/inner", "workspace/sub", true);
+    try createTestSymlinkOrSkip(tmp.dir, "sub/../target-dir", "workspace/through-sub", true);
+    try createTestSymlinkOrSkip(tmp.dir, "sub/..", "workspace/up-from-sub", true);
+    try createTestSymlinkOrSkip(tmp.dir, "sub/../../target-dir", "workspace/climb-twice", true);
+    // A link whose `..` leaves the workspace and comes back in lands inside it.
+    try createTestSymlinkOrSkip(tmp.dir, "../workspace/target-dir", "workspace/round-trip", true);
+    // The same for a round trip that climbs two folders, and with a `.` between the `..` parts.
+    const top_name = std.Io.Dir.path.basename(try io_mod.dirRealpathAlloc(arena, tmp.dir, "."));
+    try createTestSymlinkOrSkip(tmp.dir, try arena.print("../../{s}/workspace/target-dir", .{top_name}), "workspace/round-trip-twice", true);
+    try createTestSymlinkOrSkip(tmp.dir, try arena.print(".././../{s}/workspace/target-dir", .{top_name}), "workspace/round-trip-dot", true);
+    // A missing folder before `..` reads as a plain folder.
+    try createTestSymlinkOrSkip(tmp.dir, "missing/../target-dir", "workspace/via-missing", true);
+    // Only `missing/..` folds away as written: `sub/..` after it still leaves the folder `sub` leads to.
+    try createTestSymlinkOrSkip(tmp.dir, "missing/../sub/../target-dir", "workspace/missing-then-sub", true);
+    // A link that names itself before `..` loops, which the system refuses too.
+    try createTestSymlinkOrSkip(tmp.dir, "loop/../loop", "workspace/loop", true);
+    // `sub/../../..` is the folder above the workspace, so this link leaves it.
+    try createTestSymlinkOrSkip(tmp.dir, "sub/../../../external", "workspace/escape", true);
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "workspace");
 
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const file_path = try std.Io.Dir.path.join(arena, &.{ root, "a", "b", "created.txt" });
-    const parent_path = try std.Io.Dir.path.join(arena, &.{ root, "a", "b" });
+    const Case = struct { input: []const u8, expected: []const []const u8 };
+    const cases = [_]Case{
+        .{ .input = "through-sub/file.txt", .expected = &.{ "deep", "target-dir", "file.txt" } },
+        .{ .input = "up-from-sub/file.txt", .expected = &.{ "deep", "file.txt" } },
+        .{ .input = "climb-twice/file.txt", .expected = &.{ "target-dir", "file.txt" } },
+        .{ .input = "round-trip/file.txt", .expected = &.{ "target-dir", "file.txt" } },
+        .{ .input = "round-trip-twice/file.txt", .expected = &.{ "target-dir", "file.txt" } },
+        .{ .input = "round-trip-dot/file.txt", .expected = &.{ "target-dir", "file.txt" } },
+        .{ .input = "via-missing/file.txt", .expected = &.{ "target-dir", "file.txt" } },
+        .{ .input = "missing-then-sub/file.txt", .expected = &.{ "deep", "target-dir", "file.txt" } },
+    };
+    var primary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var secondary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var components: [8]BoundedFileTargetComponent = undefined;
+    for (cases) |case| {
+        errdefer std.debug.print("input {s}\n", .{case.input});
+        var expected_parts: [4][]const u8 = undefined;
+        expected_parts[0] = workspace;
+        for (case.expected, 1..) |part, index| expected_parts[index] = part;
+        const expected = try std.Io.Dir.path.join(arena, expected_parts[0 .. case.expected.len + 1]);
+        const resolved = resolveFileMutationTargetBounded(workspace, case.input, .create, &primary, &secondary, &components) catch |err| {
+            std.debug.print("error {s}\n", .{@errorName(err)});
+            return err;
+        };
+        try std.testing.expectEqualStrings(expected, resolved.canonical_target_path);
+        try std.testing.expectEqual(workspace.len, resolved.anchor_path_end);
+        try std.testing.expectEqual(case.expected.len, resolved.relative_components.len);
+        for (case.expected, resolved.relative_components) |part, component| {
+            try std.testing.expectEqualStrings(part, resolved.canonical_target_path[component.start..component.end]);
+        }
+    }
+    for ([_]types.ResolveMode{ .create, .existing }) |mode| {
+        try std.testing.expectError(
+            error.SymLinkLoop,
+            resolveFileMutationTargetBounded(workspace, "loop/file.txt", mode, &primary, &secondary, &components),
+        );
+    }
+    try writeTestFile(tmp.dir, "external/target.txt", "outside");
+    for ([_]types.ResolveMode{ .create, .existing }) |mode| {
+        try std.testing.expectError(
+            error.PathOutsideWorkspace,
+            resolveFileMutationTargetBounded(workspace, "escape/target.txt", mode, &primary, &secondary, &components),
+        );
+    }
+}
 
-    try ensureParentDirectories(file_path);
+test "stampChanged detects every field change and preserves priority order" {
+    const base: FileStamp = .{
+        .identity = .{ .device = 1, .inode = 2, .kind = .file },
+        .size = 10,
+        .mtime_ns = 100,
+        .ctime_ns = 200,
+    };
+    try std.testing.expectEqual(@as(?StampChange, null), stampChanged(base, base));
+    try std.testing.expectEqual(@as(?StampChange, .missing), stampChanged(base, null));
 
-    var parent = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent_path, .{});
-    parent.close(io_mod.getIo());
+    var dev = base;
+    dev.identity.device = 9;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, dev));
+    var ino = base;
+    ino.identity.inode = 9;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, ino));
+    var kind = base;
+    kind.identity.kind = .sym_link;
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, kind));
+
+    var sz = base;
+    sz.size = 11;
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(base, sz));
+    var mt = base;
+    mt.mtime_ns = 101;
+    try std.testing.expectEqual(@as(?StampChange, .mtime), stampChanged(base, mt));
+    var ct = base;
+    ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .ctime), stampChanged(base, ct));
+
+    // Priority: identity > size > mtime > ctime.
+    const all_diff: FileStamp = .{
+        .identity = .{ .device = 2, .inode = 3, .kind = .directory },
+        .size = 20,
+        .mtime_ns = 101,
+        .ctime_ns = 201,
+    };
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(base, all_diff));
+    var sz_mt_ct = base;
+    sz_mt_ct.size = 20;
+    sz_mt_ct.mtime_ns = 101;
+    sz_mt_ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(base, sz_mt_ct));
+    var mt_ct = base;
+    mt_ct.mtime_ns = 101;
+    mt_ct.ctime_ns = 201;
+    try std.testing.expectEqual(@as(?StampChange, .mtime), stampChanged(base, mt_ct));
+}
+
+test "pathStampNoFollow reflects in-place overwrite and atomic rename" {
+    if (comptime builtin_mod.target.os.tag == .wasi) return;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "target.txt", "OLD_CONTENT\n");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const target = try std.Io.Dir.path.join(arena, &.{ root, "target.txt" });
+
+    const s0 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, null), stampChanged(s0, try pathStampNoFollow(target)));
+
+    try writeTestFile(tmp.dir, "target.txt", "NEW_INPLACE_LONGER\n");
+    const s1 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, .size), stampChanged(s0, s1));
+
+    try writeTestFile(tmp.dir, "tmp.txt", "NEW_RENAME_LONGER\n");
+    try tmp.dir.rename("tmp.txt", tmp.dir, "target.txt", io_mod.getIo());
+    const s2 = try pathStampNoFollow(target);
+    try std.testing.expectEqual(@as(?StampChange, .identity), stampChanged(s1, s2));
+}
+
+test "stale_read_stamp saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stale_read_stamp, 256);
+}
+
+test "stale_read_stamp preserves equality and priority invariants on fuzzed bytes" {
+    const Ctx = struct {
+        const buffer_bytes = 256;
+
+        fn readInt(comptime T: type, data: []const u8, pos: *usize) T {
+            const U = if (T == i96) u96 else u64;
+            const n = @divExact(@bitSizeOf(T), 8);
+            var acc: U = 0;
+            for (0..n) |i| {
+                const byte: U = if (pos.* < data.len) blk: {
+                    const v = data[pos.*];
+                    pos.* += 1;
+                    break :blk v;
+                } else 0;
+                acc |= byte << @intCast(i * 8);
+            }
+            return @bitCast(acc);
+        }
+
+        fn readStamp(data: []const u8, pos: *usize) FileStamp {
+            const kinds = std.enums.values(std.Io.File.Kind);
+            const kind_byte = if (pos.* < data.len) blk: {
+                const v = data[pos.*];
+                pos.* += 1;
+                break :blk v;
+            } else 0;
+            return .{
+                .identity = .{
+                    .device = readInt(u64, data, pos),
+                    .inode = readInt(u64, data, pos),
+                    .kind = kinds[kind_byte % kinds.len],
+                },
+                .size = readInt(u64, data, pos),
+                .mtime_ns = readInt(i96, data, pos),
+                .ctime_ns = readInt(i96, data, pos),
+            };
+        }
+
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [buffer_bytes]u8 = undefined;
+            const len = smith.slice(&buf);
+            const data = buf[0..len];
+            var pos: usize = 0;
+            const missing = pos < data.len and (data[pos] & 1) != 0;
+            if (pos < data.len) pos += 1;
+            const before = readStamp(data, &pos);
+            const after = readStamp(data, &pos);
+            try std.testing.expectEqual(@as(?StampChange, null), stampChanged(before, before));
+            try std.testing.expectEqual(@as(?StampChange, .missing), stampChanged(before, null));
+            if (missing) return;
+            const got = stampChanged(before, after);
+            try std.testing.expectEqual(got, stampChanged(before, after));
+            try std.testing.expectEqual(got, stampChanged(after, before));
+            const same_id = before.identity.device == after.identity.device and
+                before.identity.inode == after.identity.inode and
+                before.identity.kind == after.identity.kind;
+            const expected: ?StampChange = if (!same_id)
+                .identity
+            else if (before.size != after.size)
+                .size
+            else if (before.mtime_ns != after.mtime_ns)
+                .mtime
+            else if (before.ctime_ns != after.ctime_ns)
+                .ctime
+            else
+                null;
+            try std.testing.expectEqual(expected, got);
+        }
+    };
+    try std.testing.fuzz({}, Ctx.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01",
+            "\x00",
+            "\x00\x01\x02\x03\x04\x05\x06\x07\x08",
+        }) ++ @import("fuzz_corpus").stale_read_stamp.*),
+    });
 }

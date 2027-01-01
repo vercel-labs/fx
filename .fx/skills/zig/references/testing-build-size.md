@@ -69,6 +69,8 @@ safety-disabled modes.
 
 ## Binary-size work
 
+In `fx` itself, read `.fx/skills/fx-binary-size/SKILL.md` for repository-specific helpers and CI gates.
+
 - Establish a reproducible baseline: same Zig version, target, CPU features, optimization
   mode, feature flags, linkage, stripping, and measurement tool.
 - Separate file size from loaded/code/data size. Debug symbols, unwind data, initialized

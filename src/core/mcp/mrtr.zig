@@ -6,10 +6,13 @@
 //! came.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const elicitation = @import("elicitation.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -20,20 +23,25 @@ pub const Limits = struct {
     max_string_bytes: usize = 64 * 1024,
     max_collection_items: usize = 256,
     max_depth: usize = 32,
+    /// As `elicitation.Limits.refuse_secret_fields`.
+    refuse_secret_fields: bool = true,
 };
 
 pub const Error = error{
     InvalidInputRequired,
-    InvalidInputResponses,
-    UnsupportedInputRequest,
+    /// A question whose mode fx cannot take, such as the URL question of a 2025-03-26 or 2025-06-18 server. It stays its
+    /// own error, so the user hears `elicitation_interaction.declinedText`'s words for it, and not a form's.
+    UnsupportedMode,
     MetadataLimitExceeded,
+    /// A URL question whose URL fx cannot read, or will not open (`elicitation.classifyUrl`): the user hears which.
+    InvalidUrl,
+    InsecureUrl,
 } || Allocator.Error || std.Io.Writer.Error;
 
-const UnsupportedMethod = enum { sampling, roots };
 const ElicitationRequest = elicitation.Request;
 
 const RequestPayload = union(enum) {
-    unsupported: UnsupportedMethod,
+    unsupported,
     elicitation_create: ElicitationRequest,
 
     fn deinit(self: *RequestPayload, alloc: Allocator) void {
@@ -42,16 +50,6 @@ const RequestPayload = union(enum) {
             .elicitation_create => |*value| value.deinit(alloc),
         }
         self.* = undefined;
-    }
-
-    pub fn method(self: RequestPayload) []const u8 {
-        return switch (self) {
-            .unsupported => |method_name| switch (method_name) {
-                .sampling => "sampling/createMessage",
-                .roots => "roots/list",
-            },
-            .elicitation_create => "elicitation/create",
-        };
     }
 };
 
@@ -124,8 +122,7 @@ fn readRawRequests(
         const key = try alloc.dupe(u8, request.key);
         errdefer alloc.free(key);
         const payload: RequestPayload = switch (request.kind) {
-            .sampling => .{ .unsupported = .sampling },
-            .roots => .{ .unsupported = .roots },
+            .sampling, .roots => .unsupported,
             .elicitation => try parseElicitationParams(alloc, request.params orelse return error.InvalidInputRequired, wire, limits),
         };
         requests[parsed_count] = .{ .key = key, .payload = payload };
@@ -149,7 +146,7 @@ const BoundsFrame = struct {
     object: bool,
     members: usize = 0,
     expect_key: bool = true,
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
 };
 
 /// Whether the JSON text of one request goes past a bound of `validateJsonBounds`, read as the tree
@@ -257,6 +254,7 @@ pub fn parseRequestJsonForWire(
     limits: Limits,
 ) Error![]InputRequest {
     if (input_requests_json.len > limits.max_json_bytes) return error.MetadataLimitExceeded;
+    if (json_depth.exceedsDepth(input_requests_json, server_json_depth.max_server_json_depth)) return error.MetadataLimitExceeded;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, input_requests_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -296,10 +294,9 @@ fn parseRequestMap(
 
         const key = try std.json.Stringify.valueAlloc(alloc, entry.key_ptr.*, .{});
         errdefer alloc.free(key);
-        const payload: RequestPayload = if (std.mem.eql(u8, method.string, "sampling/createMessage"))
-            .{ .unsupported = .sampling }
-        else if (std.mem.eql(u8, method.string, "roots/list"))
-            .{ .unsupported = .roots }
+        const payload: RequestPayload = if (std.mem.eql(u8, method.string, "sampling/createMessage") or
+            std.mem.eql(u8, method.string, "roots/list"))
+            .unsupported
         else if (std.mem.eql(u8, method.string, "elicitation/create"))
             try parseElicitationRequest(alloc, request, limits, wire)
         else
@@ -343,10 +340,14 @@ fn parseElicitationParams(
             .max_name_bytes = limits.max_name_bytes,
             .max_label_bytes = limits.max_string_bytes,
             .max_string_bytes = limits.max_string_bytes,
+            .refuse_secret_fields = limits.refuse_secret_fields,
         },
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.LimitExceeded => return error.MetadataLimitExceeded,
+        error.InvalidUrl => return error.InvalidUrl,
+        error.InsecureUrl => return error.InsecureUrl,
+        error.UnsupportedMode => return error.UnsupportedMode,
         else => return error.InvalidInputRequired,
     } };
 }
@@ -380,7 +381,7 @@ fn stringifyBounded(
 ) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     if (out.written().len > max_bytes) return error.MetadataLimitExceeded;
     return try out.toOwnedSlice();
@@ -414,7 +415,6 @@ test "the keys of a round the engine read stay the tokens the server wrote, in o
     try std.testing.expectEqual(keys.len, requests.len);
     for (keys, requests) |key, request| {
         try std.testing.expectEqualStrings(key, request.key);
-        try std.testing.expectEqualStrings("elicitation/create", request.payload.method());
         try std.testing.expectEqualStrings(form_params, request.payload.elicitation_create.raw_params_json);
     }
 }
@@ -428,8 +428,8 @@ test "a request that is no form is kept as the kind the engine read, with its ke
     const requests = try readRequests(alloc, &raw, "", .modern_mcp, .{});
     defer freeRequests(alloc, requests);
     try std.testing.expectEqualStrings("\"s\\u0061mple\"", requests[0].key);
-    try std.testing.expectEqualStrings("sampling/createMessage", requests[0].payload.method());
-    try std.testing.expectEqualStrings("roots/list", requests[1].payload.method());
+    try std.testing.expect(requests[0].payload == .unsupported);
+    try std.testing.expect(requests[1].payload == .unsupported);
 }
 
 test "a round the engine read is refused when a key or a form is not one fx can show" {
@@ -448,6 +448,93 @@ test "a round the engine read is refused when a key or a form is not one fx can 
     try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{no_params}, "", .modern_mcp, .{}));
     const not_object: RawRequest = .{ .key = "\"k\"", .kind = .elicitation, .raw = "{\"method\":\"elicitation/create\",\"params\":[]}", .params = "[]" };
     try std.testing.expectError(error.InvalidInputRequired, readRequests(alloc, &.{not_object}, "", .modern_mcp, .{}));
+}
+
+test "a URL question keeps the reason fx will not take its URL for, in the text form of a round and in the engine's slices" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, want: []const u8 }{
+        .{ .url = "https://example.test/x", .want = "ok" },
+        .{ .url = "http://127.0.0.1/x", .want = "ok" },
+        .{ .url = "http://example.test/x", .want = "InsecureUrl" },
+        .{ .url = "ftp://example.test/x", .want = "InsecureUrl" },
+        .{ .url = "http://127.0.0.2/x", .want = "InsecureUrl" },
+        .{ .url = "http://a.localhost/x", .want = "InsecureUrl" },
+        .{ .url = "https://example.test/x ", .want = "InvalidUrl" },
+        .{ .url = " https://example.test/x", .want = "InvalidUrl" },
+        .{ .url = "https://u@example.test/x", .want = "InvalidUrl" },
+        .{ .url = "not a url", .want = "InvalidUrl" },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const params = try a.print("{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{case.url});
+        const request = try a.print("{{\"method\":\"elicitation/create\",\"params\":{s}}}", .{params});
+        const text = try a.print("{{\"k\":{s}}}", .{request});
+        const raw = [_]RawRequest{.{ .key = "\"k\"", .kind = .elicitation, .raw = request, .params = params }};
+        var names: [2][]const u8 = undefined;
+        if (parseRequestJsonForWire(alloc, text, .modern_mcp, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[0] = "ok";
+        } else |err| names[0] = @errorName(err);
+        if (readRequests(alloc, &raw, "", .modern_mcp, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[1] = "ok";
+        } else |err| names[1] = @errorName(err);
+        try std.testing.expectEqualStrings(case.want, names[0]);
+        try std.testing.expectEqualStrings(case.want, names[1]);
+    }
+}
+
+test "a question whose mode fx cannot take stays one error, and every other refusal keeps its own" {
+    const alloc = std.testing.allocator;
+    const form = "\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"}}}";
+    const url = "\"message\":\"m\",\"url\":\"https://example.test/x\",\"elicitationId\":\"e\"";
+    const Case = struct { wire: elicitation.Wire, params: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        // A 2025-03-26 and 2025-06-18 server has no modes: a -32042 URL question and an explicit mode are not for fx.
+        .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"url\"," ++ url ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .legacy_mcp_2025_06, .params = "{\"mode\":\"form\"," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":\"banana\"," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":7," ++ form ++ "}", .want = "UnsupportedMode" },
+        .{ .wire = .acp, .params = "{" ++ form ++ "}", .want = "UnsupportedMode" },
+        // The rest are refused as they were: the form's words, the limit's, and the link's.
+        .{ .wire = .modern_mcp, .params = "{\"requestedSchema\":{\"type\":\"object\",\"properties\":{}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\"}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "[]", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"mode\":\"url\",\"requestedSchema\":{}," ++ url ++ "}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"password\":{\"type\":\"string\"}}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .modern_mcp, .params = "{\"message\":\"m\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"object\"}}}}", .want = "InvalidInputRequired" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"http://example.test/x\",\"elicitationId\":\"e\"}", .want = "InsecureUrl" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\",\"message\":\"m\",\"url\":\"not a url\",\"elicitationId\":\"e\"}", .want = "InvalidUrl" },
+        .{ .wire = .legacy_mcp_2025_11, .params = "{\"mode\":\"url\"," ++ url ++ "}", .want = "ok" },
+        .{ .wire = .modern_mcp, .params = "{" ++ form ++ "}", .want = "ok" },
+    };
+    for (cases) |case| {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const request = try a.print("{{\"method\":\"elicitation/create\",\"params\":{s}}}", .{case.params});
+        const text = try a.print("{{\"k\":{s}}}", .{request});
+        const raw = [_]RawRequest{.{ .key = "\"k\"", .kind = .elicitation, .raw = request, .params = case.params }};
+        var names: [2][]const u8 = undefined;
+        if (parseRequestJsonForWire(alloc, text, case.wire, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[0] = "ok";
+        } else |err| names[0] = @errorName(err);
+        if (readRequests(alloc, &raw, "", case.wire, .{})) |requests| {
+            freeRequests(alloc, requests);
+            names[1] = "ok";
+        } else |err| names[1] = @errorName(err);
+        std.testing.expectEqualStrings(case.want, names[0]) catch |err| {
+            std.debug.print("text form of {s}\n", .{case.params});
+            return err;
+        };
+        std.testing.expectEqualStrings(case.want, names[1]) catch |err| {
+            std.debug.print("engine slices of {s}\n", .{case.params});
+            return err;
+        };
+    }
 }
 
 fn repeatIn(a: Allocator, piece: []const u8, count: usize) ![]u8 {
@@ -630,4 +717,15 @@ fn checkAllocationFailures(alloc: Allocator) !void {
     freeRequests(alloc, requests);
     const from_text = try readRequests(alloc, &.{}, "{\"form\":" ++ form_request ++ "}", .modern_mcp, .{});
     freeRequests(alloc, from_text);
+}
+
+test "input requests nested past the server depth limit are refused before the parse allocates" {
+    const limit = server_json_depth.max_server_json_depth;
+    const at_limit = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    const past_limit = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.MetadataLimitExceeded, parseRequestJsonForWire(failing.allocator(), past_limit, .modern_mcp, .{}));
+    // At the limit the text still reaches the parse, which is the first allocation that fails here.
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseRequestJsonForWire(reached.allocator(), at_limit, .modern_mcp, .{}));
 }

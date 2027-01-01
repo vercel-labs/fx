@@ -16,7 +16,7 @@
 //
 // Settings: FX_IMAGE_ROUTE_SEED (default 20261019), FX_IMAGE_ROUTE_TRACES
 // (random traces, default 300), FX_IMAGE_ROUTE_BINARY_SESSIONS (random
-// binary sessions, default 8), FX_BIN (the binary, default zig-out/bin/fx,
+// binary sessions, default 8), FX_TLA_BIN (the binary, default zig-out/bin/fx,
 // which `zig build` must have built from this checkout), FX_TLA_OUT (where
 // the report goes).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";

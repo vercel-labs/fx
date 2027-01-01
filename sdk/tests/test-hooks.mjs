@@ -820,6 +820,7 @@ for (const propagateCorrelation of [false, true]) {
     assert.ok(contexts[0].observation, "ending a descendant must retain another execution's scope");
     assert.equal(contexts[0].sessionId, "child-root");
     assert.equal(contexts[0].observation.childHooks().parent.sessionId, "child-root");
+    assert.deepEqual(contexts[0].observation.childObserve(), contexts[0].observation.childHooks());
     emit({
       type: "turn.end",
       executionId: "root-scope",
@@ -878,6 +879,69 @@ for (const propagateCorrelation of [false, true]) {
   assert.equal(await pending, accepted);
   assert.equal(calls, 1);
   assert.equal(eventsOf(events, "wait.end").length, 1);
+}
+
+// `observe` is the option's name. `hooks` still works and delivers the same events. Both names
+// together, and a bad `observe`, are refused with a message that names the option.
+{
+  const runWith = async (option) => {
+    const events = [];
+    const mock = gateway([answer("same events")]);
+    const engine = await createFxEngine({
+      ...base,
+      fetch: mock.fetch,
+      [option]: {
+        onEvent: (event) => {
+          events.push(event);
+        },
+      },
+    });
+    let types;
+    try {
+      const result = (await drain(engine.prompt("observe me", { turnId: "observe-turn" }))).result;
+      assert.equal(result.stopReason, "end_turn");
+      types = events.map((event) => event.type);
+    } finally {
+      // An open engine keeps its native core, and so this process, alive: every run closes its engine.
+      await engine.close();
+    }
+    return types;
+  };
+  const observed = await runWith("observe");
+  assert.ok(observed.includes("turn.start"));
+  assert.deepEqual(await runWith("hooks"), observed);
+  await assert.rejects(
+    createFxEngine({ ...base, hooks: { onEvent() {} }, observe: { onEvent() {} } }),
+    new TypeError("pass observe or hooks, not both; hooks is the old name of observe"),
+  );
+  for (const observe of [null, {}, { onEvent: true }, { onEvent() {}, captureContent: "yes" }, { onEvent() {}, onError: true }]) {
+    await assert.rejects(createFxEngine({ ...base, observe }), /observe/);
+  }
+}
+
+// An observer is read once, so the functions that were checked are the ones
+// called: an accessor can answer one way when checked and another way after.
+{
+  const events = [];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const observe = Object.defineProperties({}, {
+    onEvent: once("onEvent", (event) => events.push(event), undefined),
+    onError: once("onError", () => {}, true),
+    captureContent: once("captureContent", undefined, "yes"),
+  });
+  const mock = gateway([answer("observed once")]);
+  const engine = await createFxEngine({ ...base, fetch: mock.fetch, observe });
+  try {
+    assert.deepEqual(reads, { onEvent: 1, onError: 1, captureContent: 1 });
+    assert.equal((await drain(engine.prompt("observe me once"))).result.stopReason, "end_turn");
+    assert.ok(events.some((event) => event.type === "turn.start"), "the onEvent that was checked gets the events");
+  } finally {
+    await engine.close();
+  }
 }
 
 for (const hooks of [

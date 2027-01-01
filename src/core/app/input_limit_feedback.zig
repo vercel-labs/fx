@@ -1,6 +1,7 @@
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const text_scalar = @import("../input/text_scalar.zig");
+const status_note = @import("../output/status_note.zig");
 
 pub fn report(
     comptime App: type,
@@ -32,12 +33,12 @@ pub fn report(
         .composer => .footer,
         .question_freeform, .approval_amendment => .modal,
     });
-    try app.writeDomainNotice(.{
+    try status_note.showOn(app, .{
         .topic = "input",
         .tone = .@"error",
         .body = switch (owner) {
             .composer => "That edit exceeds the local prompt safety limit and was not applied.",
             .question_freeform, .approval_amendment => "That edit exceeds the input limit and was not applied.",
         },
-    }, true);
+    });
 }

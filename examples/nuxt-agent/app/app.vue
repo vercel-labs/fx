@@ -6,10 +6,14 @@ const reply = ref('')
 const status = ref('')
 const busy = ref(false)
 const ready = ref(false)
+let request = null
 onMounted(() => { ready.value = true })
 useHead({ title: 'Nuxt agent · fx examples', htmlAttrs: { lang: 'en' } })
 
 async function send() {
+  // Aborting the fetch closes the connection, which cancels the agent's turn on the server.
+  const controller = new AbortController()
+  request = controller
   busy.value = true
   reply.value = ''
   status.value = 'Replying…'
@@ -17,13 +21,15 @@ async function send() {
     const response = await fetch('/api/chat', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ prompt: prompt.value }),
+      signal: controller.signal,
     })
     if (!response.ok) throw new Error(response.status === 429 ? 'Request limit reached. Try again later.' : await response.text())
     for await (const text of readReply(response)) reply.value += text
     status.value = 'Reply complete.'
   } catch (error) {
-    status.value = error.message
+    status.value = controller.signal.aborted ? 'Stopped.' : error.message
   } finally {
+    request = null
     busy.value = false
   }
 }
@@ -36,7 +42,7 @@ async function send() {
     <form @submit.prevent="send">
       <label for="prompt">Prompt</label><br>
       <textarea id="prompt" v-model="prompt" name="prompt" rows="3" cols="30" required maxlength="2000" /><br>
-      <button :disabled="!ready || busy">Send</button>
+      <button :disabled="!ready || busy">Send</button> <button type="button" :disabled="!busy" @click="request?.abort()">Stop</button>
     </form>
     <p role="status">{{ status }}</p>
     <label for="reply">Reply</label><br>

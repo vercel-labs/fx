@@ -17,7 +17,7 @@ runs:
   steps:
     - name: Save Zig cache
       if: github.ref == 'refs/heads/main' && inputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ github.workspace }}/.zig-cache
         key: ${{ inputs.cache-key }}

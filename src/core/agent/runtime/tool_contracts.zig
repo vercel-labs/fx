@@ -9,7 +9,10 @@ const session_permission_state = @import("../../permissions/session_permission_s
 const command_replay_store = @import("../../session/command_replay_store.zig");
 const result_commit = @import("../../tooling/result_commit.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
+pub const PendingCall = tool_dispatch.PendingCall;
+pub const AwaitCall = tool_dispatch.AwaitCall;
 pub const vision = @import("vision_contracts.zig");
 
 test {
@@ -94,12 +97,11 @@ pub const ToolFailureKind = enum(u8) {
 pub const ToolExecutionResult = struct {
     model_content_kind: tool_dispatch.ModelContentKind = .ordinary,
     model_output: []const u8,
+    display_output: ?[]const u8 = null,
     status: ToolExecutionStatus = .success,
     cancelled: bool = false,
     status_detail: ?[]const u8 = null,
     failure_kind: ToolFailureKind = .none,
-    diff_entry: ?DiffEntryPayload = null,
-    finish_turn: bool = false,
     system_notice: ?[]const u8 = null,
     interactive_notice: ?types.SemanticNotice = null,
     context_notices: []const []const u8 = &.{},
@@ -116,6 +118,11 @@ pub const ToolExecutionResult = struct {
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     result_commit: ?result_commit.Token = null,
+    pending_call: ?*PendingCall = null,
+    /// Set when the tool returned early because new steering arrived (for
+    /// example a `shell` call returning running with `steering_notice`), so
+    /// the orchestrator defers remaining unexecuted calls in the same batch.
+    yielded_for_steering: bool = false,
 };
 
 test "tool result retains one memory payload across preparation" {
@@ -152,6 +159,10 @@ pub const ToolExecutionRequest = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     call_allocator: Allocator,
     result_allocator: Allocator,
+    /// Optional owner for `CommittedFileHandoff` (preview, preimage, and full
+    /// view). When null, `file_mutation_execution` allocates the handoff on
+    /// `result_allocator` so direct callers keep the result-scoped contract.
+    handoff_allocator: ?Allocator = null,
     call: ToolCall,
     authority: command_admission.ToolExecutionAuthority,
     credential: types.CredentialLease = .{ .direct = .{} },
@@ -161,7 +172,6 @@ pub const ToolExecutionRequest = struct {
     /// Borrowed root-user evidence for subagent execution. This is never
     /// populated from an assistant-authored task prompt.
     root_user_intent_context: []const u8 = "",
-    root_user_messages: []const []const u8 = &.{},
     root_user_evidence_complete: bool = false,
     /// Borrowed caller-owned catalog of images authorized for this call. The
     /// executor must not retain this slice or any attachment pointer.
@@ -174,7 +184,11 @@ pub const ToolExecutionRequest = struct {
     expected_mcp_runtime_generation: ?u64 = null,
     expected_mcp_binding: ?types.McpToolBinding = null,
     advertised_dynamic_tool_names: []const []const u8,
-    max_tool_result_bytes: usize,
+    /// The turn's settings, borrowed from its job (`QueuedPrompt.agent_settings`).
+    /// The executor gives them to the tool context for this call, so a tool
+    /// reads the result limit, a subagent's starting settings, the reviewer's
+    /// model and the routing from the job, never from a copy of its own.
+    agent_settings: AgentTurnSettings,
     /// The built-in tools this agent offers through toolbox, which
     /// `toolbox {search}` finds by name and description.
     toolbox_behind: []const []const u8 = &.{},
@@ -184,21 +198,28 @@ pub const ToolExecutionRequest = struct {
     /// The owning agent loop already ran its policy-neutral idempotency and
     /// availability classifiers for this exact effective call.
     classification_complete: bool = false,
-    /// Timeout origin retained across preparation and execution.
-    command_timeout_started_ms: ?i64 = null,
-    /// Continues accepted-byte capture across the prepared execution.
-    command_replay_capture: ?*command_replay_store.Capture = null,
-    command_replay_unavailable: bool = false,
     /// Present for interactive tool calls so streamed command output can stay
     /// attached to the status row that owns this exact call.
     lifecycle_id: ?types.ToolLifecycleId = null,
     /// The row group of that status row, for rows the call adds beside it.
     presentation_group_id: ?types.ToolPresentationGroupId = null,
+    /// The trace turn and step whose model reply asked for this call, so the
+    /// call's trace rows link to that reply's `network_call`; 0 when unknown.
+    trace_turn_id: u64 = 0,
+    trace_step_id: u64 = 0,
+    /// True when a later ready call in the same assistant batch is still slated
+    /// to execute, letting `shell` skip its solo-run yield floor.
+    has_trailing_ready_call: bool = false,
+    defer_wait: bool = false,
+    steer_yield_immediate: bool = false,
+    max_wait_ms: ?u32 = null,
+    await_call: ?*const AwaitCall = null,
+    expected_read_identity: @FieldType(command_admission.PermissionOutcome, "expected_read_identity") = null,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;
 
-pub const ToolCallValidationWitness = struct {
+const ToolCallValidationWitness = struct {
     mcp_runtime_generation: ?u64 = null,
 };
 
@@ -206,4 +227,9 @@ pub const ToolCallValidationResult = union(enum) {
     not_registered,
     valid: ToolCallValidationWitness,
     failure: []const u8,
+};
+
+pub const ToolCallValidationTexts = struct {
+    result: ToolCallValidationResult,
+    display_output: ?[]const u8 = null,
 };

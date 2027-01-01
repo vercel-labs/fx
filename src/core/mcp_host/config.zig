@@ -3,13 +3,24 @@
 //! `mcp.engine.Config`, or is held back with the reason, which fx shows.
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
+const project_config = @import("../mcp/project_config.zig");
 const slack = @import("slack.zig");
+const saved_tool_names = @import("saved_tool_names.zig");
+const share_key = @import("share_key.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const McpServerConfig = mcp_contract.McpServerConfig;
+
+/// fx's OAuth Client ID Metadata Document, which fx.sh serves. Its URL is the
+/// client ID fx signs in with at an authorization server that supports such
+/// documents, when the config names no client ID and no document of its own.
+const fx_client_metadata_url = "https://fx.sh/oauth/client-metadata.json";
 
 /// Why a configured server is not given to the engine.
 pub const Held = enum {
@@ -54,6 +65,12 @@ pub const Server = struct {
     /// for all of them (`isShared`); the runtime routes it to the owner once
     /// that lands (`src/core/mcp_host/share_key.zig`).
     shared: bool = false,
+    /// Which file keeps the names of its tools from the last list fx got
+    /// (`saved_tool_names.zig`): null for a server held back.
+    list_key: ?saved_tool_names.Key = null,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    meta: ?[]const u8 = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
@@ -108,13 +125,15 @@ pub const Resolved = struct {
     engine_server: []usize,
 };
 
-/// The command and its arguments as one line, quoting what a shell would split.
-fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+/// The command and its arguments as one line, quoting any word a shell could split or expand.
+pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, " \t\n'\"$`\\") == null;
+        const plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;
@@ -141,8 +160,8 @@ pub fn resolve(
 ) Allocator.Error!Resolved {
     const servers = try arena.alloc(Server, configs.len);
     const shared = try arena.alloc(bool, configs.len);
-    var engine: std.ArrayList(mcp.engine.Config) = .empty;
-    var engine_server: std.ArrayList(usize) = .empty;
+    var engine: collections.List(mcp.engine.Config) = .empty;
+    var engine_server: collections.List(usize) = .empty;
     for (configs, servers, shared, 0..) |*c, *s, *is_shared, i| {
         s.* = .{
             .name = try arena.dupe(u8, c.name),
@@ -154,6 +173,9 @@ pub fn resolve(
             .callback_port = if (c.auth) |a| a.callback_port else null,
             .always_loaded = c.always_loaded,
             .workspace = if (c.source == .workspace) try arena.dupe(u8, workspace_root) else null,
+            .fingerprint = c.fingerprint,
+            .approval_changed = c.approval_changed,
+            .meta = if (c.source == .workspace) try project_config.formatMetaNames(arena, c) else null,
         };
         s.held = heldFor(c);
         is_shared.* = isShared(c, s.held);
@@ -198,9 +220,10 @@ pub fn resolve(
             // Slack's tokens are for its origin with a trailing slash; the engine
             // takes it only if it is the server's own.
             if (auth.resource == null) if (s.url) |url| {
-                auth.resource = try arena.print("{s}/", .{origin(url)});
+                auth.resource = try fmt_rt.allocPrint(arena, "{s}/", .{origin(url)});
             };
         }
+        if (s.url != null and auth.client_metadata_url == null) auth.client_metadata_url = fx_client_metadata_url;
         // Where fx keeps logins, it decides each refresh.
         if (s.url != null) auth.refresh_via_host = true;
         // The server's own limits: how long its start may take, and how long a
@@ -209,7 +232,16 @@ pub fn resolve(
         timeouts.start_ms = c.startup_timeout_ms;
         timeouts.idle_ms = c.operation_timeout_ms;
         timeouts.hard_ms = @max(timeouts.hard_ms, c.operation_timeout_ms);
-        try engine.append(arena, .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts });
+        const engine_config: mcp.engine.Config = .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts };
+        // A process lists tools for the folder it runs in: where its config says, else fx's own, the
+        // workspace's. An HTTP server lists them for the login it has, which a project server keeps for its
+        // workspace alone (`credentialKey`).
+        const scope: ?[]const u8 = switch (transport) {
+            .stdio => |p| p.cwd orelse workspace_root,
+            .http => s.workspace,
+        };
+        s.list_key = saved_tool_names.keyOf(share_key.of(engine_config), scope);
+        try engine.append(arena, engine_config);
         try engine_server.append(arena, i);
     }
     return .{ .servers = servers, .shared = shared, .engine = engine.items, .engine_server = engine_server.items };
@@ -218,7 +250,7 @@ pub fn resolve(
 /// `servers` copied into `arena`, which outlives them: a server's strings
 /// that equal the ones its namesake in `prior` has are shared, so taking a
 /// config that changed little again costs little more than the list.
-pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
+pub noinline fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
     const out = try arena.alloc(Server, servers.len);
     for (servers, out) |s, *o| {
         const old: ?Server = for (prior) |p| {
@@ -226,26 +258,30 @@ pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Ser
         } else null;
         o.* = s;
         o.name = if (old) |p| p.name else try arena.dupe(u8, s.name);
-        inline for (.{ "url", "command", "missing", "workspace" }) |field| {
+        inline for (.{ "url", "command", "missing", "workspace", "meta" }) |field| {
             @field(o, field) = try reuse(arena, @field(s, field), if (old) |p| @field(p, field) else null);
         }
     }
     return out;
 }
 
-fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
+noinline fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
     const v = value orelse return null;
     if (old) |o| if (std.mem.eql(u8, o, v)) return o;
     return try arena.dupe(u8, v);
 }
 
-/// `url`'s scheme and authority, such as `https://mcp.slack.com`.
+/// `url`'s scheme and authority, such as `https://mcp.slack.com`. Text before a
+/// `://` that is not a URI scheme gives no cut, so `url` is returned whole.
 fn origin(url: []const u8) []const u8 {
-    const authority = (std.mem.find(u8, url, "://") orelse return url) + 3;
+    const scheme_end = std.mem.find(u8, url, "://") orelse return url;
+    if (!text_utils.isUriScheme(url[0..scheme_end])) return url;
+    const authority = scheme_end + "://".len;
     return url[0 .. std.mem.findScalarPos(u8, url, authority, '/') orelse url.len];
 }
 
 fn heldFor(c: *const McpServerConfig) ?Held {
+    if (c.source == .workspace and c.workspace_admission == .rejected) return .rejected;
     if (!c.enabled) return .disabled;
     if (c.source == .workspace) if (c.workspace_admission) |admission| switch (admission) {
         .pending => return .waiting_for_approval,
@@ -294,7 +330,7 @@ fn transportFor(
             return .{ .stdio = .{ .argv = argv, .environ_map = map, .cwd = cwd } };
         },
         .http => {
-            var headers: std.ArrayList(std.http.Header) = .empty;
+            var headers: collections.List(std.http.Header) = .empty;
             for (c.headers) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
             for (c.header_env) |h| {
                 const value = inherited.get(h.env) orelse return hold(arena, s, .missing_env, h.env);
@@ -303,7 +339,7 @@ fn transportFor(
             }
             if (c.bearer_token_env) |variable| {
                 const token = inherited.get(variable) orelse return hold(arena, s, .missing_env, variable);
-                try headers.append(arena, .{ .name = "Authorization", .value = try arena.print("Bearer {s}", .{token}) });
+                try headers.append(arena, .{ .name = "Authorization", .value = try fmt_rt.allocPrint(arena, "Bearer {s}", .{token}) });
                 if (!mcp.http_headers.sendable(headers.items[headers.items.len - 1 ..])) return hold(arena, s, .invalid_env, variable);
             }
             return .{ .http = .{ .url = s.url orelse return null, .headers = headers.items } };
@@ -418,6 +454,40 @@ test "stdio and HTTP servers become engine configs; the rest are held back with 
     try testing.expectEqualStrings("NOT_SET", r.servers[7].missing.?);
 }
 
+test "a server's saved tool names are keyed by its launch config and the folder or login it lists them for, and a held server has none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"other.js"}, .shared = false },
+        .{ .name = "ctx", .command = "node", .args = &.{"ctx.js"}, .shared = false, .cwd = "/tmp" },
+        .{ .name = "docs", .transport = .http, .url = "https://docs.example/mcp" },
+        .{ .name = "kit", .command = "kit" },
+        .{ .name = "off", .command = "x", .enabled = false },
+        .{ .name = "team", .transport = .http, .url = "https://docs.example/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
+    };
+    const here = try resolve(arena, &configs, &inherited, "/Users/example/repo", "/Users/example");
+    const there = try resolve(arena, &configs, &inherited, "/Users/example/other", "/Users/example");
+
+    for (here.servers[0..5]) |s| try testing.expect(s.list_key != null);
+    try testing.expect(here.servers[5].list_key == null);
+    // Another command, or another folder, is another file: a server that runs in fx's folder runs in the workspace.
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[1].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &here.servers[2].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[0].list_key.?, &there.servers[0].list_key.?));
+    // A server whose folder its config names, an HTTP server, and a shared profile server, which runs in the
+    // user's home, are the same in every workspace.
+    try testing.expect(here.shared[4]);
+    for ([_]usize{ 2, 3, 4 }) |k| try testing.expectEqualStrings(&here.servers[k].list_key.?, &there.servers[k].list_key.?);
+    // A project HTTP server signs in for its workspace alone, so each workspace has its own names, and none are the
+    // profile server's at the same address.
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &there.servers[6].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &here.servers[3].list_key.?));
+}
+
 test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unless the config names its own app or port; no other server does" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -452,6 +522,27 @@ test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unles
     // A port the config names wins.
     try testing.expect(r.servers[4].slack_app);
     try testing.expectEqual(@as(?u16, 4242), r.servers[4].callback_port);
+}
+
+test "an HTTP server signs in with fx's client ID metadata document unless its config names one; a stdio server gets none" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var inherited: std.process.Environ.Map = .init(testing.allocator);
+    defer inherited.deinit();
+    const configs = [_]McpServerConfig{
+        .{ .name = "plain", .transport = .http, .url = "https://mcp.example.com/mcp" },
+        .{ .name = "scoped", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .scopes = &.{} } },
+        .{ .name = "own", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_metadata_url = @constCast("https://client.example/fx.json") } },
+        .{ .name = "registered", .transport = .http, .url = "https://mcp.example.com/mcp", .auth = .{ .client_id = @constCast("c1") } },
+        .{ .name = "local", .command = "node" },
+    };
+    const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[0].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://fx.sh/oauth/client-metadata.json", r.engine[1].auth.client_metadata_url.?);
+    try testing.expectEqualStrings("https://client.example/fx.json", r.engine[2].auth.client_metadata_url.?);
+    // The engine signs in as a client ID the config names before any metadata document.
+    try testing.expectEqualStrings("c1", r.engine[3].auth.client_id.?);
+    try testing.expect(r.engine[4].auth.client_metadata_url == null);
 }
 
 test "a stdio server gets only the MCP SDKs' few variables of fx's, then its own env" {
@@ -559,6 +650,11 @@ test "oauth.scopes reach the sign-in space-separated, and without them the serve
     try testing.expectEqual(@as(?[]const u8, null), r.engine[1].auth.scopes);
 }
 
+test "origin cuts the authority only after a URI scheme, and a non-scheme :// gives no cut" {
+    try testing.expectEqualStrings("https://mcp.slack.com", origin("https://mcp.slack.com/mcp"));
+    try testing.expectEqualStrings("user:SECRET://ss@example.com/v1", origin("user:SECRET://ss@example.com/v1"));
+}
+
 test "a variable a header can't carry holds its server back, named, and never reaches a request" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -588,4 +684,84 @@ test "a stdio server's command line quotes what a shell would split" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("node server.js --port 3", try commandLine(arena.allocator(), "node", &.{ "server.js", "--port", "3" }));
     try std.testing.expectEqualStrings("npx '' 'a b' 'it'\\''s' '$HOME'", try commandLine(arena.allocator(), "npx", &.{ "", "a b", "it's", "$HOME" }));
+}
+
+test "commandLine quotes glob, expansion, and control bytes while keeping plain words bare" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const plain_words = [_][]const u8{
+        "fx",    "mcp",          "approve",          "docs",
+        "--all", "./docs-v2.py", "/private/tmp/foo", "https://web.example/mcp",
+        "a=b",   "docs@1234",    "@scope/pkg",       "a+b",
+    };
+    for (plain_words) |word| {
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expectEqualStrings(word, line[3..]);
+    }
+
+    const quoted_cases = [_][2][]const u8{
+        .{ "docs*", "'docs*'" },
+        .{ "*", "'*'" },
+        .{ "a?b", "'a?b'" },
+        .{ "[ab]", "'[ab]'" },
+        .{ "{a,b}", "'{a,b}'" },
+        .{ "~docs", "'~docs'" },
+        .{ "#docs", "'#docs'" },
+        .{ "!docs", "'!docs'" },
+        .{ "^docs", "'^docs'" },
+        .{ "=sh", "'=sh'" },
+        .{ "a,b", "'a,b'" },
+        .{ "a%1", "'a%1'" },
+        .{ "my server", "'my server'" },
+        .{ "it's", "'it'\\''s'" },
+        .{ "a 'b' *", "'a '\\''b'\\'' *'" },
+        .{ "", "''" },
+        .{ "a\rb", "'a\rb'" },
+        .{ "a\x1bb", "'a\x1bb'" },
+        .{ "caf\xc3\xa9", "'caf\xc3\xa9'" },
+    };
+    for (quoted_cases) |case| {
+        const line = try commandLine(a, "fx", &.{case[0]});
+        try testing.expectEqualStrings(case[1], line[3..]);
+    }
+    try testing.expectEqualStrings("'=sh' 'docs*'", try commandLine(a, "=sh", &.{"docs*"}));
+
+    // Fixed-seed fuzz over metacharacter-heavy and arbitrary bytes.
+    const alphabet = "aZ09_./:-=@+'\" \t\n\r*?[]{}~#!^%,$`\\;|&()<>\x00\x1b\x7f\xc3\xa9";
+    var prng = std.Random.DefaultPrng.init(0x2026_1229_51e7);
+    const rand = prng.random();
+    var buf: [32]u8 = undefined;
+    for (0..256) |iter| {
+        const len = rand.uintLessThan(usize, buf.len + 1);
+        for (buf[0..len]) |*slot| {
+            slot.* = if (iter < 192) alphabet[rand.uintLessThan(usize, alphabet.len)] else rand.int(u8);
+        }
+        const word = buf[0..len];
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expect(std.mem.startsWith(u8, line, "fx "));
+        const tok = line[3..];
+        const is_plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
+        if (is_plain) {
+            try testing.expectEqualStrings(word, tok);
+            continue;
+        }
+        try testing.expect(tok.len >= 2 and tok[0] == '\'' and tok[tok.len - 1] == '\'');
+        var decoded: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        while (i < tok.len - 1) {
+            if (tok[i] == '\'') {
+                try testing.expect(i + 4 <= tok.len - 1 and std.mem.eql(u8, tok[i .. i + 4], "'\\''"));
+                try decoded.append(a, '\'');
+                i += 4;
+            } else {
+                try decoded.append(a, tok[i]);
+                i += 1;
+            }
+        }
+        try testing.expectEqualStrings(word, decoded.items);
+    }
 }

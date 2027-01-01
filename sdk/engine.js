@@ -4,8 +4,9 @@
 import { maxCoreMessageBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
-import { googleApiKeySpec } from "./google.js";
+import { googleApiKeySpec, googlePlanSpec } from "./google.js";
 import { grokSubscription } from "./grok.js";
+import { hostFetch as credentialedFetch } from "./oauth.js";
 import { createSubscriptionAuthorizer, credentialMemory } from "./subscription.js";
 import { toolObservation } from "./tool-observation.js";
 
@@ -28,6 +29,7 @@ const maxUrlBytes = 16 * 1024;
 const unfinishedToolOutput = "fx stopped while this tool was running, so it may have partly run. Check its effects before running it again.";
 const maxModelCatalogBytes = 4 * 1024 * 1024;
 const maxModelCatalogEntries = 10_000;
+const chatModelTypes = new Set(["language", "router", "virtual"]);
 const transportActivityIntervalMs = 250;
 const maxUnreadEventBytes = 1024 * 1024;
 const maxUnreadEvents = 256;
@@ -43,6 +45,9 @@ const maxPromptImageDataBytes = 5 * 1024 * 1024;
 const maxPromptImagesDataBytes = 8 * 1024 * 1024;
 const maxPromptImageBytes = (maxPromptImageDataBytes / 4) * 3;
 const maxPromptImagesBytes = (maxPromptImagesDataBytes / 4) * 3;
+// Matches max_tool_images in src/core/images/image_data.zig.
+const maxToolResultImages = 8;
+const maxImageMimeTypeLength = 128;
 // Matches the native attachment table: one prompt's images or one checkpoint.
 const maxPendingAttachments = 8;
 const maxPendingAttachmentBytes = 8 * 1024 * 1024;
@@ -52,9 +57,11 @@ const maxCheckpointBytes = 4 * 1024 * 1024;
 const maxJournalBytes = 4 * 1024 * 1024;
 // The core's ACP reader drops frames over 8 MiB without a request id to answer
 // (jsonrpc frame_resource_byte_limit), so the SDK must never emit one. The
-// envelope allowance covers the method key and request id.
+// envelope allowance covers the JSON-RPC wrapper, trailing newline, worst-case
+// sessionId (255), turnId (128), yieldAt, inputId/inputAccepted, and per-image
+// stored SHA-256 names (up to maxPromptImages).
 const maxPromptFrameBytes = 8 * 1024 * 1024;
-const promptFrameEnvelopeBytes = 128;
+const promptFrameEnvelopeBytes = 2048;
 const maxSteeringMessageBytes = 64 * 1024;
 const maxSteeringMessages = 64;
 const maxSteeringQueueBytes = 1024 * 1024;
@@ -62,10 +69,21 @@ const maxSteeringQueueBytes = 1024 * 1024;
 // are marked truncated instead of dropped or sent whole.
 const maxToolStartInputBytes = 64 * 1024;
 
+// A model id as the core reads it, as the fx CLI reads FX_MODEL: the spaces
+// around it cut, and an id of only spaces names no model.
+function modelIdText(model) {
+  if (typeof model !== "string") return undefined;
+  const text = model.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+  return text === "" ? undefined : text;
+}
+
 function boundedString(value, name, maxBytes, required) {
   if (value === undefined && !required) return undefined;
   if (typeof value !== "string" || value.length === 0) {
     throw new TypeError(`${name} ${required ? "is required and " : ""}must be a non-empty string`);
+  }
+  if (value.includes("\0")) {
+    throw new TypeError(`${name} must not contain NUL bytes`);
   }
   if (encoder.encode(value).length > maxBytes) {
     throw new RangeError(`${name} exceeds the ${maxBytes} byte libfx limit`);
@@ -74,19 +92,19 @@ function boundedString(value, name, maxBytes, required) {
 }
 
 function validateGatewayChatUrl(value) {
-  if (value === undefined) return;
+  if (value === undefined) return undefined;
   boundedString(value, "gatewayChatUrl", maxUrlBytes, false);
   let url;
   try { url = new URL(value); } catch { throw new TypeError("gatewayChatUrl must be a valid URL"); }
-  if (url.username || url.password || url.hash) {
+  if (url.username || url.password || url.hash || url.href.includes("#")) {
     throw new TypeError("gatewayChatUrl must not contain credentials or a fragment");
   }
-  if (url.href === "https://ai-gateway.vercel.sh/v4/ai/language-model") return;
-  if (url.href === "https://ai-gateway.vercel.sh/v3/ai/language-model") return;
+  if (url.href === "https://ai-gateway.vercel.sh/v4/ai/language-model") return url.href;
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "localhost";
   if (url.protocol !== "http:" || !loopback || !url.port) {
     throw new TypeError("gatewayChatUrl must use the canonical Gateway or explicit loopback HTTP");
   }
+  return boundedString(url.href, "gatewayChatUrl", maxUrlBytes, true);
 }
 
 // Mirrors the kernel's ReasoningEffort.parse: "auto"/"adaptive"/"default" pick
@@ -146,51 +164,75 @@ export function normalizeModelChoice(options) {
   };
 }
 
+// Checks the observer given as `observe`, or as `hooks` (its deprecated name), and returns it
+// normalized, or undefined when neither is given. Error texts name the option the caller used.
+// Each property is read once, so an accessor can't show the checks one value and fx another.
+function normalizeObserve(options) {
+  const { observe, hooks } = options;
+  if (observe !== undefined && hooks !== undefined) {
+    throw new TypeError("pass observe or hooks, not both; hooks is the old name of observe");
+  }
+  const name = observe === undefined ? "hooks" : "observe";
+  const observer = observe === undefined ? hooks : observe;
+  if (observer === undefined) return undefined;
+  if (!observer || typeof observer !== "object" || Array.isArray(observer)) throw new TypeError(`${name} must be an object with onEvent()`);
+  const { onEvent, onError, captureContent, parent } = observer;
+  if (typeof onEvent !== "function") throw new TypeError(`${name} must be an object with onEvent()`);
+  if (onError !== undefined && typeof onError !== "function") throw new TypeError(`${name}.onError must be a function`);
+  if (captureContent !== undefined && typeof captureContent !== "boolean") throw new TypeError(`${name}.captureContent must be a boolean`);
+  const normalized = {
+    captureContent: captureContent === true,
+    onEvent: onEvent.bind(observer),
+    ...(onError === undefined ? {} : { onError: onError.bind(observer) }),
+    ...(parent === undefined ? {} : { parent: { ...parent } }),
+  };
+  if (normalized.parent !== undefined) {
+    for (const field of ["rootSessionId", "sessionId", "turnId", "callId"]) {
+      const id = normalized.parent[field];
+      if (typeof id !== "string" || id.length === 0 || id.length > 1024) throw new TypeError(`${name}.parent.${field} must be a bounded identity`);
+    }
+  }
+  return normalized;
+}
+
 export function normalizeAgentOptions(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError("createFxEngine() options must be an object");
   }
   const options = { ...value };
-  if (options.hooks !== undefined) {
-    const hooks = options.hooks;
-    if (!hooks || typeof hooks !== "object" || Array.isArray(hooks) || typeof hooks.onEvent !== "function") {
-      throw new TypeError("hooks must be an object with onEvent()");
-    }
-    if (hooks.onError !== undefined && typeof hooks.onError !== "function") throw new TypeError("hooks.onError must be a function");
-    if (hooks.captureContent !== undefined && typeof hooks.captureContent !== "boolean") throw new TypeError("hooks.captureContent must be a boolean");
-    options.hooks = {
-      captureContent: hooks.captureContent === true,
-      onEvent: hooks.onEvent.bind(hooks),
-      ...(hooks.onError === undefined ? {} : { onError: hooks.onError.bind(hooks) }),
-      ...(hooks.parent === undefined ? {} : { parent: { ...hooks.parent } }),
-    };
-    if (options.hooks.parent !== undefined) {
-      for (const name of ["rootSessionId", "sessionId", "turnId", "callId"]) {
-        if (typeof options.hooks.parent[name] !== "string" || options.hooks.parent[name].length === 0 || options.hooks.parent[name].length > 1024) throw new TypeError(`hooks.parent.${name} must be a bounded identity`);
-      }
-    }
-  }
+  // `observe` is the option's name. Both names normalize into the one `options.hooks` that the
+  // wire code reads, so the protocol with the core keeps its existing names.
+  const observer = normalizeObserve(options);
+  delete options.observe;
+  if (observer === undefined) delete options.hooks;
+  else options.hooks = observer;
   if (Object.hasOwn(options, "env")) {
     throw new TypeError("createFxEngine() does not accept env; pass apiKey and model directly");
   }
-  // Derived from the caller's provider every time, so normalizing again agrees.
+  // The definition replaces the caller's provider, so normalizing again
+  // (node.js does before the engine does) reads the provider once.
   const custom = options.provider !== null && typeof options.provider === "object"
     ? customProviderDefinition(options.provider)
     : undefined;
+  if (custom) options.provider = custom;
   if (!custom && options.provider !== undefined && options.provider !== "gateway" && !subscriptionProviders.has(options.provider) && !apiKeyProviders.has(options.provider)) {
-    throw new TypeError("provider must be \"gateway\", \"codex\", \"grok\", \"google\" or a custom provider { name, baseUrl }");
+    throw new TypeError("provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a custom provider { name, baseUrl }");
   }
   options.customProvider = custom;
   options.providerName = custom ? custom.name : options.provider;
   const subscription = subscriptionProviders.has(options.provider);
   const hostKeyProvider = apiKeyProviders.has(options.provider);
+  if (options.googlePlan !== undefined) {
+    if (typeof options.googlePlan !== "boolean") throw new TypeError("googlePlan must be a boolean");
+    if (options.provider !== "google") throw new TypeError('googlePlan needs provider "google"');
+  }
   // Gateway needs its key; every other provider runs on the host's credentials.
   options.apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, !subscription && !hostKeyProvider && !custom);
   if ((subscription || hostKeyProvider) && typeof options.credentials !== "function") {
     throw new TypeError(`provider "${options.provider}" needs a credentials() function`);
   }
   if (!subscription && !hostKeyProvider && !custom && options.credentials !== undefined) {
-    throw new TypeError("credentials needs provider \"codex\", \"grok\", \"google\" or a custom provider");
+    throw new TypeError("credentials needs provider \"google\", \"codex\", \"grok\" or a custom provider");
   }
   // An API key is never refreshed, so it has no onCredentials or refreshLock.
   for (const name of ["onCredentials", "refreshLock"]) {
@@ -200,21 +242,25 @@ export function normalizeAgentOptions(value) {
     if (options[name] !== undefined && typeof options[name] !== "function") throw new TypeError(`${name} must be a function`);
   }
   Object.assign(options, normalizeModelChoice(options));
-  // fx's default model is a Gateway id. Codex, Grok, Google, and a custom provider
+  // fx's default model is a Gateway id. Google, Codex, Grok, and a custom provider
   // name their own models, so each needs one, as the fx CLI asks for.
-  if (custom && options.model === undefined) throw new TypeError("a custom provider needs a model");
-  if ((subscription || hostKeyProvider) && options.model === undefined) {
+  if (custom && modelIdText(options.model) === undefined) throw new TypeError("a custom provider needs a model");
+  if ((subscription || hostKeyProvider) && modelIdText(options.model) === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
-  validateGatewayChatUrl(options.gatewayChatUrl);
+  options.gatewayChatUrl = validateGatewayChatUrl(options.gatewayChatUrl);
   if (options.resizeImage !== undefined && typeof options.resizeImage !== "function") {
     throw new TypeError("resizeImage must be a function");
   }
   if (options.sessionId !== undefined && options.sessionId !== null && !validSessionId(options.sessionId)) {
     throw new TypeError(`sessionId must be ${sessionIdRule}`);
   }
-  // A separate key, so normalizing these options again reads the caller's value.
-  if (options.modelCatalog !== undefined) options.modelCatalogBody = modelCatalogBody(options.modelCatalog);
+  // The checked catalog replaces the caller's, so normalizing these options
+  // again (node.js does before the engine does) reads no caller object.
+  if (options.modelCatalog !== undefined) {
+    options.modelCatalogBody = modelCatalogBody(options.modelCatalog);
+    options.modelCatalog = JSON.parse(options.modelCatalogBody);
+  }
   if (options.persistence !== undefined) {
     const persistence = options.persistence;
     if (!persistence || typeof persistence !== "object" ||
@@ -363,6 +409,12 @@ const rerunCallIds = Symbol("libfx.rerun");
 // again. Any other resume runs in a host that saw none of it. Never a
 // caller-visible option; `fx-harness.js` sets it.
 export const resumeOutputShown = Symbol.for("libfx.resumeOutputShown");
+// A resume after the host cut the turn off at its own deadline: a close, not a crash.
+export const resumeAfterCutoff = Symbol.for("libfx.resumeAfterCutoff");
+// A resume of a turn its host cancelled, as a durable session whose stored
+// cancel the last process never heard: the core ends the turn as cancelled
+// and sends nothing. Never a caller-visible option; `fx-harness.js` sets it.
+export const resumeCancelled = Symbol.for("libfx.resumeCancelled");
 
 function journalAppendError(cause) {
   const error = new Error("libfx journal append failed", { cause });
@@ -430,6 +482,13 @@ function validCursor(cursor) {
 
 function encodeJournalRecord(events) {
   return encoder.encode(JSON.stringify({ format: journalRecordFormat, events }));
+}
+
+function wellFormedJson(value) {
+  const raw = JSON.stringify(value);
+  if (raw === undefined) return undefined;
+  const clean = raw.replace(/\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, (match) => (match === "\\\\" ? match : "\uFFFD"));
+  return clean === raw ? raw : JSON.stringify(JSON.parse(clean));
 }
 
 function persistenceBytes(value, what) {
@@ -536,6 +595,7 @@ function agentEnvironment(options) {
   return {
     ...(options.apiKey === undefined ? {} : { AI_GATEWAY_API_KEY: options.apiKey }),
     ...(options.providerName === undefined ? {} : { FX_PROVIDER: options.providerName }),
+    ...(options.googlePlan === undefined ? {} : { FX_GOOGLE_PLAN: options.googlePlan ? "true" : "false" }),
     ...(options.customProvider === undefined ? {} : { FX_CONFIGURED_PROVIDERS: options.customProvider.json }),
     ...(options.model === undefined ? {} : { FX_MODEL: options.model }),
     ...(options.effort === undefined ? {} : { FX_EFFORT: options.effort }),
@@ -555,6 +615,8 @@ function agentRpcError(response) {
     error.code = data.code;
     error.model = data.model;
     error.capability = data.capability;
+  } else if (data?.code === "crash_loop") {
+    error.code = data.code;
   }
   return error;
 }
@@ -609,7 +671,7 @@ export async function listModels(options = {}) {
   const apiKey = boundedString(options.apiKey, "apiKey", maxApiKeyBytes, true);
   const fetchModels = options.fetch ?? globalThis.fetch?.bind(globalThis);
   if (typeof fetchModels !== "function") throw new TypeError("fetch is unavailable");
-  const response = await fetchModels("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
+  const response = await credentialedFetch(fetchModels)("https://ai-gateway.vercel.sh/coding-agent/v1/models", {
     method: "GET",
     headers: { authorization: `Bearer ${apiKey}` },
   });
@@ -635,7 +697,7 @@ export async function listModels(options = {}) {
   const ids = new Set();
   for (const entry of catalog.data) {
     if (!entry || typeof entry !== "object") continue;
-    if (typeof entry.type === "string" && entry.type.toLowerCase() !== "language") continue;
+    if (typeof entry.type === "string" && !chatModelTypes.has(entry.type.toLowerCase())) continue;
     if (typeof entry.id !== "string" || entry.id.length === 0) continue;
     if (encoder.encode(entry.id).length > maxModelBytes) continue;
     ids.add(entry.id);
@@ -713,8 +775,12 @@ function canonicalBase64ByteLength(value) {
   return groups * 3;
 }
 
+function validImageMimeType(mimeType) {
+  return typeof mimeType === "string" && mimeType.length > 0 && mimeType.length <= maxImageMimeTypeLength;
+}
+
 function requireImageMimeType(mimeType, index) {
-  if (typeof mimeType !== "string" || mimeType.length === 0 || mimeType.length > 128) {
+  if (!validImageMimeType(mimeType)) {
     throw new TypeError(`image prompt block ${index} requires a mimeType`);
   }
 }
@@ -733,37 +799,40 @@ function checkPromptImagesByteLength(byteLength) {
 
 // Pixel inputs carry a private source and byteLength until preparation;
 // reference-only inputs remain public image descriptors without pixel data.
+// Each property of the block is read once, so an accessor can't show the
+// checks one value and the prompt another.
 function normalizePromptImage(block, index) {
-  const sourceRef = normalizeImageSourceRef(block.sourceRef, `image prompt block ${index}`);
+  const { sourceRef: givenSourceRef, data, mimeType } = block;
+  const sourceRef = normalizeImageSourceRef(givenSourceRef, `image prompt block ${index}`);
   const reference = sourceRef === undefined ? {} : { sourceRef };
-  if (block.data === undefined && sourceRef !== undefined) {
-    requireImageMimeType(block.mimeType, index);
-    return { type: "image", mimeType: block.mimeType, ...reference };
+  if (data === undefined && sourceRef !== undefined) {
+    requireImageMimeType(mimeType, index);
+    return { type: "image", mimeType, ...reference };
   }
-  const size = blobByteLength(block.data);
+  const size = blobByteLength(data);
   if (size !== null) {
-    const mimeType = block.data.type;
-    if (block.mimeType !== undefined && block.mimeType !== mimeType) {
+    const blobType = data.type;
+    if (mimeType !== undefined && mimeType !== blobType) {
       throw new TypeError(`image prompt block ${index} mimeType disagrees with Blob.type`);
     }
-    requireImageMimeType(mimeType, index);
+    requireImageMimeType(blobType, index);
     if (!Number.isSafeInteger(size) || size <= 0) {
       throw new TypeError(`image prompt block ${index} requires a non-empty Blob with a valid size`);
     }
-    return { type: "image", source: "blob", data: block.data, mimeType, byteLength: size, ...reference };
+    return { type: "image", source: "blob", data, mimeType: blobType, byteLength: size, ...reference };
   }
-  if (typeof block.data === "string" && block.data.length > 0) {
-    requireImageMimeType(block.mimeType, index);
-    const byteLength = canonicalBase64ByteLength(block.data);
+  if (typeof data === "string" && data.length > 0) {
+    requireImageMimeType(mimeType, index);
+    const byteLength = canonicalBase64ByteLength(data);
     if (byteLength <= 0) throw new TypeError(`image prompt block ${index} requires canonical base64 data`);
-    return { type: "image", source: "base64", data: block.data, mimeType: block.mimeType, byteLength, ...reference };
+    return { type: "image", source: "base64", data, mimeType, byteLength, ...reference };
   }
-  const bytes = typeof block.data === "string" ? null : byteView(block.data);
+  const bytes = typeof data === "string" ? null : byteView(data);
   if (!bytes || bytes.byteLength === 0) {
     throw new TypeError(`image prompt block ${index} requires base64 data, bytes, or a Blob`);
   }
-  requireImageMimeType(block.mimeType, index);
-  return { type: "image", source: "bytes", data: bytes, mimeType: block.mimeType, byteLength: bytes.byteLength, ...reference };
+  requireImageMimeType(mimeType, index);
+  return { type: "image", source: "bytes", data: bytes, mimeType, byteLength: bytes.byteLength, ...reference };
 }
 
 // With deferImageLimits, byte limits apply after resizeImage instead.
@@ -772,9 +841,11 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
   if (!Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of prompt blocks");
   let imageCount = 0;
   let imageBytes = 0;
-  let prompt = input.map((block, index) => {
+  const normalizeBlock = (block, index) => {
     if (!block || typeof block !== "object") throw new TypeError(`prompt block ${index} must be an object`);
-    if (block.type === "image") {
+    // Each property is read once, as in normalizePromptImage.
+    const type = block.type;
+    if (type === "image") {
       const image = normalizePromptImage(block, index);
       imageCount += 1;
       if (imageCount > maxPromptImages) {
@@ -789,18 +860,24 @@ function normalizePromptInput(input, { deferImageLimits = false } = {}) {
       }
       return image;
     }
-    if (block.type === "text") {
-      if (typeof block.text !== "string") throw new TypeError(`text prompt block ${index} requires text`);
-      return { type: "text", text: block.text };
+    if (type === "text") {
+      const text = block.text;
+      if (typeof text !== "string") throw new TypeError(`text prompt block ${index} requires text`);
+      return { type: "text", text };
     }
-    if (block.type === "resource") {
-      const resource = block.resource || block;
-      if (typeof resource.uri !== "string") throw new TypeError(`resource prompt block ${index} requires uri`);
-      if (resource.text !== undefined && typeof resource.text !== "string") throw new TypeError(`resource prompt block ${index} text must be a string`);
-      return { type: "resource", resource: { uri: resource.uri, ...(resource.text === undefined ? {} : { text: resource.text }) } };
+    if (type === "resource") {
+      const { uri, text } = block.resource || block;
+      if (typeof uri !== "string") throw new TypeError(`resource prompt block ${index} requires uri`);
+      if (text !== undefined && typeof text !== "string") throw new TypeError(`resource prompt block ${index} text must be a string`);
+      return { type: "resource", resource: { uri, ...(text === undefined ? {} : { text }) } };
     }
-    throw new TypeError(`unsupported prompt block type: ${String(block.type)}`);
-  });
+    throw new TypeError(`unsupported prompt block type: ${String(type)}`);
+  };
+  // By index, as an Array subclass can make its own map() return anything,
+  // and a hole is read as the undefined it holds.
+  let prompt = [];
+  const length = input.length;
+  for (let index = 0; index < length; index += 1) prompt.push(normalizeBlock(input[index], index));
   if (!deferImageLimits) {
     if (imageBytes > maxPromptImagesBytes) {
       prompt = omitReferencedImageData(prompt);
@@ -901,14 +978,16 @@ function preparePromptImages(blocks) {
   });
 }
 
+// Each property is read once, so an accessor can't show the checks one value
+// and the prompt another.
 function resizedPromptImage(value, index) {
   const bytes = byteView(value?.bytes);
-  if (!bytes || bytes.byteLength === 0 || typeof value.mimeType !== "string" ||
-    value.mimeType.length === 0 || value.mimeType.length > 128) {
+  const mimeType = value?.mimeType;
+  if (!bytes || bytes.byteLength === 0 || !validImageMimeType(mimeType)) {
     throw new TypeError(`resizeImage must return non-empty bytes and a mimeType for image prompt block ${index}`);
   }
   // Copied because a hook may reuse its output buffer for the next image.
-  return { bytes: bytes.slice(), mimeType: value.mimeType };
+  return { bytes: bytes.slice(), mimeType };
 }
 
 // Reads Blob images and applies resizeImage, then checks the final byte and
@@ -983,6 +1062,12 @@ function toolSchemaHash(descriptors) {
   return hash.toString(16).padStart(8, "0");
 }
 
+// Matches max_tools, max_description_bytes, and max_schema_bytes in host_tool_runtime.zig.
+const maxHostTools = 1024;
+const maxHostToolDescriptionBytes = 64 * 1024;
+const maxHostToolSchemaBytes = 64 * 1024;
+const boundedUtf8Length = (text, max) => (text.length > max ? max + 1 : encoder.encode(text).length);
+
 // `tools` is an array of descriptors, or an object of descriptors keyed by
 // name. What `idempotent` and `writes` mean after a crash and for calls that
 // run together is modeled in `tests/tla/durable/ToolReplay.tla`, whose
@@ -990,14 +1075,22 @@ function toolSchemaHash(descriptors) {
 // `tests/tla/durable/ParallelBatch.tla`.
 function normalizeHostTools(value) {
   if (value === undefined) return { descriptors: [], executors: new Map() };
+  // A list is read by index, as an Array subclass can make its own methods
+  // return anything, and a keyed tool's fields once.
   let entries;
   if (Array.isArray(value)) {
-    entries = value;
+    const length = Number(value.length);
+    if (length > maxHostTools) throw new RangeError(`tools exceed the ${maxHostTools} tool libfx limit`);
+    entries = Array.from({ length }, (_, index) => value[index]);
   } else if (value && typeof value === "object") {
-    entries = Object.entries(value).map(([key, tool]) => {
+    const keys = Object.keys(value);
+    if (keys.length > maxHostTools) throw new RangeError(`tools exceed the ${maxHostTools} tool libfx limit`);
+    entries = keys.map((key) => {
+      const tool = value[key];
       if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
-      if (tool.name !== undefined && tool.name !== key) throw new TypeError(`tool ${key} has a different name: ${tool.name}`);
-      return { ...tool, name: key };
+      const fields = hostToolFields(tool);
+      if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
+      return { ...fields, name: key };
     });
   } else {
     throw new TypeError("tools must be an array or an object");
@@ -1005,6 +1098,7 @@ function normalizeHostTools(value) {
   const descriptors = [];
   const executors = new Map();
   const names = new Set();
+  let totalBytes = 0;
   for (const [index, tool] of entries.entries()) {
     if (!tool || typeof tool !== "object") throw new TypeError(`tool ${index} must be an object`);
     const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
@@ -1022,16 +1116,23 @@ function normalizeHostTools(value) {
       continue;
     }
     if (typeof description !== "string") throw new TypeError(`tool ${name} requires a description`);
+    const descriptionBytes = boundedUtf8Length(description, maxHostToolDescriptionBytes);
+    if (descriptionBytes > maxHostToolDescriptionBytes) throw new RangeError(`tool ${name} description exceeds the ${maxHostToolDescriptionBytes} byte libfx limit`);
     if (typeof execute !== "function") throw new TypeError(`tool ${name} requires execute()`);
     if (writes !== undefined && typeof writes !== "boolean") throw new TypeError(`tool ${name} writes must be a boolean`);
     if (idempotent !== undefined && typeof idempotent !== "boolean") throw new TypeError(`tool ${name} idempotent must be a boolean`);
     if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) {
       throw new TypeError(`tool ${name} requires an object inputSchema`);
     }
-    let schema;
-    try { schema = JSON.parse(JSON.stringify(inputSchema)); } catch {
+    let schemaJson;
+    try { schemaJson = JSON.stringify(inputSchema); if (typeof schemaJson !== "string") throw new TypeError(); } catch {
       throw new TypeError(`tool ${name} inputSchema must be JSON-serializable`);
     }
+    const schemaBytes = boundedUtf8Length(schemaJson, maxHostToolSchemaBytes);
+    if (schemaBytes > maxHostToolSchemaBytes) throw new RangeError(`tool ${name} inputSchema exceeds the ${maxHostToolSchemaBytes} byte libfx limit`);
+    totalBytes += descriptionBytes + schemaBytes;
+    if (totalBytes > maxPromptFrameBytes) throw new RangeError(`initialize frame exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+    const schema = JSON.parse(schemaJson);
     descriptors.push({
       name,
       description,
@@ -1048,25 +1149,35 @@ function normalizeHostTools(value) {
   return { descriptors, executors };
 }
 
+// What libfx reads of a host tool, each field read once.
+export function hostToolFields(tool) {
+  const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
+  return { name, description, inputSchema, execute, providerExecuted, writes, idempotent };
+}
+
 // The model catalog a host supplies, as the response body the core would
 // otherwise fetch: `{ data }` as AI Gateway returns it, or the entries alone.
+// The entries are read once, by JSON.stringify, and checked on what it wrote,
+// so an accessor can't show the checks one id and the core another.
 function modelCatalogBody(value) {
   const entries = Array.isArray(value) ? value : value?.data;
   if (!Array.isArray(entries)) throw new TypeError("modelCatalog must be an array of catalog entries or { data: [...] }");
-  if (entries.length > maxModelCatalogEntries) {
-    throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogEntries} entry libfx limit`);
-  }
-  for (const entry of entries) {
-    if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || entry.id === "") {
-      throw new TypeError("each modelCatalog entry needs a string id");
-    }
-  }
   let body;
   try { body = JSON.stringify({ object: "list", data: entries }); } catch {
     throw new TypeError("modelCatalog must be JSON-serializable");
   }
   if (encoder.encode(body).length > maxModelCatalogBytes) {
     throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogBytes} byte libfx limit`);
+  }
+  const written = JSON.parse(body).data;
+  if (!Array.isArray(written)) throw new TypeError("modelCatalog must be an array of catalog entries or { data: [...] }");
+  if (written.length > maxModelCatalogEntries) {
+    throw new RangeError(`modelCatalog exceeds the ${maxModelCatalogEntries} entry libfx limit`);
+  }
+  for (const entry of written) {
+    if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || entry.id === "") {
+      throw new TypeError("each modelCatalog entry needs a string id");
+    }
   }
   return body;
 }
@@ -1075,8 +1186,11 @@ export function normalizeInstructions(value) {
   let instructions;
   if (value === undefined) instructions = "";
   else if (typeof value === "string") instructions = value;
-  if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
-    instructions = value.filter(Boolean).join("\n\n");
+  else if (Array.isArray(value)) {
+    // Read once, by index, as an Array subclass can make its own every() or
+    // filter() answer anything.
+    const entries = Array.from({ length: value.length }, (_, index) => value[index]);
+    if (entries.every((entry) => typeof entry === "string")) instructions = entries.filter(Boolean).join("\n\n");
   }
   if (instructions === undefined) {
     throw new TypeError("instructions must be a string or an array of strings");
@@ -1087,44 +1201,55 @@ export function normalizeInstructions(value) {
   return instructions;
 }
 
-// `stored` maps an image's base64 data to its name in the image store, for
-// the images stored before the result goes to the core: their blocks carry
-// the name, so the core names them too.
-function hostToolContent(value, stored = null) {
+// A typed result is read once, each image by index, so an accessor can't show
+// the checks one value and the core another, and an Array subclass can't make
+// its own map() return anything. `typed` is what was read.
+function hostToolContent(value) {
   if (value?.type === "libfx.tool-result") {
-    if (typeof value.text !== "string" || !Array.isArray(value.images) || value.images.length > 8) {
-      throw new TypeError("invalid typed tool result");
-    }
-    let images = value.images.map((image) => {
-      if (image?.type !== "image") throw new TypeError("invalid tool image");
-      const sourceRef = normalizeImageSourceRef(image.sourceRef, "tool image");
-      const referenceOnly = image.data === undefined && sourceRef !== undefined;
-      if ((!referenceOnly && typeof image.data !== "string") || typeof image.mimeType !== "string" || image.mimeType.length === 0 || image.mimeType.length > 128 || (image.data?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
-        throw new TypeError("invalid tool image");
-      }
-      const data = !referenceOnly && image.data.length <= maxPromptImageDataBytes ? image.data : undefined;
-      return {
-        type: "image",
-        ...(data === undefined ? {} : { data }),
-        mimeType: image.mimeType,
-        ...(sourceRef === undefined ? {} : { sourceRef }),
-        ...(data !== undefined && stored?.has(data) ? { stored: stored.get(data) } : {}),
-      };
-    });
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
-    if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-    let content = JSON.stringify({ text: value.text, images });
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) {
-      images = omitReferencedImageData(images);
-      content = JSON.stringify({ text: value.text, images });
-    }
-    if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
-    return { content, rich: true, isError: value.isError === true, images };
+    const { text, images: givenImages, isError } = value;
+    if (typeof text !== "string" || !Array.isArray(givenImages)) throw new TypeError("invalid typed tool result");
+    const imageCount = givenImages.length;
+    if (imageCount > maxToolResultImages) throw new TypeError("invalid typed tool result");
+    const images = [];
+    for (let index = 0; index < imageCount; index += 1) images.push(hostToolImage(givenImages[index]));
+    const typed = { text, images, isError: isError === true };
+    return { ...typedToolContent(typed), typed };
   }
   if (typeof value === "string") return { content: value, rich: false };
   if (value === undefined) return { content: "null", rich: false };
   const encoded = JSON.stringify(value);
   return { content: encoded === undefined ? "null" : encoded, rich: false };
+}
+
+function typedToolContent({ text, images: given, isError }) {
+  let images = given;
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
+  if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
+  let content = wellFormedJson({ text, images });
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) {
+    images = omitReferencedImageData(images);
+    content = wellFormedJson({ text, images });
+  }
+  if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
+  return { content, rich: true, isError, images };
+}
+
+// One image of a typed tool result, each property read once.
+function hostToolImage(image) {
+  const { type, sourceRef: givenSourceRef, data: givenData, mimeType } = image ?? {};
+  if (type !== "image") throw new TypeError("invalid tool image");
+  const sourceRef = normalizeImageSourceRef(givenSourceRef, "tool image");
+  const referenceOnly = givenData === undefined && sourceRef !== undefined;
+  if ((!referenceOnly && typeof givenData !== "string") || !validImageMimeType(mimeType) || (givenData?.length > maxPromptImageDataBytes && sourceRef === undefined)) {
+    throw new TypeError("invalid tool image");
+  }
+  const data = !referenceOnly && givenData.length <= maxPromptImageDataBytes ? givenData : undefined;
+  return {
+    type: "image",
+    ...(data === undefined ? {} : { data }),
+    mimeType,
+    ...(sourceRef === undefined ? {} : { sourceRef }),
+  };
 }
 
 function checkpointBytes(value) {
@@ -1157,12 +1282,20 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   if (typeof runtimeFactory !== "function") throw new TypeError("createFxEngine() needs a runtimeFactory");
   const hostTools = normalizeHostTools(options.tools);
   const instructions = normalizeInstructions(options.instructions);
+  const initializeParams = {
+    protocolVersion: 1,
+    clientCapabilities: hostTools.descriptors.length || instructions ? { libfx: { tools: hostTools.descriptors, instructions } } : {},
+  };
+  const initializeFrame = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: initializeParams });
+  if (boundedUtf8Length(initializeFrame, maxPromptFrameBytes - 1) + 1 > maxPromptFrameBytes) {
+    throw new RangeError(`initialize frame exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+  }
   // Recorded in every checkpoint this agent saves, so a later one can tell
   // it continues with another libfx, other tools, or another model.
   const checkpointMeta = {
     libfxVersion: String(fxSdkApiVersion),
     toolSchemaHash: toolSchemaHash(hostTools.descriptors),
-    model: options.model ?? "",
+    model: modelIdText(options.model) ?? "",
   };
   const initialCheckpoint = checkpointBytes(options.checkpoint);
   // Checked before the core starts, and with the core's message, so both
@@ -1201,6 +1334,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     timestamp: Date.now(), contentCaptured: false, contentTruncated: false, data,
   });
   let activeTurn = null;
+  let activeTurnJournalEnded = false;
   let closing = false;
   let coreExitError = null;
   const isCurrentTurn = (turn) => turn && activeTurn === turn && !turn.cancelled && !closing;
@@ -1267,21 +1401,36 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : calls.filter((call) => onAmbiguous({ executionId: call.id, name: call.name, input: parsedToolInput(call.arguments) }) === "rerun").map((call) => call.id);
     return { rerun, answered: calls.filter((call) => !rerun.includes(call.id)) };
   };
+  const withResumable = (fn) => {
+    const prev = [resumable, ambiguousCalls];
+    resumable = false;
+    try { return fn(); } catch (error) { if (!activeTurn) [resumable, ambiguousCalls] = prev; throw error; }
+  };
   // Continues the open turn: the calls it left running run again or are
   // answered as possibly run, and each answered one ends for the turn's
   // viewers as it does for the model. Modeled in
-  // `tests/tla/durable/Resumption.tla`.
+  // `tests/tla/durable/Resumption.tla`. A turn its host cancelled runs no
+  // call again, so it asks about none and shows none ended, as when the
+  // journal holds the cancel and the core reports no running calls.
   const resumeOpenTurn = (promptOptions) => {
+    if (promptOptions[resumeCancelled] === true) {
+      ambiguousCalls = [];
+      return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: [] }));
+    }
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
-  // Follow-ups waiting for the turn ahead of them, oldest first.
+  // Follow-ups waiting for the turn ahead of them, oldest first. Once
+  // `close()` begins, none is queued or starts, and no prompt or resume
+  // either: the turn it cancels still ends before `closing` is set.
   const followUps = [];
+  let closeBegun = false;
+  let closePromise = null;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
   // of any the journal held: those have no caller, so each waits for
   // `resume()` to start it, oldest first.
   const runNextFollowUp = (resuming = false) => {
-    if (activeTurn || closing || journalFailure) return;
+    if (activeTurn || closing || closeBegun || journalFailure) return;
     const index = followUps.findIndex((entry) => (entry.held === true) === resuming);
     if (index < 0) return;
     const [next] = followUps.splice(index, 1);
@@ -1306,13 +1455,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // turn for another agent, so this one stores nothing more.
   let handedOff = false;
   const handedOffError = () => new Error("this agent handed its session off; open it again to continue");
-  // Input events (`accepted:<id>`, `withdrawn:<id>`) once stored, and the
-  // steer and withdraw calls waiting for them, which resolve only then
-  // (`tests/tla/durable/Inbox.tla`).
-  const durableInputs = new Set();
+  // Stored input events and taken steers, scoped by turn sequence (0 for
+  // follow-ups), plus waiters (`tests/tla/durable/Inbox.tla`).
+  let turnSeq = 0;
+  const durableInputs = new Map([[0, new Map()]]);
   const inputWaiters = new Map();
-  const waitForInput = (key) => {
-    if (durableInputs.delete(key)) return Promise.resolve();
+  const waitForInput = (key, seq = 0) => {
+    key = `${seq}:${key}`;
+    const error = durableInputs.get(seq)?.get(key);
+    if (durableInputs.get(seq)?.delete(key)) return error ? Promise.reject(error) : Promise.resolve();
     if (journalFailure) return Promise.reject(journalFailure);
     return new Promise((resolve, reject) => {
       const waiters = inputWaiters.get(key) ?? [];
@@ -1320,13 +1471,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       inputWaiters.set(key, waiters);
     });
   };
-  const settleInputs = (batch) => {
+  const settleInput = (key, error = null, seq) => {
+    key = `${seq}:${key}`;
+    const waiters = inputWaiters.get(key);
+    if (!waiters) return durableInputs.get(seq)?.set(key, error);
+    for (const waiter of waiters) error ? waiter.reject(error) : waiter.resolve();
+    inputWaiters.delete(key);
+  };
+  const settleInputs = (batch, error, seq = activeTurn?.seq) => {
     for (const event of batch) {
-      if (event.type !== "input_accepted" && event.type !== "input_withdrawn") continue;
-      const key = `${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`;
-      durableInputs.add(key);
-      for (const waiter of inputWaiters.get(key) ?? []) waiter.resolve();
-      inputWaiters.delete(key);
+      if (event?.type !== "input_accepted" && event?.type !== "input_withdrawn") continue;
+      settleInput(`${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`, error, event.type === "input_accepted" && event.data?.kind === "follow_up" ? 0 : seq);
     }
   };
   const rejectInputWaiters = (keys, error) => {
@@ -1345,14 +1500,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const queueJournalEvents = (events, barrier = false) => {
     if (journalFailure || !Array.isArray(events) || events.length === 0) return;
     if (handedOff) {
-      // The agent that opens the session next decides about these inputs.
-      const dropped = events
-        .filter((event) => event?.type === "input_accepted" || event?.type === "input_withdrawn")
-        .map((event) => `${event.type === "input_accepted" ? "accepted" : "withdrawn"}:${event.data?.id}`);
-      rejectInputWaiters(dropped, handedOffError());
+      // The agent that opens the session next decides about these inputs; a
+      // call waiting for one fails, now or once it starts to wait.
+      settleInputs(events, handedOffError());
       return;
     }
-    journalQueue.push(...events);
+    if (activeTurn && events.some((event) => event?.type === "turn_committed" || event?.type === "turn_progress_cleared")) {
+      activeTurnJournalEnded = true;
+    }
+    journalQueue.push({ events, seq: activeTurn?.seq });
     // A caller waits for its steer or withdrawal to be stored, and a turn's
     // result for the turn's end or yield.
     if (barrier || events.some((event) => waitedForEvents.has(event?.type))) journalBarrier = true;
@@ -1373,15 +1529,16 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     journalQueue = [];
     const barrier = journalBarrier;
     journalBarrier = false;
-    emit("journal.append", { events: batch.length, barrier });
+    const events = batch.flatMap((entry) => entry.events);
+    emit("journal.append", { events: events.length, barrier });
     let appended;
     try {
-      appended = Promise.resolve(journal.append(batch, barrier));
+      appended = Promise.resolve(journal.append(events, barrier));
     } catch (error) {
       appended = Promise.reject(error);
     }
     const settled = appended.then(() => {
-      settleInputs(batch);
+      for (const entry of batch) settleInputs(entry.events, null, entry.seq);
     }, (error) => {
       // Later events would leave a gap after the failed batch.
       journalQueue = [];
@@ -1390,6 +1547,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       emit("journal.error", { error: error instanceof Error ? error.name : "Error" });
       journalHook("journal.error", { error: error instanceof Error ? error.name : "Error", fenced: error?.code === "FX_FENCED" || error?.cause?.code === "FX_FENCED" });
       rejectInputWaiters([...inputWaiters.keys()], journalFailure);
+      // No turn starts after a failed append, so a queued follow-up fails now.
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(reportJournalFailure());
       // Nothing the turn does from here can be saved, and after a fence the
       // session has another owner: stop the turn and its effects now.
       activeTurn?.cancel();
@@ -1441,14 +1600,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // The turn's last records may still be in flight; count them first.
       await journalSettled();
       // A save begun before close() finishes; close() waits for it.
-      if (activeTurn) return;
+      if (activeTurn || closing || handedOff || journalFailure) return;
       if (bytesSinceCheckpoint === 0 || (!force && bytesSinceCheckpoint < checkpointAfterBytes)) return;
       const response = await request("libfx/snapshot", { sessionId, checkpointMeta });
       const id = response?.snapshotAttachment;
       if (!Number.isSafeInteger(id) || id <= 0) return;
       const bytes = runtime.takeAttachment?.(id);
       // The core took it after every event this agent stored, and no later.
-      if (!(bytes instanceof Uint8Array) || response.atSeq !== appendedSeq) return;
+      if (!(bytes instanceof Uint8Array) || response.atSeq !== appendedSeq || activeTurn || closing || handedOff || journalFailure) return;
       const through = journalHead;
       const covered = bytesSinceCheckpoint;
       await persistence.saveCheckpoint({ through, data: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
@@ -1464,11 +1623,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const providerAuth = subscriptionProviders.has(options.provider)
     ? createSubscriptionAuthorizer([codexSubscription, grokSubscription], { credentials: options.credentials, onCredentials: options.onCredentials, refreshLock: options.refreshLock, fetch: hostFetch, memory: options[credentialMemory] })
     : options.provider === "google"
-      ? createSubscriptionAuthorizer([googleApiKeySpec(() => sessionId)], { credentials: options.credentials, fetch: hostFetch })
+      ? createSubscriptionAuthorizer(
+        [options.googlePlan === true ? googlePlanSpec(() => sessionId) : googleApiKeySpec(() => sessionId)],
+        { credentials: options.credentials, fetch: hostFetch },
+      )
       : options.customProvider && options.credentials
         ? createSubscriptionAuthorizer([customProviderSpec(options.customProvider, () => sessionId)], { credentials: options.credentials, fetch: hostFetch })
         : null;
-  const transportFetch = async (input, init = {}) => {
+  // The engine's requests carry its credential, such as AI Gateway's key in
+  // Authorization, and a 307 or 308 would send their body on. None follows a
+  // redirect: the core takes the 3xx as a refused request, and a browser's
+  // opaque redirect, status 0, as a failed one.
+  const transportFetch = async (input, sent = {}) => {
+    const init = { ...sent, redirect: "manual" };
     const method = String(init.method ?? input?.method ?? "GET").toUpperCase();
     let endpoint = String(input?.url ?? input);
     let path = null;
@@ -1491,7 +1658,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       emit("transport.start", { attempt, method, endpoint, model: options.model });
       try {
         if (activeTurn?.cancelled) {
-          runtime.abortHostEffects();
+          if (!closing && runtime.cancelHostFetch) runtime.cancelHostFetch();
+          else runtime.abortHostEffects();
           throw new DOMException("Aborted", "AbortError");
         }
         if (!hostFetch) throw new TypeError("fetch is unavailable");
@@ -1516,6 +1684,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         emit("transport.error", { attempt, elapsedMs, error: errorName });
         if (init.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (attemptIndex === 1) throw error;
+        // A redirect refused a request that carries a credential, such as a
+        // token refresh. A retry would send that credential again.
+        if (error?.code === "LIBFX_REDIRECT_REFUSED") throw error;
         emit("transport.retry", {
           attempt,
           nextAttempt: attempt + 1,
@@ -1531,7 +1702,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // result reaches the core, as a prompt's do, so the session's records name
   // them. The tool has already run, so an image the store refuses is not
   // lost: it stays in the result, and the records hold it inline.
-  const storedToolContent = async (value) => {
+  const storedToolContent = async (value, stopped) => {
+    if (stopped()) return null;
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
     const stored = new Map();
@@ -1541,6 +1713,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // Data that is not base64 is the core's to refuse.
       try { bytes = base64ToBytes(image.data); } catch { continue; }
       const name = await imageName(bytes);
+      if (stopped()) return null;
       try {
         await imageStorage.put(name, bytes);
         stored.set(image.data, name);
@@ -1548,8 +1721,13 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         // Not stored: the result keeps the image, and the records hold it
         // inline.
       }
+      if (stopped()) return null;
     }
-    return stored.size ? hostToolContent(value, stored) : normalized;
+    if (!stored.size) return normalized;
+    // Stored images carry their names, so the core names them too.
+    const { typed } = normalized;
+    const images = typed.images.map((image) => (image.data !== undefined && stored.has(image.data) ? { ...image, stored: stored.get(image.data) } : image));
+    return typedToolContent({ ...typed, images });
   };
   const executeHostTool = async (name, input, requestedSessionId, toolCallId) => {
     const execute = hostTools.executors.get(name);
@@ -1565,6 +1743,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let onAbort;
     const aborted = new Promise((resolve) => { onAbort = () => resolve(); });
     controller.signal.addEventListener("abort", onAbort, { once: true });
+    const stopped = () => controller.signal.aborted || !isCurrentTurn(turn);
+    const storeResult = (result) => {
+      const storing = storedToolContent(result, stopped);
+      storing.catch(() => {});
+      return Promise.race([storing, aborted]);
+    };
     let content = "";
     let rich = false;
     let isError = false;
@@ -1583,17 +1767,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         });
       });
       const value = await Promise.race([execution, aborted]);
-      if (!controller.signal.aborted) {
-        const normalized = await storedToolContent(value);
+      if (!stopped()) {
+        const normalized = await storeResult(value);
+        if (!normalized || stopped()) return { content: "", isError: false, rich: false, cancelled: true };
         content = normalized.content;
         rich = normalized.rich;
         isError = normalized.isError === true;
       }
     } catch (error) {
       isError = true;
-      if (error?.toolResult?.type === "libfx.tool-result") {
+      if (!stopped() && error?.toolResult?.type === "libfx.tool-result") {
         try {
-          const normalized = await storedToolContent(error.toolResult);
+          const normalized = await storeResult(error.toolResult);
+          if (!normalized || stopped()) return { content: "", isError: true, rich: false, cancelled: true };
           content = normalized.content;
           rich = normalized.rich;
         } catch {
@@ -1637,8 +1823,15 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const send = (message) => {
     if (closing) throw new Error("fx agent is closing");
     emit("acp.send", { message });
-    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new Error("Cancelled");
-    runtime.write(`${JSON.stringify(message)}\n`);
+    // A cancelled turn sends no prompt, except the resume that ends it as
+    // cancelled, which asks the model nothing.
+    if (message.method === "session/prompt" && activeTurn?.cancelled && message.params?._meta?.fx?.cancelled !== true) throw new Error("Cancelled");
+    const frame = `${wellFormedJson(message)}\n`;
+    if (message.method === "session/prompt" && encoder.encode(frame).length > maxPromptFrameBytes) {
+      runtime.discardAttachments?.();
+      throw new RangeError(`prompt exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+    }
+    runtime.write(frame);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
   const request = (method, params = {}) => new Promise((resolve, reject) => {
@@ -1689,12 +1882,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     return named;
   }
-  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false) => {
+  const sendPrompt = (blocks, resuming = false, followUp = null, turnId = null, rerun = [], yieldAt = undefined, outputShown = false, hostStopped = false, cancelledResume = false) => {
     // A journaled turn given a time to stop at yields before its first model
     // request after it, keeping the turn open.
     const stopAt = journal && yieldAt !== undefined ? { yieldAt } : {};
     if (resuming) {
-      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...stopAt } } });
+      return request("session/prompt", { sessionId, prompt: [], _meta: { fx: { continueRecovery: true, ...(outputShown ? {} : { freshOutput: true }), ...(rerun.length ? { rerun } : {}), ...(hostStopped ? { hostStopped: true } : {}), ...(cancelledResume ? { cancelled: true } : {}), ...stopAt } } });
     }
     const images = blocks.filter((block) => block.type === "image" && block.bytes !== undefined);
     const ids = images.length ? attachBytes(images.map((block) => block.bytes)) : [];
@@ -1718,19 +1911,26 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   runtime.exited.then((code) => {
     hookScopes.clear();
     closing = true;
-    // An agent whose core exited writes nothing more.
-    if (journal) void closeJournal().catch(() => {});
     const error = runtime.error ?? new Error(`fx-core exited with code ${code} before completing the ACP request`);
     coreExitError = error;
-    activeTurn?.failImagePrep(error);
+    // No turn starts after an exit, so a queued follow-up never runs.
+    for (const entry of followUps.splice(0)) entry.rejectTurn?.(error);
+    const turn = activeTurn;
+    turn?.failImagePrep(error);
     for (const waiter of pending.values()) waiter.reject(error);
     pending.clear();
     emit("runtime.exit", { code });
+    // An agent whose core exited writes nothing more. Once its turn and
+    // journal end, no input event can come.
+    void Promise.all([
+      turn?.result?.catch(() => {}),
+      journal ? closeJournal().catch(() => {}) : null,
+    ]).then(() => rejectInputWaiters([...inputWaiters.keys()], error));
   });
   runtime.setLineHandler((message, size) => {
     if (message.method === "libfx/hook") {
       if (message.params?.rootSessionId === sessionId && message.params?.version === 1) {
-        if (message.params.type === "turn.end" && handedOff) message.params.data.handoff = true;
+        if (message.params.type === "turn.end" && handedOff && !activeTurnJournalEnded) message.params.data.handoff = true;
         hook(message.params);
       }
       return;
@@ -1795,14 +1995,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (message.error) waiter.reject(agentRpcError(message.error)); else waiter.resolve(message.result);
   }
   try {
-    await request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {
-        ...(hostTools.descriptors.length || instructions
-          ? { libfx: { tools: hostTools.descriptors, instructions } }
-          : {}),
-      },
-    });
+    await request("initialize", initializeParams);
 
     const loaded = persistence ? await loadPersistence(persistence) : null;
     const requestedSessionId = options.sessionId ?? null;
@@ -1912,7 +2105,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // Resolves once every record the session started has landed: a
       // turn's result does not wait for its last ones.
       settled() {
-        return journal ? journalSettled() : Promise.resolve();
+        return journal ? journalSettled().then(() => checkpointing) : Promise.resolve();
       },
       // Saves a checkpoint now, at a turn's end or where it yielded, whatever
       // has accumulated since the last; resolves once it is stored or skipped.
@@ -1938,7 +2131,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * without running it again.
      */
     prompt(input, promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");
@@ -1946,16 +2139,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (turnId !== undefined && !validTurnId(turnId)) throw new TypeError(`turnId must be ${turnIdRule}`);
       checkOnAmbiguous(promptOptions.onAmbiguous);
       if (turnId !== undefined && journal) {
-        if (resumable && turnId === openTurnId) {
-          resumable = false;
-          return resumeOpenTurn(promptOptions);
-        }
+        if (resumable && turnId === openTurnId) return withResumable(() => resumeOpenTurn(promptOptions));
         if (turnId === lastTurnId) return endedTurn(turnId);
       }
       // A new prompt ends a turn the last process left open as interrupted.
-      resumable = false;
-      ambiguousCalls = [];
-      return normalizeTurn(startTurn(input, { ...promptOptions, turnId: turnId ?? `turn_${crypto.randomUUID()}` }));
+      return withResumable(() => {
+        ambiguousCalls = [];
+        return normalizeTurn(startTurn(input, { ...promptOptions, turnId: turnId ?? `turn_${crypto.randomUUID()}` }));
+      });
     },
     /**
      * Continues the turn the last process left open, with no new input, and
@@ -1965,15 +2156,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * unless `onAmbiguous(call)` returns "rerun" for them.
      */
     resume(promptOptions = {}) {
-      if (closing) throw new Error("fx agent is closed");
+      if (closing || closeBegun) throw new Error("fx agent is closed");
       if (journalFailure) throw reportJournalFailure();
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");
       checkOnAmbiguous(promptOptions.onAmbiguous);
-      if (resumable) {
-        resumable = false;
-        return resumeOpenTurn(promptOptions);
-      }
+      if (resumable) return withResumable(() => resumeOpenTurn(promptOptions));
       // With no open turn, the follow-ups the journal held are the work left.
       const next = followUps.find((entry) => entry.held);
       if (!next) return null;
@@ -1993,7 +2181,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * journal holds it.
      */
     followUp(input) {
-      if (closing) return Promise.reject(new Error("fx agent is closed"));
+      if (closing || closeBegun) return Promise.reject(new Error("fx agent is closed"));
       if (journalFailure) return Promise.reject(reportJournalFailure());
       if (handedOff) return Promise.reject(handedOffError());
       let text;
@@ -2045,22 +2233,26 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       run.then(settle, settle);
       return run;
     },
-    async close() {
+    close() { return (closePromise ??= (async () => {
       hookScopes.clear();
       if (closing) {
         await runtime.exited;
         if (journal) await closeJournal();
         return;
       }
+      // No follow-up starts once close begins, not even when the turn it
+      // waits for ends below. A journal keeps an accepted one; the next
+      // `resume()` runs it.
+      closeBegun = true;
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       const turn = activeTurn;
-      turn?.cancel();
+      // cancel() already aborted tools and host effects; finish shutting down.
+      try { turn?.cancel(); } catch {}
+      if (turn?.cancelFailed && !closing) { closing = true; runtime.closeStdin(); }
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
-      closing = true;
-      // A journal keeps these; the next `resume()` runs them.
-      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
-      runtime.closeStdin();
+      if (!closing) { closing = true; runtime.closeStdin(); }
       await runtime.exited;
       // Every append the session started has landed, or close reports why.
       if (journal) {
@@ -2073,7 +2265,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         await closeJournal();
         if (failure) throw failure;
       }
-    },
+    })()); },
   };
   return agent;
 
@@ -2084,8 +2276,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const started = new Set();
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
+        // The core sends libfx no context notice, so every chunk is text to
+        // show (src/acp/prompt.zig pushContextNotice).
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        if (!delta) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {
@@ -2130,8 +2324,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       id: rawTurn.id ?? null,
       cancel(cancelOptions) { rawTurn.cancel(cancelOptions); },
       steer(input, id) {
-        if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
-        return rawTurn.steer(normalizeSteeringInput(input), id);
+        try {
+          if (id !== undefined && !validTurnId(id)) throw new TypeError(`steer id must be ${turnIdRule}`);
+          return rawTurn.steer(normalizeSteeringInput(input), id);
+        } catch (error) {
+          return Promise.reject(error);
+        }
       },
       withdraw(id) { return rawTurn.withdraw(id); },
       yield() { return rawTurn.yield(); },
@@ -2223,46 +2421,80 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let pendingSteeringCount = 0;
     let pendingSteeringBytes = 0;
     // This turn's steers: whether each reached the core, or was withdrawn first.
+    const seq = ++turnSeq;
+    let calls = 0;
     const steers = new Map();
     const withdrawnSteer = (id) => Object.assign(new Error("steer was withdrawn"), { code: "FX_STEER_WITHDRAWN", id });
+    // A steer settles once the core takes it, and with a journal once that is
+    // stored; the turn's end hands back one it never took
+    // (`tests/tla/sdk/DurableSteer.tla` HandBack).
+    const handedBackSteer = () => new Error("the turn ended before it took the steer");
+    const takenSteer = (id, local) => (
+      local.withdrawn ? Promise.reject(withdrawnSteer(id))
+        : local.taken ? Promise.resolve()
+          : finished ? Promise.reject(handedBackSteer())
+            : waitForInput(`taken:${id}`, seq)
+    ).then(() => journal && waitForInput(`accepted:${id}`, seq));
+    const forgetSteer = () => {
+      if (finished && calls === 0) durableInputs.delete(seq);
+    };
+    // Keep this turn's stored inputs until the turn and its steer/withdraw
+    // calls finish.
+    const readsInputs = (call) => {
+      calls++;
+      return call.finally(() => {
+        if (--calls === 0) forgetSteer();
+      });
+    };
     const startSteer = (id, text) => {
       if (finished || cancelled || activeTurn !== turn) {
         return Promise.reject(new Error("no prompt is running"));
       }
       if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
-      const local = { sent: false, withdrawn: false };
+      // A steer id names one input of the turn, as the journal folds a turn's
+      // inputs (`src/core/agent/runtime/journal.zig` input_accepted): open,
+      // taken, or withdrawn, it is free again only in the next turn.
+      if (steers.has(id)) return Promise.reject(new Error("Invalid or repeated input id"));
+      const bytes = resolvePromptStart ? encoder.encode(text).length : 0;
+      if (resolvePromptStart && (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes)) {
+        return Promise.reject(new Error("steering queue is full"));
+      }
+      const local = { sent: false, withdrawn: false, taken: false };
       steers.set(id, local);
+      // A steer refused before the core accepted it holds no id in the turn.
+      const refused = (error) => {
+        if (steers.get(id) === local) steers.delete(id);
+        throw error;
+      };
       const apply = () => {
-        if (local.withdrawn) return Promise.resolve({ id, withdrawn: true });
         if (finished || cancelled || activeTurn !== turn) {
           return Promise.reject(new Error("no prompt is running"));
         }
         if (closing) return Promise.reject(coreExitError ?? new Error("fx agent is closing"));
+        local.sent = true;
+        let sent;
         try {
-          local.sent = true;
-          const accepted = () => (journal ? waitForInput(`accepted:${id}`) : Promise.resolve());
-          if (typeof runtime.steer === "function") {
-            runtime.steer(text, id);
-            // The web core accepts it when it takes it at the next boundary,
-            // and shows where it joined the turn then.
-            return accepted().then(() => ({ id }), (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)));
-          }
-          return request("libfx/steer", { sessionId, text, id }).then(accepted).then(() => ({ id }));
+          sent = typeof runtime.steer === "function"
+            ? Promise.resolve(runtime.steer(text, id))
+            : request("libfx/steer", { sessionId, text, id });
         } catch (error) {
-          return Promise.reject(error);
+          sent = Promise.reject(error);
         }
+        return readsInputs(sent.then(() => takenSteer(id, local), refused).then(
+          () => ({ id }),
+          (error) => (error?.code === "FX_STEER_WITHDRAWN" ? { id, withdrawn: true } : Promise.reject(error)),
+        ));
       };
       if (!resolvePromptStart) return apply();
-      const bytes = encoder.encode(text).length;
-      if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-        return Promise.reject(new Error("steering queue is full"));
-      }
       pendingSteeringCount++;
       pendingSteeringBytes += bytes;
       return promptStarted.then((started) => {
+        // Withdrawn during image preparation: it never reached the core.
+        if (local.withdrawn) return { id, withdrawn: true };
         if (coreExitError && !cancelled) throw coreExitError;
         return started === true ? apply() : Promise.reject(started instanceof Error ? started : new Error("no prompt is running"));
-      }).finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
+      }).catch((error) => (local.sent ? Promise.reject(error) : refused(error)))
+        .finally(() => { pendingSteeringCount--; pendingSteeringBytes -= bytes; });
     };
     const toolControllers = new Set();
     let finished = false;
@@ -2286,10 +2518,18 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         : Promise.resolve().then(send);
     };
     const turn = {
+      seq,
       // The host's id: the one it gave, or for a resumed turn, the one the
       // turn started with.
       id: resuming ? openTurnId : promptOptions.turnId ?? null,
       push(update, size = encoder.encode(JSON.stringify(update)).length) {
+        // The core names each steer it takes, also in a cancelled turn.
+        const takenId = update?.sessionUpdate === "user_message_chunk" && update._meta?.fx?.steering?.inputId;
+        const taken = steers.get(takenId);
+        if (taken) {
+          taken.taken = true;
+          settleInput(`taken:${takenId}`, null, seq);
+        }
         if (cancelled || finished) { discardedBytes += size; return; }
         if (size > maxCoreMessageBytes) throw new RangeError("core output message exceeds 64 MiB");
         if (queue.length && (queue.length >= maxUnreadEvents || size > maxUnreadEventBytes - queuedBytes)) {
@@ -2318,8 +2558,9 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         resolvePromptStart?.(true);
         resolvePromptStart = null;
       },
-      // Resolves `{ id }` once the steer is accepted: in a journaled session,
-      // once its acceptance is stored. The promise carries `id` at once.
+      // Resolves `{ id }` once the turn takes the steer, `{ id, withdrawn:
+      // true }` after `withdraw()`, and rejects when the turn ends first. The
+      // promise carries `id` at once.
       steer(text, id = `in_${crypto.randomUUID()}`) {
         const steered = startSteer(id, text).then((value) => value ?? { id });
         steered.id = id;
@@ -2328,22 +2569,24 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // 'withdrawn' when the model never saw the steer, else 'already_placed'.
       withdraw(id) {
         const local = steers.get(id);
-        if (!local) return Promise.resolve("already_placed");
+        if (!local || finished) return Promise.resolve("already_placed");
         if (!local.sent) {
           local.withdrawn = true;
           return Promise.resolve("withdrawn");
         }
-        if (typeof runtime.withdrawSteering === "function") {
-          if (!runtime.withdrawSteering(id)) return Promise.resolve("already_placed");
+        const withdrawn = () => {
           local.withdrawn = true;
-          rejectInputWaiters([`accepted:${id}`], withdrawnSteer(id));
-          return Promise.resolve("withdrawn");
-        }
-        return request("libfx/withdraw", { sessionId, id }).then(async (response) => {
-          if (response?.result !== "withdrawn") return "already_placed";
-          if (journal) await waitForInput(`withdrawn:${id}`);
+          rejectInputWaiters([`${seq}:taken:${id}`], withdrawnSteer(id));
           return "withdrawn";
-        });
+        };
+        if (typeof runtime.withdrawSteering === "function") {
+          return Promise.resolve(runtime.withdrawSteering(id) ? withdrawn() : "already_placed");
+        }
+        return readsInputs(request("libfx/withdraw", { sessionId, id }).then(async (response) => {
+          if (response?.result !== "withdrawn") return "already_placed";
+          if (journal) await waitForInput(`withdrawn:${id}`, seq);
+          return withdrawn();
+        }));
       },
       // Stops the turn at its next safe point: it ends "yielded", and resume()
       // or the next agent continues it. Resolves once the core has the request.
@@ -2379,9 +2622,21 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         runtime.closeSteering?.();
         resumeOutput?.();
         resumeOutput = null;
-        if (!closing) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-        for (const controller of toolControllers) controller.abort();
-        runtime.abortHostEffects();
+        let sent = false;
+        try {
+          if (!closing) { send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }); sent = true; }
+        } finally {
+          if (!sent) turn.cancelFailed = true;
+          for (const controller of toolControllers) controller.abort();
+          // The native core ends its side of the turn's open model request
+          // itself, once it takes the cancel and marks the turn cancelling, so
+          // the request's end ends the turn cancelled
+          // (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+          // AbortFirst): the host aborts only its own fetch. The web core reads
+          // no message while its request is open, so the host ends the request.
+          if (sent && runtime.cancelHostFetch) runtime.cancelHostFetch();
+          else runtime.abortHostEffects();
+        }
       },
       [Symbol.asyncIterator]() {
         if (iteratorTaken) throw new Error("a turn has only one event consumer");
@@ -2410,8 +2665,10 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       turn.result = Promise.resolve({ stopReason: "cancelled" });
       return turn;
     }
+    durableInputs.set(seq, new Map());
     activeTurn = turn;
-    runtime.openSteering?.();
+    activeTurnJournalEnded = false;
+    runtime.openSteering?.(resuming);
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
@@ -2438,8 +2695,16 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         return sendPrompt(prepared, false, followUp, turn.id, [], yieldAt);
       });
     } else {
-      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true); } catch (error) { response = Promise.reject(error); }
+      try { response = sendPrompt(prompt, resuming, followUp, turn.id, promptOptions[rerunCallIds] ?? [], yieldAt, promptOptions[resumeOutputShown] === true, promptOptions[resumeAfterCutoff] === true, promptOptions[resumeCancelled] === true); } catch (error) { response = Promise.reject(error); }
     }
+    // A turn that ended is skipped when a retried prompt names it; a
+    // handed-off turn stays open for the next agent unless its end already
+    // reached the journal before the handoff arrived.
+    const noteTurnEnded = () => {
+      if (handedOff && !activeTurnJournalEnded) return;
+      if (turn.id) lastTurnId = turn.id;
+      openTurnId = null;
+    };
     // Appends after a turn's first progress are lazy, so the turn runs ahead
     // of them, but its result waits until every record it wrote is stored:
     // a turn counts as done only once its end is durable, and a failure
@@ -2448,18 +2713,37 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       .then(async (value) => {
         if (journal) await journalSettled().catch(() => {});
         if (journalFailure) throw reportJournalFailure();
-        if (value.stopReason === "yielded" && !cancelled) {
+        let saysCancelled = cancelled && !(handedOff && activeTurnJournalEnded);
+        if (value.stopReason === "yielded" && cancelled && journal && !handedOff) {
+          // The turn stopped at its yield before the core took the person's
+          // cancel, so the journal keeps it open. End it as a cancelled resume
+          // does, so its end is stored before the result says cancelled and
+          // no later start continues it (`tests/tla/sdk/CancelMark.tla`
+          // `SaidAfterMark`). A turn fx cannot end here, because the core
+          // stopped or the resume failed, stays open, and the result says it
+          // yielded, as for any yielded turn. The end asks the model nothing,
+          // so the turn's usage stays that of its steps before the yield.
+          let ended = false;
+          if (!closing) {
+            try {
+              const end = await sendPrompt([], true, null, turn.id, [], undefined, true, false, true);
+              ended = end.stopReason === "cancelled";
+            } catch {}
+            await journalSettled().catch(() => {});
+            if (journalFailure) throw reportJournalFailure();
+          }
+          if (!ended) saysCancelled = false;
+        }
+        if (value.stopReason === "yielded" && !saysCancelled) {
           // The core keeps the turn open: `resume()` continues it here, or
           // a later agent continues it from the journal.
           resumable = true;
           openTurnId = turn.id;
           ambiguousCalls = [];
-        } else if (!handedOff) {
-          // A handed-off turn stays open for the next agent.
-          if (turn.id) lastTurnId = turn.id;
-          openTurnId = null;
+        } else {
+          noteTurnEnded();
         }
-        return { stopReason: cancelled ? "cancelled" : value.stopReason, usage: value.usage };
+        return { stopReason: saysCancelled ? "cancelled" : value.stopReason, usage: value.usage };
       })
       .catch(async (error) => {
         cancelImagePrep = null;
@@ -2472,7 +2756,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") return { stopReason: "cancelled" };
+        const isCancelled = cancelled && error?.message === "Cancelled";
+        if (isCancelled || error?.[coreAnswered] || error?.code === "crash_loop") {
+          // A cancel or error the core answered says so only once the turn's
+          // records are stored too, as an answered turn does
+          // (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
+          if (journal) await journalSettled().catch(() => {});
+          if (journalFailure) {
+            terminalError = reportJournalFailure();
+            throw terminalError;
+          }
+          if (isCancelled || activeTurnJournalEnded) noteTurnEnded();
+          if (isCancelled) return { stopReason: "cancelled" };
+        }
         terminalError = error;
         throw terminalError;
       })
@@ -2480,17 +2776,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         finished = true;
         resumeOutput?.();
         resumeOutput = null;
-        signal?.removeEventListener("abort", abort);
+        try {
+          signal?.removeEventListener("abort", abort);
+        } catch {
+          // The caller's signal keeps `abort`, which then cancels a finished
+          // turn and so does nothing.
+        }
         if (activeTurn === turn) activeTurn = null;
-        // A steer still queued when the turn ends never reached the model.
-        if (typeof runtime.withdrawSteering === "function") {
-          const untaken = [...steers.keys()].filter((id) => runtime.withdrawSteering(id));
-          rejectInputWaiters(untaken.map((id) => `accepted:${id}`), new Error("the turn ended before it took the steer"));
+        // A steer the turn never took never reached the model: it goes back.
+        for (const [id] of steers) {
+          runtime.withdrawSteering?.(id);
+          rejectInputWaiters([`${seq}:taken:${id}`], handedBackSteer());
         }
-        for (const id of steers.keys()) {
-          durableInputs.delete(`accepted:${id}`);
-          durableInputs.delete(`withdrawn:${id}`);
-        }
+        forgetSteer();
         queueMicrotask(runNextFollowUp);
         queueMicrotask(() => { void maybeCheckpoint(); });
         runtime.closeSteering?.();

@@ -1,0 +1,63 @@
+# Shared std helper prefixes left unmarked (neither minsize/optsize/cold nor
+# nooutline/alwaysinline) so LLVM's inliner naturally inlines them into -O3 hot
+# callers while leaving them out-of-line for cold size-optimized callers.
+# Same syntax and precedence as `scripts/split_opt_hot_prefixes.txt`:
+#   !exact: > exact: > !<prefix> > <prefix>.
+mem.
+Io.
+# Tier D (Phase 7): exclude cold Io. subtrees and specific cold Io.Threaded.
+# helpers pinned by std.Io.VTable (do not exclude all of Io.Threaded. because
+# !<prefix> overrides positive <prefix>; keep fileRead*/fileWrite*/fileStat*/
+# fileClose*/fileSeek*/dirOpen*/dirStat*/dirRead*/dirClose*/now*/operate/async/
+# mutex*/futex*/crashHandler neutral).
+!Io.Dir.delete
+!Io.net.
+!Io.Group.
+!Io.Select(
+!Io.Batch.
+!Io.Threaded.spawn
+!Io.Threaded.process
+!Io.Threaded.batch
+!Io.Threaded.net
+!Io.Threaded.child
+!Io.Threaded.dirCreate
+!Io.Threaded.dirDelete
+!Io.Threaded.dirRename
+!Io.Threaded.dirSet
+!Io.Threaded.dirSymLink
+!Io.Threaded.dirHardLink
+!Io.Threaded.fileSet
+!Io.Threaded.fileMemoryMap
+!Io.Threaded.fileLock
+!Io.Threaded.fileTryLock
+!Io.Threaded.fileUnlock
+!Io.Threaded.fileDowngradeLock
+!Io.Threaded.fileSync
+!Io.Threaded.group
+!Io.Threaded.Group.
+!Io.Threaded.Environ.
+!Io.Threaded.scanEnviron
+!Io.Threaded.initLockedStderr
+!Io.Threaded.lockStderr
+!Io.Threaded.tryLockStderr
+!Io.Threaded.unlockStderr
+!Io.Threaded.openSocketPosix
+!Io.Threaded.posixBind
+!Io.Threaded.posixFchown
+!Io.Threaded.posixGetSockName
+!Io.Threaded.setPermissionsPosix
+!Io.Threaded.atomicFileInit
+!Io.Threaded.pipe2
+!Io.Threaded.mmSyncRead
+!Io.Threaded.deinit
+!Io.Threaded.random
+!Io.Threaded.sleep
+!Io.Threaded.clockResolution
+!Io.Threaded.setCloexec
+!Io.Threaded.inheritParent
+!Io.Threaded.destroyPipe
+!Io.Threaded.progressParentFile
+array_list.
+array_hash_map.
+hash_map.
+ascii.

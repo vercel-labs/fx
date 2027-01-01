@@ -1,17 +1,24 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
+const close_latch = @import("../../core/shared/close_latch.zig");
 const open_job = @import("../../core/shared/open_job.zig");
+const tls_roots = @import("../../core/shared/tls_roots.zig");
+const http_decompress = @import("../../core/shared/http_decompress.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const url_policy = @import("url_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const posix = std.posix;
 
-pub const max_body_bytes: usize = 10 * 1024 * 1024;
+const max_body_bytes: usize = 10 * 1024 * 1024;
 const max_redirect_hops: usize = 10;
 const default_hop_timeout_ms: i64 = 60 * 1000;
 const max_header_bytes: usize = 64 * 1024;
@@ -37,7 +44,7 @@ const BodyFraming = union(enum) {
 var default_resolver_ctx: u8 = 0;
 var default_connector_ctx: u8 = 0;
 
-pub const Deadline = struct {
+const Deadline = struct {
     deadline_ms: i64,
 };
 
@@ -52,7 +59,7 @@ pub const Resolver = struct {
     resolve: *const fn (*anyopaque, Allocator, []const u8, u16, FetchOptions) anyerror![]IpAddress,
 };
 
-pub const Connector = struct {
+const Connector = struct {
     ctx: *anyopaque,
     get: *const fn (*anyopaque, Allocator, PinnedTarget, FetchOptions) anyerror!ConnectorResponse,
 };
@@ -194,40 +201,31 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
         else
             std.http.ContentEncoding.identity;
 
-        if (content_encoding != .identity) {
-            if (response.status.class() != .success)
-                return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?);
-
-            const decoded_body = decodeContentEncoding(alloc, content_encoding, response.body, options.max_body_bytes) catch |err| switch (err) {
-                error.OutOfMemory, error.BodyTooLarge => return err,
+        const body = if (content_encoding != .identity)
+            decodeContentEncoding(alloc, content_encoding, response.body, hop_options) catch |err| switch (err) {
+                error.OutOfMemory, error.BodyTooLarge, error.Canceled, error.Timeout => return err,
                 else => return unexpectedContentEncoding(alloc, response.status, response.content_encoding.?),
-            };
-            errdefer alloc.free(decoded_body);
-            const final_url = try alloc.dupe(u8, current.retrieval_url);
-            errdefer alloc.free(final_url);
-            const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            errdefer if (content_type) |mime| alloc.free(mime);
-            return .{ .success = .{
-                .final_url = final_url,
-                .status = response.status,
-                .body = decoded_body,
-                .content_type = content_type,
-            } };
-        }
+            }
+        else
+            try alloc.dupe(u8, response.body);
+        errdefer alloc.free(body);
 
         if (response.status.class() != .success) {
             return .{ .failure = .{
                 .kind = .non_success_status,
                 .status = response.status,
-                .body = try alloc.dupe(u8, response.body),
+                .body = body,
             } };
         }
 
+        const final_url = try alloc.dupe(u8, current.retrieval_url);
+        errdefer alloc.free(final_url);
+        const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
-            .final_url = try alloc.dupe(u8, current.retrieval_url),
+            .final_url = final_url,
             .status = response.status,
-            .body = try alloc.dupe(u8, response.body),
-            .content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null,
+            .body = body,
+            .content_type = content_type,
         } };
     }
 
@@ -250,31 +248,71 @@ fn parseContentEncoding(encoding: []const u8) ?std.http.ContentEncoding {
     return null;
 }
 
+const ControlSliceReader = struct {
+    src: []const u8,
+    pos: usize = 0,
+    options: FetchOptions,
+    err: ?anyerror = null,
+    interface: std.Io.Reader,
+
+    const vtable: std.Io.Reader.VTable = .{
+        .stream = stream,
+    };
+
+    fn init(src: []const u8, options: FetchOptions, buf: []u8) ControlSliceReader {
+        return .{
+            .src = src,
+            .options = options,
+            .interface = .{ .vtable = &vtable, .buffer = buf, .seek = 0, .end = 0 },
+        };
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *ControlSliceReader = @fieldParentPtr("interface", r);
+        checkControl(self.options) catch |err| {
+            self.err = err;
+            return error.ReadFailed;
+        };
+        const rest = self.src[self.pos..];
+        if (rest.len == 0) return error.EndOfStream;
+        const chunk = limit.sliceConst(rest[0..@min(rest.len, plain_transport_buffer_len)]);
+        const n = try w.write(chunk);
+        self.pos += n;
+        return n;
+    }
+};
+
 fn decodeContentEncoding(
     alloc: Allocator,
     content_encoding: std.http.ContentEncoding,
     encoded: []const u8,
-    cap: usize,
+    options: FetchOptions,
 ) ![]u8 {
+    try checkControl(options);
+    const cap = options.max_body_bytes;
     const scratch_len: usize = switch (content_encoding) {
         .gzip, .deflate => std.compress.flate.max_window_len,
-        .zstd => std.compress.zstd.default_window_len + std.compress.zstd.block_size_max,
+        .zstd => http_decompress.zstd_decompress_buffer_bytes,
         .identity, .compress => unreachable,
     };
     const scratch = try alloc.alloc(u8, scratch_len);
     defer alloc.free(scratch);
 
-    var encoded_reader: std.Io.Reader = .fixed(encoded);
-    var decompressor: std.http.Decompress = undefined;
-    const decoded_reader = std.http.Decompress.init(&decompressor, &encoded_reader, scratch, content_encoding);
+    var input_buf: [plain_transport_buffer_len]u8 = undefined;
+    var encoded_reader = ControlSliceReader.init(encoded, options, &input_buf);
+    var decompressor: http_decompress.Decompress = undefined;
+    const decoded_reader = http_decompress.Decompress.init(&decompressor, &encoded_reader.interface, scratch, content_encoding);
     var decoded: std.ArrayList(u8) = .empty;
     errdefer decoded.deinit(alloc);
-    const overflow_limit = std.math.add(usize, cap, 1) catch return error.BodyTooLarge;
-    decoded_reader.appendRemaining(alloc, &decoded, .limited(overflow_limit)) catch |err| switch (err) {
-        error.StreamTooLong => return error.BodyTooLarge,
-        else => return err,
-    };
-    if (decoded.items.len > cap) return error.BodyTooLarge;
+    var chunk: [plain_transport_buffer_len]u8 = undefined;
+    while (true) {
+        const n = readSome(decoded_reader, &chunk, options) catch |err| {
+            if (encoded_reader.err) |control_err| return control_err;
+            return err;
+        };
+        if (n == 0) break;
+        try appendCapped(&decoded, alloc, chunk[0..n], cap);
+    }
     return decoded.toOwnedSlice(alloc);
 }
 
@@ -306,12 +344,16 @@ fn resolveAddresses(alloc: Allocator, target: url_policy.ValidatedUrl, options: 
 }
 
 fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.ValidatedUrl {
+    const canonical_host = try alloc.dupe(u8, source.canonical_host);
+    errdefer alloc.free(canonical_host);
+    const path_query = try alloc.dupe(u8, source.path_query);
+    errdefer alloc.free(path_query);
     return .{
         .scheme = source.scheme,
-        .canonical_host = try alloc.dupe(u8, source.canonical_host),
+        .canonical_host = canonical_host,
         .port = source.port,
         .explicit_port = source.explicit_port,
-        .path_query = try alloc.dupe(u8, source.path_query),
+        .path_query = path_query,
         .retrieval_url = try alloc.dupe(u8, source.retrieval_url),
         .literal_address = source.literal_address,
     };
@@ -320,13 +362,13 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
 fn hostHeader(alloc: Allocator, target: url_policy.ValidatedUrl) ![]u8 {
     const host = try hostForHeader(alloc, target.canonical_host);
     defer alloc.free(host);
-    if (target.explicit_port) |port| return alloc.print("{s}:{d}", .{ host, port });
+    if (target.explicit_port) |port| return fmt_rt.allocPrint(alloc, "{s}:{d}", .{ host, port });
     return alloc.dupe(u8, host);
 }
 
 fn hostForHeader(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn isRedirectStatus(status: std.http.Status) bool {
@@ -359,6 +401,18 @@ var test_resolve_job_allocator: ?Allocator = null;
 /// to free itself, before it fails.
 const test_resolve_wait_limit_ms: i64 = 3_000;
 const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `job` published its result, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it did.
+fn resolveJobPublishedForTest(job: *ResolveJob) bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (job.handoff.poll() != .take) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only polls once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 /// Yields until `resolveWithDeadlineUsing` began a wait, for at most
 /// `test_resolve_wait_limit_ms`. Returns whether it began one.
@@ -526,25 +580,54 @@ fn dnsTestHold() void {
     test_markers.pauseUntilRelease(ready_path, "dns_ready", release_path);
 }
 
+const max_lookup_addresses: usize = 256;
+
 fn collectLookup(alloc: Allocator, host_name: std.Io.net.HostName, port: u16, options: FetchOptions) anyerror![]IpAddress {
     try checkControl(options);
     dnsTestHold();
+    // web_fetch resolves and connects on its own, past `net_proxy.open`, so
+    // that it can pin the addresses it checked. Its lookup and its connect
+    // hold the same way once a close saved the turns: no query or
+    // connection leaves fx after the save
+    // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    close_latch.holdWhileClosing("web_fetch_lookup");
     const zio = io_mod.getIo();
     var lookup_buffer: [64]std.Io.net.HostName.LookupResult = undefined;
     var lookup_queue: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&lookup_buffer);
-    try std.Io.net.HostName.lookup(host_name, zio, &lookup_queue, .{ .port = port });
+    var lookup_future = try zio.concurrent(std.Io.net.HostName.lookup, .{
+        host_name,
+        zio,
+        &lookup_queue,
+        std.Io.net.HostName.LookupOptions{ .port = port },
+    });
+    // `HostName.lookup` asserts `lookup_queue` stays open until it returns and
+    // closes it in its own defer. Cancel is a no-op after `await`; ignoring its
+    // error is safe because the caller either awaits below or already failed.
+    defer lookup_future.cancel(zio) catch {};
 
     var addresses: std.ArrayList(IpAddress) = .empty;
     errdefer addresses.deinit(alloc);
+    var drain_err: ?anyerror = null;
     while (lookup_queue.getOne(zio)) |item| {
+        if (drain_err != null) continue;
         switch (item) {
-            .address => |address| try addresses.append(alloc, address),
+            .address => |address| {
+                if (addresses.items.len >= max_lookup_addresses) {
+                    drain_err = error.TooManyDnsRecords;
+                    continue;
+                }
+                addresses.append(alloc, address) catch |err| {
+                    drain_err = err;
+                };
+            },
             .canonical_name => {},
         }
     } else |err| switch (err) {
         error.Closed => {},
         error.Canceled => return error.Canceled,
     }
+    try lookup_future.await(zio);
+    if (drain_err) |err| return err;
     try checkControl(options);
     if (addresses.items.len == 0) return error.NoAddressReturned;
     return addresses.toOwnedSlice(alloc);
@@ -639,7 +722,7 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
     defer ca_bundle.deinit(alloc);
     var ca_lock: std.Io.RwLock = .init;
     const now = std.Io.Clock.real.now(zio);
-    ca_bundle.rescan(alloc, zio, now) catch |err| {
+    tls_roots.load(alloc, zio, now, &ca_bundle) catch |err| {
         traceFailure(.tls_handshake, err);
         return err;
     };
@@ -709,7 +792,8 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
 
 fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOptions) !void {
     try checkControl(options);
-    try writer.print(
+    try fmt_rt.print(
+        writer,
         "GET {s} HTTP/1.1\r\n" ++
             "Host: {s}\r\n" ++
             "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
@@ -847,7 +931,6 @@ fn readSome(reader: *std.Io.Reader, scratch: []u8, options: FetchOptions) !usize
 }
 
 const ParsedHead = struct {
-    version: HttpVersion,
     status: std.http.Status,
     framing: BodyFraming,
     location: ?[]u8 = null,
@@ -860,7 +943,6 @@ const ParsedHead = struct {
         if (self.content_encoding) |encoding| alloc.free(encoding);
         if (self.content_type) |mime| alloc.free(mime);
         self.* = .{
-            .version = .http_1_1,
             .status = .ok,
             .framing = .close_delimited,
         };
@@ -961,7 +1043,6 @@ fn parseHead(alloc: Allocator, header: []const u8) !ParsedHead {
     const status = try parseStatusLine(status_line);
 
     var parsed: ParsedHead = .{
-        .version = status.version,
         .status = status.status,
         .framing = .close_delimited,
     };
@@ -985,13 +1066,13 @@ fn applyHeadField(
     field: FieldLine,
 ) !void {
     if (std.ascii.eqlIgnoreCase(field.name, "Location")) {
-        try replaceOwned(alloc, &parsed.location, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.location, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Encoding")) {
         if (parsed.content_encoding == null)
-            try replaceOwned(alloc, &parsed.content_encoding, field.value);
+            try text_utils.replaceOwned(alloc, &parsed.content_encoding, field.value);
         parsed.content_encoding_count += 1;
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Type")) {
-        try replaceOwned(alloc, &parsed.content_type, field.value);
+        try text_utils.replaceOwned(alloc, &parsed.content_type, field.value);
     } else if (std.ascii.eqlIgnoreCase(field.name, "Content-Length")) {
         framing.content_length_present = true;
         try parseContentLengthValue(field.value, &framing.content_length);
@@ -999,6 +1080,17 @@ fn applyHeadField(
         framing.transfer_coding.present = true;
         try parseTransferEncodingValue(field.value, &framing.transfer_coding);
     }
+}
+
+fn parseRepeatedFieldsForAllocationFailures(alloc: Allocator) !void {
+    var parsed = try parseHead(alloc, "HTTP/1.1 301 Moved Permanently\r\nLocation: /a\r\nContent-Type: text/plain\r\nLocation: /b\r\nContent-Type: text/html");
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualStrings("/b", parsed.location.?);
+    try std.testing.expectEqualStrings("text/html", parsed.content_type.?);
+}
+
+test "a response head with a repeated field frees each value once when a copy fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, parseRepeatedFieldsForAllocationFailures, .{});
 }
 
 fn responseBodyFraming(status: StatusLine, framing: ResponseFramingState) !BodyFraming {
@@ -1364,6 +1456,8 @@ fn readChunkedTrailers(reader: *BodyReader, alloc: Allocator) !void {
 
 fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     try checkControl(options);
+    // As the lookup does (`collectLookup`).
+    close_latch.holdWhileClosing("web_fetch_connect");
     const family: posix.sa_family_t = switch (address) {
         .ip4 => posix.AF.INET,
         .ip6 => posix.AF.INET6,
@@ -1386,6 +1480,14 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
         },
         else => |err| return classifyConnectErrno(err),
     };
+}
+
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 fn classifyConnectErrno(err: posix.E) anyerror {
@@ -1488,7 +1590,11 @@ fn checkSocketError(fd: posix.fd_t) !void {
     var len: std.c.socklen_t = @sizeOf(c_int);
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0) return error.ConnectionFailed;
     if (value == 0) return;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return connectErrorFromCode(value);
+}
+
+fn connectErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.ConnectionFailed;
     return classifyConnectErrno(socket_error);
 }
 
@@ -1503,16 +1609,16 @@ fn closeFd(fd: posix.fd_t) void {
 fn traceFailure(stage: FailureStage, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch transport failed stage={s} err={s}",
-        .{ @tagName(stage), @errorName(err) },
+        "web_fetch transport failed stage={s} err={t}",
+        .{ @tagName(stage), err },
     );
 }
 
 fn traceDialFailure(attempt_index: usize, attempt_count: usize, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch dial failed stage=connect attempt={d}/{d} err={s}",
-        .{ attempt_index + 1, attempt_count, @errorName(err) },
+        "web_fetch dial failed stage=connect attempt={d}/{d} err={t}",
+        .{ attempt_index + 1, attempt_count, err },
     );
 }
 
@@ -1690,7 +1796,7 @@ const default_read_syscall: ReadSyscall = .{
     .read_fn = readDefault,
 };
 
-fn classifyReadErrno(err: posix.E) SyscallErrorAction {
+fn classifyErrno(err: posix.E, fallback: anyerror) SyscallErrorAction {
     return switch (err) {
         .AGAIN, .INTR => .retry,
         .CONNRESET => .{ .failure = error.ConnectionResetByPeer },
@@ -1702,24 +1808,16 @@ fn classifyReadErrno(err: posix.E) SyscallErrorAction {
         .BADF => .{ .failure = error.InvalidDescriptor },
         .CANCELED => .{ .failure = error.Canceled },
         .TIMEDOUT => .{ .failure = error.Timeout },
-        else => .{ .failure = error.ReadFailed },
+        else => .{ .failure = fallback },
     };
 }
 
+fn classifyReadErrno(err: posix.E) SyscallErrorAction {
+    return classifyErrno(err, error.ReadFailed);
+}
+
 fn classifyWriteErrno(err: posix.E) SyscallErrorAction {
-    return switch (err) {
-        .AGAIN, .INTR => .retry,
-        .CONNRESET => .{ .failure = error.ConnectionResetByPeer },
-        .PIPE => .{ .failure = error.BrokenPipe },
-        .NOTCONN => .{ .failure = error.SocketUnconnected },
-        .NETDOWN => .{ .failure = error.NetworkDown },
-        .NOBUFS, .NOMEM => .{ .failure = error.SystemResources },
-        .IO => .{ .failure = error.InputOutput },
-        .BADF => .{ .failure = error.InvalidDescriptor },
-        .CANCELED => .{ .failure = error.Canceled },
-        .TIMEDOUT => .{ .failure = error.Timeout },
-        else => .{ .failure = error.WriteFailed },
-    };
+    return classifyErrno(err, error.WriteFailed);
 }
 
 fn rawRead(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {
@@ -1818,7 +1916,11 @@ fn pollSocketError(fd: posix.fd_t) !void {
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0)
         return error.UnexpectedClose;
     if (value == 0) return error.UnexpectedClose;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return pollErrorFromCode(value);
+}
+
+fn pollErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.UnexpectedClose;
     return switch (socket_error) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,
@@ -1859,6 +1961,49 @@ fn checkControl(options: FetchOptions) !void {
 fn monotonicMillis() i64 {
     const ts = std.Io.Clock.awake.now(io_mod.getIo());
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
+}
+
+test "once a close saved, web_fetch's own connect holds before it connects, and connects only when the hold ends" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const PinnedDial = struct {
+        address: IpAddress,
+        fd: ?posix.fd_t = null,
+        failure: ?anyerror = null,
+        returned: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.fd = connectPinned(self.address, .{}) catch |err| blk: {
+                self.failure = err;
+                break :blk null;
+            };
+            self.returned.store(true, .seq_cst);
+        }
+    };
+    var dialer = PinnedDial{ .address = server.socket.address };
+    close_latch.close();
+    const thread = try std.Thread.spawn(.{}, PinnedDial.run, .{&dialer});
+    while (close_latch.heldForTest() == 0) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    // No connection waits at the server while the connect holds.
+    var fds = [_]posix.pollfd{.{ .fd = server.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
+    const pending_while_held = posix.system.poll(&fds, fds.len, 100);
+    const returned_while_held = dialer.returned.load(.seq_cst);
+    close_latch.resetForTest();
+    thread.join();
+    defer if (dialer.fd) |fd| closeFd(fd);
+    try std.testing.expectEqual(@as(@TypeOf(pending_while_held), 0), pending_while_held);
+    try std.testing.expect(!returned_while_held);
+    try std.testing.expectEqual(@as(?anyerror, null), dialer.failure);
+    const stream = try server.accept(io);
+    stream.close(io);
 }
 
 test "web_fetch response parser decodes chunked transfer encoding" {
@@ -2913,10 +3058,10 @@ const FakeConnector = struct {
             self.last_deadline_ms = deadline.deadline_ms;
             if (call_index < self.deadlines.len) self.deadlines[call_index] = deadline.deadline_ms;
         }
-        try replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
-        try replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
-        try replaceOwned(alloc, &self.last_host_header, target.host_header);
-        try replaceOwned(alloc, &self.last_path_query, target.url.path_query);
+        try text_utils.replaceOwned(alloc, &self.last_canonical_host, target.url.canonical_host);
+        try text_utils.replaceOwned(alloc, &self.last_tls_server_name, target.tls_server_name);
+        try text_utils.replaceOwned(alloc, &self.last_host_header, target.host_header);
+        try text_utils.replaceOwned(alloc, &self.last_path_query, target.url.path_query);
         if (self.err) |err| return err;
         if (call_index == 0 and self.sleep_after_first_call_ms > 0) {
             io_mod.sleep(self.sleep_after_first_call_ms * std.time.ns_per_ms);
@@ -2947,9 +3092,10 @@ const RawResponseConnector = struct {
     }
 };
 
-fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
+/// The caller frees the compressed test body with `alloc`.
+pub fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
     var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
-    defer output.deinit();
+    defer mem_utils.deinit_writer_allocating(&output);
     var scratch: [std.compress.flate.max_window_len]u8 = undefined;
     var compressor = try std.compress.flate.Compress.init(&output.writer, &scratch, container, .fastest);
     try compressor.writer.writeAll(plain);
@@ -3077,7 +3223,7 @@ test "web_fetch decoded body cap is inclusive" {
     }
 }
 
-test "web_fetch leaves redirects ahead of content encoding and rejects encoded error statuses" {
+test "web_fetch handles redirects before decoding and rejects malformed gzip error bodies" {
     const alloc = std.testing.allocator;
     var target = try url_policy.normalize(alloc, "https://example.com/start");
     defer target.deinit(alloc);
@@ -3114,11 +3260,6 @@ test "web_fetch leaves redirects ahead of content encoding and rejects encoded e
         try std.testing.expect(result == .failure);
         try std.testing.expectEqual(.unexpected_content_encoding, result.failure.kind);
     }
-}
-
-fn replaceOwned(alloc: Allocator, slot: *?[]u8, value: []const u8) !void {
-    if (slot.*) |old| alloc.free(old);
-    slot.* = try alloc.dupe(u8, value);
 }
 
 fn ip(text: []const u8, port: u16) !IpAddress {
@@ -4028,6 +4169,15 @@ test "web_fetch socket errno classifiers preserve named causes" {
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyWriteErrno(.INTR));
 }
 
+test "web_fetch socket error outside the errno range keeps each caller's unknown-cause error" {
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), connectErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), pollErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+}
+
 const InterruptingRead = struct {
     cancel_flag: *std.atomic.Value(bool),
     calls: usize = 0,
@@ -4328,7 +4478,9 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
 
     const CancelStarter = struct {
         fn run(f: *FakeLookup, flag: *std.atomic.Value(bool)) void {
-            f.started.waitUncancelable(io_mod.getIo());
+            // Cancels even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            f.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -4346,6 +4498,7 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
         &fake,
         &destroyed,
     ));
+    try std.testing.expect(fake.started.isSet());
     // Caller frees its arena before the lookup thread finishes.
     caller_arena.deinit();
 
@@ -4371,7 +4524,9 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     };
     const Releaser = struct {
         fn run(held: *HeldLookup) void {
-            held.started.waitUncancelable(io_mod.getIo());
+            // Releases even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            held.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
             // about 25 times in it; a wait the finished lookup wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
@@ -4392,6 +4547,7 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
     defer alloc.free(addresses);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(held.started.isSet());
     // Fails a wait that sleeps out the whole 60 s poll.
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
@@ -4517,11 +4673,13 @@ test "web_fetch ResolveJob frees result when lookup finishes just as cancel arri
         }
     };
     const host_name = try std.Io.net.HostName.init("example.com");
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
     const job = try ResolveJob.start(host_name, 443, InstantLookup.run, null, null);
-    while (job.handoff.poll() != .take) {
-        try std.Thread.yield();
-    }
+    const published = resolveJobPublishedForTest(job);
+    // Walks away either way, so a failed check leaves no job to the test.
     try std.testing.expectEqual(error.Canceled, walkAwayResolve(job, error.Canceled));
+    try std.testing.expect(published);
 }
 
 test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault routes cancel_flag with null deadline" {
@@ -4562,4 +4720,330 @@ test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault r
         .deadline = null,
         .cancel_flag = &cancel_flag,
     }));
+}
+
+const SyntheticLookupIo = struct {
+    previous: ?std.Io,
+
+    var vtable: std.Io.VTable = undefined;
+    var addr_count: usize = 0;
+    var last_private: bool = false;
+    var emit_cname: bool = false;
+    var fail_after: ?usize = null;
+    var fail_err: std.Io.net.HostName.LookupError = error.NameServerFailure;
+    var completed: std.atomic.Value(bool) = .init(false);
+    var closed_early: std.atomic.Value(bool) = .init(false);
+    const cname_text = "alias.example.com";
+
+    fn install(opts: struct {
+        addr_count: usize,
+        last_private: bool = false,
+        emit_cname: bool = false,
+        fail_after: ?usize = null,
+        fail_err: std.Io.net.HostName.LookupError = error.NameServerFailure,
+        fail_concurrent: bool = false,
+    }) SyntheticLookupIo {
+        const base = io_mod.getIo();
+        vtable = base.vtable.*;
+        vtable.netLookup = netLookup;
+        if (opts.fail_concurrent) vtable.concurrent = refuseConcurrent;
+        addr_count = opts.addr_count;
+        last_private = opts.last_private;
+        emit_cname = opts.emit_cname;
+        fail_after = opts.fail_after;
+        fail_err = opts.fail_err;
+        completed.store(false, .seq_cst);
+        closed_early.store(false, .seq_cst);
+        return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+    }
+
+    fn deinit(self: *SyntheticLookupIo) void {
+        io_mod.restoreIoForTest(self.previous);
+        self.* = undefined;
+    }
+
+    fn refuseConcurrent(
+        _: ?*anyopaque,
+        _: usize,
+        _: std.mem.Alignment,
+        _: []const u8,
+        _: std.mem.Alignment,
+        _: *const fn (*const anyopaque, *anyopaque) void,
+    ) std.Io.ConcurrentError!*std.Io.AnyFuture {
+        return error.ConcurrencyUnavailable;
+    }
+
+    fn netLookup(
+        userdata: ?*anyopaque,
+        _: std.Io.net.HostName,
+        resolved: *std.Io.Queue(std.Io.net.HostName.LookupResult),
+        options: std.Io.net.HostName.LookupOptions,
+    ) std.Io.net.HostName.LookupError!void {
+        const io: std.Io = .{ .userdata = userdata, .vtable = &vtable };
+        defer {
+            resolved.close(io);
+            completed.store(true, .seq_cst);
+        }
+        if (emit_cname) {
+            const cname = std.Io.net.HostName.init(cname_text) catch unreachable;
+            resolved.putOne(io, .{ .canonical_name = cname }) catch |err| switch (err) {
+                error.Closed => {
+                    closed_early.store(true, .seq_cst);
+                    return;
+                },
+                error.Canceled => return error.Canceled,
+            };
+        }
+        for (0..addr_count) |i| {
+            if (fail_after) |limit| if (i == limit) return fail_err;
+            const is_last_priv = last_private and i + 1 == addr_count;
+            const bytes: [4]u8 = if (is_last_priv)
+                .{ 127, 0, 0, 1 }
+            else
+                .{ 93, 184, @intCast((i >> 8) & 0xFF), @intCast(i & 0xFF) };
+            const addr: IpAddress = .{ .ip4 = .{ .bytes = bytes, .port = options.port } };
+            resolved.putOne(io, .{ .address = addr }) catch |err| switch (err) {
+                error.Closed => {
+                    closed_early.store(true, .seq_cst);
+                    return;
+                },
+                error.Canceled => return error.Canceled,
+            };
+        }
+    }
+};
+
+test "collectLookup drains more than 64 DNS records concurrently and preserves all addresses" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+
+    for ([_]usize{ 1, 64, 65, 129, max_lookup_addresses }) |count| {
+        var fake = SyntheticLookupIo.install(.{
+            .addr_count = count,
+            .last_private = (count == 65),
+            .emit_cname = (count == 64),
+        });
+        defer fake.deinit();
+        const addrs = try collectLookup(alloc, host, 443, .{});
+        defer alloc.free(addrs);
+        try std.testing.expectEqual(count, addrs.len);
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+        if (count == 65) {
+            try std.testing.expect(!url_policy.isPublicAddress(addrs[64]));
+        }
+    }
+}
+
+test "collectLookup fails closed past max_lookup_addresses, on OOM, and without concurrency" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+
+    for ([_]usize{ max_lookup_addresses + 1, 512 }) |count| {
+        var fake = SyntheticLookupIo.install(.{ .addr_count = count, .emit_cname = true });
+        defer fake.deinit();
+        try std.testing.expectError(error.TooManyDnsRecords, collectLookup(alloc, host, 443, .{}));
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
+
+    {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
+        var fake = SyntheticLookupIo.install(.{ .addr_count = 100 });
+        defer fake.deinit();
+        try std.testing.expectError(error.OutOfMemory, collectLookup(failing.allocator(), host, 443, .{}));
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
+
+    {
+        var fake = SyntheticLookupIo.install(.{ .addr_count = 1, .fail_concurrent = true });
+        defer fake.deinit();
+        try std.testing.expectError(error.ConcurrencyUnavailable, collectLookup(alloc, host, 443, .{}));
+    }
+}
+
+test "collectLookup handles fixed-seed DNS record counts and errors without deadlocking" {
+    if (comptime builtin.single_threaded or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const host = try std.Io.net.HostName.init("example.com");
+    var prng = std.Random.DefaultPrng.init(0x444e_5301);
+    const rng = prng.random();
+
+    for (0..40) |_| {
+        const count = rng.intRangeAtMost(usize, 0, max_lookup_addresses + 128);
+        const fail_mid = count > 0 and rng.uintLessThan(u8, 4) == 0;
+        const fail_after: ?usize = if (fail_mid) rng.uintLessThan(usize, count) else null;
+        var fake = SyntheticLookupIo.install(.{
+            .addr_count = count,
+            .emit_cname = rng.boolean(),
+            .last_private = rng.boolean(),
+            .fail_after = fail_after,
+            .fail_err = if (rng.boolean()) error.NameServerFailure else error.UnknownHostName,
+        });
+        defer fake.deinit();
+
+        const res = collectLookup(alloc, host, 443, .{});
+        if (fail_mid) {
+            try std.testing.expectError(SyntheticLookupIo.fail_err, res);
+        } else if (count == 0) {
+            try std.testing.expectError(error.NoAddressReturned, res);
+        } else if (count > max_lookup_addresses) {
+            try std.testing.expectError(error.TooManyDnsRecords, res);
+        } else {
+            const addrs = try res;
+            defer alloc.free(addrs);
+            try std.testing.expectEqual(count, addrs.len);
+        }
+        try std.testing.expect(SyntheticLookupIo.completed.load(.seq_cst));
+        try std.testing.expect(!SyntheticLookupIo.closed_early.load(.seq_cst));
+    }
+}
+
+test "decodeContentEncoding and fetch propagate cancel and timeout instead of unexpected_content_encoding" {
+    const alloc = std.testing.allocator;
+    // Valid small zstd frame ("hello").
+    const hello_zst = "\x28\xb5\x2f\xfd\x04\x58\x29\x00\x00\x68\x65\x6c\x6c\x6f\xa3\x6d\x9f\x88";
+
+    // Pre-cancelled decode returns error.Canceled.
+    var cancel_flag: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Canceled, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .cancel_flag = &cancel_flag,
+    }));
+
+    // Expired deadline returns error.Timeout.
+    try std.testing.expectError(error.Timeout, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .deadline = .{ .deadline_ms = monotonicMillis() - 1 },
+    }));
+
+    // Mid-stream cancellation across ControlSliceReader chunks (4 KiB each).
+    cancel_flag.store(false, .seq_cst);
+    const big = try alloc.alloc(u8, plain_transport_buffer_len * 3);
+    defer alloc.free(big);
+    @memset(big, 'x');
+    var input_buf: [plain_transport_buffer_len]u8 = undefined;
+    var csr = ControlSliceReader.init(big, .{ .cancel_flag = &cancel_flag }, &input_buf);
+    var first_chunk: [plain_transport_buffer_len]u8 = undefined;
+    try std.testing.expectEqual(plain_transport_buffer_len, try csr.interface.readSliceShort(&first_chunk));
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.ReadFailed, csr.interface.readSliceShort(&first_chunk));
+    try std.testing.expectEqual(@as(?anyerror, error.Canceled), csr.err);
+
+    // Valid zstd decode with plenty of budget succeeds.
+    const decoded = try decodeContentEncoding(alloc, .zstd, hello_zst, .{});
+    defer alloc.free(decoded);
+    try std.testing.expectEqualStrings("hello", decoded);
+
+    // Cap enforcement still returns error.BodyTooLarge.
+    try std.testing.expectError(error.BodyTooLarge, decodeContentEncoding(alloc, .zstd, hello_zst, .{
+        .max_body_bytes = 4,
+    }));
+
+    // fetch() propagates error.Canceled when cancel_flag flips right before decoding.
+    const CancelOnGet = struct {
+        flag: *std.atomic.Value(bool),
+        body: []const u8,
+        fn resolve(_: *anyopaque, a: Allocator, _: []const u8, port: u16, _: FetchOptions) anyerror![]IpAddress {
+            const out = try a.alloc(IpAddress, 1);
+            out[0] = .{ .ip4 = .{ .bytes = .{ 93, 184, 216, 34 }, .port = port } };
+            return out;
+        }
+        fn get(ctx: *anyopaque, a: Allocator, _: PinnedTarget, _: FetchOptions) anyerror!ConnectorResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.flag.store(true, .seq_cst);
+            return .{
+                .status = .ok,
+                .body = try a.dupe(u8, self.body),
+                .content_encoding = try a.dupe(u8, "zstd"),
+                .content_encoding_count = 1,
+            };
+        }
+    };
+    cancel_flag.store(false, .seq_cst);
+    var cancel_conn: CancelOnGet = .{ .flag = &cancel_flag, .body = hello_zst };
+    var url = try url_policy.normalize(alloc, "https://example.com/z");
+    defer url.deinit(alloc);
+    try std.testing.expectError(error.Canceled, fetch(alloc, url, .{ .cancel_flag = &cancel_flag }, .{
+        .resolver = .{ .ctx = @ptrCast(&cancel_conn), .resolve = CancelOnGet.resolve },
+        .connector = .{ .ctx = @ptrCast(&cancel_conn), .get = CancelOnGet.get },
+    }));
+
+    // fetch() also propagates error.Timeout when deadline expires before decoding.
+    cancel_flag.store(false, .seq_cst);
+    try std.testing.expectError(error.Timeout, fetch(alloc, url, .{ .deadline = .{ .deadline_ms = monotonicMillis() - 1 } }, .{
+        .resolver = .{ .ctx = @ptrCast(&cancel_conn), .resolve = CancelOnGet.resolve },
+        .connector = .{ .ctx = @ptrCast(&cancel_conn), .get = CancelOnGet.get },
+    }));
+}
+
+test "web_fetch decodes valid gzip non-success 404 and 403 responses into non_success_status" {
+    const alloc = std.testing.allocator;
+    var target = try url_policy.normalize(alloc, "https://example.com/error");
+    defer target.deinit(alloc);
+
+    const cases = [_]struct { status: std.http.Status, plain: []const u8 }{
+        .{ .status = .not_found, .plain = "missing gzip error page" },
+        .{ .status = .forbidden, .plain = "forbidden gzip error page" },
+    };
+
+    for (cases) |case| {
+        const compressed = try compressFlateForTest(alloc, case.plain, .gzip);
+        defer alloc.free(compressed);
+
+        var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+        defer resolver.deinit(alloc);
+        var connector = FakeConnector{ .responses = &.{.{
+            .status = case.status,
+            .body = compressed,
+            .content_encoding = "gzip",
+        }} };
+        defer connector.deinit(alloc);
+
+        var result = try fetch(alloc, target, .{}, .{
+            .resolver = resolver.resolver(),
+            .connector = connector.connector(),
+        });
+        defer result.deinit(alloc);
+
+        try std.testing.expect(result == .failure);
+        try std.testing.expectEqual(.non_success_status, result.failure.kind);
+        try std.testing.expectEqual(@as(?std.http.Status, case.status), result.failure.status);
+        try std.testing.expectEqualStrings(case.plain, result.failure.body);
+    }
+}
+
+test "web_fetch enforces decoded cap when compressed non-success wire body fits under cap" {
+    const alloc = std.testing.allocator;
+    var target = try url_policy.normalize(alloc, "https://example.com/error-bounds");
+    defer target.deinit(alloc);
+
+    const cap: usize = 64;
+    const plain = try alloc.alloc(u8, 2048);
+    defer alloc.free(plain);
+    @memset(plain, 'a');
+    const compressed = try compressFlateForTest(alloc, plain, .gzip);
+    defer alloc.free(compressed);
+    try std.testing.expect(compressed.len <= cap);
+
+    var resolver = FakeResolver{ .addresses = &.{try ip("93.184.216.34", 443)} };
+    defer resolver.deinit(alloc);
+    var connector = FakeConnector{ .responses = &.{.{
+        .status = .not_found,
+        .body = compressed,
+        .content_encoding = "gzip",
+    }} };
+    defer connector.deinit(alloc);
+
+    if (fetch(alloc, target, .{ .max_body_bytes = cap }, .{
+        .resolver = resolver.resolver(),
+        .connector = connector.connector(),
+    })) |unexpected| {
+        var owned = unexpected;
+        owned.deinit(alloc);
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(error.BodyTooLarge, err);
+    }
 }

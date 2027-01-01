@@ -8,10 +8,12 @@
 // or Grok subscription login (the provider's token endpoint and its
 // responses endpoint). Tokens are numbered by the issuer's generation, and
 // the saved login starts at generation 0.
-import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, fxChildEnv } from "../evals/eval-helpers";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+import { spawnFx } from "./fx-spawn";
+import { anyFxLoginStored, renewKeyedFxLogin, signOutKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -73,6 +75,12 @@ export type SharedLoginEvent =
   | { event: "remove"; data: { none: number } }
   | { event: "kill"; data: { p: string } };
 
+/** Whether `provider`'s login is gone from fx's store, in every place it keeps one. */
+export function savedLoginGone(home: string, provider: SharedProvider = "fx"): boolean {
+  if (provider === "fx") return !anyFxLoginStored(home);
+  return !existsSync(authPath(home, provider));
+}
+
 /** Where fx's file store keeps `provider`'s saved login. */
 export function authPath(home: string, provider: SharedProvider = "fx"): string {
   const name = provider === "fx" ? "auth.json" : provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json";
@@ -81,6 +89,9 @@ export function authPath(home: string, provider: SharedProvider = "fx"): string 
 
 /** The generation the saved login holds, or -1 when there is none or it can't be read. */
 export function savedGeneration(home: string, provider: SharedProvider = "fx"): number {
+  // The login is in the login store, or in the old record, which fx reads in place.
+  const keyed = provider === "fx" ? storedKeyedFxLogin(home) : null;
+  if (keyed) return generationOf(keyed.access_token);
   try {
     return generationOf(JSON.parse(readFileSync(authPath(home, provider), "utf8")).access_token);
   } catch {
@@ -102,6 +113,16 @@ export function writeSharedLogin(
   provider: SharedProvider = "fx",
   refreshGeneration = generation,
 ): void {
+  // When the login is in the login store, another fx's refresh saves its
+  // credential there; else it renews the old record in place.
+  if (provider === "fx" && storedKeyedFxLogin(home)) {
+    renewKeyedFxLogin(home, {
+      access_token: sharedAccess(generation),
+      refresh_token: sharedRefresh(refreshGeneration),
+      expires_at_ms: expiresAtMs,
+    });
+    return;
+  }
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
@@ -118,6 +139,7 @@ export function writeSharedLogin(
       token_type: "Bearer",
       team_id: "team_1",
       team_slug: "example-team",
+      fx_account: SHARED_SUBSCRIPTION_ACCOUNT,
     }
     : {
       version: 1,
@@ -257,10 +279,12 @@ export function startSharedLoginWorld(opts: {
     });
   }
 
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    async fetch(request) {
+    fetch: (request) => untilStopped(pending, (async () => {
       const url = new URL(request.url);
       const base = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -290,27 +314,43 @@ export function startSharedLoginWorld(opts: {
         return model(body, request.headers.get("authorization") ?? "");
       }
       return new Response("not found", { status: 404 });
-    },
+    })(), "fake issuer stopped"),
   });
   const issuerUrl = `http://127.0.0.1:${server.port}`;
 
   // fx login's model requests go to the gateway; for a subscription it only
   // keeps fx away from the real gateway.
   let gateway: ReturnType<typeof startDynamicFakeGateway>;
-  gateway = startDynamicFakeGateway(async (body) => {
-    if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
-    // serveFakeGateway records each request just before it calls this, so
-    // the newest record is this one. Read it before the first await.
-    const headers = gateway.requests[gateway.requests.length - 1]!.headers;
-    return model(body, headers.get("authorization") ?? "");
-  });
-
-  writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  // A world that fails to start leaves nothing running: what started before
+  // the throw is stopped.
+  let startedGateway: { stop(): void } | undefined;
+  try {
+    gateway = startDynamicFakeGateway(async (body) => {
+      if (provider !== "fx") return new Response("unexpected gateway request", { status: 500 });
+      // serveFakeGateway records each request just before it calls this, so
+      // the newest record is this one. Read it before the first await.
+      const headers = gateway.requests[gateway.requests.length - 1]!.headers;
+      return model(body, headers.get("authorization") ?? "");
+    });
+    startedGateway = gateway;
+    writeSharedLogin(home, issuerUrl, 0, undefined, provider);
+  } catch (error) {
+    startedGateway?.stop();
+    server.stop(true);
+    endPending(pending);
+    throw error;
+  }
 
   return {
     home,
     provider,
     issuerUrl,
+    // How many replies are still out on the issuer and the gateway: held by
+    // a test, or not sent yet. `opts.hold` runs on the gateway for fx login
+    // and on the issuer for a subscription.
+    heldReplyCount() {
+      return pending.size + gateway.heldReplyCount();
+    },
     gateway,
     events,
     tokenRequests,
@@ -337,6 +377,7 @@ export function startSharedLoginWorld(opts: {
     /** Signs the login out from outside: the saved login is gone. */
     removeSaved() {
       rmSync(authPath(home, provider), { force: true });
+      if (provider === "fx") signOutKeyedFxLogin(home);
       events.push({ event: "remove", data: { none: 0 } });
     },
     noteKill(label: string) {
@@ -381,6 +422,7 @@ export function startSharedLoginWorld(opts: {
     stop() {
       gateway.stop();
       server.stop(true);
+      endPending(pending);
     },
   };
 }
@@ -428,7 +470,8 @@ export function spawnSharedAsk(
     ...extraEnv,
   });
   for (const [key, value] of Object.entries(merged)) if (value !== undefined) env[key] = value;
-  const child = spawn(bin, ["ask", "--json", "--no-save", sharedAskPrompt(label)], {
+  const child = spawnFx(["ask", "--json", "--no-save", sharedAskPrompt(label)], {
+    bin,
     env,
     cwd: REPO_ROOT,
     stdio: ["ignore", "pipe", "pipe"],

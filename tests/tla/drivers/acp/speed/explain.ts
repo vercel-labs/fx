@@ -5,7 +5,7 @@
 //   bun tests/tla/drivers/acp/speed/explain.ts <report>/traces/<name>
 import { join } from "node:path";
 
-const SUP_FAST = new Set(["openai/gpt-6-astra", "openai/gpt-5.6-priority"]);
+const SUP_FAST = new Set(["openai/gpt-6-astra", "openai/test-fast-only-model"]);
 const SUP_ULTRA = new Set(["openai/gpt-6-astra"]);
 
 const dir = process.argv[2];

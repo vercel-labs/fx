@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -18,7 +19,7 @@ pub const Command = struct {
         if (!result.cancelled) return null;
         const command_result_json: ?[]const u8 = if (result.command_result) |command_result|
             command_result.toJson(arena) catch |err| blk: {
-                debug_trace.logf("tool", "cancelled command result metadata omitted err={s}", .{@errorName(err)});
+                debug_trace.logf("tool", "cancelled command result metadata omitted err={t}", .{err});
                 break :blk null;
             }
         else
@@ -102,7 +103,8 @@ pub const Command = struct {
             "cleanup_guarantee=best_effort\n" ++
             "message=command timed out; cleanup was attempted for the process group and tracked descendants, but fully detached descendants may remain\n";
         const output = if (timeout_ms) |ms|
-            try arena.print(
+            try fmt_rt.allocPrint(
+                arena,
                 "timeout=true\ntimeout_ms={d}\n" ++ cleanup,
                 .{ms},
             )

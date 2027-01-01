@@ -8,6 +8,7 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const question_resolution = @import("../render_engine/question_resolution.zig");
 
 const Allocator = std.mem.Allocator;
@@ -49,6 +50,10 @@ pub const ResumeProjection = struct {
     ) !ResumeProjection {
         var projection = try init(alloc, source, created_at_ms, next_diff_id);
         projection.runtime.clearTranscript(alloc);
+        // A detached projection is on no terminal, so it owes no rows; its
+        // install sets the fact for the screen it lands on
+        // (`TranscriptRuntime.flow_unwritten`).
+        projection.runtime.flow_unwritten = false;
         projection.runtime.notebook.next_entry_id = 1;
         return projection;
     }
@@ -63,10 +68,9 @@ pub const ResumeProjection = struct {
 
     fn appendEntry(self: *ResumeProjection, entry: transcript_runtime.TranscriptEntry) !u32 {
         const entry_id = entry.id();
-        try self.runtime.notebook.entries.append(self.alloc, entry);
+        try transcript_store.appendBuiltEntry(&self.runtime, self.alloc, entry);
         self.runtime.notebook.next_entry_id +%= 1;
-        self.runtime.notebook.replaceable_last_line = false;
-        self.runtime.notebook.replaceable_start = 0;
+        replaceable_line.end(&self.runtime.notebook);
         return entry_id;
     }
 
@@ -108,10 +112,10 @@ pub const ResumeProjection = struct {
     ) !u32 {
         if (text.len == 0) return 0;
         const owned = try self.alloc.dupe(u8, text);
-        errdefer self.alloc.free(owned);
         return self.appendRawOwned(owned, class);
     }
 
+    /// Takes ownership of `owned` and frees it if appending fails.
     fn appendRawOwned(
         self: *ResumeProjection,
         owned: []u8,
@@ -141,10 +145,7 @@ pub const ResumeProjection = struct {
 
     pub fn appendAssistantText(self: *ResumeProjection, text: []const u8) !void {
         if (text.len == 0) return;
-        if (self.runtime.tailAssistantSegments()) |segments| {
-            try segments.text.appendSlice(self.alloc, text);
-            return;
-        }
+        if (try transcript_store.appendTailReplyText(&self.runtime, self.alloc, text) != null) return;
         var segments: transcript_runtime.AssistantTurnSegments = .{};
         errdefer segments.deinit(self.alloc);
         try segments.text.appendSlice(self.alloc, text);
@@ -197,6 +198,10 @@ pub const ResumeProjection = struct {
 
     pub fn appendTurnSummary(self: *ResumeProjection, summary: types.TurnSummary) !void {
         _ = try self.runtime.appendTurnSummaryEntry(self.alloc, summary);
+    }
+
+    pub fn holdTurnSummary(self: *ResumeProjection, summary: types.TurnSummary, awaiting_monitor_restore: bool) !void {
+        try self.runtime.holdTurnSummary(self.alloc, summary, awaiting_monitor_restore);
     }
 
     pub fn appendCommandOutput(
@@ -253,8 +258,9 @@ pub const ResumeProjection = struct {
         entry_id: u32,
         call: types.ToolCall,
         result: types.PersistedToolResult,
+        from_monitor: bool,
     ) !void {
-        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result);
+        try self.runtime.attachSubagentReportDetail(self.alloc, entry_id, call, result, from_monitor);
     }
 
     pub fn setHistoricalToolCommandMetadata(
@@ -381,12 +387,6 @@ pub const ResumeProjection = struct {
         return self.finalizeForPresentation(false);
     }
 
-    /// A live projection may end at a valid command-output prefix. Keep that
-    /// block open so later output and its terminal event can continue it.
-    pub fn finalizeLivePresentation(self: *ResumeProjection) !void {
-        return self.finalizeForPresentation(true);
-    }
-
     fn finalizeForPresentation(
         self: *ResumeProjection,
         allow_open_command_block: bool,
@@ -412,25 +412,26 @@ pub const ResumeProjection = struct {
             &self.runtime,
             self.alloc,
         );
+        const retention_changed = try self.runtime.pruneOrphanedCommandStateAndReport(self.alloc);
+        // The installed transcript's first frames paint from this source, so
+        // the history is prepared once, from the entries it is cached under
+        // (`TranscriptRuntime.adoptInstalledFlowSource`).
         var source = try source_preparation.prepareTranscriptSource(
             &self.runtime,
             self.alloc,
             null,
         );
-        const full_flow = source.bytes;
-        source.bytes = &.{};
-        source.deinit(self.alloc);
-        self.publication_source = try source_preparation.prepareFullTranscriptViewportSource(
-            &self.runtime,
-            self.alloc,
-            full_flow,
-        );
+        source.ensureLineIndex(self.alloc) catch |err| {
+            source.deinit(self.alloc);
+            return err;
+        };
+        // From here `deinit` frees it with the projection.
+        self.publication_source = source;
 
-        const retention_changed = try self.runtime.pruneOrphanedCommandStateAndReport(self.alloc);
         if (!retention_changed) {
             self.runtime.notebook.transcript.clearRetainingCapacity();
-            self.runtime.notebook.replaceable_last_line = false;
-            self.runtime.notebook.replaceable_start = 0;
+            // The clear removed the line, so the line ends with it.
+            replaceable_line.end(&self.runtime.notebook);
             _ = try transcript_store.appendCappedWithinCapacity(
                 &self.runtime.notebook.transcript,
                 self.alloc,
@@ -450,20 +451,9 @@ pub const ResumeProjection = struct {
     pub fn install(self: *ResumeProjection, target: *TranscriptRuntime) void {
         std.debug.assert(self.finalized);
         std.debug.assert(!self.consumed);
-        std.debug.assert(target.notebook.pending_resume_source == null);
 
-        std.mem.swap(@TypeOf(target.notebook.entries), &target.notebook.entries, &self.runtime.notebook.entries);
-        std.mem.swap(@TypeOf(target.notebook.tool_details), &target.notebook.tool_details, &self.runtime.notebook.tool_details);
-        std.mem.swap(
-            @TypeOf(target.notebook.folded_command_blocks),
-            &target.notebook.folded_command_blocks,
-            &self.runtime.notebook.folded_command_blocks,
-        );
-        std.mem.swap(
-            @TypeOf(target.notebook.command_output_blocks),
-            &target.notebook.command_output_blocks,
-            &self.runtime.notebook.command_output_blocks,
-        );
+        target.discardFullTranscriptForScreenChange();
+        transcript_store.swapNotebookLists(target, &self.runtime);
         std.mem.swap(@TypeOf(target.notebook.transcript), &target.notebook.transcript, &self.runtime.notebook.transcript);
         target.notebook.next_entry_id = self.runtime.notebook.next_entry_id;
         target.notebook.last_rendered_cols = self.runtime.notebook.last_rendered_cols;
@@ -474,11 +464,15 @@ pub const ResumeProjection = struct {
         target.notebook.replaceable_last_line = self.runtime.notebook.replaceable_last_line;
         target.replaceable_row = self.runtime.replaceable_row;
         target.notebook.replaceable_start = self.runtime.notebook.replaceable_start;
-        target.notebook.pending_resume_source = self.publication_source;
+        if (target.pending_turn_summary) |*existing| existing.deinit(self.alloc);
+        target.pending_turn_summary = self.runtime.pending_turn_summary;
+        self.runtime.pending_turn_summary = null;
+        const installed = self.publication_source.?;
         self.publication_source = null;
         target.recomputeCursorFromTranscript();
-        target.reconcileDetachedInstallSource(target.pendingResumeFlow());
+        target.reconcileDetachedInstallSource(installed.bytes);
         target.markTranscriptDirty();
+        target.adoptInstalledFlowSource(self.alloc, installed);
 
         self.consumed = true;
         self.runtime.deinit(self.alloc);
@@ -496,38 +490,6 @@ pub const ResumeProjection = struct {
         self.consumed = true;
         return self.runtime;
     }
-
-    /// Transfers a finalized detached projection into a standalone transcript
-    /// runtime. The caller owns the returned runtime and must deinitialize it
-    /// with the same allocator.
-    pub fn intoRuntime(self: *ResumeProjection) TranscriptRuntime {
-        std.debug.assert(self.finalized);
-        std.debug.assert(!self.consumed);
-        std.debug.assert(self.runtime.notebook.pending_resume_source == null);
-
-        self.runtime.notebook.pending_resume_source = self.publication_source;
-        self.publication_source = null;
-        self.runtime.reconcileDetachedInstallSource(
-            self.runtime.pendingResumeFlow(),
-        );
-        self.runtime.markTranscriptDirty();
-
-        self.consumed = true;
-        return self.runtime;
-    }
-
-    /// Transfers the full-diff sidecars that belong to the detached
-    /// presentation. The caller owns the returned entries and must deinitialize
-    /// each entry and the list with `std.heap.c_allocator`.
-    pub fn takePendingDiffs(
-        self: *ResumeProjection,
-    ) std.ArrayList(diff.DiffEntry) {
-        std.debug.assert(self.finalized);
-        std.debug.assert(!self.consumed);
-        const pending = self.pending_diffs;
-        self.pending_diffs = .empty;
-        return pending;
-    }
 };
 
 test "resume projection finalizes the complete flow and keeps every entry" {
@@ -539,8 +501,6 @@ test "resume projection finalizes the complete flow and keeps every entry" {
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -573,8 +533,6 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -592,7 +550,7 @@ test "resume projection hands Ctrl+O an older cycle whole, without a screen sour
     try std.testing.expectEqual(@as(usize, 12), archived.notebook.entries.items.len);
     try std.testing.expect(projection.publication_source == null);
     try std.testing.expectEqual(@as(usize, 0), archived.notebook.transcript.items.len);
-    try std.testing.expect(archived.notebook.pending_resume_source == null);
+    try std.testing.expect(!archived.flow_unwritten);
 }
 
 test "empty resume projection keeps layout without source conversation" {
@@ -604,11 +562,9 @@ test "empty resume projection keeps layout without source conversation" {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     defer source.deinit(alloc);
-    _ = try source.appendRawTranscriptEntry(alloc, "main-only marker\n");
+    _ = try source.appendRawTranscriptEntryClassified(alloc, "main-only marker\n", .unknown_raw);
 
     var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
     defer projection.deinit();
@@ -623,7 +579,7 @@ test "empty resume projection keeps layout without source conversation" {
     try std.testing.expectEqual(@as(usize, 1), source.notebook.entries.items.len);
 }
 
-test "resume projection installs complete publication and retained continuation together" {
+test "resume projection installs the source its entries prepare, and owes every row" {
     const alloc = std.testing.allocator;
     var source: TranscriptRuntime = .{};
     source.layout = .{
@@ -632,8 +588,6 @@ test "resume projection installs complete publication and retained continuation 
         .content_bottom = 36,
         .divider_top_row = 37,
         .input_row = 38,
-        .divider_bottom_row = 39,
-        .hint_row = 40,
     };
     defer source.deinit(alloc);
 
@@ -651,41 +605,15 @@ test "resume projection installs complete publication and retained continuation 
     try projection.finalize();
     projection.install(&target);
 
-    try std.testing.expect(std.mem.find(u8, target.pendingResumeFlow(), "publication marker 0") != null);
-    try std.testing.expect(std.mem.find(u8, target.pendingResumeFlow(), "publication marker 11") != null);
+    try std.testing.expect(target.flow_unwritten);
+    var installed = try target.cachedTranscriptSource(alloc);
+    defer installed.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "publication marker 0") != null);
+    try std.testing.expect(std.mem.find(u8, installed.bytes, "publication marker 11") != null);
     try std.testing.expectEqual(@as(usize, 12), target.notebook.entries.items.len);
     var prepared = try target.prepareTranscriptSource(alloc, null);
     defer prepared.deinit(alloc);
-    try std.testing.expectEqualStrings(target.pendingResumeFlow(), prepared.bytes);
-}
-
-test "resume projection transfers a complete standalone runtime" {
-    const alloc = std.testing.allocator;
-    var source: TranscriptRuntime = .{};
-    source.layout = .{
-        .rows = 24,
-        .cols = 72,
-        .content_bottom = 20,
-        .divider_top_row = 21,
-        .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
-    };
-    defer source.deinit(alloc);
-
-    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
-    defer projection.deinit();
-    try projection.appendAssistantText("standalone child\n");
-    try projection.finalize();
-
-    var runtime = projection.intoRuntime();
-    defer runtime.deinit(alloc);
-    try std.testing.expectEqual(source.layout.cols, runtime.layout.cols);
-    try std.testing.expect(std.mem.find(
-        u8,
-        runtime.pendingResumeFlow(),
-        "standalone child",
-    ) != null);
+    try std.testing.expectEqualStrings(installed.bytes, prepared.bytes);
 }
 
 test "resume projection transfers standalone full diff sidecars" {
@@ -722,25 +650,22 @@ test "resume projection transfers standalone full diff sidecars" {
     owns_payload = false;
     try projection.finalize();
 
-    var pending = projection.takePendingDiffs();
-    defer {
-        for (pending.items) |*entry| entry.deinit(c_alloc);
-        pending.deinit(c_alloc);
-    }
-    var runtime = projection.intoRuntime();
+    var runtime: TranscriptRuntime = .{};
+    runtime.layout = source.layout;
     defer runtime.deinit(alloc);
+    projection.install(&runtime);
 
-    try std.testing.expectEqual(@as(usize, 1), pending.items.len);
-    try std.testing.expectEqual(@as(u32, 7), pending.items[0].id);
+    try std.testing.expectEqual(@as(usize, 1), projection.pending_diffs.items.len);
+    try std.testing.expectEqual(@as(u32, 7), projection.pending_diffs.items[0].id);
     try std.testing.expectEqualStrings(
         "complete diff\n",
-        pending.items[0].full.?.content,
+        projection.pending_diffs.items[0].full.?.content,
     );
-    try std.testing.expect(std.mem.find(
-        u8,
-        runtime.pendingResumeFlow(),
-        diff.diff_block_start_prefix,
-    ) != null);
+    // Compact view hides standalone diff blocks (UI-4.5), while the notebook retains the marker for Ctrl+O.
+    var installed = try runtime.cachedTranscriptSource(alloc);
+    defer installed.deinit(alloc);
+    try std.testing.expectEqualStrings("", installed.bytes);
+    try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[0].raw_bytes.bytes, diff.diff_block_start_prefix) != null);
 }
 
 test "resume projection uses its explicit timestamp for command output" {
@@ -827,61 +752,6 @@ test "resume projection stores the turn recap on the turn summary entry" {
     try std.testing.expect(std.mem.find(u8, prepared.bytes, "Explored 1 file") != null);
 }
 
-test "live resume projection preserves an incomplete command block" {
-    const alloc = std.testing.allocator;
-    var source: TranscriptRuntime = .{};
-    source.layout.cols = 80;
-    defer source.deinit(alloc);
-
-    const lifecycle_id = types.ToolLifecycleId{
-        .turn_id = 7,
-        .call_id = "streaming-command",
-    };
-    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
-    defer projection.deinit();
-    try projection.appendCommandOutput(
-        lifecycle_id,
-        .stdout,
-        "partial output\n",
-    );
-    try projection.finalizeLivePresentation();
-    try std.testing.expect(
-        projection.runtime.notebook.command_output_display.open_command_block != null,
-    );
-    try std.testing.expect(
-        std.mem.find(u8, projection.publication_source.?.bytes, "partial output") == null,
-    );
-    try std.testing.expectEqualStrings(
-        "partial output",
-        projection.runtime.notebook.command_output_blocks.items[0].lines.items[0].text,
-    );
-
-    var runtime = projection.intoRuntime();
-    defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    _ = try command_output_runtime.writeCommandOutputChunkDetached(
-        &runtime,
-        alloc,
-        &metrics,
-        runtime.retainedTranscriptStyles(),
-        lifecycle_id,
-        .stdout,
-        "completed output\n",
-        true,
-        43,
-    );
-    try command_output_runtime.flushCommandOutputSummaryDetached(
-        &runtime,
-        alloc,
-        runtime.retainedTranscriptStyles(),
-        lifecycle_id,
-        44,
-    );
-    try std.testing.expect(
-        runtime.notebook.command_output_display.open_command_block == null,
-    );
-}
-
 fn checkResumeProjectionAllocationFailures(alloc: Allocator) !void {
     var source: TranscriptRuntime = .{};
     source.layout = .{
@@ -890,8 +760,6 @@ fn checkResumeProjectionAllocationFailures(alloc: Allocator) !void {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     defer source.deinit(std.testing.allocator);
 
@@ -915,25 +783,107 @@ test "resume projection releases every failed detached build" {
     );
 }
 
-fn checkLiveResumeProjectionAllocationFailures(alloc: Allocator) !void {
+test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
+    // The projection notes the reply as changed only after the append that
+    // can fail.
+    const derived = @import("derived/derived.zig");
+    const alloc = testing_allocator.no_resize;
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(alloc);
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    var projection = try ResumeProjection.initEmpty(failing.allocator(), &source, 42, 1);
+    defer projection.deinit();
+    try projection.appendAssistantText("one");
+    const segments = &projection.runtime.notebook.entries.items[0].assistant_turn.segments;
+    segments.text.shrinkAndFree(failing.allocator(), segments.text.items.len);
+    projection.runtime.notebook.derived.settle();
+
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, projection.appendAssistantText(" two"));
+    try std.testing.expectEqualStrings("one", segments.text.items);
+    try std.testing.expectEqual(derived.clean, projection.runtime.notebook.derived.floors.lowest());
+}
+
+fn checkRawResumeProjectionAllocationFailures(alloc: Allocator) !void {
     var source: TranscriptRuntime = .{};
     source.layout.cols = 80;
     defer source.deinit(std.testing.allocator);
 
     var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
     defer projection.deinit();
-    try projection.appendCommandOutput(
-        .{ .turn_id = 9, .call_id = "allocation-command" },
-        .stdout,
-        "partial output\n",
-    );
-    try projection.finalizeLivePresentation();
+    _ = try projection.appendRawClassified("", .unknown_raw);
+    _ = try projection.appendRawClassified("resumed raw line\n", .unknown_raw);
+    _ = try projection.appendToolStatus(.completed, "ran check");
 }
 
-test "live resume projection releases every failed detached build" {
+test "resume projection releases appendRawClassified and appendToolStatus cleanly on allocation failure" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
-        checkLiveResumeProjectionAllocationFailures,
+        checkRawResumeProjectionAllocationFailures,
         .{},
     );
+}
+
+test "resume projection appendRawClassified and appendToolStatus survive randomized allocation failures" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_1602);
+    const rand = prng.random();
+    const classes = [_]transcript_runtime.RawEntryClass{ .unknown_raw, .welcome, .subagent_status, .diff_block };
+    const kinds = [_]types.ToolOutcomeKind{ .completed, .failed, .cancelled };
+    var source: TranscriptRuntime = .{};
+    source.layout.cols = 80;
+    defer source.deinit(std.testing.allocator);
+
+    for (0..64) |_| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        var projection = try ResumeProjection.initEmpty(failing.allocator(), &source, 42, 1);
+        defer projection.deinit();
+        const steps = rand.uintLessThan(usize, 6) + 1;
+        for (0..steps) |step| {
+            var buf: [64]u8 = undefined;
+            const len = rand.uintLessThan(usize, buf.len);
+            @memset(buf[0..len], 'a' + @as(u8, @intCast(step % 26)));
+            // Fail either the duplicate/format allocation or the notebook append.
+            const offset = rand.uintLessThan(usize, 3);
+            failing.fail_index = failing.alloc_index + offset;
+            const before_len = projection.runtime.notebook.entries.items.len;
+            const result = if (rand.boolean())
+                projection.appendRawClassified(buf[0..len], classes[rand.uintLessThan(usize, classes.len)])
+            else
+                projection.appendToolStatus(kinds[rand.uintLessThan(usize, kinds.len)], buf[0..len]);
+            failing.fail_index = std.math.maxInt(usize);
+            if (result) |_| {
+                if (before_len > projection.runtime.notebook.entries.items.len) return error.TestUnexpectedResult;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expectEqual(before_len, projection.runtime.notebook.entries.items.len);
+            }
+        }
+    }
+}
+
+test "resume projection transfers pending_turn_summary on install without leaking or double-freeing" {
+    const alloc = std.testing.allocator;
+    var source: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
+    defer source.deinit(alloc);
+    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendUserTurn(.{ .text = @constCast("hi") });
+    try projection.holdTurnSummary(.{ .completed_at_ms = 250, .turn_duration_ms = 1_000 }, true);
+    projection.runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Ran 1 command · ") };
+    try projection.finalize();
+
+    var target: TranscriptRuntime = .{ .layout = source.layout };
+    defer target.deinit(alloc);
+    try target.holdTurnSummary(alloc, .{ .completed_at_ms = 100, .turn_duration_ms = 500 }, false);
+    target.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Old · ") };
+    projection.install(&target);
+    try std.testing.expect(projection.runtime.pending_turn_summary == null);
+    const held = target.pending_turn_summary.?;
+    try std.testing.expect(held.awaiting_monitor_restore);
+    try std.testing.expectEqual(@as(u64, 1_000), held.summary.turn_duration_ms);
+    var fmt_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Ran 1 command · 1s", held.format(&fmt_buf));
+    try std.testing.expect(try target.flushPendingTurnSummary(alloc));
+    try std.testing.expect(target.pending_turn_summary == null);
 }

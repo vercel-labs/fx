@@ -52,7 +52,9 @@ fn appServerAt(url: []const u8, stand_in: ?[]const u8) bool {
 fn loopbackOrigin(o: []const u8) bool {
     const prefix = "http://127.0.0.1:";
     if (!std.mem.startsWith(u8, o, prefix)) return false;
-    const port = std.fmt.parseInt(u16, o[prefix.len..], 10) catch return false;
+    const digits = o[prefix.len..];
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return false;
     return port >= 1024;
 }
 

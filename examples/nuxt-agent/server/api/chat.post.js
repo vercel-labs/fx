@@ -6,11 +6,14 @@ import { errorResponse, gatewayFetch, readPrompt } from '../../../shared/gateway
 export default defineEventHandler(async (event) => {
   try {
     const request = toWebRequest(event)
+    // On Node, h3 never aborts request.signal, so a closed connection cancels the turn instead.
+    const closed = new AbortController()
+    event.node.res.once('close', () => closed.abort())
     const prompt = await readPrompt(request)
     const agent = await createFxEngine({ apiKey: process.env.AI_GATEWAY_API_KEY, model, fetch: gatewayFetch })
     async function* reply() {
       try {
-        const turn = agent.prompt(prompt, { signal: request.signal })
+        const turn = agent.prompt(prompt, { signal: closed.signal })
         for await (const event of turn) {
           if (event.type === 'text_delta') yield event.delta
         }

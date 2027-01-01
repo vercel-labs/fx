@@ -29,7 +29,7 @@
 (*                                                                         *)
 (* Rule picks fx's rule for one address. "fixed" is fx with 64:ff9b::/96   *)
 (* judged by its embedded IPv4 address; "today" is fx before it, which     *)
-(* refused every NAT64 address (issue #1184). Each other value plants one  *)
+(* refused every NAT64 address. Each other value plants one                *)
 (* defect, and check.sh names the property that must catch it:             *)
 (*   no_embedded_check  every 64:ff9b::/96 address admitted                *)
 (*   loose_prefix       64:ff9b::/32 matched, so 64:ff9b:1::/48 judged     *)
@@ -155,7 +155,7 @@ NoUnsafeDial == \A a \in dialed : Safe(a)
 EveryAnswerSafe == phase = "admitted" => \A a \in answers : Safe(a)
 
 \* fx refuses a hop only when some answer is not a public answer, so a
-\* public host on a DNS64 network is fetched (issue #1184).
+\* public host on a DNS64 network is fetched.
 PublicHostAdmitted == phase = "refused" => \E a \in answers : ~PublicAnswer(a)
 
 \* The change admits one new form, 64:ff9b::/96; IPv4-mapped, IPv4-compatible,

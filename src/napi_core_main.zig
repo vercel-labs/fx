@@ -8,9 +8,11 @@ const stream_provider = @import("core/agent/stream_provider.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const context_contract = @import("core/workspace/context_contract.zig");
 const host = @import("core/hosts/host.zig");
+const secret = @import("core/auth/secret.zig");
 const host_attachments = @import("core/hosts/host_attachments.zig");
 const agent_checkpoint = @import("core/agent/runtime/checkpoint.zig");
 const io_mod = @import("core/shared/io.zig");
+const cond_wait = @import("core/shared/cond_wait.zig");
 const fetch_state = @import("napi_fetch_state.zig");
 const http_config = @import("core/mcp/http_config.zig");
 const host_stream_provider = @import("gateway/host_stream_provider.zig");
@@ -21,6 +23,7 @@ const host_google_gemini = @import("gateway/host_google_gemini.zig");
 const google_gemini = @import("gateway/google_gemini.zig");
 const host_chat_completions = @import("gateway/host_chat_completions.zig");
 const configured_provider = @import("core/config/configured_provider.zig");
+const durable_model = @import("core/shared/durable_model.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
 const model_provider = @import("core/config/model_provider.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -30,9 +33,21 @@ const builtin_modes = @import("builtins/modes.zig");
 const c = @import("node_api");
 
 const Allocator = std.mem.Allocator;
+
+/// In coverage builds only, omit Zig's default 256 KiB thread-local alternate
+/// signal stack so `libfx.node`'s TLS segment stays tiny enough for `dlopen`
+/// alongside LLVM's `initialexec` `__sancov_lowest_stack` relocation (including
+/// loading two copies in one process). Normal builds keep Zig's default options.
+pub const std_options: std.Options = if (build_options.coverage) .{
+    .signal_stack_size = null,
+} else .{};
 const max_drain_bytes = 1024 * 1024;
 const max_input_bytes = 8 * 1024 * 1024;
+// Extra FIFO headroom above max_input_bytes for single control frames (covers a
+// worst-case JSON-escaped 64 KiB steer plus trailing cancel/yield frames).
+const max_control_input_bytes = 512 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;
+const max_output_outcome_bytes = 512 * 1024;
 const max_output_message_bytes = 64 * 1024 * 1024;
 const max_fetch_request_bytes = 8 * 1024 * 1024;
 /// The largest request body a provider sends over the fetch bridge: its
@@ -61,16 +76,13 @@ const max_inbound_attachment_bytes = 8 * 1024 * 1024;
 const max_outbound_attachments = 4;
 const max_outbound_attachment_bytes = 8 * 1024 * 1024;
 const max_api_key_bytes = 64 * 1024;
-const max_model_bytes = 1024;
+const max_model_bytes = durable_model.max_bytes;
 // Matches types.ReasoningEffort.max_name_bytes.
 const max_effort_bytes = 64;
 const max_path_bytes = 16 * 1024;
 const max_url_bytes = 16 * 1024;
 const max_active_runtimes = 64;
-const runtime_handle_type_tag = c.napi_type_tag{
-    .lower = 0x4c4942465852544d,
-    .upper = 0xa71d7c52e9314b08,
-};
+var runtime_handle_type_tag: c.napi_type_tag = .{ .lower = 0, .upper = 0 };
 
 const ReadyNotifier = struct {
     reader: ?c_int,
@@ -118,9 +130,29 @@ const ReadyNotifier = struct {
 };
 
 comptime {
-    if (build_options.napi_surface != .core) {
-        @compileError("libfx N-API core requires -Dnapi-surface=core");
+    if (!build_options.libfx_kernel) {
+        @compileError("the Node addon runs libfx's kernel; build it with libfx_kernel true");
     }
+}
+
+const control_input_methods = [_][]const u8{
+    "session/cancel",
+    "$/cancel_request",
+    "libfx/steer",
+    "libfx/withdraw",
+    "libfx/yield",
+    "libfx/handoff",
+    "libfx/snapshot",
+};
+
+noinline fn isControlFrame(alloc: Allocator, data: []const u8) !bool {
+    if (std.mem.findScalar(u8, data, '\n') != data.len - 1) return false;
+    var msg = jsonrpc.parseMessage(alloc, data[0 .. data.len - 1]) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    };
+    defer jsonrpc.freeMessage(alloc, &msg);
+    for (control_input_methods) |method| if (std.mem.eql(u8, msg.method, method)) return true;
+    return false;
 }
 
 const InputQueue = struct {
@@ -157,8 +189,14 @@ const InputQueue = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closed) return error.InputClosed;
+        if (data.len == 0) return;
         const queued = self.bytes.items.len - self.offset;
-        if (data.len > max_input_bytes or queued > max_input_bytes - data.len) return error.InputQueueFull;
+        if (data.len > max_input_bytes or queued > max_input_bytes - data.len) {
+            const limit = max_input_bytes + max_control_input_bytes;
+            if (data.len > max_control_input_bytes or queued > limit - data.len or !try isControlFrame(alloc, data)) {
+                return error.InputQueueFull;
+            }
+        }
         if (self.offset > 0) {
             @memmove(self.bytes.items[0..queued], self.bytes.items[self.offset..]);
             self.bytes.items.len = queued;
@@ -182,19 +220,25 @@ const InputQueue = struct {
 };
 
 const OutputQueue = struct {
+    write_mutex: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     bytes: std.ArrayList(u8) = .empty,
     offset: usize = 0,
+    frames: std.ArrayList(struct { rem: usize, seq: u64 }) = .empty,
+    frame_head: usize = 0,
+    mid_frame: bool = false,
     ready: ?*ReadyNotifier = null,
     closed: bool = false,
     failed: bool = false,
 
-    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
+    fn write(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.writeLocked(alloc, data) catch |err| {
+        self.writeLocked(alloc, data, limit, seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.failed = true;
                 self.wake.broadcast(io);
@@ -204,7 +248,7 @@ const OutputQueue = struct {
         };
     }
 
-    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
+    fn writeLocked(self: *OutputQueue, alloc: Allocator, data: []const u8, limit: usize, seq: *std.atomic.Value(u64)) !void {
         const io = io_mod.getIo();
         if (data.len > max_output_message_bytes) return error.OutputMessageTooLarge;
         var written: usize = 0;
@@ -212,7 +256,7 @@ const OutputQueue = struct {
             if (self.failed) return error.OutputFailed;
             if (self.closed) return error.OutputClosed;
             const queued = self.bytes.items.len - self.offset;
-            if (queued == max_output_bytes) {
+            if (queued >= limit) {
                 self.wake.waitUncancelable(io, &self.mutex);
                 continue;
             }
@@ -221,12 +265,13 @@ const OutputQueue = struct {
                 self.bytes.items.len = queued;
                 self.offset = 0;
             }
-            const len = @min(data.len - written, max_output_bytes - queued);
+            const len = @min(data.len - written, limit - queued);
             const needed = queued + len;
             if (needed > self.bytes.capacity) {
-                const capacity = @min(max_output_bytes, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
+                const capacity = @min(limit, @max(needed, self.bytes.capacity + self.bytes.capacity / 2 + 8));
                 try self.bytes.ensureTotalCapacityPrecise(alloc, capacity);
             }
+            if (written == 0) try self.frames.append(alloc, .{ .rem = data.len, .seq = seq.fetchAdd(1, .acq_rel) + 1 });
             self.bytes.appendSliceAssumeCapacity(data[written..][0..len]);
             written += len;
             if (queued == 0) self.ready.?.notify();
@@ -246,16 +291,16 @@ const OutputQueue = struct {
             self.bytes.clearRetainingCapacity();
             self.offset = 0;
         }
+        var left = len;
+        while (left > 0 and left >= self.frames.items[self.frame_head].rem) : (self.frame_head += 1) left -= self.frames.items[self.frame_head].rem;
+        if (left > 0) self.frames.items[self.frame_head].rem -= left;
+        self.mid_frame = left > 0;
+        if (self.frame_head == self.frames.items.len or (self.frame_head >= 1024 and self.frame_head * 2 >= self.frames.items.len)) {
+            self.frames.replaceRangeAssumeCapacity(0, self.frame_head, &.{});
+            self.frame_head = 0;
+        }
         self.wake.broadcast(io);
         return len;
-    }
-
-    fn available(self: *OutputQueue) !usize {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.failed) return error.OutputFailed;
-        return self.bytes.items.len - self.offset;
     }
 
     fn close(self: *OutputQueue) void {
@@ -267,6 +312,7 @@ const OutputQueue = struct {
     }
 
     fn deinit(self: *OutputQueue, alloc: Allocator) void {
+        self.frames.deinit(alloc);
         self.bytes.deinit(alloc);
     }
 };
@@ -464,28 +510,14 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        while (true) switch (self.phase) {
-            .request_pending, .awaiting_response => |active| {
-                if (active != handle) return -2;
-                self.wake.waitUncancelable(io, &self.mutex);
-            },
-            .streaming => |active| {
-                if (active != handle) return -2;
+        while (true) switch (fetch_state.statusStep(self.phase, handle)) {
+            .wait => self.wake.waitUncancelable(io, &self.mutex),
+            .status => {
                 status_out.* = self.status;
                 return 1;
             },
-            .terminal => |terminal| {
-                if (terminal.handle != handle) return -2;
-                return switch (terminal.kind) {
-                    .success => result: {
-                        status_out.* = self.status;
-                        break :result 1;
-                    },
-                    .failure => -1,
-                    .aborted => -2,
-                };
-            },
-            else => return -2,
+            .failed => return -1,
+            .stale => return -2,
         };
     }
 
@@ -496,11 +528,7 @@ const FetchBridge = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        return switch (self.phase) {
-            .streaming => |active| if (active == handle) self.retry_after_seconds else -1,
-            .terminal => |terminal| if (terminal.handle == handle and terminal.kind == .success) self.retry_after_seconds else -1,
-            else => -1,
-        };
+        return if (fetch_state.statusStep(self.phase, handle) == .status) self.retry_after_seconds else -1;
     }
 
     fn next(raw: ?*anyopaque, handle: i32, out: []u8) i32 {
@@ -509,35 +537,47 @@ const FetchBridge = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (true) {
-            const terminal_kind: ?fetch_state.TerminalKind = switch (self.phase) {
-                .streaming => |active| if (active == handle) null else return -2,
-                .terminal => |terminal| if (terminal.handle == handle) terminal.kind else return -2,
-                else => return -2,
-            };
-            if (terminal_kind) |kind| switch (kind) {
-                .failure => return -1,
-                .aborted => return -2,
-                .success => {},
-            };
-            const available = self.response.items.len - self.response_offset;
-            if (available > 0) {
-                const len = @min(out.len, available);
-                @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
-                self.response_offset += len;
-                self.wake.broadcast(io);
-                return @intCast(len);
+            const unread = self.response.items.len - self.response_offset;
+            switch (fetch_state.readStep(self.phase, handle, unread)) {
+                .stale => return -2,
+                .failed => return -1,
+                .end => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                    return 0;
+                },
+                .bytes => {
+                    const len = @min(out.len, unread);
+                    @memcpy(out[0..len], self.response.items[self.response_offset..][0..len]);
+                    self.response_offset += len;
+                    self.wake.broadcast(io);
+                    return @intCast(len);
+                },
+                .wait => {
+                    self.response.clearRetainingCapacity();
+                    self.response_offset = 0;
+                },
             }
-            self.response.clearRetainingCapacity();
-            self.response_offset = 0;
-            if (terminal_kind != null) return 0;
             // While no bytes arrive, the reader checks its request's cancel
             // flag and deadline every pulse, so a cancel the core sets, such
             // as a libfx steer cutting a reply short, does not wait for the
-            // model's next byte.
-            self.wake.waitTimeout(io, &self.mutex, next_idle_wait) catch |err| switch (err) {
-                error.Timeout => return -3,
-                error.Canceled => return -2,
+            // model's next byte. `wake` is broadcast for other changes too,
+            // such as a status with no bytes yet, so the pulse counts from
+            // this wait, not from each wake.
+            const ForReader = struct {
+                bridge: *const FetchBridge,
+                handle: i32,
+                pub fn done(ready: @This()) bool {
+                    const bridge = ready.bridge;
+                    const streaming = switch (bridge.phase) {
+                        .streaming => |active| active == ready.handle,
+                        else => false,
+                    };
+                    return !streaming or bridge.response.items.len > bridge.response_offset;
+                }
             };
+            const woke = cond_wait.waitUntil(io, &self.wake, &self.mutex, next_idle_wait, ForReader{ .bridge = self, .handle = handle }) catch return -2;
+            if (!woke) return -3;
         }
     }
 
@@ -607,22 +647,11 @@ const FetchBridge = struct {
         return .applied;
     }
 
-    fn finishResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
+    fn completeResponse(self: *FetchBridge, event: fetch_state.Event) FetchOperationResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const decision = fetch_state.decide(self.phase, .{ .finish = handle });
-        if (decision.action == .stale) return .stale;
-        self.phase = decision.phase;
-        self.wake.broadcast(io);
-        return .applied;
-    }
-
-    fn failResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const decision = fetch_state.decide(self.phase, .{ .fail = handle });
+        const decision = fetch_state.decide(self.phase, event);
         if (decision.action == .stale) return .stale;
         self.phase = decision.phase;
         self.wake.broadcast(io);
@@ -646,6 +675,14 @@ const FetchBridge = struct {
         self.phase = decision.phase;
         self.wake.broadcast(io);
         self.ready.?.notify();
+    }
+
+    /// fx aborts the open request itself once it takes the host's cancel
+    /// (`acp_runner.Config.host_fetch_abort`); `sdk/engine.js` `cancel()`
+    /// leaves it open for that.
+    fn abortForCore(raw: *anyopaque) void {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw));
+        self.abort();
     }
 
     fn shutdown(self: *FetchBridge) void {
@@ -696,7 +733,10 @@ const Runtime = struct {
     workspace_root: []u8,
     gateway_chat_url: []u8,
     ready: ReadyNotifier,
+    control: OutputQueue = .{},
     thread: std.Thread,
+    reader_thread: std.Thread.Id = undefined,
+    next_output_seq: std.atomic.Value(u64) = .init(0),
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(u8) = .init(0),
 
@@ -707,7 +747,16 @@ const Runtime = struct {
 
     fn writeOutput(context: ?*anyopaque, bytes: []const u8) !void {
         const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.output.write(self.alloc, bytes) catch |err| {
+        const p = "{\"jsonrpc\":\"2.0\",";
+        var ctrl = std.Thread.getCurrentId() == self.reader_thread;
+        inline for (.{ "libfx/journal_append", "libfx/hook", "$/cancel_request" }) |m| ctrl = ctrl or std.mem.startsWith(u8, bytes, p ++ "\"method\":\"" ++ m ++ "\",");
+        var limit: usize = max_output_bytes;
+        if (!ctrl and bytes.len <= max_output_outcome_bytes and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) if (jsonrpc.parseMessage(self.alloc, std.mem.trimEnd(u8, bytes, "\n")) catch null) |parsed| {
+            var m = parsed;
+            defer jsonrpc.freeMessage(self.alloc, &m);
+            if (std.mem.eql(u8, m.method, "libfx/journal_flush")) ctrl = true else if (m.isResponse()) limit += max_output_outcome_bytes;
+        };
+        (if (ctrl and !std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) &self.control else &self.output).write(self.alloc, bytes, limit, &self.next_output_seq) catch |err| {
             if (err != error.OutputClosed) {
                 self.exit_code.store(1, .seq_cst);
                 self.input.close();
@@ -719,14 +768,14 @@ const Runtime = struct {
     }
 
     fn run(self: *Runtime) void {
+        self.reader_thread = std.Thread.getCurrentId();
         const provider = gateway_provider.Provider{
             .oauth_transport = oauth_transport.unavailable_provider,
             .chat_url = builtin_gateway.provider.chat_url,
         };
         var providers = provider_set.gateway_only(.{
-            .capabilities = .{ .gateway_prompt_caching = true, .declares_effort_levels = true },
+            .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
             .presentation = builtin_gateway.provider_bundle.presentation,
-            .auth_strategy = .vercel,
             .fallback_model_capabilities_fn = builtin_gateway.provider_bundle.fallback_model_capabilities_fn,
             .agent_stream = bridgeBound(host_stream_provider.provider(&self.stream_context)),
             .model_catalog = @import("gateway/host_model_catalog.zig").provider(&self.stream_context.transport),
@@ -734,13 +783,11 @@ const Runtime = struct {
         providers.codex = .{
             .capabilities = openai_codex.bundle_capabilities,
             .presentation = provider_catalog.find(.codex),
-            .auth_strategy = .chatgpt,
             .agent_stream = bridgeBound(host_openai_codex.provider(&self.codex_context)),
             .model_catalog = host_openai_codex.modelCatalogProvider(&self.codex_context),
         };
         providers.grok = .{
             .presentation = provider_catalog.find(.grok),
-            .auth_strategy = .grok,
             .agent_stream = bridgeBound(host_xai_grok.provider(&self.grok_context)),
             .model_catalog = host_xai_grok.modelCatalogProvider(&self.grok_context),
         };
@@ -754,6 +801,8 @@ const Runtime = struct {
             providers.configured_fn = configuredBridgeBundle;
             providers.configured_context = context;
         }
+        var writer = jsonrpc.Writer.initCallback(self, Runtime.writeOutput);
+        writer.serialized = false;
         acp_server.runWithTransport(
             self.alloc,
             .{
@@ -768,7 +817,6 @@ const Runtime = struct {
                 .prompt_policy = .{ .system_prompt = "" },
                 .ignored_list_entries = &.{},
                 .max_list_entries = 0,
-                .max_read_file_bytes = 0,
                 .max_read_file_lines = 0,
                 .max_read_file_line_len = 0,
                 .max_command_output_bytes = 0,
@@ -787,13 +835,11 @@ const Runtime = struct {
                 .ultrafast_override = self.ultrafast,
                 .home_override = self.home,
                 .workspace_root_override = self.workspace_root,
-                .allow_acp_mcp = false,
-                .allow_native_tools = false,
-                .minimal_kernel = true,
                 .host_attachments = self.attachments.store(),
+                .host_fetch_abort = .{ .context = &self.fetch, .abort_fn = FetchBridge.abortForCore },
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
-            jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
+            writer,
         ) catch {
             self.exit_code.store(1, .seq_cst);
         };
@@ -803,8 +849,26 @@ const Runtime = struct {
     }
 
     fn closeInput(self: *Runtime) void {
+        self.control.close();
         self.output.close();
         self.input.close();
+    }
+
+    fn pickDrain(self: *Runtime, control_only: bool) !struct { *OutputQueue, usize } {
+        const io = io_mod.getIo();
+        self.control.mutex.lockUncancelable(io);
+        defer self.control.mutex.unlock(io);
+        if (self.control.failed) return error.OutputFailed;
+        const ctrl = self.control.bytes.items.len - self.control.offset;
+        if (control_only or self.control.mid_frame) return .{ &self.control, @min(ctrl, max_drain_bytes, if (self.control.mid_frame) self.control.frames.items[self.control.frame_head].rem else max_drain_bytes) };
+        self.output.mutex.lockUncancelable(io);
+        defer self.output.mutex.unlock(io);
+        if (self.output.failed) return error.OutputFailed;
+        const out = self.output.bytes.items.len - self.output.offset;
+        if (self.output.mid_frame or ctrl == 0) return .{ &self.output, @min(out, max_drain_bytes, if (self.output.mid_frame) self.output.frames.items[self.output.frame_head].rem else max_drain_bytes) };
+        if (out == 0) return .{ &self.control, @min(ctrl, max_drain_bytes) };
+        const pick = if (self.control.frames.items[self.control.frame_head].seq < self.output.frames.items[self.output.frame_head].seq) &self.control else &self.output;
+        return .{ pick, @min(pick.bytes.items.len - pick.offset, max_drain_bytes, pick.frames.items[pick.frame_head].rem) };
     }
 
     fn abortHostEffects(self: *Runtime) void {
@@ -819,8 +883,9 @@ const Runtime = struct {
         self.fetch.deinit();
         self.attachments.deinit();
         self.input.deinit(self.alloc);
+        self.control.deinit(self.alloc);
         self.output.deinit(self.alloc);
-        if (self.credential) |value| self.alloc.free(value);
+        if (self.credential) |value| secret.zeroAndFree(self.alloc, value);
         if (self.custom_context) |*context| context.deinit(self.alloc);
         if (self.configured_providers) |json| self.alloc.free(json);
         if (self.model) |model| self.alloc.free(model);
@@ -886,11 +951,17 @@ fn releaseRuntimeSlot() void {
 
 fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{});
-        io_mod.setIo(threaded_io.?.io());
-        // Node.js owns the environment and may grow it at any time, which
-        // can move and free libc's array, so it is read at each use.
-        io_mod.setLibcEnviron();
+        threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
+        const io = threaded_io.?.io();
+        var tag_bytes: [16]u8 = undefined;
+        io.random(&tag_bytes);
+        runtime_handle_type_tag = .{
+            .lower = std.mem.readInt(u64, tag_bytes[0..8], .little) ^ @as(u64, @intFromPtr(&runtime_handle_type_tag)),
+            .upper = std.mem.readInt(u64, tag_bytes[8..16], .little),
+        };
+        io_mod.setIo(io);
+        // Leave the environment unset: Node.js owns and mutates libc's
+        // environment concurrently, and every addon option crosses `createCore`.
         threaded_io_state.store(2, .release);
         return;
     }
@@ -904,7 +975,7 @@ fn throw(env: c.napi_env, code: [*:0]const u8, message: [*:0]const u8) c.napi_va
 
 fn statusOk(env: c.napi_env, status: c.napi_status, message: [*:0]const u8) bool {
     if (status == c.napi_ok) return true;
-    _ = c.napi_throw_error(env, "LIBFX_NAPI", message);
+    if (!exceptionPending(env)) _ = c.napi_throw_error(env, "LIBFX_NAPI", message);
     return false;
 }
 
@@ -920,11 +991,29 @@ fn stringArg(env: c.napi_env, value: c.napi_value, alloc: Allocator, max_len: us
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env, value, null, 0, &len) != c.napi_ok) return error.InvalidArgument;
     if (len > max_len) return error.ArgumentTooLong;
+    if (len == 0) return &.{};
     const bytes = try alloc.alloc(u8, len + 1);
     errdefer alloc.free(bytes);
     var written: usize = 0;
     if (c.napi_get_value_string_utf8(env, value, bytes.ptr, bytes.len, &written) != c.napi_ok) return error.InvalidArgument;
+    if (written == 0) {
+        alloc.free(bytes);
+        return &.{};
+    }
     return bytes[0..written];
+}
+
+/// `text` by `io_mod.overrideText`: trimmed, or null when it is blank. Takes
+/// `text`; the caller owns the result.
+fn ownedOverrideText(alloc: Allocator, text: ?[]u8) error{OutOfMemory}!?[]u8 {
+    const owned = text orelse return null;
+    const kept = io_mod.overrideText(owned) orelse {
+        alloc.free(owned);
+        return null;
+    };
+    if (kept.len == owned.len) return owned;
+    defer alloc.free(owned);
+    return try alloc.dupe(u8, kept);
 }
 
 fn getNamedString(
@@ -983,6 +1072,7 @@ const CreateError = error{
     TooManyRuntimes,
     InvalidApiKey,
     InvalidProvider,
+    InvalidGooglePlan,
     InvalidConfiguredProvider,
     InvalidModel,
     InvalidEffort,
@@ -999,7 +1089,7 @@ const CreateError = error{
 const max_provider_bytes = configured_provider.max_id_bytes;
 const max_configured_providers_bytes = 1024 * 1024;
 
-/// Reads the optional `provider` option: "gateway", "codex", "grok", "google", or the name
+/// Reads the optional `provider` option: a built-in provider's name, or the name
 /// of the provider that the `configuredProviders` option defines.
 fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provider.ProviderId {
     const alloc = std.heap.c_allocator;
@@ -1018,11 +1108,21 @@ fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provid
     return configured;
 }
 
+fn isValidAbsolutePath(path: []const u8) bool {
+    return path.len > 0 and std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, 0) == null;
+}
+
 fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     if (!claimRuntimeSlot()) return error.TooManyRuntimes;
     errdefer releaseRuntimeSlot();
     const alloc = std.heap.c_allocator;
     const provider = try getProvider(env, options);
+    const google_plan = getNamedBool(env, options, "googlePlan") catch |err| switch (err) {
+        error.JavaScriptException => return error.JavaScriptException,
+        else => return error.InvalidGooglePlan,
+    };
+    const is_google = if (provider) |value| value == .google else false;
+    if (google_plan != null and !is_google) return error.InvalidGooglePlan;
     const configured_providers = getNamedString(env, options, "configuredProviders", alloc, max_configured_providers_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1036,15 +1136,16 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidApiKey,
     };
-    errdefer if (api_key) |value| alloc.free(value);
+    errdefer if (api_key) |value| secret.zeroAndFree(alloc, value);
     // The host authorizes every provider but Gateway, which needs its API key.
     const host_authorized = if (provider) |value| value != .gateway else false;
     if (api_key == null and !host_authorized) return error.InvalidApiKey;
-    const model = getNamedString(env, options, "model", alloc, max_model_bytes) catch |err| switch (err) {
+    // Read as the WebAssembly core reads FX_MODEL: trimmed, and blank is unset.
+    const model = try ownedOverrideText(alloc, getNamedString(env, options, "model", alloc, max_model_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidModel,
-    };
+    });
     errdefer if (model) |value| alloc.free(value);
     const effort = getNamedString(env, options, "effort", alloc, max_effort_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
@@ -1066,12 +1167,14 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         else => return error.InvalidHome,
     }) orelse return error.InvalidHome;
     errdefer alloc.free(home);
+    if (!isValidAbsolutePath(home)) return error.InvalidHome;
     const workspace_root = (getNamedString(env, options, "workspaceRoot", alloc, max_path_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidWorkspaceRoot,
     }) orelse return error.InvalidWorkspaceRoot;
     errdefer alloc.free(workspace_root);
+    if (!isValidAbsolutePath(workspace_root)) return error.InvalidWorkspaceRoot;
     const gateway_chat_url = (getNamedString(env, options, "gatewayChatUrl", alloc, max_url_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1082,6 +1185,8 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     if (!std.mem.eql(u8, gateway_chat_url, builtin_gateway.default_chat_url)) {
         const uri = std.Uri.parse(gateway_chat_url) catch return error.InvalidGatewayUrl;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidGatewayUrl;
+        // A local gateway names its port, as `sdk/engine.js` and `sdk/NAPI.md` require.
+        if (uri.port == null) return error.InvalidGatewayUrl;
     }
 
     const runtime = alloc.create(Runtime) catch return error.OutOfMemory;
@@ -1104,6 +1209,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         .thread = undefined,
     };
     runtime.fetch.ready = &runtime.ready;
+    runtime.control.ready = &runtime.ready;
     runtime.output.ready = &runtime.ready;
     runtime.stream_context = host_stream_provider.initContext(builtin_gateway.buildAgentRequest, .{ .fixed = runtime.gateway_chat_url }, .{
         .context = &runtime.fetch,
@@ -1116,7 +1222,10 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     });
     runtime.codex_context = .{ .transport = runtime.stream_context.transport };
     runtime.grok_context = .{ .transport = runtime.stream_context.transport };
-    runtime.google_context = .{ .transport = runtime.stream_context.transport };
+    runtime.google_context = .{
+        .transport = runtime.stream_context.transport,
+        .route = if (google_plan orelse false) .plan else .api_key,
+    };
     if (configured_providers) |json| {
         var context = host_chat_completions.Context.init(alloc, runtime.stream_context.transport, json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1132,19 +1241,31 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     return runtime;
 }
 
+/// The `provider` option's error, naming the built-in providers in catalog order.
+const invalid_provider_message: [:0]const u8 = blk: {
+    var text: []const u8 = "provider must be ";
+    for (provider_catalog.provider_names, 0..) |name, index| {
+        text = text ++ (if (index == 0) "" else ", ") ++ "\"" ++ name ++ "\"";
+    }
+    text = text ++ " or a configured provider's name";
+    const terminated = text ++ "\x00";
+    break :blk terminated[0..text.len :0];
+};
+
 fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
     return switch (err) {
         error.JavaScriptException => null,
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
-        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "provider must be \"gateway\", \"codex\", \"grok\", \"google\" or a configured provider's name"),
+        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
+        error.InvalidGooglePlan => throw(env, "LIBFX_INVALID_ARGUMENT", "googlePlan must be a boolean and needs provider \"google\""),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
         error.InvalidFast => throw(env, "LIBFX_INVALID_ARGUMENT", "fast must be a boolean"),
         error.InvalidUltrafast => throw(env, "LIBFX_INVALID_ARGUMENT", "ultrafast must be a boolean"),
-        error.InvalidHome => throw(env, "LIBFX_INVALID_ARGUMENT", "home is required and must be a bounded string"),
-        error.InvalidWorkspaceRoot => throw(env, "LIBFX_INVALID_ARGUMENT", "workspaceRoot is required and must be a bounded string"),
+        error.InvalidHome => throw(env, "LIBFX_INVALID_ARGUMENT", "home is required and must be a bounded absolute path"),
+        error.InvalidWorkspaceRoot => throw(env, "LIBFX_INVALID_ARGUMENT", "workspaceRoot is required and must be a bounded absolute path"),
         error.InvalidGatewayUrl => throw(env, "LIBFX_INVALID_ARGUMENT", "gatewayChatUrl must be a bounded string"),
         error.OutOfMemory => throw(env, "LIBFX_NATIVE_OOM", "could not allocate native runtime"),
         error.ThreadFailed => throw(env, "LIBFX_NATIVE_THREAD", "could not start native runtime thread"),
@@ -1242,18 +1363,22 @@ fn takeCoreReadyFd(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.n
     return value;
 }
 
-fn fetch_handle_arg(env: c.napi_env, value: c.napi_value) ?fetch_state.Handle {
+fn positiveIntArg(comptime T: type, env: c.napi_env, value: c.napi_value, message: [*:0]const u8) ?T {
     var number: f64 = 0;
     if (c.napi_get_value_double(env, value, &number) != c.napi_ok or
         !std.math.isFinite(number) or
         number < 1 or
-        number > @as(f64, @floatFromInt(std.math.maxInt(fetch_state.Handle))) or
+        number > @as(f64, @floatFromInt(std.math.maxInt(T))) or
         @floor(number) != number)
     {
-        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", "fetch handle must be a positive int32");
+        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", message);
         return null;
     }
     return @intFromFloat(number);
+}
+
+fn fetch_handle_arg(env: c.napi_env, value: c.napi_value) ?fetch_state.Handle {
+    return positiveIntArg(fetch_state.Handle, env, value, "fetch handle must be a positive int32");
 }
 
 fn fetch_operation_value(env: c.napi_env, result: FetchOperationResult) c.napi_value {
@@ -1293,18 +1418,25 @@ fn closeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_va
 }
 
 fn drainCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, false);
+}
+
+fn drainCoreControl(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, true);
+}
+
+fn drainCoreImpl(env: c.napi_env, info: c.napi_callback_info, control_only: bool) c.napi_value {
     var argv: [1]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
     defer unlockRuntime(handle);
-    const available = runtime.output.available() catch
+    const queue, const len = runtime.pickDrain(control_only) catch
         return throw(env, "LIBFX_NATIVE_IO", "native output delivery failed");
-    const len = @min(available, max_drain_bytes);
     var value: c.napi_value = undefined;
     var data: ?*anyopaque = null;
     if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate output Buffer")) return null;
     if (len == 0) return value;
-    const written = runtime.output.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
+    const written = queue.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
     if (written != len) return throw(env, "LIBFX_NATIVE_IO", "native output changed while draining");
     return value;
 }
@@ -1313,21 +1445,41 @@ fn takeCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     var argv: [1]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
-    defer unlockRuntime(handle);
     const io = io_mod.getIo();
     runtime.fetch.mutex.lockUncancelable(io);
-    defer runtime.fetch.mutex.unlock(io);
     const decision = fetch_state.decide(runtime.fetch.phase, .take_request);
-    if (decision.action != .applied) return nullValue(env);
+    if (decision.action != .applied) {
+        runtime.fetch.mutex.unlock(io);
+        unlockRuntime(handle);
+        return nullValue(env);
+    }
+    const request_bytes = runtime.fetch.request;
+    runtime.fetch.request = .empty;
+    var body_bytes = runtime.fetch.request_body;
+    runtime.fetch.request_body = .empty;
+    runtime.fetch.phase = decision.phase;
+    runtime.fetch.mutex.unlock(io);
+    unlockRuntime(handle);
+    defer secret.zeroAndFree(std.heap.c_allocator, request_bytes.allocatedSlice());
+    defer body_bytes.deinit(std.heap.c_allocator);
+    var delivered = false;
+    defer if (!delivered) {
+        handle.mutex.lockUncancelable(io);
+        defer unlockRuntime(handle);
+        if (handle.runtime) |active| _ = active.fetch.completeResponse(.{ .fail = decision.phase.awaiting_response });
+    };
     // `request` is the JSON metadata record; `body` is the raw request body.
     var value: c.napi_value = undefined;
     if (!statusOk(env, c.napi_create_object(env, &value), "could not allocate fetch request")) return null;
-    const request = bufferFromBytes(env, runtime.fetch.request.items, "could not allocate fetch request Buffer") orelse return null;
-    const body = bufferFromBytes(env, runtime.fetch.request_body.items, "could not allocate fetch body Buffer") orelse return null;
-    if (!statusOk(env, c.napi_set_named_property(env, value, "request", request), "could not publish fetch request")) return null;
-    if (!statusOk(env, c.napi_set_named_property(env, value, "body", body), "could not publish fetch body")) return null;
-    runtime.fetch.clearPendingRequest();
-    runtime.fetch.phase = decision.phase;
+    const request = bufferFromBytes(env, request_bytes.items, "could not allocate fetch request Buffer") orelse return null;
+    const body = bufferFromBytes(env, body_bytes.items, "could not allocate fetch body Buffer") orelse return null;
+    const attrs: c.napi_property_attributes = @intCast(c.napi_writable | c.napi_enumerable | c.napi_configurable);
+    const props = [_]c.napi_property_descriptor{
+        .{ .utf8name = "request", .value = request, .attributes = attrs },
+        .{ .utf8name = "body", .value = body, .attributes = attrs },
+    };
+    if (!statusOk(env, c.napi_define_properties(env, value, props.len, &props), "could not publish fetch request")) return null;
+    delivered = true;
     return value;
 }
 
@@ -1353,17 +1505,7 @@ fn bufferFromBytes(env: c.napi_env, bytes: []const u8, message: [*:0]const u8) c
 }
 
 fn attachmentIdArg(env: c.napi_env, value: c.napi_value) ?host_attachments.Id {
-    var number: f64 = 0;
-    if (c.napi_get_value_double(env, value, &number) != c.napi_ok or
-        !std.math.isFinite(number) or
-        number < 1 or
-        number > @as(f64, @floatFromInt(std.math.maxInt(host_attachments.Id))) or
-        @floor(number) != number)
-    {
-        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", "attachment id must be a positive uint32");
-        return null;
-    }
-    return @intFromFloat(number);
+    return positiveIntArg(host_attachments.Id, env, value, "attachment id must be a positive uint32");
 }
 
 fn writeCoreAttachment(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1491,7 +1633,7 @@ fn finishCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.n
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
-    return fetch_operation_value(env, runtime.fetch.finishResponse(fetch_handle));
+    return fetch_operation_value(env, runtime.fetch.completeResponse(.{ .finish = fetch_handle }));
 }
 
 fn failCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1500,7 +1642,7 @@ fn failCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
-    return fetch_operation_value(env, runtime.fetch.failResponse(fetch_handle));
+    return fetch_operation_value(env, runtime.fetch.completeResponse(.{ .fail = fetch_handle }));
 }
 
 fn abortCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1567,6 +1709,9 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     var supports_google: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google), "could not create Google capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGoogle", supports_google), "could not export Google capability")) return null;
+    var supports_google_plan: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google_plan), "could not create Google plan capability")) return null;
+    if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGooglePlan", supports_google_plan), "could not export Google plan capability")) return null;
     var supports_configured: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_configured), "could not create configured provider capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsConfiguredProvider", supports_configured), "could not export configured provider capability")) return null;
@@ -1575,6 +1720,7 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     if (!exportFunction(env, exports, "writeCore", writeCore)) return null;
     if (!exportFunction(env, exports, "closeCore", closeCore)) return null;
     if (!exportFunction(env, exports, "drainCore", drainCore)) return null;
+    if (!exportFunction(env, exports, "drainCoreControl", drainCoreControl)) return null;
     if (!exportFunction(env, exports, "writeCoreAttachment", writeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "takeCoreAttachment", takeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "discardCoreAttachments", discardCoreAttachments)) return null;

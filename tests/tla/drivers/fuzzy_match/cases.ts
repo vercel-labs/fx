@@ -47,7 +47,7 @@ export function edgeCases(path = join(MODEL_DIR, "cases", "edge.json")): Case[] 
 // session titles, MCP tools, settings labels, and team slugs.
 const NAMES = [
   "anthropic/claude-sonnet-4.5", "anthropic/claude-opus-4.8", "openai/gpt-5.4", "openai/gpt-4o-mini",
-  "google/gemini-3-pro", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1-flash-1017",
+  "google/gemini-3.1-pro-preview", "zai/glm-4.7", "xai/grok-4.6", "deepseek/deepseek-v4.1-flash-1017",
   "fx-commit", "zig-best-practices", "workflow-helper", "/model", "/mcp", "/fast-mode", "/image",
   "Fix renderer", "Add OAuth login", "create_issue", "list_projects", "Startup scrollback",
   "acme-corp", "Acme Corp", "xhigh", "ultrafast", "修复渲染器", "café-crème", "🚀 launch plan",

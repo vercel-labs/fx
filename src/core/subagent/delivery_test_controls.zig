@@ -31,7 +31,7 @@ var holds: u32 = 0;
 
 /// Test builds only: an inline test sets it to defer a report's delivery, in
 /// place of the file controls.
-pub var test_defer: if (builtin.is_test) ?*const fn (child_id: []const u8) bool else void = if (builtin.is_test) null else {};
+var test_defer: if (builtin.is_test) ?*const fn (child_id: []const u8) bool else void = if (builtin.is_test) null else {};
 
 /// Whether the main loop leaves the waiting reports where they are this pass.
 /// `child_id` names the child of the first report waiting.

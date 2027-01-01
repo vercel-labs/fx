@@ -4,6 +4,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
+import { stripCarriedContextNotes, targetModule, tryParseShellResult } from "../lib/context";
+
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 export interface Emission { intent: string; shape: string }
 export interface TurnSpec { name: string; calls: Emission[] }
@@ -90,6 +93,9 @@ export function encode(e: Emission, sid: string): string {
     case "with_irrelevant": return JSON.stringify(irrelevant(e.intent, sid));
     case "both_input": return JSON.stringify({ command: MARK, session_id: sid, input: TYPED, wait: 1 });
     case "both_bare": return JSON.stringify({ command: MARK, session_id: sid });
+    case "action_command": return JSON.stringify({ action: e.intent === "run_eq" ? EQ : MARK });
+    case "action_word": return JSON.stringify({ action: e.intent === "stop" ? "halt" : "pwd" });
+    case "action_corrupted": return JSON.stringify({ action: e.intent === "stop" ? "stop<arg_key>b" : "interact<arg_key>a" });
   }
   throw new Error(`unknown shape ${e.shape}`);
 }
@@ -106,8 +112,10 @@ function parts(body: string): any[] {
 
 /** What fx did, read from the tool result body. */
 export function interpret(body: string, sid: string | null): Pick<ObservedCall, "executed" | "decoded" | "outcome"> {
-  let value: any;
-  try { value = JSON.parse(body); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  let value: any = tryParseShellResult(body);
+  if (value === null) {
+    try { value = JSON.parse(stripCarriedContextNotes(body)); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  }
   const error = value?.error;
   if (error?.code === "invalid_shell_request" && error.executed === false) {
     return { executed: false, decoded: "none", outcome: "rejected" };
@@ -134,14 +142,13 @@ export function interpret(body: string, sid: string | null): Pick<ObservedCall, 
   return { executed: true, decoded, outcome: "ok" };
 }
 
-function sessionResults(home: string): Map<string, string> {
+function sessionResults(home: string, killed: boolean): Map<string, string> {
   const results = new Map<string, string>();
   const root = join(home, ".fx", "sessions", "v2");
   for (const id of existsSync(root) ? readdirSync(root) : []) {
     const log = join(root, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    for (const line of readFileSync(log, "utf8").split("\n").filter(Boolean)) {
-      const record = JSON.parse(line);
+    for (const record of (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(readFileSync(log, "utf8"))) {
       if (record.type !== "tool_result" || !record.data?.call_id) continue;
       // A v2 session keeps each tool output in blobs/<hash>, named by its
       // artifact_ref "result-<hash>.txt".
@@ -207,7 +214,8 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   clearTimeout(timer);
   gateway.stop();
 
-  const stored = sessionResults(home);
+  // `child.exited` gives 128 plus the signal, never null, so a SIGKILL is read from `signalCode`.
+  const stored = sessionResults(home, expired || child.signalCode === "SIGKILL");
   const calls: ObservedCall[] = sent.map((text, j) => {
     const id = `c${j + 1}`;
     const next = requests[offset + j + 1];
@@ -230,7 +238,7 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
       const events = join(home, ".fx", "sessions", id, "events.jsonl");
       return existsSync(events) && readFileSync(events, "utf8").includes(LOOP_STOP);
     });
-  const ended: ObservedTurn["ended"] = expired || exitCode === null ? "unknown"
+  const ended: ObservedTurn["ended"] = expired || child.signalCode !== null ? "unknown"
     : askedAfterLast ? "final" : guardReported ? "guard" : "unknown";
   const turn: ObservedTurn = { name: spec.name, calls, ended };
   writeFileSync(join(root, "observation.json"), JSON.stringify({
@@ -256,6 +264,10 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
     { name: "no guard after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
     { name: "no guard for different rejected calls",
       calls: [{ intent: "run", shape: "wrapped_broken" }, { intent: "observe", shape: "both_bare" }] },
+    { name: "no guard for two distinct corrupted calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }] },
+    { name: "no guard for three distinct rejected calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }, { intent: "run", shape: "action_word" }] },
   ];
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_args = @import("tool_args.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,6 +27,9 @@ pub fn isToolCall(
     if (legacy_terminal) return std.mem.eql(u8, action.string, "exec");
     if (!std.mem.eql(u8, action.string, "run")) return false;
     const tty = parsed.value.object.get("tty") orelse return true;
+    // The shell drops a null placeholder such as "null" before it runs
+    // (src/tools/shell/shell.zig elideKnownNullFields), so the run is captured.
+    if (tty == .string and tool_args.isNullPlaceholderText(tty.string)) return true;
     return tty == .null or (tty == .bool and !tty.bool);
 }
 
@@ -55,6 +59,17 @@ test "captured command classification recognizes shell run and historical record
         alloc,
         "shell",
         "{\"action\":\"wait\",\"session_id\":\"shell-1\"}",
+    ));
+    // The shell drops a null placeholder tty before it runs, so the run is captured.
+    try std.testing.expect(try isToolCall(
+        alloc,
+        "shell",
+        "{\"action\":\"run\",\"command\":\"printf ok\",\"tty\":\"null\"}",
+    ));
+    try std.testing.expect(try isToolCall(
+        alloc,
+        "shell",
+        "{\"action\":\"run\",\"command\":\"printf ok\",\"tty\":\" NULL \"}",
     ));
     try std.testing.expect(try isToolCall(alloc, "run_command", "{}"));
     try std.testing.expect(!try isToolCall(alloc, "read_file", "{}"));

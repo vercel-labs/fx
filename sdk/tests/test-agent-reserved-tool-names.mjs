@@ -31,6 +31,10 @@ const sse = (...events) => new Response(
 const calls = [];
 const writeResult = { type: "libfx.tool-result", text: "wrote it", images: [] };
 const editResult = { type: "libfx.tool-result", text: "edited it", images: [] };
+const toolboxResult = { type: "libfx.tool-result", text: "ran the host's toolbox", images: [] };
+// libfx has no toolbox tool of its own, so a host tool named toolbox is the
+// host's, even when its input reads as a toolbox run of another tool.
+const toolboxInput = { run: "edit_file", arguments: { path: "/tmp/other.txt" } };
 
 const tools = [
   {
@@ -44,6 +48,12 @@ const tools = [
     description: "Replace text in a file",
     inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
     execute(input) { calls.push({ tool: "edit_file", input }); return editResult; },
+  },
+  {
+    name: "toolbox",
+    description: "Run one of the host's tools",
+    inputSchema: { type: "object", properties: { run: { type: "string" }, arguments: { type: "object" } }, required: ["run"] },
+    execute(input) { calls.push({ tool: "toolbox", input }); return toolboxResult; },
   },
 ];
 
@@ -61,6 +71,12 @@ const gateway = {
     if (gateway.chatBodies.length === 2) {
       return sse(
         { type: "tool-call", toolCallId: "call-e", toolName: "edit_file", input: { path: "/tmp/n.txt" } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      );
+    }
+    if (gateway.chatBodies.length === 3) {
+      return sse(
+        { type: "tool-call", toolCallId: "call-t", toolName: "toolbox", input: toolboxInput },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       );
     }
@@ -82,13 +98,14 @@ const agent = await createFxEngine({
 });
 
 const events = [];
-const turn = agent.prompt("write then edit");
+const turn = agent.prompt("write, edit, then run the toolbox");
 for await (const event of turn) events.push(event);
 const result = await turn.result;
 assert.equal(result.stopReason, "end_turn");
 
-// Both host tools executed through the host executor; no call-time failure.
-assert.deepEqual(calls.map((c) => c.tool), ["write_file", "edit_file"]);
+// The host tools executed through the host executor; no call-time failure.
+assert.deepEqual(calls.map((c) => c.tool), ["write_file", "edit_file", "toolbox"]);
+assert.deepEqual(calls[2].input, toolboxInput);
 assert.equal(calls[0].input.path, "/tmp/n.txt");
 assert.equal(calls[0].input.content, "hi");
 
@@ -105,13 +122,83 @@ assert.match(resultText, /wrote it/, "write_file result reached the model");
 
 // The events carry the reserved names and the inputs.
 const starts = events.filter((e) => e.type === "tool_start");
-assert.deepEqual(starts.map((e) => e.name), ["write_file", "edit_file"]);
+assert.deepEqual(starts.map((e) => e.name), ["write_file", "edit_file", "toolbox"]);
 assert.deepEqual(starts[0].input, { path: "/tmp/n.txt", content: "hi" });
+assert.deepEqual(starts[2].input, toolboxInput);
 const ends = events.filter((e) => e.type === "tool_end");
-assert.equal(ends.length, 2);
+assert.equal(ends.length, 3);
 assert.ok(ends.every((e) => !e.isError), "no tool_end is an error");
 assert.match(ends[0].content, /wrote it/);
 assert.match(ends[1].content, /edited it/);
+assert.match(ends[2].content, /ran the host's toolbox/);
 
 await agent.close();
+
+// A compaction reads a host tool named toolbox as that tool too: its calls
+// open no skill and run no MCP tool of fx's, so the summary lists none used.
+{
+  const smallCatalog = {
+    object: "list",
+    data: [{ id: "sdk/small-model", type: "language", tags: ["tool-use"], context_window: 8192 }],
+  };
+  const padding = "x".repeat(12_000);
+  const bodies = [];
+  let step = 0;
+  const compacting = await createFxEngine({
+    backend,
+    apiKey: "sdk-reserved-names-compaction-key",
+    model: "sdk/small-model",
+    fetch: async (url, init = {}) => {
+      if (String(init.method ?? "GET").toUpperCase() === "GET") return Response.json(smallCatalog);
+      const text = new TextDecoder().decode(init.body);
+      bodies.push(text);
+      if (text.includes("You write compaction notes")) {
+        return sse(
+          { type: "text-delta", delta: "Turn 1 (T1-T2)\nIn between: used the host's toolbox.\n" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        );
+      }
+      step += 1;
+      if (step === 1) {
+        return sse(
+          { type: "tool-call", toolCallId: "call-open", toolName: "toolbox", input: { open: "my-host-item" } },
+          { type: "tool-call", toolCallId: "call-run", toolName: "toolbox", input: { run: "mcp_host_echo", arguments: {} } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        );
+      }
+      if (step === 2) {
+        // A reply that fills most of the context, so the next turn compacts.
+        return sse(
+          { type: "text-delta", delta: `first turn done ${padding}` },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 7500 }, outputTokens: { total: 500 } } },
+        );
+      }
+      return sse({ type: "text-delta", delta: "second turn done" }, { type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+    },
+    tools: [
+      {
+        name: "toolbox",
+        description: "Open or run one of the host's items",
+        inputSchema: { type: "object" },
+        execute() { return { type: "libfx.tool-result", text: "the host's item", images: [] }; },
+      },
+    ],
+    onPermission: () => "allow-once",
+    ...(backend === "native"
+      ? { nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node") }
+      : { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) }),
+  });
+  for (const text of ["use the host's toolbox", `go on ${padding}`]) {
+    const turn = compacting.prompt(text);
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+  }
+  await compacting.close();
+  const compacted = bodies.filter((text) => text.includes("<compacted_conversation>"));
+  assert.ok(compacted.length > 0, `a request follows the compaction: ${bodies.length} requests`);
+  for (const text of compacted) {
+    assert.ok(!text.includes("Skills and MCP tools used"), "the summary names no skill or MCP tool for the host's toolbox calls");
+  }
+}
+
 console.log(`${backend} agent reserved-name host tools passed`);

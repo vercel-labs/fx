@@ -1,6 +1,7 @@
 #!/bin/sh
 # Model-check the fx MCP host models (src/core/mcp_host/,
-# src/core/app/app_mcp_runtime.zig, and src/core/shared/net_connect.zig, the TCP
+# src/core/app/app_mcp_runtime.zig, src/builtins/mcp.zig,
+# src/core/hosts/native_keychain.zig, and src/core/shared/net_connect.zig, the TCP
 # connect of the MCP host's HTTP servers) with TLC. Connect.tla sits here, and not
 # in a folder named after the module, because only the MCP CI jobs run this folder's
 # models, and the driver that runs fx's MCP HTTP connects (../drivers/mcp_host/connect.test.ts)
@@ -17,7 +18,7 @@
 # Needs Java 11+, Bun, and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # A new private folder per run, so nothing planted in the temp folder can
 # redirect the gate's output.
 out="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-mcp_host.XXXXXX")"

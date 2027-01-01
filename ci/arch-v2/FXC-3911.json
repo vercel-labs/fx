@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-3911",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "move script tests, with a real move of one small file",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_arch_move"],
+      "passes": true
+    }
+  ]
+}

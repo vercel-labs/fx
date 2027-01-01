@@ -14,8 +14,8 @@ if [ "$#" -ne 2 ]; then
     exit 2
 fi
 spec=$1
-here=$(cd "$(dirname "$0")" && pwd)
-trace=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+here=$(CDPATH='' cd -- "$(dirname -- "$0")/." && pwd)
+trace=$(CDPATH='' cd -- "$(dirname -- "$2")/." && pwd)/$(basename -- "$2")
 
 for f in "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$trace"; do
     if [ ! -f "$f" ]; then
@@ -24,7 +24,7 @@ for f in "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" 
     fi
 done
 
-# shellcheck source=../../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../../lib/tlc.sh
 . "$here/../../lib/tlc.sh"
 tlc_find
 java=$tlc_java
@@ -32,7 +32,7 @@ jar=$tlc_jar
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/session-manager-trace.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-cp "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$work/"
+cp -- "$here/../$spec.tla" "$here/${spec}Trace.tla" "$here/${spec}Trace.cfg" "$work/"
 python3 "$here/to_tla.py" "$trace" "$work/TraceData.tla" || exit 2
 steps=$(grep -c . "$trace" || true)
 
@@ -40,7 +40,7 @@ steps=$(grep -c . "$trace" || true)
 # unpacks its standard modules into java.io.tmpdir; a private one lets
 # several checks run at once.
 mkdir "$work/java-tmp"
-out=$(cd "$work" && "$java" -Djava.io.tmpdir="$work/java-tmp" -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
+out=$(CDPATH='' cd -- "$work" && "$java" -Djava.io.tmpdir="$work/java-tmp" -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
     -metadir "$work/states" -config "${spec}Trace.cfg" "${spec}Trace.tla" 2>&1)
 
 # Match with case, not a pipe into grep -q: grep exits at the first match

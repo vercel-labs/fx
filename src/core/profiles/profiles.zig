@@ -4,14 +4,17 @@
 //!
 //! A profile is a folder, `<name>/profile.json` with an optional
 //! `<name>/prompt.md`. A name resolves from the user's `~/.fx/agents/` first,
-//! then the repository's `.fx/agents/`, then fx's own `main` and `agent`.
-//! A repository's profile never sets the permission mode, so a cloned
-//! repository cannot grant itself access, and its files never resolve
-//! outside the repository, so it cannot read the user's other files.
+//! then the repository's `.fx/agents/`, then fx's own `main` and `agent`. A
+//! repository's profile never sets the permission mode, so it cannot grant
+//! itself access, and its files never resolve outside its repository. A
+//! subagent's profile mode never goes above its session's
+//! (`subagent/authority.zig` `capChildMode`).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -25,25 +28,24 @@ pub const max_prompt_bytes = 256 * 1024;
 pub const max_list_entry_bytes = 256;
 
 pub const settings_file_name = "profile.json";
-pub const prompt_file_name = "prompt.md";
+const prompt_file_name = "prompt.md";
 pub const main_name = "main";
 pub const agent_name = "agent";
 
-const subagent_tool = "subagent";
 const wildcard = "*";
 
 pub const Source = enum { home, project, builtin };
 /// Whether an agent is main or a subagent.
 pub const Role = enum { main, subagent };
-pub const PromptMode = enum { append, replace };
+const PromptMode = enum { append, replace };
 
-pub const IgnoredReason = enum {
+const IgnoredReason = enum {
     unknown_key,
     project_cannot_set_permissions,
 };
 
 /// A key a profile set that fx did not apply.
-pub const Ignored = struct {
+const Ignored = struct {
     key: []const u8,
     reason: IgnoredReason,
 };
@@ -84,7 +86,7 @@ pub const Entry = struct {
 pub const ParseError = error{ OutOfMemory, InvalidProfile };
 pub const LoadError = error{ OutOfMemory, InvalidProfile, ProfileNotFound, ReadFailed };
 
-/// Where profiles are saved. Either may be absent.
+/// Where profiles are saved. Any may be absent.
 pub const Roots = struct {
     /// `~/.fx/agents`.
     home: ?[]const u8 = null,
@@ -94,7 +96,7 @@ pub const Roots = struct {
     /// inside. Without it they must stay inside `project`.
     repository: ?[]const u8 = null,
 
-    /// Builds both roots from the fx home and the workspace. Caller owns the
+    /// Builds roots from the fx home and the workspace. Caller owns the
     /// result through `arena`.
     pub fn init(arena: Allocator, home: ?[]const u8, workspace_root: ?[]const u8) !Roots {
         return .{
@@ -108,8 +110,8 @@ pub const Roots = struct {
     }
 
     /// The folder a profile saved in `dir` must keep its files in: the
-    /// repository for a repository's profile. The user's own profiles may
-    /// link anywhere, so theirs is null.
+    /// repository for a repository's profile. The user's own profiles may link
+    /// anywhere, so theirs is null.
     fn fileRoot(self: Roots, source: Source, dir: []const u8) ?[]const u8 {
         return switch (source) {
             .project => self.repository orelse dir,
@@ -216,7 +218,10 @@ pub fn parse(
         if (std.mem.eql(u8, key, "description")) {
             profile.description = try stringField(arena, failure, name, key, value);
         } else if (std.mem.eql(u8, key, "model")) {
-            profile.model = try stringField(arena, failure, name, key, value);
+            const raw = try stringField(arena, failure, name, key, value);
+            durable_model.validate(raw) catch
+                return fail(arena, failure, "profile '{s}': model must be 1 to {d} bytes of valid text with no control character and no space at either end", .{ name, durable_model.max_bytes });
+            profile.model = raw;
         } else if (std.mem.eql(u8, key, "effort")) {
             const raw = try stringField(arena, failure, name, key, value);
             profile.effort = types.ReasoningEffort.parse(raw) orelse
@@ -257,7 +262,7 @@ pub fn allowsTool(profile: *const Profile, tool: []const u8, behind: []const []c
     // toolbox reaches its skills and MCP tools now. One that lists a tool
     // the run keeps behind toolbox reaches it there. What toolbox runs is
     // still decided against the profile, call by call.
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) {
+    if (toolbox.isCall(tool)) {
         // Leaving toolbox out by name leaves it out, whatever else is kept.
         if (listDenies(tools, toolbox.tool_name)) return false;
         for (toolbox.replaced) |name| if (listAllows(tools, name, false)) return true;
@@ -295,8 +300,9 @@ pub fn setsMcpServers(profile: *const Profile) bool {
     return profile.mcp_servers != null;
 }
 
-/// The mode an agent in `profile` runs under: the profile's own, or its
-/// parent's when it sets none. Main's parent is the user's own setting.
+/// The mode an agent in `profile` asks to run under: the profile's own, or its
+/// parent's when it sets none. Main's parent is the user's own setting; a
+/// subagent's ask is capped at its session's mode by its authority resolver.
 pub fn permissionMode(profile: *const Profile, parent: types.PermissionMode) types.PermissionMode {
     return profile.permission_mode orelse parent;
 }
@@ -310,13 +316,13 @@ pub fn systemPrompt(arena: Allocator, profile: *const Profile, base: []const u8)
     if (own.len == 0) return base;
     return switch (profile.prompt_mode) {
         .replace => own,
-        .append => try arena.print("{s}\n\n{s}", .{ base, own }),
+        .append => try fmt_rt.allocPrint(arena, "{s}\n\n{s}", .{ base, own }),
     };
 }
 
-/// Loads the profile named `name`: the user's own, then the repository's,
-/// then fx's. `main` is always fx's own. On failure, `failure` holds a message
-/// for the user. The result belongs to `arena`.
+/// Loads the profile named `name`: the user's own, then the repository's, then
+/// fx's. `main` is always fx's own. On failure, `failure` holds a message for
+/// the user. The result belongs to `arena`.
 pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const u8) LoadError!Profile {
     if (!validName(name)) return fail(arena, failure, "profile name '{s}' must use lowercase letters, digits, '-', or '_'", .{name});
     if (std.mem.eql(u8, name, main_name)) return builtin(main_name).?;
@@ -327,37 +333,124 @@ pub fn load(arena: Allocator, roots: Roots, name: []const u8, failure: *?[]const
     if (roots.project) |dir| if (try readProfile(arena, dir, owned, .project, roots.fileRoot(.project, dir), failure)) |profile| return profile;
     if (builtin(name)) |profile| return profile;
     const names = try listNames(arena, roots);
-    failure.* = try arena.print("no profile named '{s}'. Profiles: {s}", .{ name, names });
+    failure.* = try fmt_rt.allocPrint(arena, "no profile named '{s}'. Profiles: {s}", .{ name, names });
     return error.ProfileNotFound;
 }
+
+const ListBounds = struct {
+    scratch: *std.heap.ArenaAllocator,
+    visited: usize = 0,
+    budget: usize = max_completion_settings_bytes,
+    limited: bool = false,
+
+    fn consumeEntry(self: *ListBounds) bool {
+        self.visited += 1;
+        if (self.visited > max_completion_dir_entries) {
+            self.limited = true;
+            return false;
+        }
+        return true;
+    }
+};
+
+const ListScanner = struct {
+    alloc: Allocator,
+    io: std.Io,
+    entries: *std.ArrayList(Entry),
+    bounds: ?*ListBounds,
+
+    noinline fn scanDir(
+        self: *ListScanner,
+        dir_path: []const u8,
+        source: Source,
+        within: ?[]const u8,
+    ) Allocator.Error!void {
+        var dir = std.Io.Dir.openDirAbsolute(self.io, dir_path, .{ .iterate = true }) catch return;
+        defer dir.close(self.io);
+        var it = dir.iterate();
+        while (it.next(self.io) catch {
+            if (self.bounds) |b| b.limited = true;
+            return;
+        }) |item| {
+            if (self.bounds) |b| if (!b.consumeEntry()) return;
+            if (item.kind != .directory or !validName(item.name)) continue;
+            if (std.mem.eql(u8, item.name, main_name)) continue;
+            if (hasEntry(self.entries.items, item.name)) continue;
+
+            const loaded = try self.readEntry(dir_path, item.name, source, within);
+            switch (loaded) {
+                .stop => return,
+                .skip => {},
+                .entry => |entry| {
+                    errdefer if (self.bounds != null) freeEntry(self.alloc, entry);
+                    try self.entries.append(self.alloc, entry);
+                },
+            }
+        }
+    }
+
+    const ReadResult = union(enum) {
+        stop,
+        skip,
+        entry: Entry,
+    };
+
+    noinline fn readEntry(
+        self: *ListScanner,
+        dir_path: []const u8,
+        name: []const u8,
+        source: Source,
+        within: ?[]const u8,
+    ) Allocator.Error!ReadResult {
+        if (self.bounds) |b| {
+            _ = b.scratch.reset(.retain_capacity);
+            const read = try readCompletionProfile(b.scratch.allocator(), dir_path, name, source, within, b.budget);
+            b.budget -= read.bytes;
+            return switch (read.outcome) {
+                .missing, .invalid => .skip,
+                .too_large => blk: {
+                    b.limited = true;
+                    break :blk .skip;
+                },
+                // A profile left unread may outrank a later one of the same
+                // name, so the scan stops rather than offer the wrong one.
+                .over_budget => blk: {
+                    b.limited = true;
+                    break :blk .stop;
+                },
+                .loaded => |profile| .{ .entry = try cloneEntry(self.alloc, profile) },
+            };
+        }
+        const owned_name = try self.alloc.dupe(u8, name);
+        var failure: ?[]const u8 = null;
+        const profile = (readProfile(self.alloc, dir_path, owned_name, source, within, &failure) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .skip,
+        }) orelse return .skip;
+        return .{ .entry = .{
+            .name = profile.name,
+            .description = profile.description,
+            .source = profile.source,
+            .model = profile.model,
+            .effort = profile.effort,
+            .tools = profile.tools,
+        } };
+    }
+};
 
 /// Every profile main can pick, by name, with the user's own over the
 /// repository's over fx's. A profile that fails to load is left out. The
 /// result belongs to `arena` and is sorted by name.
 pub fn list(arena: Allocator, roots: Roots) ![]Entry {
     var entries: std.ArrayList(Entry) = .empty;
-    const sources = [_]struct { dir: ?[]const u8, source: Source }{
-        .{ .dir = roots.home, .source = .home },
-        .{ .dir = roots.project, .source = .project },
+    var scanner: ListScanner = .{
+        .alloc = arena,
+        .io = io_mod.getIo(),
+        .entries = &entries,
+        .bounds = null,
     };
-    for (sources) |root| {
-        const dir_path = root.dir orelse continue;
-        var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true }) catch continue;
-        defer dir.close(io_mod.getIo());
-        var it = dir.iterate();
-        while (it.next(io_mod.getIo()) catch null) |item| {
-            if (item.kind != .directory or !validName(item.name)) continue;
-            if (std.mem.eql(u8, item.name, main_name)) continue;
-            if (hasEntry(entries.items, item.name)) continue;
-            const name = try arena.dupe(u8, item.name);
-            var failure: ?[]const u8 = null;
-            const profile = (readProfile(arena, dir_path, name, root.source, roots.fileRoot(root.source, dir_path), &failure) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            }) orelse continue;
-            try entries.append(arena, .{ .name = profile.name, .description = profile.description, .source = profile.source, .model = profile.model, .effort = profile.effort, .tools = profile.tools });
-        }
-    }
+    if (roots.home) |dir_path| try scanner.scanDir(dir_path, .home, roots.fileRoot(.home, dir_path));
+    if (roots.project) |dir_path| try scanner.scanDir(dir_path, .project, roots.fileRoot(.project, dir_path));
     for ([_][]const u8{ main_name, agent_name }) |name| {
         if (hasEntry(entries.items, name)) continue;
         const profile = builtin(name).?;
@@ -394,7 +487,7 @@ const max_completion_settings_bytes = 1024 * 1024;
 
 /// Profiles to offer as completions. `limited` says the scan stopped at a
 /// bound or skipped a file too large to read, so profiles may be missing.
-pub const CompletionList = struct {
+const CompletionList = struct {
     entries: []Entry,
     limited: bool,
 
@@ -409,11 +502,11 @@ pub const CompletionList = struct {
 /// Like `list`, but bounded for completion: it reads at most
 /// `max_completion_dir_entries` folder entries and
 /// `max_completion_settings_bytes` of settings, and never reads `prompt.md`.
-/// The user's own still win over the repository's, fx's `main` and `agent`
-/// are always there, and the entries are sorted by name. Every slice of the
-/// result belongs to `alloc`.
+/// The user's own still win over the repository's, fx's `main` and `agent` are
+/// always there, and
+/// the entries are sorted by name. Every slice of the result belongs to
+/// `alloc`.
 pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!CompletionList {
-    const io = io_mod.getIo();
     var entries: std.ArrayList(Entry) = .empty;
     errdefer {
         freeEntries(alloc, entries.items);
@@ -423,48 +516,17 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
     // reset before the next so a scan of failing profiles stays bounded.
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
-    var visited: usize = 0;
-    var budget: usize = max_completion_settings_bytes;
-    var limited = false;
-    const sources = [_]struct { dir: ?[]const u8, source: Source }{
-        .{ .dir = roots.home, .source = .home },
-        .{ .dir = roots.project, .source = .project },
+    var bounds: ListBounds = .{ .scratch = &scratch_state };
+    var scanner: ListScanner = .{
+        .alloc = alloc,
+        .io = io_mod.getIo(),
+        .entries = &entries,
+        .bounds = &bounds,
     };
-    scan: for (sources) |root| {
-        const dir_path = root.dir orelse continue;
-        var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch continue;
-        defer dir.close(io);
-        var it = dir.iterate();
-        while (it.next(io) catch {
-            limited = true;
-            break :scan;
-        }) |item| {
-            visited += 1;
-            if (visited > max_completion_dir_entries) {
-                limited = true;
-                break :scan;
-            }
-            if (item.kind != .directory or !validName(item.name)) continue;
-            if (std.mem.eql(u8, item.name, main_name)) continue;
-            if (hasEntry(entries.items, item.name)) continue;
-            _ = scratch_state.reset(.retain_capacity);
-            const read = try readCompletionProfile(scratch_state.allocator(), dir_path, item.name, root.source, roots.fileRoot(root.source, dir_path), budget);
-            budget -= read.bytes;
-            switch (read.outcome) {
-                .missing, .invalid => {},
-                .too_large => limited = true,
-                // A profile left unread may outrank a later one of the same
-                // name, so the scan stops rather than offer the wrong one.
-                .over_budget => {
-                    limited = true;
-                    break :scan;
-                },
-                .loaded => |profile| {
-                    try entries.ensureUnusedCapacity(alloc, 1);
-                    entries.appendAssumeCapacity(try cloneEntry(alloc, profile));
-                },
-            }
-        }
+
+    if (roots.home) |dir_path| try scanner.scanDir(dir_path, .home, roots.fileRoot(.home, dir_path));
+    if (!bounds.limited) {
+        if (roots.project) |dir_path| try scanner.scanDir(dir_path, .project, roots.fileRoot(.project, dir_path));
     }
     for ([_][]const u8{ main_name, agent_name }) |name| {
         if (hasEntry(entries.items, name)) continue;
@@ -472,7 +534,7 @@ pub fn listForCompletion(alloc: Allocator, roots: Roots) Allocator.Error!Complet
         entries.appendAssumeCapacity(try cloneEntry(alloc, builtin(name).?));
     }
     sort_utils.sort(Entry, entries.items, {}, entryLessThan);
-    return .{ .entries = try entries.toOwnedSlice(alloc), .limited = limited };
+    return .{ .entries = try entries.toOwnedSlice(alloc), .limited = bounds.limited };
 }
 
 const CompletionRead = struct {
@@ -529,34 +591,33 @@ fn cloneEntry(alloc: Allocator, profile: Profile) Allocator.Error!Entry {
     const model = if (profile.model) |text| try alloc.dupe(u8, text) else null;
     errdefer if (model) |text| alloc.free(text);
     const tools = if (profile.tools) |names| try cloneNames(alloc, names) else null;
-    return .{ .name = name, .description = description, .source = profile.source, .model = model, .effort = profile.effort, .tools = tools };
+    return .{
+        .name = name,
+        .description = description,
+        .source = profile.source,
+        .model = model,
+        .effort = profile.effort,
+        .tools = tools,
+    };
 }
 
 /// A copy of `names` that `alloc` owns, each name and the list itself.
 pub fn cloneNames(alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
-    const out = try alloc.alloc([]const u8, names.len);
-    var done: usize = 0;
-    errdefer {
-        for (out[0..done]) |text| alloc.free(text);
-        alloc.free(out);
+    return types.dupeStrings(alloc, names);
+}
+
+fn freeEntry(alloc: Allocator, entry: Entry) void {
+    alloc.free(entry.name);
+    alloc.free(entry.description);
+    if (entry.model) |text| alloc.free(text);
+    if (entry.tools) |names| {
+        for (names) |text| alloc.free(text);
+        alloc.free(names);
     }
-    for (names, out) |text, *slot| {
-        slot.* = try alloc.dupe(u8, text);
-        done += 1;
-    }
-    return out;
 }
 
 fn freeEntries(alloc: Allocator, entries: []const Entry) void {
-    for (entries) |entry| {
-        alloc.free(entry.name);
-        alloc.free(entry.description);
-        if (entry.model) |text| alloc.free(text);
-        if (entry.tools) |names| {
-            for (names) |text| alloc.free(text);
-            alloc.free(names);
-        }
-    }
+    for (entries) |entry| freeEntry(alloc, entry);
 }
 
 /// Reads `<dir>/<name>/profile.json` and its optional `prompt.md`. Returns null
@@ -600,7 +661,7 @@ fn readFailure(arena: Allocator, err: anyerror, max_bytes: usize) Allocator.Erro
         error.IsDir => "it is a folder, not a file",
         error.NotRegularFile => "it isn't a regular file",
         error.OutsideRepository => "it links outside the repository, and a repository's profile may read only its own files",
-        else => try arena.print("the file couldn't be read ({s})", .{@errorName(err)}),
+        else => try fmt_rt.allocPrint(arena, "the file couldn't be read ({s})", .{@errorName(err)}),
     };
 }
 
@@ -612,24 +673,36 @@ test "profile read failures name the limit or the cause instead of an error" {
     try std.testing.expect(std.mem.find(u8, try readFailure(arena, error.StreamTooLong, max_settings_bytes), "64 KiB") != null);
     try std.testing.expectEqualStrings("it is a folder, not a file", try readFailure(arena, error.IsDir, max_prompt_bytes));
     try std.testing.expectEqualStrings("the file couldn't be read (SymLinkLoop)", try readFailure(arena, error.SymLinkLoop, max_prompt_bytes));
+    try std.testing.expect(std.mem.find(u8, try readFailure(arena, error.OutsideRepository, max_prompt_bytes), "outside the repository") != null);
 }
 
 test "profile parsing stays bounded on fuzzed settings and prompts" {
-    try std.testing.fuzz({}, fuzzProfileParse, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "{}",
-            "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
-            "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
-            "{\"tools\": 3, \"unknown\": null}",
-            "\xff\x00{",
-        }) ++ @import("fuzz_corpus").profile_parse.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each settings file with no prompt, a prompt, and a prompt that is not text.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "Review the diff." }}, &.{.{ .bytes = "\xff\x00" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "{}",
+        "{\"tools\": [\"read_file\"], \"prompt\": \"replace\"}",
+        "{\"mcp_servers\": [\"*\"], \"model\": \"openai/gpt-5\", \"effort\": \"low\"}",
+        "{\"tools\": 3, \"unknown\": null}",
+        "\xff\x00{",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzProfileParse, &seeds);
+    try std.testing.fuzz({}, fuzzProfileParse, .{ .corpus = &(seeds ++ @import("fuzz_corpus").profile_parse.*) });
 }
+
+test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").profile_parse, profile_parse_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzProfileParse` reads. A saved input past it
+/// reads as empty.
+const profile_parse_buffer_bytes = 4096;
 
 fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var settings_buffer: [4096]u8 = undefined;
+    var settings_buffer: [profile_parse_buffer_bytes]u8 = undefined;
     const settings = settings_buffer[0..@intCast(smith.slice(&settings_buffer))];
     var prompt_buffer: [512]u8 = undefined;
     const prompt = prompt_buffer[0..@intCast(smith.slice(&prompt_buffer))];
@@ -645,8 +718,8 @@ fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
 /// Reads the profile file at `path`, up to `max_bytes`, into `arena`. It
 /// reads only a regular file, so a link to a terminal, a pipe, or a device
 /// can neither hang fx nor feed it. With `within`, the file's real path must
-/// lie inside that folder, so a link can't hand a repository's profile a
-/// file from elsewhere on the machine.
+/// lie inside that folder, so a link can't hand a repository's
+/// profile a file from elsewhere on the machine.
 fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]const u8) ![]u8 {
     const io = io_mod.getIo();
     const target = try io_mod.realpathAlloc(arena, path);
@@ -655,7 +728,7 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
         if (!pathing.pathInside(root, target)) return error.OutsideRepository;
     }
     // Checked before opening: opening a pipe waits for a writer.
-    const stat = try std.Io.Dir.cwd().statFile(io, target, .{ .follow_symlinks = false });
+    const stat = try statProfileFile(target);
     switch (stat.kind) {
         .file => {},
         .directory => return error.IsDir,
@@ -665,7 +738,40 @@ fn readFile(arena: Allocator, path: []const u8, max_bytes: usize, within: ?[]con
     defer file.close(io);
     // The path may have changed since the check.
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
-    return io_mod.readFileToEnd(arena, &file, max_bytes);
+    return io_mod.readFileToEnd(arena, &file, max_bytes + 1);
+}
+
+fn statProfileFile(target: []const u8) std.Io.Dir.StatFileError!std.Io.File.Stat {
+    return io_mod.statFile(std.Io.Dir.cwd(), target, .{ .follow_symlinks = false });
+}
+
+test "a profile file of exactly the size a profile file may hold loads, and one byte more is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"description\": \"Full\"}";
+    const settings = try arena.alloc(u8, max_settings_bytes + 1);
+    @memcpy(settings[0..head.len], head);
+    @memset(settings[head.len..], ' ');
+    const prompt = try arena.alloc(u8, max_prompt_bytes + 1);
+    @memset(prompt, 'x');
+    try writeTestProfile(tmp.dir, "home/full", settings[0..max_settings_bytes]);
+    try writeTestFile(tmp.dir, "home/full/prompt.md", prompt[0..max_prompt_bytes]);
+    try writeTestProfile(tmp.dir, "home/settings", settings);
+    try writeTestProfile(tmp.dir, "home/prompt", head);
+    try writeTestFile(tmp.dir, "home/prompt/prompt.md", prompt);
+    const roots: Roots = .{ .home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home") };
+
+    var failure: ?[]const u8 = null;
+    const full = try load(arena, roots, "full", &failure);
+    try testing.expectEqualStrings("Full", full.description);
+    try testing.expectEqual(max_prompt_bytes, full.prompt.len);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "settings", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 64 KiB") != null);
+    try testing.expectError(error.InvalidProfile, load(arena, roots, "prompt", &failure));
+    try testing.expect(std.mem.find(u8, failure.?, "larger than the 256 KiB") != null);
 }
 
 /// Saves `target` at `sub_path` as a link, creating its folders.
@@ -855,6 +961,26 @@ test "a profile without a description, with bad JSON, or with a bad value is ref
     }
     var failure: ?[]const u8 = null;
     try testing.expectError(error.InvalidProfile, parse(arena, "Bad Name", .home, "{\"description\": \"x\"}", "", &failure));
+}
+
+test "a profile whose model has a control byte or only spaces is refused, and a model in the saved rule loads" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refused = [_][]const u8{
+        "{\"description\": \"x\", \"model\": \"x\\r\\ny\"}",
+        "{\"description\": \"x\", \"model\": \"  \"}",
+    };
+    for (refused) |json| {
+        var failure: ?[]const u8 = null;
+        try testing.expectError(error.InvalidProfile, parse(arena, "reviewer", .home, json, "", &failure));
+        try testing.expectEqualStrings(
+            "profile 'reviewer': model must be 1 to 1024 bytes of valid text with no control character and no space at either end",
+            failure.?,
+        );
+    }
+    const loaded = try testParse(arena, .home, "{\"description\": \"x\", \"model\": \"openai/gpt-5\"}", "");
+    try testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
 }
 
 test "fx's main and agent profiles decide nothing, so an agent in either copies its parent" {
@@ -1175,4 +1301,33 @@ test "completion skips a settings file over its own limit and stops at the share
     try testing.expect(listed > 0 and listed < count);
     try testing.expect(listed * big_json.len < max_completion_settings_bytes);
     try testing.expect(findEntry(result.entries, "main") != null and findEntry(result.entries, "agent") != null);
+}
+
+test "profile statProfileFile returns NotDir when parent or ancestor is a regular file" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/profile.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "profile.json" });
+    defer alloc.free(missing);
+    try testing.expectError(error.FileNotFound, statProfileFile(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "profile.json" });
+    defer alloc.free(present);
+    try testing.expectEqual(std.Io.File.Kind.file, (try statProfileFile(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "profile.json" });
+    defer alloc.free(parent_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "profile.json" });
+    defer alloc.free(ancestor_blocked);
+    try testing.expectError(error.NotDir, statProfileFile(ancestor_blocked));
 }

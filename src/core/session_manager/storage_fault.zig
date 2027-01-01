@@ -22,14 +22,33 @@ pub const Fault = struct {
     io: Io,
     prng: std.Random.DefaultPrng,
     /// The simulated process is dead: every storage call fails untouched.
-    dead: bool = false,
+    /// Atomic: every storage call reads it, and a power loss at a step on
+    /// one thread sets it while another thread writes.
+    dead: std.atomic.Value(bool) = .init(false),
     /// One-shot plan for the next write.
     next_write: ?WritePlan = null,
     /// One-shot: the next sync fails, so durability is unknown.
     fail_next_sync: bool = false,
+    /// One-shot: the next read fails, so the reader gets `fail_error`.
+    fail_next_read: bool = false,
+    /// One-shot: the next cut of a file's length fails with `fail_error`,
+    /// as when a log cut back after a failed write cannot be cut.
+    fail_next_set_length: bool = false,
     /// What a planned write failure or a failed sync reports: `Io` unless
     /// a test names an OS cause (D29).
     fail_error: storage.Error = error.Io,
+    /// The disk is full, and stays so until a test clears it: it refuses
+    /// every new block. A write past the blocks a file holds keeps the bytes
+    /// that fit, then fails with `NoSpace`, as a real write does; a reserve
+    /// past them fails with `NoSpace` (`tests/tla/turn_cancel/TurnCancel.tla`
+    /// DiskFills).
+    disk_full: bool = false,
+    /// What every reserve fails with, as a file system that turns it down
+    /// for a reason other than space does; null for real behavior.
+    reserve_error: ?storage.Error = null,
+    /// How far each file's blocks reach past its length, by inode, as the
+    /// reserves that landed left them (`storage.reserve`).
+    held: std.ArrayList(Held) = .empty,
     /// Written files, keyed by inode, each with a private duplicate handle so
     /// a power loss can cut it after its owner has closed or renamed it.
     files: std.ArrayList(Tracked) = .empty,
@@ -51,6 +70,25 @@ pub const Fault = struct {
     /// The design closes every written file only after a sync, so tests
     /// that do not crash on purpose expect zero.
     closed_unsynced: usize = 0,
+    /// Guards `files` and each file's `synced` length, `held`, `ops`,
+    /// `writers`, `closed_unsynced`, and `before_lock`: threads that write
+    /// blobs of one session at once, a sync on one thread and the cut of a
+    /// failed snapshot on another, or a power loss at a step can note them
+    /// at once. A note that reads a file's length reads it under the lock,
+    /// so a cut on another thread cannot land between the read and the note.
+    /// Storage calls also take `next_write` and the `fail_next_*` flags under
+    /// it, so a one-shot control that a test sets before its threads start
+    /// applies to one call only.
+    synced_lock: Io.Mutex = .init,
+    /// Tests only, one-shot: runs just before the next note holds
+    /// `synced_lock`, where another thread can run, so a test can cut the
+    /// file there.
+    before_lock: ?Hook = null,
+
+    pub const Hook = struct {
+        context: *anyopaque,
+        run: *const fn (context: *anyopaque) void,
+    };
 
     pub const WritePlan = struct {
         /// Writes that complete normally before the plan applies.
@@ -65,6 +103,15 @@ pub const Fault = struct {
         dup: Io.File,
         synced: u64,
     };
+
+    const Held = struct {
+        inode: Io.File.INode,
+        end: u64,
+    };
+
+    /// The block size the full disk counts in: a write inside a file's last
+    /// block needs no new one.
+    const block_bytes = 4096;
 
     const NameOp = struct {
         kind: enum { create, rename },
@@ -85,24 +132,27 @@ pub const Fault = struct {
         f.files.deinit(f.gpa);
         f.ops.deinit(f.gpa);
         f.writers.deinit(f.gpa);
+        f.held.deinit(f.gpa);
     }
 
     // -- test controls ------------------------------------------------------
 
     /// Process crash: the kernel keeps every written byte; nothing else runs.
     pub fn kill(f: *Fault) void {
-        f.dead = true;
+        f.dead.store(true, .release);
     }
 
     /// A new process starts on the same, still running machine.
     pub fn restart(f: *Fault) void {
-        f.dead = false;
+        f.dead.store(false, .release);
     }
 
     /// Machine crash. Returns the number of files that lost bytes.
     pub fn powerLoss(f: *Fault) usize {
         const random = f.prng.random();
         var damaged: usize = 0;
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         for (f.files.items) |tracked| {
             if (cutUnsynced(f.io, random, tracked)) damaged += 1;
         }
@@ -111,19 +161,23 @@ pub const Fault = struct {
             i -= 1;
             if (random.boolean()) undo(f.io, f.ops.items[i]);
         }
-        f.dead = true;
+        f.dead.store(true, .release);
         return damaged;
     }
 
     /// The machine comes back: everything on disk now counts as durable.
     pub fn reboot(f: *Fault) void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         f.forget();
-        f.dead = false;
+        f.dead.store(false, .release);
     }
 
     /// Whether the first `len` bytes of `name` would survive a power loss
     /// now. A file never written since the last reboot is fully durable.
     pub fn isDurable(f: *Fault, dir: storage.Dir, name: []const u8, len: u64) bool {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         const st = dir.handle.statFile(f.io, name, .{ .follow_symlinks = false }) catch return false;
         const tracked = f.find(st.inode) orelse return st.size >= len;
         return tracked.synced >= len;
@@ -136,6 +190,8 @@ pub const Fault = struct {
         defer f.gpa.free(parent);
         const path = join(f.gpa, parent, name) catch return false;
         defer f.gpa.free(path);
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         for (f.ops.items) |op| {
             if (std.mem.eql(u8, op.path, path)) return true;
         }
@@ -159,6 +215,8 @@ pub const Fault = struct {
     }
 
     pub fn planWrite(f: *Fault, len: usize) struct { allowed: usize, outcome: storage.WriteOutcome } {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
         const plan = f.next_write orelse return .{ .allowed = len, .outcome = .complete };
         if (plan.after_calls > 0) {
             f.next_write.?.after_calls -= 1;
@@ -175,13 +233,22 @@ pub const Fault = struct {
     }
 
     pub fn takeSyncFailure(f: *Fault) bool {
-        defer f.fail_next_sync = false;
-        return f.fail_next_sync;
+        return f.takeOnce(&f.fail_next_sync);
+    }
+
+    pub fn takeReadFailure(f: *Fault) bool {
+        return f.takeOnce(&f.fail_next_read);
+    }
+
+    pub fn takeSetLengthFailure(f: *Fault) bool {
+        return f.takeOnce(&f.fail_next_set_length);
     }
 
     /// Before the first write to an inode, everything already in it is
     /// durable (it survived the last reboot or was synced).
     pub fn noteBeforeWrite(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         if (std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) == null) {
             f.writers.append(f.gpa, file.handle.handle) catch return error.Io;
         }
@@ -197,21 +264,75 @@ pub const Fault = struct {
     }
 
     pub fn noteSync(f: *Fault, s: storage.Storage, file: storage.File) storage.Error!void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         const st = file.handle.stat(s.io) catch return error.Io;
         if (f.find(st.inode)) |tracked| tracked.synced = st.size;
     }
 
     pub fn noteSetLength(f: *Fault, file: storage.File, new_length: u64) void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         const st = file.handle.stat(f.io) catch return;
         if (f.find(st.inode)) |tracked| tracked.synced = @min(tracked.synced, new_length);
+        // A cut frees the blocks past the new length, a reserve's too.
+        if (f.findHeld(st.inode)) |held| held.end = @min(held.end, new_length);
+    }
+
+    /// On a full disk, how many bytes of a write of `len` at `offset` fit
+    /// in the blocks `file` holds; null when the whole write fits.
+    pub fn roomOnFullDisk(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: usize) ?usize {
+        if (!f.disk_full) return null;
+        const holds = f.blocksEnd(s, file) orelse return 0;
+        if (offset + len <= holds) return null;
+        return if (holds > offset) @intCast(holds - offset) else 0;
+    }
+
+    /// Whether the full disk refuses a reserve of `[offset, offset + len)`:
+    /// it does unless the file already holds those blocks.
+    pub fn refusesReserve(f: *Fault, s: storage.Storage, file: storage.File, offset: u64, len: u64) bool {
+        if (!f.disk_full) return false;
+        const holds = f.blocksEnd(s, file) orelse return true;
+        return offset + len > holds;
+    }
+
+    /// A reserve that landed: `file`'s blocks reach at least to `end`.
+    pub fn noteReserve(f: *Fault, s: storage.Storage, file: storage.File, end: u64) void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
+        const st = file.handle.stat(s.io) catch return;
+        if (f.findHeld(st.inode)) |held| {
+            held.end = @max(held.end, end);
+            return;
+        }
+        // Test-only: with no memory to note the reserve, a later reserve on
+        // this file is refused as though the disk held only its length. That
+        // refuses more, never less, so a test that needs the reserve fails
+        // and none passes by it.
+        f.held.append(f.gpa, .{ .inode = st.inode, .end = end }) catch {};
+    }
+
+    /// How far `file`'s blocks reach: its length rounded up to a block, or
+    /// further where a reserve holds more. Null when it cannot be read.
+    fn blocksEnd(f: *Fault, s: storage.Storage, file: storage.File) ?u64 {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
+        const st = file.handle.stat(s.io) catch return null;
+        const blocks = std.mem.alignForward(u64, st.size, block_bytes);
+        const held = if (f.findHeld(st.inode)) |h| h.end else 0;
+        return @max(blocks, held);
     }
 
     pub fn forgetWriter(f: *Fault, file: storage.File) void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
     }
 
     pub fn noteClose(f: *Fault, s: storage.Storage, file: storage.File) void {
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         const index = std.mem.findScalar(std.posix.fd_t, f.writers.items, file.handle.handle) orelse return;
         _ = f.writers.swapRemove(index);
         const st = file.handle.stat(s.io) catch return;
@@ -225,6 +346,8 @@ pub const Fault = struct {
         errdefer f.gpa.free(parent);
         const path = try join(f.gpa, parent, name);
         errdefer f.gpa.free(path);
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         f.ops.append(f.gpa, .{ .kind = .create, .parent = parent, .path = path, .from = &.{} }) catch
             return error.Io;
     }
@@ -246,6 +369,8 @@ pub const Fault = struct {
         errdefer f.gpa.free(parent);
         const path = try join(f.gpa, parent, new_name);
         errdefer f.gpa.free(path);
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         f.ops.append(f.gpa, .{ .kind = .rename, .parent = parent, .path = path, .from = from }) catch
             return error.Io;
     }
@@ -253,6 +378,8 @@ pub const Fault = struct {
     pub fn noteDirSync(f: *Fault, s: storage.Storage, dir: storage.Dir) storage.Error!void {
         const synced = try realPath(f.gpa, s.io, dir);
         defer f.gpa.free(synced);
+        f.lock();
+        defer f.synced_lock.unlock(f.io);
         var i: usize = 0;
         while (i < f.ops.items.len) {
             if (std.mem.eql(u8, f.ops.items[i].parent, synced)) {
@@ -263,9 +390,38 @@ pub const Fault = struct {
 
     // -- helpers ----------------------------------------------------------------
 
+    /// Takes `synced_lock`. A test's `before_lock` hook is taken under it,
+    /// so it runs once, and runs with the lock let go, so it can cut a file.
+    fn lock(f: *Fault) void {
+        f.synced_lock.lockUncancelable(f.io);
+        const hook = f.before_lock orelse return;
+        f.before_lock = null;
+        f.synced_lock.unlock(f.io);
+        hook.run(hook.context);
+        f.synced_lock.lockUncancelable(f.io);
+    }
+
+    /// Takes a one-shot flag under `synced_lock`, so of two calls at once
+    /// only one finds it set. It does not run `before_lock`, which is for
+    /// notes only.
+    fn takeOnce(f: *Fault, flag: *bool) bool {
+        f.synced_lock.lockUncancelable(f.io);
+        defer f.synced_lock.unlock(f.io);
+        const set = flag.*;
+        flag.* = false;
+        return set;
+    }
+
     fn find(f: *Fault, inode: Io.File.INode) ?*Tracked {
         for (f.files.items) |*tracked| {
             if (tracked.inode == inode) return tracked;
+        }
+        return null;
+    }
+
+    fn findHeld(f: *Fault, inode: Io.File.INode) ?*Held {
+        for (f.held.items) |*held| {
+            if (held.inode == inode) return held;
         }
         return null;
     }
@@ -446,6 +602,308 @@ test "a failed sync is reported and changes nothing on disk" {
     try testing.expectError(error.Io, s.sync(file));
     try s.sync(file);
     try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+/// Tests only: a `Fault.Hook` that cuts `file` back to `length`, as a
+/// failed snapshot's cut-back on another thread does.
+const CutHook = struct {
+    s: storage.Storage,
+    file: storage.File,
+    length: u64,
+    err: ?anyerror = null,
+
+    fn hook(cut: *CutHook) Fault.Hook {
+        return .{ .context = cut, .run = run };
+    }
+
+    fn run(context: *anyopaque) void {
+        const cut: *CutHook = @ptrCast(@alignCast(context));
+        cut.s.setLength(cut.file, cut.length) catch |err| {
+            cut.err = err;
+        };
+    }
+};
+
+test "a sync notes the length the file has under the lock, so a cut just before the lock is not undone" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 5);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "0123456789", 0);
+    var cut: CutHook = .{ .s = s, .file = file, .length = 4 };
+    fault.before_lock = cut.hook();
+    try s.sync(file);
+    try testing.expect(fault.before_lock == null);
+    try testing.expectEqual(@as(?anyerror, null), cut.err);
+    try testing.expectEqual(@as(u64, 4), try s.length(file));
+    // The sync covers the 4 bytes left, not the 10 there were.
+    try testing.expectEqual(@as(u64, 4), fault.files.items[0].synced);
+}
+
+test "a full disk counts a file's blocks under the lock, so a cut just before the lock is counted" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 6);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "0123456789", 0);
+    fault.disk_full = true;
+    var cut: CutHook = .{ .s = s, .file = file, .length = 0 };
+    fault.before_lock = cut.hook();
+    // The cut frees the file's one block, so none of a new write fits; the
+    // block the 10 bytes held would have taken all of it.
+    try testing.expectEqual(@as(?usize, 0), fault.roomOnFullDisk(s, file, 0, 10));
+    try testing.expect(fault.before_lock == null);
+    try testing.expectEqual(@as(?anyerror, null), cut.err);
+}
+
+test "a one-shot hook runs once when two notes reach the lock at once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 7);
+    defer fault.deinit();
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "log", .data = "abc\n" });
+    const Count = struct {
+        runs: std.atomic.Value(u32) = .init(0),
+        fn run(context: *anyopaque) void {
+            const count: *@This() = @ptrCast(@alignCast(context));
+            _ = count.runs.fetchAdd(1, .monotonic);
+        }
+    };
+    const Other = struct {
+        fn run(f: *Fault, dir: storage.Dir) void {
+            _ = f.isDurable(dir, "log", 4);
+        }
+    };
+    for (0..200) |_| {
+        var count: Count = .{};
+        fault.before_lock = .{ .context = &count, .run = Count.run };
+        const other = try std.Thread.spawn(.{}, Other.run, .{ &fault, root });
+        _ = fault.isDurable(root, "log", 4);
+        other.join();
+        try testing.expectEqual(@as(u32, 1), count.runs.load(.monotonic));
+    }
+}
+
+test "each one-shot failure fails one call when two threads make it at once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 10);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "abcd", 0);
+    try s.sync(file);
+    const Call = enum { sync, read, cut };
+    const Caller = struct {
+        s: storage.Storage,
+        file: storage.File,
+        call: Call,
+        failed: bool = false,
+
+        fn run(c: *@This()) void {
+            c.make() catch {
+                c.failed = true;
+            };
+        }
+
+        fn make(c: *@This()) storage.Error!void {
+            var buffer: [4]u8 = undefined;
+            switch (c.call) {
+                .sync => try c.s.sync(c.file),
+                .read => _ = try c.s.readAt(c.file, &buffer, 0),
+                .cut => try c.s.setLength(c.file, 4),
+            }
+        }
+    };
+    // One flag at a time, so the race detector keeps each flag's last write.
+    for (std.enums.values(Call)) |call| {
+        for (0..200) |_| {
+            switch (call) {
+                .sync => fault.fail_next_sync = true,
+                .read => fault.fail_next_read = true,
+                .cut => fault.fail_next_set_length = true,
+            }
+            var callers: [2]Caller = @splat(.{ .s = s, .file = file, .call = call });
+            var threads: [2]std.Thread = undefined;
+            {
+                var started: usize = 0;
+                defer for (threads[0..started]) |thread| thread.join();
+                for (&threads, &callers) |*thread, *caller| {
+                    thread.* = try std.Thread.spawn(.{}, Caller.run, .{caller});
+                    started += 1;
+                }
+            }
+            try testing.expect(callers[0].failed != callers[1].failed);
+        }
+    }
+}
+
+test "a one-shot write plan fails one write when two threads write at once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 11);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const Writer = struct {
+        s: storage.Storage,
+        file: storage.File,
+        failed: u32 = 0,
+
+        fn run(w: *@This()) void {
+            for (0..2) |i| w.s.writeAt(w.file, "x", i) catch {
+                w.failed += 1;
+            };
+        }
+    };
+    const a = try s.createFile(root, "a");
+    defer s.closeFile(a);
+    const b = try s.createFile(root, "b");
+    defer s.closeFile(b);
+    for (0..200) |_| {
+        // Of the four writes, the second to reach the plan fails.
+        fault.next_write = .{ .after_calls = 1, .keep = 0, .then = .fail };
+        var writers: [2]Writer = .{
+            .{ .s = s, .file = a },
+            .{ .s = s, .file = b },
+        };
+        var threads: [2]std.Thread = undefined;
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, &writers) |*thread, *writer| {
+                thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+                started += 1;
+            }
+        }
+        try testing.expectEqual(@as(u32, 1), writers[0].failed + writers[1].failed);
+        try testing.expect(fault.next_write == null);
+    }
+}
+
+test "blobs written on two threads at once keep the fault store's name list whole" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 8);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const blobs_each = 100;
+    // Each thread writes blobs as `Session.putBlob` does outside the
+    // session's lock: create a temporary name, write, sync, close, rename
+    // it into place, and sync the folder.
+    const Writer = struct {
+        s: storage.Storage,
+        root: storage.Dir,
+        tag: u8,
+        err: ?anyerror = null,
+
+        fn run(w: *@This()) void {
+            w.writeAll() catch |err| {
+                w.err = err;
+            };
+        }
+
+        fn writeAll(w: *@This()) !void {
+            for (0..blobs_each) |i| {
+                var temp_buffer: [32]u8 = undefined;
+                var name_buffer: [32]u8 = undefined;
+                const temp_name = try std.mem.print(&temp_buffer, "{c}-{d}.tmp", .{ w.tag, i });
+                const name = try std.mem.print(&name_buffer, "{c}-{d}", .{ w.tag, i });
+                {
+                    const file = try w.s.createFile(w.root, temp_name);
+                    defer w.s.closeFile(file);
+                    try w.s.writeAt(file, "blob", 0);
+                    try w.s.sync(file);
+                }
+                try w.s.rename(w.root, temp_name, w.root, name);
+                try w.s.syncDir(w.root);
+                if (w.s.fault.?.isNamePending(w.root, name)) return error.NamePendingAfterFolderSync;
+            }
+        }
+    };
+    var writers: [2]Writer = .{
+        .{ .s = s, .root = root, .tag = 'a' },
+        .{ .s = s, .root = root, .tag = 'b' },
+    };
+    var threads: [2]std.Thread = undefined;
+    {
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &writers) |*thread, *writer| {
+            thread.* = try std.Thread.spawn(.{}, Writer.run, .{writer});
+            started += 1;
+        }
+    }
+    for (writers) |writer| try testing.expectEqual(@as(?anyerror, null), writer.err);
+    try testing.expectEqual(@as(usize, 0), fault.ops.items.len);
+    try testing.expectEqual(@as(usize, 0), fault.closed_unsynced);
+    try testing.expectEqual(@as(usize, 2 * blobs_each), fault.files.items.len);
+    for (fault.files.items) |tracked| try testing.expectEqual(@as(u64, 4), tracked.synced);
+}
+
+test "a power loss and reboot on one thread while another writes leave the store alive" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 9);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    // Make the name durable, so a power loss cannot undo it.
+    try s.syncDir(root);
+    const rounds = 200;
+    const Writer = struct {
+        fn run(store: storage.Storage, log: storage.File) void {
+            for (0..rounds) |i| {
+                // A write while the machine is down fails with `Io`, which
+                // is what a power loss does; the test checks the store
+                // after the join.
+                store.writeAt(log, "x", i) catch {};
+                // A sync fails the same way, for the same reason.
+                store.sync(log) catch {};
+            }
+        }
+    };
+    const writer = try std.Thread.spawn(.{}, Writer.run, .{ s, file });
+    for (0..rounds) |_| {
+        _ = fault.powerLoss();
+        fault.reboot();
+    }
+    writer.join();
+    try s.writeAt(file, "y", 0);
+    try s.sync(file);
+}
+
+test "an injected read failure fails one read with its cause, and the next read works" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var fault = Fault.init(testing.allocator, testing.io, 4);
+    defer fault.deinit();
+    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const root: storage.Dir = .{ .handle = tmp.dir };
+    const file = try s.createFile(root, "log");
+    defer s.closeFile(file);
+    try s.writeAt(file, "abc\n", 0);
+    try s.sync(file);
+    var buffer: [4]u8 = undefined;
+    fault.fail_error = error.Refused;
+    fault.fail_next_read = true;
+    try testing.expectError(error.Refused, s.readAt(file, &buffer, 0));
+    try testing.expectEqual(@as(usize, 4), try s.readAt(file, &buffer, 0));
+    try testing.expectEqualStrings("abc\n", &buffer);
 }
 
 test "names are undone by a power loss only until their folder is synced" {

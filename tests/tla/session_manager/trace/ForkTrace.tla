@@ -21,6 +21,8 @@ TraceIds == {"s1", "s2", "s3"}
 TraceBlobs == {"b1", "b2"}
 TraceMaxLen == 32
 TraceNoBlob == "none"
+\* The traced run saves no permissions, and its lines show no settings.
+TraceMaxSaves == 0
 
 ASSUME TLCSet(1, 0)
 

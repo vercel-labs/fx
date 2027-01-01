@@ -57,6 +57,8 @@ pub const Failure = struct {
     category: FailureCategory,
     http_status: ?std.http.Status = null,
     retryable: bool = false,
+    /// For /trace only. The category still decides fallback and the caller's error.
+    cause: ?anyerror = null,
 
     pub fn asError(self: Failure) error{
         AuthenticationRejected,
@@ -80,7 +82,7 @@ pub const Failure = struct {
         };
     }
 
-    pub fn allowsPublicFallback(self: Failure) bool {
+    fn allowsPublicFallback(self: Failure) bool {
         if (self.category != .authentication) return false;
         const status = self.http_status orelse return false;
         return status == .unauthorized or status == .forbidden;
@@ -131,6 +133,9 @@ pub const AccessMetadata = struct {
     source: ?credentials.Source,
     public_only_reason: ?credentials.CatalogPublicOnlyReason,
     private_models_may_be_hidden: bool,
+    /// Length-framed SHA-256 of the authenticated source, account, team, and
+    /// credential (when static or accountless); zero for public/host-managed.
+    scope_digest: [32]u8 = @splat(0),
 
     pub fn init(access: credentials.CatalogAccess) AccessMetadata {
         const public_only_reason = access.publicOnlyReason();
@@ -139,9 +144,27 @@ pub const AccessMetadata = struct {
             .source = access.credentialSource(),
             .public_only_reason = public_only_reason,
             .private_models_may_be_hidden = public_only_reason != null,
+            .scope_digest = scopeDigest(access),
         };
     }
 };
+
+fn scopeDigest(access: credentials.CatalogAccess) [32]u8 {
+    if (access != .authenticated) return @splat(0);
+    const a = access.authenticated;
+    const token: ?[]const u8 = switch (a.source) {
+        .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => if (access.accountId() == null) a.credential else null,
+        .vercel_oidc_token => null,
+        .ai_gateway_api_key, .stored_key, .gemini_api_key => a.credential,
+    };
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_]?[]const u8{ @tagName(a.source), a.account_id, a.team_context, token }) |field| if (field) |bytes| {
+        hash.update(&.{1});
+        hash.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, bytes.len)));
+        hash.update(bytes);
+    } else hash.update(&.{0});
+    return hash.finalResult();
+}
 
 pub const Provenance = struct {
     access: AccessMetadata,
@@ -160,16 +183,24 @@ pub const ProviderResult = union(enum) {
     failure: Failure,
 };
 
-pub const FetchFn = *const fn (
+const FetchFn = *const fn (
     ?*anyopaque,
     Allocator,
     FetchInput,
 ) Allocator.Error!ProviderResult;
 
+/// Returns the owned name of the exact place a fetch for `endpoint` and
+/// `access` reads, or null to keep no copy of it.
+const CopyScopeFn = *const fn (Allocator, []const u8, credentials.CatalogAccess) Allocator.Error!?[]u8;
+
 pub const Provider = struct {
     /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
+    /// Set when fx may keep a copy of this provider's catalog on disk, so the
+    /// next launch lists its models before its own fetch answers. The name it
+    /// returns keeps one place's copy from answering for another's.
+    copy_scope_fn: ?CopyScopeFn = null,
     /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
@@ -178,10 +209,20 @@ pub const Provider = struct {
     reports_connection: bool = false,
     /// True only for providers whose `/model` menu shows `entry.name` instead of `entry.id`.
     shows_display_names: bool = false,
+    /// True when fetching this catalog can run a sign-in helper, so startup
+    /// waits for the first frame (`RULES.md` P1).
+    fetch_starts_helper: bool = false,
 
     /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
         return self.fetch_fn(self.context, alloc, input);
+    }
+
+    /// The owned name of the place a fetch for `endpoint` and `access` reads,
+    /// or null when fx keeps no copy of this catalog.
+    pub fn copyScope(self: Provider, alloc: Allocator, endpoint: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+        const scope_fn = self.copy_scope_fn orelse return null;
+        return scope_fn(alloc, endpoint, access);
     }
 
     /// Null means lookup is unsupported, not that the model is unknown.
@@ -190,6 +231,29 @@ pub const Provider = struct {
         return lookup(self.context, model);
     }
 };
+
+/// Prefer an exact id when the provider lists both spellings.
+pub fn findEntry(entries: []const ModelCatalogEntry, model: []const u8) ?*const ModelCatalogEntry {
+    var alternate: ?*const ModelCatalogEntry = null;
+    for (entries) |*entry| {
+        if (std.mem.eql(u8, entry.id, model)) return entry;
+        if (entry.alternate_id) |id| {
+            if (std.mem.eql(u8, id, model)) alternate = entry;
+        }
+    }
+    return alternate;
+}
+
+test "findEntry accepts an alternate id only for a listed model and prefers an exact match" {
+    const entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("canonical"), .model_type = @constCast("language"), .alternate_id = "alias" },
+        .{ .id = @constCast("alias"), .model_type = @constCast("language"), .alternate_id = "canonical" },
+    };
+    try std.testing.expectEqualStrings("canonical", findEntry(entries[0..1], "alias").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(entries[1..], "canonical").?.id);
+    try std.testing.expectEqualStrings("alias", findEntry(&entries, "alias").?.id);
+    try std.testing.expect(findEntry(&entries, "other") == null);
+}
 
 test "catalog capability lookup distinguishes unsupported and unknown without fetching" {
     const Fixture = struct {
@@ -375,11 +439,17 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
+    /// Another accepted id from the adapter's static table. Never owned.
+    alternate_id: ?[]const u8 = null,
     /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
     has_tool_use: bool = false,
+    /// Whether the catalog lists the request parameters the model accepts
+    /// and `tools` is not one of them, so a request that offers tools fails.
+    /// Only AI Gateway's catalog lists them.
+    refuses_tools: bool = false,
     has_reasoning: bool = false,
     reasoning_efforts: std.ArrayList(types.ReasoningEffort) = .empty,
     supports_fast_mode: bool = false,
@@ -400,7 +470,7 @@ pub const ModelCatalogEntry = struct {
     token_pass: bool = false,
 };
 
-pub fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelCatalogEntry)) void {
+pub noinline fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelCatalogEntry)) void {
     for (entries.items) |entry| freeModelCatalogEntry(alloc, entry);
     entries.deinit(alloc);
 }
@@ -456,10 +526,12 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 
     var cloned = ModelCatalogEntry{
         .id = id,
+        .alternate_id = entry.alternate_id,
         .name = name,
         .model_type = model_type,
         .released = entry.released,
         .has_tool_use = entry.has_tool_use,
+        .refuses_tools = entry.refuses_tools,
         .has_reasoning = entry.has_reasoning,
         .reasoning_efforts = reasoning_efforts,
         .supports_fast_mode = entry.supports_fast_mode,
@@ -506,6 +578,11 @@ pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalog
     const b_provider = modelProviderRank(b.id);
     if (a_provider != b_provider) return a_provider < b_provider;
 
+    const unranked = gemini_lineup.len;
+    const a_lineup = geminiLineupRank(a.id) orelse unranked;
+    const b_lineup = geminiLineupRank(b.id) orelse unranked;
+    if (a_lineup != b_lineup) return a_lineup < b_lineup;
+
     if (a.released != b.released) return a.released > b.released;
     return std.mem.order(u8, a.id, b.id) == .lt;
 }
@@ -523,16 +600,21 @@ fn modelProviderRank(id: []const u8) u8 {
 }
 
 fn modelTierRank(id: []const u8) u8 {
-    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.containsIgnoreCase(id, "beta")) return 4;
-    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.containsIgnoreCase(id, "mini") or text_utils.containsIgnoreCase(id, "lite")) return 3;
+    // The lineup leads Google's models, so no Google model's tier puts it
+    // ahead, such as a `pro`.
+    if (geminiLineupRank(id) != null) return 0;
+    // The short keywords count only as words of the id: `mini` is inside
+    // `gemini` and `minimax`, and `pro` inside `prover`.
+    if (text_utils.containsIgnoreCase(id, "preview") or text_utils.hasWordIgnoreCase(id, "beta")) return 4;
+    if (text_utils.containsIgnoreCase(id, "haiku") or text_utils.hasWordIgnoreCase(id, "mini") or text_utils.hasWordIgnoreCase(id, "lite")) return 3;
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
         text_utils.hasMajorVersionAtLeast(id, "gpt-", 5) or
-        text_utils.containsIgnoreCase(id, "o1") or
-        text_utils.containsIgnoreCase(id, "o3") or
-        text_utils.containsIgnoreCase(id, "o4") or
-        text_utils.containsIgnoreCase(id, "pro") or
+        text_utils.hasWordIgnoreCase(id, "o1") or
+        text_utils.hasWordIgnoreCase(id, "o3") or
+        text_utils.hasWordIgnoreCase(id, "o4") or
+        text_utils.hasWordIgnoreCase(id, "pro") or
         text_utils.hasMajorVersionAtLeast(id, "grok-", 4))
     {
         return 0;
@@ -559,6 +641,46 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "deepseek/deepseek", .count = 1 },
     .{ .family = "minimax/minimax", .count = 1 },
 };
+
+/// The Gemini models fx leads with, in the order model lists show them:
+/// `google/<id>` on AI Gateway, and these ids on the Google route after its
+/// default model (`google_gemini_models.default_model`).
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-helium", "gemini-4-hydrogen" };
+
+const gateway_google_prefix = "google/";
+
+/// Where `id`, bare or as AI Gateway's `google/<id>`, stands in
+/// `gemini_lineup`, or null for any other model.
+fn geminiLineupRank(id: []const u8) ?usize {
+    const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
+    for (gemini_lineup, 0..) |lineup_id, rank| {
+        if (std.mem.eql(u8, bare, lineup_id)) return rank;
+    }
+    return null;
+}
+
+/// Moves the lineup's models to the front of `entries`, in lineup order, and
+/// keeps every other entry where it was relative to the rest.
+pub fn leadWithGeminiLineup(entries: []ModelCatalogEntry) void {
+    sort_utils.sort(ModelCatalogEntry, entries, {}, geminiLineupFirst);
+}
+
+fn geminiLineupFirst(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
+    const unranked = gemini_lineup.len;
+    return (geminiLineupRank(a.id) orelse unranked) < (geminiLineupRank(b.id) orelse unranked);
+}
+
+/// AI Gateway's Google highlights start with the lineup, in its order, ahead
+/// of any newer Google model.
+fn appendGatewayGeminiLineup(alloc: std.mem.Allocator, selected: *std.ArrayList(ModelCatalogEntry), candidates: []const ModelCatalogEntry) !void {
+    inline for (gemini_lineup) |lineup_id| {
+        for (candidates) |candidate| {
+            if (!std.mem.eql(u8, candidate.id, gateway_google_prefix ++ lineup_id)) continue;
+            if (!isPickerCandidate(candidate) or pickerCatalogContains(selected.items, candidate.id)) continue;
+            try appendClonedModelCatalogEntry(alloc, selected, candidate);
+        }
+    }
+}
 
 pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
     var selected: std.ArrayList(ModelCatalogEntry) = .empty;
@@ -587,6 +709,7 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
     // provider contributes its current models, rather than inheriting the
     // Gateway's global quality ranking.
     for (providers.items) |provider| {
+        if (std.mem.eql(u8, provider, google_picker_provider)) try appendGatewayGeminiLineup(alloc, &selected, candidates);
         while (pickerProviderSelectionCount(selected.items, provider) < pickerProviderLimit(provider)) {
             const candidate = newestUnselectedPickerProviderCandidate(candidates, provider, selected.items) orelse break;
             try appendClonedModelCatalogEntry(alloc, &selected, candidate.*);
@@ -633,9 +756,10 @@ fn isPickerCandidate(candidate: ModelCatalogEntry) bool {
     if (candidate.fast_variant_of != null) return false;
     if (isGlmFastVariant(candidate.id)) return false;
 
-    const excluded_variants = [_][]const u8{ "-mini", "-nano", "-oss", "-safeguard" };
+    // Each only as a word of the id, as the tiers read `mini`.
+    const excluded_variants = [_][]const u8{ "mini", "nano", "oss", "safeguard" };
     inline for (excluded_variants) |variant| {
-        if (text_utils.containsIgnoreCase(candidate.id, variant)) return false;
+        if (text_utils.hasWordIgnoreCase(candidate.id, variant)) return false;
     }
     return true;
 }
@@ -685,10 +809,13 @@ fn modelPickerProvider(id: []const u8) []const u8 {
     return id[0..slash];
 }
 
+const google_picker_provider = "google";
+
 fn pickerProviderLimit(provider: []const u8) usize {
     if (std.mem.eql(u8, provider, "anthropic") or std.mem.eql(u8, provider, "openai")) {
         return extended_picker_provider_limit;
     }
+    if (std.mem.eql(u8, provider, google_picker_provider)) return gemini_lineup.len;
     return picker_provider_limit;
 }
 
@@ -822,7 +949,7 @@ const RenewProbe = struct {
 };
 
 test "catalog renews a rejected token once before the public list" {
-    const access = credentials.catalogAccessForCredential(.fx_login, "stale-key", "team_123");
+    const access = credentials.catalogAccessForCredentialAndAccount(.fx_login, "stale-key", "team_123", null);
 
     // The renewed token works: no public fallback.
     var probe = TokenProbe{ .accepted = "fresh-key" };
@@ -898,7 +1025,7 @@ test "catalog authentication fallback is anonymous and bounded" {
     defer debug_trace.resetForTest();
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "catalog");
 
-    const access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123");
+    const access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", "team_123", null);
     const rejection = Failure{ .category = .authentication, .http_status = .unauthorized };
     var accepted = FallbackProbe{ .failures = .{ rejection, null } };
     var loaded = fetchWithPublicFallback(accepted.provider(), std.testing.allocator, .{
@@ -965,10 +1092,11 @@ test "catalog authentication fallback is anonymous and bounded" {
 }
 
 test "strict authenticated catalog requests never retry anonymously" {
-    const access = credentials.catalogAccessForCredential(
+    const access = credentials.catalogAccessForCredentialAndAccount(
         .fx_login,
         "test-token",
         "team_123",
+        null,
     ).withExplicitAuthority();
     const rejection = Failure{ .category = .authentication, .http_status = .unauthorized };
     var probe = FallbackProbe{ .failures = .{ rejection, null } };
@@ -983,10 +1111,11 @@ test "strict authenticated catalog requests never retry anonymously" {
 }
 
 test "catalog fallback classification stays bounded across repeated cycles" {
-    const access = credentials.catalogAccessForCredential(
+    const access = credentials.catalogAccessForCredentialAndAccount(
         .ai_gateway_api_key,
         "repeated-test-key",
         "repeated-team",
+        null,
     );
     const terminal_failures = [_]Failure{
         .{ .category = .authentication },
@@ -1040,6 +1169,55 @@ test "catalog fallback classification stays bounded across repeated cycles" {
         try std.testing.expectEqual(@as(usize, 1), terminal.calls);
         try std.testing.expect(!terminal.anonymous_retry);
     }
+}
+
+test "picker curation shows Google's Neon, Carbon, Helium, Hydrogen in that order, before newer Google models" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 1_797_552_000, .has_tool_use = true },
+        // A test name for a Google model newer than the lineup.
+        .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-helium",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "google/gemini-4-argon",
+        "google/test-newer-model",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
+test "picker curation fills Google's slots with its newest models when the lineup is missing" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.6-flash"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.7-flash"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 25, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "google/gemini-3.6-flash",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
 }
 
 test "picker curation skips fast variants in provider scan but keeps them selectable" {
@@ -1118,9 +1296,9 @@ test "projectModelIds preserves order and returns owned copies" {
 
 test "catalog order prefers tool use, tier, provider, then recency" {
     var entries = [_]ModelCatalogEntry{
-        .{ .id = @constCast("mistral/large-x"), .model_type = @constCast("language"), .released = 100 },
+        .{ .id = @constCast("mistral/mistral-large-4"), .model_type = @constCast("language"), .released = 100 },
         .{ .id = @constCast("anthropic/claude-haiku-4.5"), .model_type = @constCast("language"), .released = 99, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-flash"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-code-fast-1"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.5"), .model_type = @constCast("language"), .released = 3, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
@@ -1131,22 +1309,98 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", entries[0].id);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.5", entries[1].id);
     try std.testing.expectEqualStrings("openai/gpt-5", entries[2].id);
-    try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
+    try std.testing.expectEqualStrings("xai/grok-code-fast-1", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
-    try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+    try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
 }
 
-test "catalog order lists newer gpt and grok majors before older ones" {
+test "catalog order leads Google's models with Neon, Carbon, Helium, Hydrogen whatever their release dates" {
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-2.5-pro"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 500, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-helium"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
+        .{ .id = @constCast("google/gemma-4-31b-it"), .model_type = @constCast("language"), .released = 600, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    // The lineup is in the first tier, so no Google model, by tier or by
+    // release date, comes before it.
+    const expected = [_][]const u8{
+        "openai/gpt-5",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-helium",
+        "google/gemini-4-hydrogen",
+        "google/gemini-2.5-pro",
+        "xai/grok-4.7",
+        "google/gemma-4-31b-it",
+        "google/gemini-4-argon",
+        "google/gemini-3.8-flash",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
+}
+
+test "a mini tier needs mini as a word of the id, not inside gemini or minimax" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/o4-mini", "openai/gpt-4o-mini", "codex-mini-latest", "openai/gpt-5.1-codex-mini" }) |id| {
+        try std.testing.expectEqual(@as(u8, 3), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("minimax/minimax-m3"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("google/gemma-4-31b-it"));
+    try std.testing.expectEqual(@as(u8, 2), modelTierRank("google/gemini-3.8-flash"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("google/gemini-2.5-flash-lite"));
+    try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/gemini-2.5-pro"));
+    // A word inside another word, then the same word on its own.
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("acme/minimal-test-mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("mini"));
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("openai/GPT-5.4-MINI"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank("acme/test-5mini"));
+    try std.testing.expectEqual(@as(u8, 1), modelTierRank(""));
+    inline for (gemini_lineup) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank("google/" ++ id));
+    }
+}
+
+test "a picker highlight leaves out mini, nano, oss, and safeguard variants only as words of the id" {
+    for ([_][]const u8{ "openai/gpt-5.4-mini", "openai/gpt-5-nano", "openai/gpt-oss-120b", "openai/gpt-oss-safeguard-20b" }) |id| {
+        try std.testing.expect(!isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
+    }
+    // Test names with each variant inside a longer word.
+    for ([_][]const u8{ "acme/test-minimal", "acme/test-nanoid", "acme/test-ossified", "acme/test-safeguarded" }) |id| {
+        try std.testing.expect(isPickerCandidate(.{ .id = @constCast(id), .model_type = @constCast("language") }));
+    }
+}
+
+test "the short tier keywords count only as words of the id" {
+    // Test names hold each keyword inside a longer word.
+    for ([_][]const u8{ "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta" }) |id| {
+        try std.testing.expectEqual(@as(u8, 1), modelTierRank(id));
+    }
+    for ([_][]const u8{ "openai/o1", "openai/o3", "openai/o3-pro", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro" }) |id| {
+        try std.testing.expectEqual(@as(u8, 0), modelTierRank(id));
+    }
+    try std.testing.expectEqual(@as(u8, 3), modelTierRank("amazon/nova-lite"));
+    try std.testing.expectEqual(@as(u8, 4), modelTierRank("interfaze/interfaze-beta"));
+}
+
+test "catalog order lists newer gpt and grok releases before older ones" {
     // The Gateway lists models oldest first.
     var entries = [_]ModelCatalogEntry{
         .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5.6-sol-fast"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.5"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-6.1-sol-fast"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
     };
 
     sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
@@ -1157,16 +1411,18 @@ test "catalog order lists newer gpt and grok majors before older ones" {
         "openai/gpt-6-sol",
         "openai/gpt-5.6-sol",
         "openai/gpt-5.6-sol-fast",
-        "xai/grok-5",
         "xai/grok-4.7",
+        "xai/grok-4.5",
         "openai/gpt-4.1",
     };
     for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
 test "featured deepseek slot prefers the pro variant at equal recency" {
+    // deepseek/deepseek-v4-test is a test name for the family's plain model, shorter
+    // than the flash id, so it sorts first at an equal release date.
     const candidates = [_]ModelCatalogEntry{
-        .{ .id = @constCast("deepseek/deepseek-v4"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
+        .{ .id = @constCast("deepseek/deepseek-v4-test"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-flash"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
         .{ .id = @constCast("deepseek/deepseek-v4-pro"), .model_type = @constCast("language"), .released = 110, .has_tool_use = true },
     };
@@ -1176,7 +1432,7 @@ test "featured deepseek slot prefers the pro variant at equal recency" {
 
     try std.testing.expectEqual(@as(usize, 3), curated.items.len);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-pro", curated.items[0].id);
-    try std.testing.expectEqualStrings("deepseek/deepseek-v4", curated.items[1].id);
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4-test", curated.items[1].id);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-flash", curated.items[2].id);
 }
 
@@ -1206,5 +1462,124 @@ test "picker keeps its highlights first and every Token Pass mark" {
             if (std.mem.eql(u8, entry.id, candidate.id)) break entry;
         } else return error.TestExpectedModel;
         try std.testing.expectEqual(candidate.token_pass, kept.token_pass);
+    }
+}
+
+test "AccessMetadata scope_digest isolates source, account, team, framing, and accountless tokens" {
+    const zero: [32]u8 = @splat(0);
+    const AuthSource = @FieldType(@FieldType(credentials.CatalogAccess, "authenticated"), "source");
+    const H = struct {
+        fn auth(source: AuthSource, cred: []const u8, team: ?[]const u8, account: ?[]const u8) credentials.CatalogAccess {
+            return .{ .authenticated = .{
+                .source = source,
+                .credential = cred,
+                .team_context = team,
+                .account_id = account,
+            } };
+        }
+
+        fn refDigest(fields: [4]?[]const u8) [32]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            for (fields) |field| {
+                if (field) |bytes| {
+                    hash.update(&.{1});
+                    var len_le: [8]u8 = undefined;
+                    std.mem.writeInt(u64, &len_le, bytes.len, .little);
+                    hash.update(&len_le);
+                    hash.update(bytes);
+                } else {
+                    hash.update(&.{0});
+                }
+            }
+            return hash.finalResult();
+        }
+    };
+
+    // Public-only and host-managed leave scope_digest zero while remaining distinct via metadata fields.
+    const pub_none = AccessMetadata.init(.{ .public_only = .no_credential });
+    const pub_team = AccessMetadata.init(.{ .public_only = .fx_login_team_required });
+    const pub_refresh = AccessMetadata.init(.{ .public_only = .{ .credential_refresh_required = .fx_login } });
+    const host_only = AccessMetadata.init(.host_managed);
+    for ([_]AccessMetadata{ pub_none, pub_team, pub_refresh, host_only }) |meta| {
+        try std.testing.expectEqualSlices(u8, &zero, &meta.scope_digest);
+    }
+    try std.testing.expect(!std.meta.eql(pub_none, pub_team));
+    try std.testing.expect(!std.meta.eql(pub_team, pub_refresh));
+    try std.testing.expect(!std.meta.eql(pub_none, host_only));
+
+    // Exact framing check: 0x00 for null, 0x01 || u64_le(len) || bytes for present.
+    const acct_a = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_a");
+    const meta_a = AccessMetadata.init(acct_a);
+    try std.testing.expect(!std.mem.eql(u8, &zero, &meta_a.scope_digest));
+    const expected_a = H.refDigest(.{ "fx_login", "acct_a", "team_1", null });
+    try std.testing.expectEqualSlices(u8, &expected_a, &meta_a.scope_digest);
+
+    // Same account and team reuse the digest across token rotation and explicit authority.
+    const meta_a_renewed = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_2", "team_1", "acct_a"));
+    try std.testing.expect(std.meta.eql(meta_a, meta_a_renewed));
+    try std.testing.expect(std.meta.eql(meta_a, AccessMetadata.init(acct_a.withExplicitAuthority())));
+
+    // Different account or team separates AccessMetadata via std.meta.eql.
+    const meta_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_b"));
+    const meta_team_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_2", "acct_a"));
+    try std.testing.expect(!std.meta.eql(meta_a, meta_b));
+    try std.testing.expect(!std.meta.eql(meta_a, meta_team_b));
+
+    // Accountless (null or empty) mixes credential bytes and keeps null distinct from empty.
+    const null_t1 = AccessMetadata.init(H.auth(.fx_login, "tok_1", "team_1", null));
+    const null_t2 = AccessMetadata.init(H.auth(.fx_login, "tok_2", "team_1", null));
+    const empty_t1 = AccessMetadata.init(H.auth(.fx_login, "tok_1", "team_1", ""));
+    const empty_t2 = AccessMetadata.init(H.auth(.fx_login, "tok_2", "team_1", ""));
+    const expected_null = H.refDigest(.{ "fx_login", null, "team_1", "tok_1" });
+    const expected_empty = H.refDigest(.{ "fx_login", "", "team_1", "tok_1" });
+    try std.testing.expectEqualSlices(u8, &expected_null, &null_t1.scope_digest);
+    try std.testing.expectEqualSlices(u8, &expected_empty, &empty_t1.scope_digest);
+    try std.testing.expect(!std.meta.eql(null_t1, null_t2));
+    try std.testing.expect(!std.meta.eql(empty_t1, empty_t2));
+    try std.testing.expect(!std.meta.eql(null_t1, empty_t1));
+    try std.testing.expect(!std.meta.eql(null_t1, meta_a));
+    try std.testing.expect(!std.meta.eql(empty_t1, meta_a));
+
+    // Length framing prevents embedded NUL and cross-field split collisions.
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "c", "ab")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "bc", "a")),
+    ));
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "c", "a\x00b")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "b\x00c", "a")),
+    ));
+    try std.testing.expect(!std.meta.eql(
+        AccessMetadata.init(H.auth(.fx_login, "tok", "b", "a\x00")),
+        AccessMetadata.init(H.auth(.fx_login, "tok", "\x00b", "a")),
+    ));
+
+    // Static keys separate by key and by source.
+    const api_1 = AccessMetadata.init(H.auth(.ai_gateway_api_key, "k1", "team_1", null));
+    const api_2 = AccessMetadata.init(H.auth(.ai_gateway_api_key, "k2", "team_1", null));
+    const stored_1 = AccessMetadata.init(H.auth(.stored_key, "k1", "team_1", null));
+    const gemini_1 = AccessMetadata.init(H.auth(.gemini_api_key, "k1", "team_1", null));
+    try std.testing.expect(!std.meta.eql(api_1, api_2));
+    try std.testing.expect(!std.meta.eql(api_1, stored_1));
+    try std.testing.expect(!std.meta.eql(api_1, gemini_1));
+
+    // OIDC omits rotating token bytes and separates by team.
+    const oidc_t1 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_1", "team_1", null));
+    const oidc_t2 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_2", "team_1", null));
+    const oidc_team_2 = AccessMetadata.init(H.auth(.vercel_oidc_token, "jwt_1", "team_2", null));
+    try std.testing.expect(std.meta.eql(oidc_t1, oidc_t2));
+    try std.testing.expect(!std.meta.eql(oidc_t1, oidc_team_2));
+
+    // Subscription sources reuse across token renewal when accounted and separate when unkeyed or distinct.
+    for ([_]AuthSource{ .grok_subscription, .google_subscription, .chatgpt_subscription }) |source| {
+        const s_a1 = AccessMetadata.init(H.auth(source, "t1", null, "acct_1"));
+        const s_a2 = AccessMetadata.init(H.auth(source, "t2", null, "acct_1"));
+        const s_b1 = AccessMetadata.init(H.auth(source, "t1", null, "acct_2"));
+        const s_n1 = AccessMetadata.init(H.auth(source, "t1", null, null));
+        const s_n2 = AccessMetadata.init(H.auth(source, "t2", null, null));
+        try std.testing.expect(std.meta.eql(s_a1, s_a2));
+        try std.testing.expect(!std.meta.eql(s_a1, s_b1));
+        try std.testing.expect(!std.meta.eql(s_n1, s_n2));
+        try std.testing.expect(!std.meta.eql(s_a1, s_n1));
     }
 }

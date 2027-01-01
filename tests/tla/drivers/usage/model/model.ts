@@ -83,6 +83,11 @@ export function checks(): Check[] {
       label: "bug-view-ignores-day", expect: "CAUGHT", names: "TodayIsToday", config: target(ideal, "TodayIsToday"),
       mutant: { find: "today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None", replace: "today |-> r.todayAt" },
     },
+    {
+      // Needs a backward clock correction (SKEW > 0), which Hostile and HostileSwitch have; it runs on Hostile.
+      label: "bug-view-shows-future-finished", expect: "CAUGHT", names: "FinishedNotFuture", config: target(hostile, "FinishedNotFuture"),
+      mutant: { find: "fin |-> IF r.finDay # None /\\ r.finDay <= Day(w) THEN r.finDay ELSE None]", replace: "fin |-> r.finDay]" },
+    },
     // Two bugs an earlier fx had, planted back.
     {
       label: "bug-future-stamp-wins", expect: "CAUGHT", names: "SuccessShowsToday", config: target(hostile, "SuccessShowsToday"),
@@ -90,7 +95,7 @@ export function checks(): Check[] {
     },
     {
       label: "bug-reload-replaces-memory", expect: "CAUGHT", names: "FinishedStaysShown", config: target(hostile, "FinishedStaysShown"),
-      mutant: { find: "THEN m ELSE Newer(m, cache[i], Wall)", replace: "THEN m ELSE cache[i]" },
+      mutant: { find: "THEN m ELSE Newer(m, cache[i], w)", replace: "THEN m ELSE cache[i]" },
     },
     {
       label: "bug-r-held-by-floor", expect: "CAUGHT", names: "RAlwaysWorks", config: target(ideal, "RAlwaysWorks"),

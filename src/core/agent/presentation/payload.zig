@@ -3,6 +3,11 @@ const Allocator = std.mem.Allocator;
 
 pub const TableColumnAlign = enum { left, right, center };
 
+/// Where a rendered table cell starts a new line: a model's `<br>`, since a
+/// GFM row holds no newline of its own. It is the only control a rendered
+/// cell holds, so every table drawer takes it as a line break.
+pub const table_cell_line_break = '\n';
+
 pub const TableRow = struct {
     cells: [][]u8,
 };
@@ -55,6 +60,9 @@ pub const TablePayload = struct {
 pub const CodeBlockPayload = struct {
     language: []u8,
     code: []u8,
+    /// True when `code` is empty or its final line ended with a real line feed
+    /// rather than a synthetic one appended while flushing an open line.
+    last_line_has_lf: bool = true,
 
     pub fn deinit(self: *CodeBlockPayload, alloc: Allocator) void {
         alloc.free(self.language);
@@ -68,6 +76,7 @@ pub const CodeBlockPayload = struct {
         return .{
             .language = language,
             .code = try alloc.dupe(u8, self.code),
+            .last_line_has_lf = self.last_line_has_lf,
         };
     }
 };
@@ -103,6 +112,7 @@ pub fn deinitTableRows(alloc: Allocator, rows: []TableRow) void {
 }
 
 pub const FootnoteSink = struct {
+    file_links: ?*const @import("../../file_links/file_links.zig").Targets = null,
     ctx: *anyopaque,
     register: *const fn (ctx: *anyopaque, alloc: Allocator, label: []const u8) anyerror!usize,
 };

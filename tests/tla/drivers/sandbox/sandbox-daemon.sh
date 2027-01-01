@@ -24,8 +24,10 @@ while :; do
     [ -e "$job.started" ] && continue
     : > "$job.started"
     cwd=$(cat "$job.cwd")
+    # cd -- - goes to $OLDPWD, so a cwd of - is entered as ./-.
+    [ "$cwd" = - ] && cwd=./-
     command=$(cat "$request")
-    ( cd "$cwd" && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > "$1"; sh -c "$2"; status=$?; echo $status > "$3"; exit $status' fxjob "$job.pid" "$command" "$job.status" ) &
+    ( CDPATH='' cd -- "$cwd" && exec perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' sh -c 'echo $$ > "$1"; sh -c "$2"; status=$?; echo $status > "$3"; exit $status' fxjob "$job.pid" "$command" "$job.status" ) &
   done
   for kill_request in "$spool"/job-*.kill; do
     [ -e "$kill_request" ] || continue

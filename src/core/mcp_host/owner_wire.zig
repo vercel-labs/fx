@@ -10,6 +10,7 @@
 //! Pure: encoding and decoding work on bytes, with no I/O. The socket shells
 //! (`owner.zig`, `owner_client.zig`) read and write the frames.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const share_key = @import("share_key.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -66,7 +67,7 @@ pub const ServerConfig = struct {
 /// What a session sends the owner.
 pub const ClientMessage = union(enum) {
     /// A new connection, before anything else.
-    hello: struct { pid: u32 },
+    hello,
     /// The session needs this key's server; `ask_form` and `ask_url` say
     /// whether it can show the server's questions.
     register: struct { key: share_key.Key, config: ServerConfig, ask_form: bool, ask_url: bool },
@@ -81,7 +82,13 @@ pub const ClientMessage = union(enum) {
     answer: struct { key: share_key.Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 },
     /// The session is leaving; the owner cancels its calls.
     bye,
+    /// What the owner runs for these keys, asked by `fx mcp list`: the owner
+    /// answers each with `peeked` and registers, starts, and changes nothing.
+    peek: struct { id: u32, keys: []const share_key.Key },
 };
+
+/// The most keys one `peek` asks about: as many as one client may register.
+pub const max_peek_keys = 32;
 
 /// Why the owner refused one request, so the session falls back for that one
 /// server or call instead of losing the connection.
@@ -104,16 +111,20 @@ pub const OwnerMessage = union(enum) {
     input: struct { id: u32, requests: []const u8 },
     /// A 2025 question, which names no call.
     /// `required`: listed in a call's -32042 error, so nothing is sent back.
-    question: struct { key: share_key.Key, slot: u8, n: u32, params: []const u8, version: ?[]const u8 = null, required: bool = false },
+    question: struct { key: share_key.Key, slot: u8, n: u32, params: []const u8, required: bool = false },
     /// The server completed, or withdrew, the 2025 question in `slot`.
     elicitation_complete: struct { key: share_key.Key, slot: u8 },
     elicit_withdrawn: struct { key: share_key.Key, slot: u8 },
     stopped_idle: struct { key: share_key.Key },
+    tools_stale: struct { key: share_key.Key },
     /// The owner refused one request. `key` names the server it was about when
     /// it named one, and `call` the call's id when it was a call: the session
     /// falls back for that server, or ends that call as one that never went
     /// out, and every other key on the connection keeps working.
     refused: struct { reason: Refused, key: ?share_key.Key = null, call: ?u32 = null },
+    /// The answer to one key of a `peek`. `held`: the owner has a slot for the
+    /// key; without one the other fields say nothing.
+    peeked: struct { id: u32, key: share_key.Key, held: bool, phase: mcp.engine.Phase = .idle, tools: u32 = 0, tools_known: bool = false },
     status: struct { key: share_key.Key, phase: mcp.engine.Phase, version: ?[]const u8 = null, last_error: ?[]const u8 = null, stderr_tail: ?[]const u8 = null, instructions: ?[]const u8 = null, exit_code: ?u8 = null, exit_signal: ?u8 = null, stray_line: ?[]const u8 = null, list_refusal: ?[]const u8 = null, tools_pending: bool = false },
 };
 
@@ -125,7 +136,7 @@ pub const Message = union(enum) {
 pub const DecodeError = error{ Malformed, UnsupportedVersion, OutOfMemory };
 
 /// Writes the length of a frame, refusing one over the cap.
-pub fn writeLength(out: *[header_bytes]u8, len: usize) error{TooLarge}!void {
+fn writeLength(out: *[header_bytes]u8, len: usize) error{TooLarge}!void {
     if (len > max_frame_bytes) return error.TooLarge;
     std.mem.writeInt(u32, out, @intCast(len), .big);
 }
@@ -181,7 +192,7 @@ pub fn decode(arena: Allocator, json: []const u8) DecodeError!Message {
 
 fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!void {
     try writer.writeAll("{\"v\":");
-    try std.json.Stringify.value(version, .{}, writer);
+    try text_utils.writeJsonCompact(version, writer);
     switch (message) {
         inline else => |m, tag| {
             try writer.writeAll(",\"t\":\"" ++ @tagName(tag) ++ "\"");
@@ -197,7 +208,7 @@ fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!voi
 
 fn writeClientFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(ClientMessage), m: anytype) std.Io.Writer.Error!void {
     switch (tag) {
-        .hello => try uint(writer, "pid", m.pid),
+        .hello => {},
         .register => {
             try bytes(writer, "key", &m.key);
             try writer.writeAll(",\"config\":");
@@ -226,6 +237,17 @@ fn writeClientFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(ClientMe
             if (m.content) |content| try raw(writer, "content", content);
         },
         .bye => {},
+        .peek => {
+            try uint(writer, "id", m.id);
+            try writer.writeAll(",\"keys\":[");
+            for (m.keys, 0..) |key, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writer.writeByte('"');
+                try writer.writeAll(&key);
+                try writer.writeByte('"');
+            }
+            try writer.writeByte(']');
+        },
     }
 }
 
@@ -266,10 +288,10 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
         .progress => {
             try uint(writer, "id", m.id);
             try writer.writeAll(",\"progress\":");
-            try std.json.Stringify.value(m.progress, .{}, writer);
+            try text_utils.writeJsonCompact(m.progress, writer);
             if (m.total) |total| {
                 try writer.writeAll(",\"total\":");
-                try std.json.Stringify.value(total, .{}, writer);
+                try text_utils.writeJsonCompact(total, writer);
             }
             if (m.message) |message| try textField(writer, "message", message);
         },
@@ -282,7 +304,6 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
             try uint(writer, "n", m.n);
             try raw(writer, "params", m.params);
-            if (m.version) |version_text| try textField(writer, "version", version_text);
             try boolean(writer, "required", m.required);
         },
         .elicitation_complete => {
@@ -294,6 +315,15 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
             try uint(writer, "slot", m.slot);
         },
         .stopped_idle => try bytes(writer, "key", &m.key),
+        .tools_stale => try bytes(writer, "key", &m.key),
+        .peeked => {
+            try uint(writer, "id", m.id);
+            try bytes(writer, "key", &m.key);
+            try boolean(writer, "held", m.held);
+            try textField(writer, "phase", @tagName(m.phase));
+            try uint(writer, "tools", m.tools);
+            try boolean(writer, "tools_known", m.tools_known);
+        },
         .refused => {
             try textField(writer, "reason", @tagName(m.reason));
             if (m.key) |key| try bytes(writer, "key", &key);
@@ -319,21 +349,21 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
     try writer.writeAll("{\"argv\":[");
     for (config.argv, 0..) |arg, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(arg, .{}, writer);
+        try text_utils.writeJsonCompact(arg, writer);
     }
     try writer.writeAll("],\"env\":[");
     for (config.env, 0..) |entry, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(entry.name, .{}, writer);
+        try text_utils.writeJsonCompact(entry.name, writer);
         try writer.writeAll(",\"value\":");
-        try std.json.Stringify.value(entry.value, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
     if (config.cwd) |cwd| try textField(writer, "cwd", cwd);
     if (config.timeouts) |t| {
-        try writer.print(",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
+        try fmt_rt.print(writer, ",\"timeouts\":{{\"start_ms\":{d},\"idle_ms\":{d},\"hard_ms\":{d},\"reset_idle_on_progress\":{s},\"refresh_ms\":{d},\"refused_ms\":{d}}}", .{ t.start_ms, t.idle_ms, t.hard_ms, if (t.reset_idle_on_progress) "true" else "false", t.refresh_ms, t.refused_ms });
     }
     const auth = config.auth;
     inline for (.{ "client_id", "client_secret", "client_metadata_url", "resource", "scopes" }) |field| {
@@ -345,7 +375,7 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
 
 fn clientMessage(arena: Allocator, object: std.json.ObjectMap, tag: std.meta.Tag(ClientMessage)) DecodeError!ClientMessage {
     return switch (tag) {
-        .hello => .{ .hello = .{ .pid = try u32Field(object, "pid") } },
+        .hello => .hello,
         .register => .{ .register = .{
             .key = try keyField(object, "key"),
             .config = try serverConfig(arena, object.get("config") orelse return error.Malformed),
@@ -370,6 +400,7 @@ fn clientMessage(arena: Allocator, object: std.json.ObjectMap, tag: std.meta.Tag
             .content = try optionalRaw(object, "content"),
         } },
         .bye => .bye,
+        .peek => .{ .peek = .{ .id = try u32Field(object, "id"), .keys = try keysField(arena, object, "keys") } },
     };
 }
 
@@ -415,7 +446,6 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
             .n = try u32Field(object, "n"),
             .params = try rawField(object, "params"),
-            .version = try optionalText(object, "version"),
             .required = try boolFieldDefault(object, "required", false),
         } },
         .refused => .{ .refused = .{
@@ -432,6 +462,15 @@ fn ownerMessage(object: std.json.ObjectMap, tag: std.meta.Tag(OwnerMessage)) Dec
             .slot = try u8Field(object, "slot"),
         } },
         .stopped_idle => .{ .stopped_idle = .{ .key = try keyField(object, "key") } },
+        .tools_stale => .{ .tools_stale = .{ .key = try keyField(object, "key") } },
+        .peeked => .{ .peeked = .{
+            .id = try u32Field(object, "id"),
+            .key = try keyField(object, "key"),
+            .held = try boolField(object, "held"),
+            .phase = try enumField(mcp.engine.Phase, object, "phase"),
+            .tools = try u32Field(object, "tools"),
+            .tools_known = try boolField(object, "tools_known"),
+        } },
         .status => .{ .status = .{
             .key = try keyField(object, "key"),
             .phase = try enumField(mcp.engine.Phase, object, "phase"),
@@ -596,8 +635,23 @@ fn optionalKey(object: std.json.ObjectMap, key: []const u8) DecodeError!?share_k
     return try keyField(object, key);
 }
 
+/// A list of at most `max_peek_keys` share keys, owned by `arena`.
+fn keysField(arena: Allocator, object: std.json.ObjectMap, key: []const u8) DecodeError![]const share_key.Key {
+    const value = object.get(key) orelse return error.Malformed;
+    if (value != .array or value.array.items.len > max_peek_keys) return error.Malformed;
+    const keys = try arena.alloc(share_key.Key, value.array.items.len);
+    for (value.array.items, keys) |item, *out| {
+        if (item != .string) return error.Malformed;
+        out.* = try keyText(item.string);
+    }
+    return keys;
+}
+
 fn keyField(object: std.json.ObjectMap, key: []const u8) DecodeError!share_key.Key {
-    const value = try text(object, key);
+    return keyText(try text(object, key));
+}
+
+fn keyText(value: []const u8) DecodeError!share_key.Key {
     if (value.len != @sizeOf(share_key.Key)) return error.Malformed;
     for (value) |byte| if (!std.ascii.isHex(byte)) return error.Malformed;
     var out: share_key.Key = undefined;
@@ -616,7 +670,7 @@ fn optionalRaw(object: std.json.ObjectMap, key: []const u8) DecodeError!?[]const
 
 fn textField(writer: *std.Io.Writer, comptime key: []const u8, value: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 /// Server-provided JSON travels as a JSON string, never as a value, so a
@@ -633,11 +687,11 @@ fn bytes(writer: *std.Io.Writer, comptime key: []const u8, value: *const share_k
 }
 
 fn uint(writer: *std.Io.Writer, comptime key: []const u8, value: u32) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{d}", .{value});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{d}", .{value});
 }
 
 fn boolean(writer: *std.Io.Writer, comptime key: []const u8, value: bool) std.Io.Writer.Error!void {
-    try writer.print(",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
+    try fmt_rt.print(writer, ",\"" ++ key ++ "\":{s}", .{if (value) "true" else "false"});
 }
 
 const testing = std.testing;
@@ -670,12 +724,35 @@ fn expectOwner(arena: Allocator, message: OwnerMessage) !OwnerMessage {
     return (try decode(arena, frame[header_bytes..])).owner;
 }
 
+test "a peek and its answers round-trip, and a peek of more keys than a client may hold is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first: share_key.Key = "00112233445566778899aabbccddeeff".*;
+    const second: share_key.Key = "ffeeddccbbaa99887766554433221100".*;
+    const peek = try expectClient(a, .{ .peek = .{ .id = 4, .keys = &.{ first, second } } });
+    try testing.expectEqual(@as(u32, 4), peek.peek.id);
+    try testing.expectEqualSlices(share_key.Key, &.{ first, second }, peek.peek.keys);
+
+    const frame = try encode(a, @as(OwnerMessage, .{ .peeked = .{ .id = 4, .key = second, .held = true, .phase = .ready, .tools = 3, .tools_known = true } }));
+    const peeked = (try decode(a, frame[header_bytes..])).owner.peeked;
+    try testing.expectEqual(@as(u32, 4), peeked.id);
+    try testing.expectEqual(second, peeked.key);
+    try testing.expect(peeked.held and peeked.tools_known);
+    try testing.expectEqual(mcp.engine.Phase.ready, peeked.phase);
+    try testing.expectEqual(@as(u32, 3), peeked.tools);
+
+    const too_many: [max_peek_keys + 1]share_key.Key = @splat(first);
+    const long_frame = try encode(a, @as(ClientMessage, .{ .peek = .{ .id = 5, .keys = &too_many } }));
+    try testing.expectError(error.Malformed, decode(a, long_frame[header_bytes..]));
+}
+
 test "every client message round-trips" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const key: share_key.Key = "00112233445566778899aabbccddeeff".*;
-    try testing.expectEqual(@as(u32, 42), (try expectClient(a, .{ .hello = .{ .pid = 42 } })).hello.pid);
+    try testing.expect((try expectClient(a, .hello)) == .hello);
 
     const r = try expectClient(a, .{ .register = .{
         .key = key,
@@ -740,12 +817,12 @@ test "every owner message round-trips" {
     const input = try expectOwner(a, .{ .input = .{ .id = 3, .requests = "[{\"key\":\"k\",\"raw\":{}}]" } });
     try testing.expectEqualStrings("[{\"key\":\"k\",\"raw\":{}}]", input.input.requests);
 
-    const question = try expectOwner(a, .{ .question = .{ .key = key, .slot = 1, .n = 2, .params = "{\"mode\":\"form\"}", .version = "2025-11-25", .required = true } });
+    const question = try expectOwner(a, .{ .question = .{ .key = key, .slot = 1, .n = 2, .params = "{\"mode\":\"form\"}", .required = true } });
     try testing.expectEqual(@as(u8, 1), question.question.slot);
-    try testing.expectEqualStrings("2025-11-25", question.question.version.?);
     try testing.expect(question.question.required);
 
     try testing.expectEqual(key, (try expectOwner(a, .{ .stopped_idle = .{ .key = key } })).stopped_idle.key);
+    try testing.expectEqual(key, (try expectOwner(a, .{ .tools_stale = .{ .key = key } })).tools_stale.key);
     const complete = try expectOwner(a, .{ .elicitation_complete = .{ .key = key, .slot = 3 } });
     try testing.expectEqual(@as(u8, 3), complete.elicitation_complete.slot);
     try testing.expectEqual(@as(u8, 4), (try expectOwner(a, .{ .elicit_withdrawn = .{ .key = key, .slot = 4 } })).elicit_withdrawn.slot);
@@ -795,8 +872,12 @@ test "what the owner's engine left out of a list crosses with it, by reason, and
     var dropped: mcp.tools.Dropped = .{};
     dropped.add(.repeated_field, 2);
     dropped.add(.over_limit, 1);
+    dropped.add(.escaped_name, 4);
     const sent = try expectOwner(a, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } });
     try testing.expectEqual(dropped, sent.tools.dropped);
+    // Each reason is its own field, so a session that has no field for a reason skips it: no wire code knows `escaped_name`.
+    const frame_with_escaped = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false, .dropped = dropped } }));
+    try testing.expect(std.mem.find(u8, frame_with_escaped, "\"dropped_escaped_name\":4") != null);
     // Only the reasons that left tools out are written, so a frame that left none out is the frame an older owner sends.
     const frame = try encode(a, @as(OwnerMessage, .{ .tools = .{ .key = key, .ok = true, .fresh = true, .needs_auth = false } }));
     try testing.expect(std.mem.find(u8, frame, "dropped_") == null);
@@ -952,21 +1033,32 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
             "{\"v\":2,\"t\":\"call\",\"key\":\"00112233445566778899aabbccddeeff\",\"id\":7,\"tool\":\"echo\",\"arguments\":\"{\\\"x\\\":1}\"}",
             "{\"v\":2,\"t\":\"welcome\",\"owner\":5}",
             "{\"v\":2,\"t\":\"tools\",\"key\":\"00112233445566778899aabbccddeeff\",\"ok\":true,\"fresh\":false,\"needs_auth\":false,\"tools\":\"[{\\\"name\\\":\\\"echo\\\"}]\"}",
+            "{\"v\":2,\"t\":\"tools_stale\",\"key\":\"00112233445566778899aabbccddeeff\"}",
             "{\"v\":2,\"t\":\"called\",\"id\":4,\"outcome\":\"result\",\"maybe_ran\":false,\"timed_out\":false,\"oversized\":false}",
             "{\"v\":2,\"t\":\"question\",\"key\":\"00112233445566778899aabbccddeeff\",\"slot\":256,\"n\":1,\"params\":\"{}\"}",
             "{\"v\":2,\"t\":\"status\",\"key\":\"00112233445566778899aabbccddeeff\",\"phase\":\"ready\",\"exit_code\":256}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_keys\",\"key\":\"00112233445566778899aabbccddeeff\"}",
             "{\"v\":2,\"t\":\"refused\",\"reason\":\"too_many_calls\",\"key\":\"00112233445566778899aabbccddeeff\",\"call\":9}",
+            "{\"v\":2,\"t\":\"peek\",\"id\":3,\"keys\":[\"00112233445566778899aabbccddeeff\",\"ffeeddccbbaa99887766554433221100\"]}",
+            "{\"v\":2,\"t\":\"peeked\",\"id\":3,\"key\":\"00112233445566778899aabbccddeeff\",\"held\":true,\"phase\":\"ready\",\"tools\":3,\"tools_known\":true}",
             "[]",
         }) ++ @import("fuzz_corpus").mcp_owner_wire.*),
     });
 }
 
+test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_owner_wire, mcp_owner_wire_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const mcp_owner_wire_buffer_bytes = 64 * 1024;
+
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [64 * 1024]u8 = undefined;
+    var buffer: [mcp_owner_wire_buffer_bytes]u8 = undefined;
     const frame_bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const message = decode(arena, frame_bytes) catch return;
     // A frame that decodes is one this build writes: it encodes again and

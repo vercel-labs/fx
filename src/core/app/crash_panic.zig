@@ -5,8 +5,9 @@
 //! it over `last-crash.jsonl`, so a failed write keeps the last saved record. The
 //! lines are the `fx_trace` header and a `fatal_error` record. Its error is
 //! `panic` for a panic and `signal` for a segfault. `trace_report.zig` reads that
-//! file. The message is masked for secrets first, by
-//! `text_utils.maskSecretsInto`. The handler then calls `std.debug.defaultPanic` or
+//! file. The message is masked for secrets first, whole or ended by a cut
+//! marker, by `text_utils.maskSecretsCutShortInto`, which reads past the kept
+//! bytes for a cut marker that ends a secret they hold. The handler then calls `std.debug.defaultPanic` or
 //! `std.debug.defaultHandleSegfault`, so stderr and the abort stay as they were.
 //!
 //! The handler can run on any thread and in any state, so it does not allocate
@@ -24,6 +25,7 @@
 //! signal and its address, then a stack trace only in builds with debug info.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const local_time = @import("../shared/local_time.zig");
@@ -87,6 +89,10 @@ pub fn prepare(home: []const u8) void {
         std.c.getpid(),
     }) orelse return;
     tmp_name_offset = dir.len + 1;
+    if (computeImageRange()) |range| {
+        cached_image_base.store(range.base, .monotonic);
+        cached_image_extent.store(range.extent, .release);
+    }
     path_len = file_len;
 }
 
@@ -110,19 +116,264 @@ fn claimSave() bool {
     return !handling.swap(true, .seq_cst);
 }
 
+const ImageRange = struct {
+    base: usize,
+    extent: usize,
+};
+
+extern const __ehdr_start: u8;
+
+var cached_image_base: std.atomic.Value(usize) = .init(0);
+var cached_image_extent: std.atomic.Value(usize) = .init(0);
+
+/// Load address and executable extent of the main executable image, computed at
+/// startup so crash handlers never call into dyld or walk headers while
+/// panicking or handling a signal.
+fn computeImageRange() ?ImageRange {
+    if (comptime builtin.output_mode != .Exe) return null;
+    return switch (comptime builtin.target.ofmt) {
+        .macho => computeMachoImageRange(),
+        .elf => computeElfImageRange(),
+        else => null,
+    };
+}
+
+fn computeMachoImageRange() ?ImageRange {
+    // Zig's std.c exports a weak dummy `_mh_execute_header` in __DATA,
+    // which sits above __TEXT when linked into an executable. Ask dyld
+    // once at startup for image 0's real Mach-O header and walk its load
+    // commands for `__TEXT`'s `vmsize`.
+    const header = std.c._dyld_get_image_header(0) orelse return null;
+    if (header.magic != std.macho.MH_MAGIC_64) return null;
+    const base = @intFromPtr(header);
+    const cmds_ptr: [*]const u8 = @ptrFromInt(base + @sizeOf(std.macho.mach_header_64));
+    const total: usize = header.sizeofcmds;
+    var offset: usize = 0;
+    for (0..header.ncmds) |_| {
+        if (offset + @sizeOf(std.macho.load_command) > total) break;
+        const lc = std.mem.bytesToValue(
+            std.macho.load_command,
+            cmds_ptr[offset..][0..@sizeOf(std.macho.load_command)],
+        );
+        if (lc.cmdsize < @sizeOf(std.macho.load_command) or offset + lc.cmdsize > total) break;
+        if (lc.cmd == .SEGMENT_64 and lc.cmdsize >= @sizeOf(std.macho.segment_command_64)) {
+            const seg = std.mem.bytesToValue(
+                std.macho.segment_command_64,
+                cmds_ptr[offset..][0..@sizeOf(std.macho.segment_command_64)],
+            );
+            if (std.mem.eql(u8, std.mem.sliceTo(&seg.segname, 0), "__TEXT")) {
+                const extent = std.math.cast(usize, seg.vmsize) orelse return null;
+                if (extent == 0) return null;
+                return .{ .base = base, .extent = extent };
+            }
+        }
+        offset += lc.cmdsize;
+    }
+    return null;
+}
+
+fn computeElfImageRange() ?ImageRange {
+    const base = @intFromPtr(&__ehdr_start);
+    const base_bytes: [*]const u8 = @ptrFromInt(base);
+    const ehdr = std.mem.bytesToValue(std.elf.ElfN.Ehdr, base_bytes[0..@sizeOf(std.elf.ElfN.Ehdr)]);
+    if (!std.mem.eql(u8, &ehdr.ident.magic, std.elf.MAGIC)) return null;
+    if (ehdr.phentsize < @sizeOf(std.elf.ElfN.Phdr) or ehdr.phnum == 0 or ehdr.phoff == 0) return null;
+    const phoff = std.math.cast(usize, ehdr.phoff) orelse return null;
+    const phentsize: usize = ehdr.phentsize;
+    const phnum: usize = ehdr.phnum;
+
+    var base_vaddr: ?std.elf.ElfN.Addr = null;
+    for (0..phnum) |i| {
+        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        if (phdr.type == .LOAD and phdr.offset == 0) {
+            base_vaddr = phdr.vaddr;
+            break;
+        }
+    }
+    const load_vaddr = base_vaddr orelse return null;
+
+    var max_exec_end: usize = 0;
+    for (0..phnum) |i| {
+        const entry_off = std.math.add(usize, phoff, std.math.mul(usize, i, phentsize) catch return null) catch return null;
+        const phdr = std.mem.bytesToValue(std.elf.ElfN.Phdr, base_bytes[entry_off..][0..@sizeOf(std.elf.ElfN.Phdr)]);
+        if (phdr.type != .LOAD or !phdr.flags.X) continue;
+        if (phdr.vaddr < load_vaddr) continue;
+        const rel_start = std.math.cast(usize, phdr.vaddr - load_vaddr) orelse return null;
+        const memsz = std.math.cast(usize, phdr.memsz) orelse return null;
+        const seg_end = std.math.add(usize, rel_start, memsz) catch return null;
+        if (seg_end > max_exec_end) max_exec_end = seg_end;
+    }
+    if (max_exec_end == 0) return null;
+    return .{ .base = base, .extent = max_exec_end };
+}
+
+/// Async-signal-safe load address and executable extent of the main executable
+/// image, so crash PCs inside fx can be saved as ASLR-independent offsets
+/// (`pc - base`) and PCs in external libraries return null.
+fn imageRange() ?ImageRange {
+    if (comptime builtin.output_mode != .Exe) return null;
+    const extent = cached_image_extent.load(.acquire);
+    if (extent == 0) return null;
+    const base = cached_image_base.load(.monotonic);
+    if (base == 0) return null;
+    return .{ .base = base, .extent = extent };
+}
+
+/// Offset of `pc` from `range.base`, or null when `pc` or `range` is missing or
+/// `pc` falls outside `[range.base, range.base + range.extent)`.
+fn pcOffsetFromBase(pc: ?usize, range: ?ImageRange) ?usize {
+    const addr = pc orelse return null;
+    const image = range orelse return null;
+    if (addr < image.base) return null;
+    const offset = addr - image.base;
+    if (offset >= image.extent) return null;
+    return offset;
+}
+
 /// The root panic handler. The first panic saves its record, and every panic
 /// then goes to `std.debug.defaultPanic`, which prints the message and aborts.
 /// A panic that comes during the save, from any thread or from this handler,
 /// skips the save, and so does one after `noteReportSaved`.
 /// Saves a crash record unless this process has already saved or noted a crash.
 /// Panics and segfaults both save through here, so one gate covers both.
-fn saveOnce(error_name: []const u8, msg: []const u8) void {
-    if (claimSave()) saveRecord(error_name, msg);
+fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    if (claimSave()) saveRecordWithPcOffset(error_name, msg, pc_offset);
 }
 
 pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
-    saveOnce("panic", msg);
-    std.debug.defaultPanic(msg, first_trace_addr);
+    const pc = first_trace_addr orelse @returnAddress();
+    saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageRange()));
+    var masked_buf: [masked_buf_bytes]u8 = undefined;
+    const masked = text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg);
+    std.debug.defaultPanic(keptMessage(masked), first_trace_addr);
+}
+
+/// Panic handler for release builds: keeps every safety check, one static
+/// message per check kind, crash-record saving, and the failing check's return
+/// address (for `pc_offset`), while dropping runtime arguments (`index`/`len`,
+/// union tag names, error names) that bloat every safety-check call site.
+pub fn SimplePanic(comptime panicFn: fn ([]const u8, ?usize) noreturn) type {
+    return struct {
+        pub const call = panicFn;
+        pub fn sentinelMismatch(expected: anytype, found: @TypeOf(expected)) noreturn {
+            @branchHint(.cold);
+            _ = found;
+            call("sentinel mismatch", @returnAddress());
+        }
+        pub fn unwrapError(err: anyerror) noreturn {
+            @branchHint(.cold);
+            _ = &err;
+            call("attempt to unwrap error", @returnAddress());
+        }
+        pub fn outOfBounds(index: usize, len: usize) noreturn {
+            @branchHint(.cold);
+            _ = index;
+            _ = len;
+            call("index out of bounds", @returnAddress());
+        }
+        pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
+            @branchHint(.cold);
+            _ = start;
+            _ = end;
+            call("start index is larger than end index", @returnAddress());
+        }
+        pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
+            @branchHint(.cold);
+            _ = accessed;
+            call("access of inactive union field", @returnAddress());
+        }
+        pub fn sliceCastLenRemainder(src_len: usize) noreturn {
+            @branchHint(.cold);
+            _ = src_len;
+            call("slice length does not divide exactly into destination elements", @returnAddress());
+        }
+        pub fn reachedUnreachable() noreturn {
+            @branchHint(.cold);
+            call("reached unreachable code", @returnAddress());
+        }
+        pub fn unwrapNull() noreturn {
+            @branchHint(.cold);
+            call("attempt to use null value", @returnAddress());
+        }
+        pub fn castToNull() noreturn {
+            @branchHint(.cold);
+            call("cast causes pointer to be null", @returnAddress());
+        }
+        pub fn incorrectAlignment() noreturn {
+            @branchHint(.cold);
+            call("incorrect alignment", @returnAddress());
+        }
+        pub fn invalidErrorCode() noreturn {
+            @branchHint(.cold);
+            call("invalid error code", @returnAddress());
+        }
+        pub fn unexpectedErrorCode(err: anyerror) noreturn {
+            @branchHint(.cold);
+            _ = &err;
+            call("unexpected error code", @returnAddress());
+        }
+        pub fn integerOutOfBounds() noreturn {
+            @branchHint(.cold);
+            call("integer does not fit in destination type", @returnAddress());
+        }
+        pub fn integerOverflow() noreturn {
+            @branchHint(.cold);
+            call("integer overflow", @returnAddress());
+        }
+        pub fn shlOverflow() noreturn {
+            @branchHint(.cold);
+            call("left shift overflowed bits", @returnAddress());
+        }
+        pub fn shrOverflow() noreturn {
+            @branchHint(.cold);
+            call("right shift overflowed bits", @returnAddress());
+        }
+        pub fn divideByZero() noreturn {
+            @branchHint(.cold);
+            call("division by zero", @returnAddress());
+        }
+        pub fn exactDivisionRemainder() noreturn {
+            @branchHint(.cold);
+            call("exact division produced remainder", @returnAddress());
+        }
+        pub fn integerPartOutOfBounds() noreturn {
+            @branchHint(.cold);
+            call("integer part of floating point value out of bounds", @returnAddress());
+        }
+        pub fn corruptSwitch() noreturn {
+            @branchHint(.cold);
+            call("switch on corrupt value", @returnAddress());
+        }
+        pub fn shiftRhsTooBig() noreturn {
+            @branchHint(.cold);
+            call("shift amount is greater than the type size", @returnAddress());
+        }
+        pub fn invalidEnumValue() noreturn {
+            @branchHint(.cold);
+            call("invalid enum value", @returnAddress());
+        }
+        pub fn forLenMismatch() noreturn {
+            @branchHint(.cold);
+            call("for loop over objects with non-equal lengths", @returnAddress());
+        }
+        pub fn copyLenMismatch() noreturn {
+            @branchHint(.cold);
+            call("source and destination arguments have non-equal lengths", @returnAddress());
+        }
+        pub fn memcpyAlias() noreturn {
+            @branchHint(.cold);
+            call("@memcpy arguments alias", @returnAddress());
+        }
+        pub fn noreturnReturned() noreturn {
+            @branchHint(.cold);
+            call("'noreturn' function returned", @returnAddress());
+        }
+        pub fn loadUninstantiableType() noreturn {
+            @branchHint(.cold);
+            call("attempt to load uninstantiable type", @returnAddress());
+        }
+    };
 }
 
 /// Zig's segfault handler calls this through `root.debug.handleSegfault`, which
@@ -131,7 +382,8 @@ pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
 /// Then it calls Zig's default handler, which prints the signal's name and its
 /// address, then a stack trace only in builds with debug info, and aborts.
 pub fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuContextPtr) noreturn {
-    saveOnce("signal", segfaultMessage(&segfault_msg_buf, addr, name, opt_ctx));
+    const pc = contextPc(opt_ctx);
+    saveOnceWithPcOffset("signal", segfaultMessageForPc(&segfault_msg_buf, addr, name, pc), pcOffsetFromBase(pc, imageRange()));
     std.debug.defaultHandleSegfault(addr, name, opt_ctx);
 }
 
@@ -139,8 +391,8 @@ pub fn handleSegfault(addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuCon
 /// the program counter when the handler has the CPU context. The counter is an
 /// offset from `handleSegfault`, so an unstripped build of the same commit maps
 /// it to a line. Formats into `buf`, so the handler does not allocate.
-fn segfaultMessage(buf: []u8, addr: ?usize, name: []const u8, opt_ctx: ?std.debug.CpuContextPtr) []const u8 {
-    return formatSegfault(buf, addr, name, contextPc(opt_ctx)) catch name;
+fn segfaultMessageForPc(buf: []u8, addr: ?usize, name: []const u8, pc: ?usize) []const u8 {
+    return formatSegfault(buf, addr, name, pc) catch name;
 }
 
 /// Zig's `CpuContextPtr` is `noreturn` where it has no CPU context, so the
@@ -180,7 +432,7 @@ var segfault_msg_buf: [segfault_msg_bytes]u8 = undefined;
 /// error is ignored, because the panic or segfault must still reach Zig's default
 /// handler, except that a failed save, a folder it refuses, and the saved path are
 /// written to stderr.
-fn saveRecord(error_name: []const u8, msg: []const u8) void {
+fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
     if (path_len == 0) return;
     // Creates the fx folder, then the diagnostics folder, both private to the user,
     // when they are missing. The results are not checked: "already exists" is
@@ -195,13 +447,14 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
     const dir_fd = std.c.openat(fx_fd, profile_paths.diagnostics_dir_name, folder_open_flags);
     if (dir_fd < 0) return noteRefused(std.mem.sliceTo(&dir_buf, 0));
     defer _ = std.c.close(dir_fd);
-    const record = formatRecord(
+    const record = formatRecordWithPcOffset(
         &record_buf,
         build_options.app_version,
         build_options.git_commit,
-        io_mod.milliTimestamp(),
+        realtimeMilliTimestamp(),
         error_name,
         msg,
+        pc_offset,
     );
     if (record.len == 0) return noteNotSaved();
     // The record goes to the temporary file first. The rename replaces the crash
@@ -227,6 +480,21 @@ fn saveRecord(error_name: []const u8, msg: []const u8) void {
         return noteNotSaved();
     }
     writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
+}
+
+/// Current wall-clock time in milliseconds via `clock_gettime(CLOCK_REALTIME)`,
+/// returning `0` on failure or non-POSIX targets so `writeLines` omits the time.
+/// Async-signal-safe and avoids `io_mod.getIo()` / `fallbackIo()`.
+fn realtimeMilliTimestamp() i64 {
+    switch (comptime builtin.target.os.tag) {
+        .windows, .wasi, .freestanding => return 0,
+        else => {},
+    }
+    if (comptime std.c.timespec == void) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    const sec_ms = std.math.mul(i64, @as(i64, ts.sec), 1_000) catch return 0;
+    return std.math.add(i64, sec_ms, @divTrunc(@as(i64, ts.nsec), 1_000_000)) catch return 0;
 }
 
 /// The flags that open a folder without following a link at its end.
@@ -278,20 +546,21 @@ fn writeAll(fd: c_int, bytes: []const u8) bool {
 
 /// Writes the record's two lines into `buf` and returns them. The first line is
 /// the `fx_trace` header that `trace_report.zig` writes, and the second is a
-/// `fatal_error` record whose error is `error_name`. Returns an empty slice when
-/// `buf` is too small, so a partial record is never saved.
-pub fn formatRecord(buf: []u8, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8) []const u8 {
+/// `fatal_error` record whose error is `error_name`, with `"pc_offset":"0x..."`
+/// when `pc_offset` is known. Returns an empty slice when `buf` is too small,
+/// so a partial record is never saved.
+pub fn formatRecordWithPcOffset(buf: []u8, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8, pc_offset: ?usize) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
-    writeLines(&writer, fx_version, git_commit, now_ms, error_name, msg) catch return buf[0..0];
+    writeLines(&writer, fx_version, git_commit, now_ms, error_name, msg, pc_offset) catch return buf[0..0];
     return writer.buffered();
 }
 
-fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8) !void {
+fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8, now_ms: i64, error_name: []const u8, msg: []const u8, pc_offset: ?usize) !void {
     // Like `trace_report.zig`, leave out a time that is unknown or outside the
     // years 1970 to 9999.
     var utc_buf: [40]u8 = undefined;
     const utc: ?[]const u8 = if (now_ms > 0 and now_ms <= local_time.max_timestamp_ms)
-        try trace_report.formatUtc(&utc_buf, now_ms)
+        try local_time.formatUtc(&utc_buf, now_ms)
     else
         null;
 
@@ -312,7 +581,8 @@ fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8,
     try writeJsonStr(error_name, w);
     try w.writeAll(",\"message\":");
     var masked_buf: [masked_buf_bytes]u8 = undefined;
-    try writeJsonStr(keptMessage(text_utils.maskSecretsInto(&masked_buf, msg)), w);
+    try writeJsonStr(keptMessage(text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg)), w);
+    if (pc_offset) |offset| try w.print(",\"pc_offset\":\"0x{x}\"", .{offset});
     if (utc) |text| try writeTime(w, "at", text, now_ms);
     try w.writeAll("}\n");
 }
@@ -342,7 +612,7 @@ fn parseRecordLine(arena: std.mem.Allocator, line: []const u8) !std.json.ObjectM
 
 test "crash panic record is two JSON lines the reader takes" {
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "boom");
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "boom", null);
     try std.testing.expect(record.len > 0);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -373,7 +643,7 @@ test "crash panic record escapes a long message and cuts it to fit" {
     const head = "say \"hi\"\nline";
     @memcpy(message[0..head.len], head);
     var buf: [4096]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &message);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &message, null);
     try std.testing.expect(record.len > 0);
 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -390,7 +660,7 @@ test "crash panic record fits a message made of control bytes" {
     // Each control byte escapes to six bytes, so the kept text grows to 3072.
     const controls: [max_message_bytes + 88]u8 = @splat(0x01);
     var buf: [4096]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &controls);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &controls, null);
     try std.testing.expect(record.len > 0);
     try std.testing.expect(record.len <= buf.len);
 }
@@ -412,7 +682,7 @@ test "crash panic cut at 512 bytes drops a character that the cut splits" {
     msg[512] = 0xa9;
     msg[513] = 't';
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
     try std.testing.expectEqualSlices(u8, msg[0..511], try fatalMessage(arena.allocator(), record));
 }
 
@@ -422,14 +692,14 @@ test "crash panic keeps a message of exactly 512 bytes, and a character that end
     var buf: [record_buf_bytes]u8 = undefined;
 
     const ascii: [512]u8 = @splat('x');
-    const kept_ascii = try fatalMessage(arena.allocator(), formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ascii));
+    const kept_ascii = try fatalMessage(arena.allocator(), formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ascii, null));
     try std.testing.expectEqualSlices(u8, &ascii, kept_ascii);
 
     // The two bytes of the character end at 512, so the whole character is kept.
     var ending: [512]u8 = @splat('x');
     ending[510] = 0xc3;
     ending[511] = 0xa9;
-    const kept_ending = try fatalMessage(arena.allocator(), formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ending));
+    const kept_ending = try fatalMessage(arena.allocator(), formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &ending, null));
     try std.testing.expectEqualSlices(u8, &ending, kept_ending);
 }
 
@@ -437,7 +707,7 @@ test "crash panic keeps a note instead of a message that is not UTF-8" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var buf: [record_buf_bytes]u8 = undefined;
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte");
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte", null);
     try std.testing.expectEqualStrings(not_utf8_note, try fatalMessage(arena.allocator(), record));
 }
 
@@ -450,7 +720,7 @@ test "crash panic writes the record when only the fx folder exists" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "no folder yet");
+    saveRecordWithPcOffset("panic", "no folder yet", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "no folder yet") != null);
@@ -465,7 +735,7 @@ test "crash panic renames the temporary file over the crash file and leaves none
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "renamed into place");
+    saveRecordWithPcOffset("panic", "renamed into place", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "renamed into place") != null);
@@ -484,7 +754,7 @@ test "crash panic keeps the last record when the temporary file cannot be writte
     prepare(home);
     // A folder at the temporary file's path makes the open of that path fail.
     try std.Io.Dir.cwd().createDirPath(std.testing.io, std.mem.sliceTo(&tmp_path_buf, 0));
-    saveRecord("panic", "not saved");
+    saveRecordWithPcOffset("panic", "not saved", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("last saved record\n", bytes);
@@ -496,7 +766,7 @@ test "crash panic keeps the last record when the temporary file cannot be writte
 fn signalFatal(arena: std.mem.Allocator, addr: ?usize, name: []const u8) !std.json.ObjectMap {
     const msg_buf = try arena.alloc(u8, segfault_msg_bytes);
     const buf = try arena.alloc(u8, record_buf_bytes);
-    const record = formatRecord(buf, "0.0.17", "abc1234", 1_700_000_000_123, "signal", segfaultMessage(msg_buf, addr, name, null));
+    const record = formatRecordWithPcOffset(buf, "0.0.17", "abc1234", 1_700_000_000_123, "signal", segfaultMessageForPc(msg_buf, addr, name, null), null);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, record, "\n"), '\n');
     _ = try parseRecordLine(arena, lines.next().?);
     return parseRecordLine(arena, lines.next().?);
@@ -523,7 +793,7 @@ test "crash panic segfault message names the program counter when the handler ha
     const Context = @typeInfo(std.debug.CpuContextPtr).pointer.child;
     const ctx: Context = std.mem.zeroes(Context);
     var buf: [segfault_msg_bytes]u8 = undefined;
-    const message = segfaultMessage(&buf, 0x1234, "Segmentation fault", &ctx);
+    const message = segfaultMessageForPc(&buf, 0x1234, "Segmentation fault", contextPc(&ctx));
     var expected_buf: [segfault_msg_bytes]u8 = undefined;
     const expected = try std.mem.print(
         &expected_buf,
@@ -537,7 +807,7 @@ test "crash panic segfault message without a CPU context has no program counter"
     var buf: [segfault_msg_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "Segmentation fault at address 0x1234",
-        segfaultMessage(&buf, 0x1234, "Segmentation fault", null),
+        segfaultMessageForPc(&buf, 0x1234, "Segmentation fault", null),
     );
 }
 
@@ -571,7 +841,7 @@ test "crash panic saves the record when a FIFO sits at the temporary path" {
         extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
     };
     try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(&tmp_path_buf, 0o600));
-    saveRecord("panic", "saved past a fifo");
+    saveRecordWithPcOffset("panic", "saved past a fifo", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "saved past a fifo") != null);
@@ -596,7 +866,7 @@ test "crash panic saves a private file over a leftover file of another mode" {
     const before = try std.Io.Dir.cwd().statFile(std.testing.io, std.mem.sliceTo(&tmp_path_buf, 0), .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), before.permissions.toMode() & 0o777);
 
-    saveRecord("panic", "saved over a leftover file");
+    saveRecordWithPcOffset("panic", "saved over a leftover file", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "saved over a leftover file") != null);
@@ -612,7 +882,7 @@ test "crash panic creates the fx folder and the diagnostics folder when both are
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "no fx folder at all");
+    saveRecordWithPcOffset("panic", "no fx folder at all", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "no fx folder at all") != null);
@@ -648,7 +918,7 @@ test "crash panic writes the record to the prepared file" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "boom from the file test");
+    saveRecordWithPcOffset("panic", "boom from the file test", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
 
@@ -673,7 +943,7 @@ test "crash panic keeps a full report on disk once it is noted as saved" {
 
     prepare(home);
     noteReportSaved();
-    saveOnce("panic", "short panic record");
+    saveOnceWithPcOffset("panic", "short panic record", null);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
     defer std.testing.allocator.free(bytes);
     try std.testing.expectEqualStrings("full report\n", bytes);
@@ -692,7 +962,7 @@ test "crash panic does not write through a link at the diagnostics folder" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "through the link");
+    saveRecordWithPcOffset("panic", "through the link", null);
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.statFile(std.testing.io, "elsewhere/last-crash.jsonl", .{ .follow_symlinks = false }),
@@ -711,7 +981,7 @@ test "crash panic does not write through a link at the fx folder" {
     defer path_len = 0;
 
     prepare(home);
-    saveRecord("panic", "through the link");
+    saveRecordWithPcOffset("panic", "through the link", null);
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.statFile(std.testing.io, "elsewhere/diagnostics", .{ .follow_symlinks = false }),
@@ -732,16 +1002,16 @@ fn stderrWhile(tmp: *std.testing.TmpDir, name: []const u8, run: *const fn () voi
 }
 
 fn saveBlocked() void {
-    saveRecord("panic", "blocked");
+    saveRecordWithPcOffset("panic", "blocked", null);
 }
 
 fn panicAfterFullReport() void {
-    saveOnce("panic", "short panic record");
+    saveOnceWithPcOffset("panic", "short panic record", null);
 }
 
 fn saveWithoutPath() void {
     path_len = 0;
-    saveRecord("panic", "no path");
+    saveRecordWithPcOffset("panic", "no path", null);
 }
 
 test "crash panic says on stderr when its save fails, and says nothing when a save is skipped" {
@@ -788,11 +1058,19 @@ test "crash panic notices name the saved report and a folder it refuses" {
 test "crash panic record masks each secret shape in the written record" {
     var buf: [record_buf_bytes]u8 = undefined;
     const msg = "env AI_GATEWAY_API_KEY=abcdefghijklmnop; auth Bearer abcdefghijklmnopqrstuvwx; key sk-abcdefghijklmnopqrstuvwxyz123456; gh gho_abcdefghijklmnopqrstuvwxyz1234567890; url https://fxuser:fakepass123@example.com/p";
-    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg);
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg, null);
     for ([_][]const u8{ "abcdefghijklmnop", "abcdefghijklmnopqrstuvwx", "abcdefghijklmnopqrstuvwxyz123456", "abcdefghijklmnopqrstuvwxyz1234567890", "fakepass123" }) |secret| {
         try std.testing.expect(std.mem.find(u8, record, secret) == null);
     }
     try std.testing.expect(std.mem.find(u8, record, "[redacted]") != null);
+}
+
+test "crash panic record masks a key that a cut marker ends" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "label Running ghp_SplitValue123456... and \x1b(0sk-proj-abc\u{2026}", null);
+    try std.testing.expect(std.mem.find(u8, record, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, record, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, record, "Running [redacted]...") != null);
 }
 
 test "crash panic record leaves no secret byte when a secret crosses the 512-byte cut" {
@@ -808,7 +1086,7 @@ test "crash panic record leaves no secret byte when a secret crosses the 512-byt
             @memset(&msg, 'a');
             msg[offset - 1] = ' ';
             @memcpy(msg[offset..][0..shape.token.len], shape.token);
-            const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg);
+            const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
             var window: usize = 0;
             while (window + 6 <= shape.body.len) : (window += 1) {
                 if (std.mem.find(u8, record, shape.body[window..][0..6]) != null) {
@@ -820,13 +1098,163 @@ test "crash panic record leaves no secret byte when a secret crosses the 512-byt
     }
 }
 
+test "crash panic record leaves no secret byte when a key that a cut marker ends crosses the 512-byte cut" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const body = "SplitValue123456";
+    for ([_][]const u8{ "...", "\u{2026}" }) |marker| {
+        var msg: [640]u8 = undefined;
+        for (490..513) |offset| {
+            @memset(&msg, 'a');
+            msg[offset - 1] = ' ';
+            const cut_key = "ghp_" ++ body;
+            @memcpy(msg[offset..][0..cut_key.len], cut_key);
+            @memcpy(msg[offset + cut_key.len ..][0..marker.len], marker);
+            msg[offset + cut_key.len + marker.len] = ' ';
+            const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", &msg, null);
+            var window: usize = 0;
+            while (window + 6 <= body.len) : (window += 1) {
+                if (std.mem.find(u8, record, body[window..][0..6]) != null) {
+                    std.debug.print("\nLEAK offset={d} marker={s}\n", .{ offset, marker });
+                    return error.SecretLeaked;
+                }
+            }
+        }
+    }
+}
+
+test "crash panic record leaves no secret byte when keys that cut markers end shorten the message before a split one" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const body = "SplitValue0123456789ABCDEFGHIJKL";
+    const cut_key = "ghp_" ++ body ++ "... ";
+    for (0..cut_key.len) |lead| {
+        var msg: [2048]u8 = undefined;
+        @memset(msg[0..lead], 'a');
+        if (lead > 0) msg[lead - 1] = ' ';
+        var end = lead;
+        while (end + cut_key.len <= msg.len) : (end += cut_key.len) {
+            @memcpy(msg[end..][0..cut_key.len], cut_key);
+        }
+        const record = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", msg[0..end], null);
+        try std.testing.expect(std.mem.find(u8, record, "[redacted]...") != null);
+        var window: usize = 0;
+        while (window + 6 <= body.len) : (window += 1) {
+            if (std.mem.find(u8, record, body[window..][0..6]) != null) {
+                std.debug.print("\nLEAK lead={d}\n", .{lead});
+                return error.SecretLeaked;
+            }
+        }
+    }
+}
+
 test "crash panic record keeps the not-UTF-8 note and escapes quotes, controls, and multibyte text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     var buf: [record_buf_bytes]u8 = undefined;
-    const bad = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte");
+    const bad = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "bad \xff byte", null);
     try std.testing.expectEqualStrings(not_utf8_note, try fatalMessage(arena.allocator(), bad));
     const text = "say \"hi\"\n\x01 caf\xc3\xa9 tab\there";
-    const good = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", text);
+    const good = formatRecordWithPcOffset(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", text, null);
     try std.testing.expectEqualStrings(text, try fatalMessage(arena.allocator(), good));
+}
+
+test "crash panic record writes pc_offset as lowercase hex when known and omits it when null" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var buf: [record_buf_bytes]u8 = undefined;
+
+    const with_pc = formatRecordWithPcOffset(&buf, "0.0.18", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", 0x1a2b3c);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, with_pc, "\n"), '\n');
+    _ = try parseRecordLine(a, lines.next().?);
+    const fatal = try parseRecordLine(a, lines.next().?);
+    try std.testing.expectEqualStrings("panic", fatal.get("error").?.string);
+    try std.testing.expectEqualStrings("index out of bounds", fatal.get("message").?.string);
+    try std.testing.expectEqualStrings("0x1a2b3c", fatal.get("pc_offset").?.string);
+
+    const signal_with_pc = formatRecordWithPcOffset(&buf, "0.0.18", "abc1234", 1_700_000_000_123, "signal", "Segmentation fault at address 0x0", 0x4567);
+    var sig_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, signal_with_pc, "\n"), '\n');
+    _ = try parseRecordLine(a, sig_lines.next().?);
+    const sig_fatal = try parseRecordLine(a, sig_lines.next().?);
+    try std.testing.expectEqualStrings("0x4567", sig_fatal.get("pc_offset").?.string);
+
+    const without_pc = formatRecordWithPcOffset(&buf, "0.0.18", "abc1234", 1_700_000_000_123, "panic", "boom", null);
+    var no_pc_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, without_pc, "\n"), '\n');
+    _ = try parseRecordLine(a, no_pc_lines.next().?);
+    const no_pc_fatal = try parseRecordLine(a, no_pc_lines.next().?);
+    try std.testing.expect(no_pc_fatal.get("pc_offset") == null);
+}
+
+test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range addresses" {
+    const sample: ImageRange = .{ .base = 0x1000_0000, .extent = 0x1000 };
+    try std.testing.expectEqual(@as(?usize, 0x200), pcOffsetFromBase(0x1000_0200, sample));
+    try std.testing.expectEqual(@as(?usize, 0), pcOffsetFromBase(0x1000_0000, sample));
+    try std.testing.expectEqual(@as(?usize, 0xfff), pcOffsetFromBase(0x1000_0fff, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_1000, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_2000, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x0fff_ffff, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0000, .{ .base = 0x1000_0000, .extent = 0 }));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(null, sample));
+    try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0200, null));
+
+    if (computeImageRange()) |range| {
+        if (comptime builtin.target.ofmt == .elf) {
+            try std.testing.expectEqual(std.process.getBaseAddress(), range.base);
+        }
+        try std.testing.expect(range.extent > 0);
+        try std.testing.expect(range.extent < 512 * 1024 * 1024);
+
+        const fn_offset = pcOffsetFromBase(@intFromPtr(&handle), range).?;
+        try std.testing.expect(fn_offset > 0);
+        try std.testing.expect(fn_offset < range.extent);
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, range));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent + 0x1000, range));
+
+        defer path_len = 0;
+        prepare("/tmp/fake-home");
+        try std.testing.expectEqual(@as(?ImageRange, range), imageRange());
+        try std.testing.expectEqual(@as(?usize, fn_offset), pcOffsetFromBase(@intFromPtr(&handle), imageRange()));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
+        try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
+    }
+}
+
+test "single_url_rule: panic stderr masks URL in message" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const tok_prefix = "tok_test_";
+    const tok_suffix = "CP1";
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(fds[0]);
+        if (std.c.dup2(fds[1], std.posix.STDERR_FILENO) < 0) std.c._exit(2);
+        _ = std.c.close(fds[1]);
+        path_len = 0;
+        var msg_buf: [64]u8 = undefined;
+        const msg = std.mem.print(&msg_buf, "boom https://{s}{s}@example.com/y", .{ tok_prefix, tok_suffix }) catch std.c._exit(3);
+        handle(msg, null);
+    }
+    _ = std.c.close(fds[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    var chunk: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[0], &chunk, chunk.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (out.items.len < 65536) try out.appendSlice(std.testing.allocator, chunk[0..@min(count, 65536 - out.items.len)]);
+    }
+    _ = std.c.close(fds[0]);
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1 or std.posix.errno(waited) != .INTR) break;
+    }
+    try std.testing.expect(std.mem.find(u8, out.items, tok_prefix ++ tok_suffix) == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "[redacted]") != null);
 }

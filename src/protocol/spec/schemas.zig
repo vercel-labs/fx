@@ -325,6 +325,10 @@ test "the capability maps in sh-fx.schema.json check sh.fx keys and leave other 
                 return error.TestUnexpectedResult;
             };
             try std.testing.expectEqualStrings("object", try requireStringField(target, fx_schema.path, "type"));
+            if (closesOtherKeys(target)) {
+                std.debug.print("{s} gives {s} the type {s}, which sets additionalProperties to false and rejects the optional fields a capability may grow\n", .{ type_name, name, ref });
+                return error.TestUnexpectedResult;
+            }
         }
 
         const property_names = try requireField(def, fx_schema.path, "propertyNames");
@@ -395,8 +399,8 @@ test "every $ref in sh-fx.schema.json names a type that exists" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     var refs: usize = 0;
     try checkRefs(fx.value, fx_defs, acp_defs, &refs);
     try std.testing.expect(refs > 0);
@@ -519,7 +523,7 @@ const TableFailure = struct {
 /// Splits the rows of a table in sh-fx.md into cells and returns how many rows it has. A line with a bar
 /// is checked as a row, except the header and the separator line. A line with no bar is text and is
 /// skipped, unless it directly follows a table line: GitHub Markdown reads it as a row, so it fails.
-/// An empty line ends the table.
+/// A line of only spaces or tabs ends the table.
 fn splitTable(
     comptime cells_per_row: usize,
     table: []const u8,
@@ -530,7 +534,7 @@ fn splitTable(
     var in_table = false;
     var lines = std.mem.splitScalar(u8, table, '\n');
     while (lines.next()) |line| {
-        if (std.mem.trim(u8, line, " ").len == 0) {
+        if (std.mem.trim(u8, line, " \t").len == 0) {
             in_table = false;
             continue;
         }
@@ -540,7 +544,8 @@ fn splitTable(
             return error.MalformedTableRow;
         }
         in_table = true;
-        if (std.mem.startsWith(u8, line, "| Today |") or std.mem.startsWith(u8, line, "| --- |")) continue;
+        const row = std.mem.trimStart(u8, line, " \t");
+        if (std.mem.startsWith(u8, row, "| Today |") or std.mem.startsWith(u8, row, "| --- |")) continue;
         if (count == rows.len) return error.TableTooLong;
         const cells = tableRowCells(cells_per_row, line) orelse {
             failure.line = line;
@@ -969,6 +974,24 @@ test "a keys table ends at its first empty line" {
     try std.testing.expectEqual(@as(usize, 1), rows);
 }
 
+test "a keys table ends at a line of only a tab" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        "| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |\n\t\nText after the table.\n",
+        &failure,
+    );
+    try std.testing.expectEqual(@as(usize, 1), rows);
+}
+
+test "a keys table skips its header and separator lines when they are indented" {
+    var failure: TableFailure = .{};
+    const rows = try checkKeysTable(
+        "  | Today | Where | New | Kind | What it carries |\n | --- | --- | --- | --- | --- |\n| `_meta.fx.hooks` | `session/new` params | `sh.fx/hooks` | `_meta` key | The client's hook settings |\n",
+        &failure,
+    );
+    try std.testing.expectEqual(@as(usize, 1), rows);
+}
+
 test "a keys table with no rows fails" {
     try expectKeysTableError(error.TableHasNoRows, "");
     try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
@@ -977,14 +1000,57 @@ test "a keys table with no rows fails" {
 /// What a backticked span of sh-fx.md is, before its name is checked.
 const SpecSpanKind = enum { skip, method, key, other };
 
-/// Sorts a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>` forms are skipped.
-/// Any other span that starts with `_sh.fx/` or `sh.fx/` is a name to check, even when it ends in `/`.
+/// Sorts the shown text of a backticked span of sh-fx.md. The bare prefixes and the `<placeholder>`
+/// forms are skipped. Any other span whose text starts with `_sh.fx/` or `sh.fx/`, after any
+/// whitespace, is a name to check, even when it ends in `/`. Whitespace that Markdown shows then fails
+/// the check, since no name may hold it.
 fn specSpanKind(span: []const u8) SpecSpanKind {
     if (std.mem.eql(u8, span, "sh.fx/") or std.mem.eql(u8, span, "_sh.fx/")) return .skip;
-    if (std.mem.findScalar(u8, span, '<') != null) return .skip;
-    if (std.mem.startsWith(u8, span, "_sh.fx/")) return .method;
-    if (std.mem.startsWith(u8, span, "sh.fx/")) return .key;
+    const text = std.mem.trim(u8, span, " \t\r\n");
+    if (std.mem.findScalar(u8, text, '<') != null) return .skip;
+    if (std.mem.startsWith(u8, text, "_sh.fx/")) return .method;
+    if (std.mem.startsWith(u8, text, "sh.fx/")) return .key;
     return .other;
+}
+
+/// The text of a code span as Markdown shows it (CommonMark 6.1): line endings count as spaces, and
+/// one space is stripped from each end only when both ends are spaces and the text is not all spaces.
+/// A line ending stays in the result, since a name with any whitespace breaks the naming rules.
+fn codeSpanShown(text: []const u8) []const u8 {
+    if (text.len < 2) return text;
+    if (!isCodeSpanSpace(text[0]) or !isCodeSpanSpace(text[text.len - 1])) return text;
+    for (text) |byte| {
+        if (!isCodeSpanSpace(byte)) return text[1 .. text.len - 1];
+    }
+    return text;
+}
+
+fn isCodeSpanSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\n' or byte == '\r';
+}
+
+/// A code span of sh-fx.md's prose: its text between the backticks, and where the prose goes on after it.
+const CodeSpan = struct { text: []const u8, end: usize };
+
+/// Finds the next code span in `prose` at or after `start`, as CommonMark reads one: a run of
+/// backticks opens it, and the next run of the same length closes it. Returns null when no backtick
+/// is left. A run that is never closed is an error, since the scan would skip names after it.
+fn nextCodeSpan(prose: []const u8, start: usize) error{UnmatchedBacktick}!?CodeSpan {
+    const open = std.mem.findScalarPos(u8, prose, start, '`') orelse return null;
+    const open_end = backtickRunEnd(prose, open);
+    var at = open_end;
+    while (std.mem.findScalarPos(u8, prose, at, '`')) |close| {
+        const close_end = backtickRunEnd(prose, close);
+        if (close_end - close == open_end - open) return .{ .text = prose[open_end..close], .end = close_end };
+        at = close_end;
+    }
+    return error.UnmatchedBacktick;
+}
+
+fn backtickRunEnd(prose: []const u8, start: usize) usize {
+    var end = start;
+    while (end < prose.len and prose[end] == '`') end += 1;
+    return end;
 }
 
 /// Returns the lines of `doc` outside its fenced code blocks, each followed by a newline. A line that
@@ -1018,19 +1084,17 @@ fn checkBacktickedNames(allocator: std.mem.Allocator, doc: []const u8) !usize {
         else => return err,
     };
     defer allocator.free(prose);
-    // An unmatched backtick would flip which spans count as code for the rest of the file and skip
-    // names without a word, so it fails the scan instead.
-    if (std.mem.count(u8, prose, "`") % 2 != 0) {
-        std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
-        return error.TestUnexpectedResult;
-    }
     var names: usize = 0;
-    var spans = std.mem.splitScalar(u8, prose, '`');
-    var inside = false;
-    while (spans.next()) |raw_span| : (inside = !inside) {
-        if (!inside) continue;
-        // Markdown drops the space at each end of a code span, so the name is checked as it shows.
-        const span = std.mem.trim(u8, raw_span, " \t");
+    var at: usize = 0;
+    while (true) {
+        const next = nextCodeSpan(prose, at) catch {
+            std.debug.print("sh-fx.md has an unmatched backtick outside its fenced blocks\n", .{});
+            return error.TestUnexpectedResult;
+        };
+        const code = next orelse break;
+        at = code.end;
+        // The name is checked as Markdown shows it.
+        const span = codeSpanShown(code.text);
         const ok = switch (specSpanKind(span)) {
             .skip, .other => continue,
             .method => isMethodName(span),
@@ -1126,6 +1190,41 @@ test "the backticked name scan checks a padded span as Markdown shows it, withou
     );
 }
 
+test "the backticked name scan checks whitespace that Markdown keeps in a code span" {
+    // Markdown strips one space from each end only when both ends are spaces, so each of these spans
+    // shows its whitespace, and a name with whitespace breaks the naming rules.
+    for ([_][]const u8{
+        "Then `sh.fx/steering ` here.\n",
+        "Then `sh.fx/steering\t` here.\n",
+        "Then `_sh.fx/session/steer ` here.\n",
+        "Then `sh.fx/ ` here.\n",
+        "Then ` sh.fx/steering` here.\n",
+        "Then `  sh.fx/steering  ` here.\n",
+        "Then `\tsh.fx/steering\t` here.\n",
+    }) |doc| try std.testing.expectError(error.TestUnexpectedResult, checkBacktickedNames(std.testing.allocator, doc));
+}
+
+test "the backticked name scan reads line endings at the ends of a code span as spaces" {
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then `\nsh.fx/BadName\n` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use `\nsh.fx/steering\n` here.\n"));
+    try std.testing.expectEqual(@as(usize, 0), try checkBacktickedNames(std.testing.allocator, "The prefix ` sh.fx/ ` is skipped.\n"));
+}
+
+test "the backticked name scan reads a double-backtick code span as one span" {
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "Then ``sh.fx/BadName`` breaks the rules.\n"),
+    );
+    try std.testing.expectEqual(@as(usize, 1), try checkBacktickedNames(std.testing.allocator, "Use ``a`b`` and `sh.fx/steering` here.\n"));
+    try std.testing.expectError(
+        error.TestUnexpectedResult,
+        checkBacktickedNames(std.testing.allocator, "A stray `` run is never closed.\n"),
+    );
+}
+
 test "a fenced block that is never closed fails the backticked name scan" {
     const unclosed_fence =
         "Use `sh.fx/steering` here.\n" ++
@@ -1146,7 +1245,7 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
     };
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
 
     var listed: [64][]const u8 = undefined;
     var count: usize = 0;
@@ -1156,7 +1255,11 @@ test "the Schema section lists each type of sh-fx.schema.json once" {
         var parts = std.mem.splitScalar(u8, line, '|');
         _ = parts.next();
         const name = codeCell(std.mem.trim(u8, parts.next() orelse "", " ")) orelse "";
-        if (field(defs, name) == null or count == listed.len) {
+        if (count == listed.len) {
+            std.debug.print("the Schema section lists more than {d} types, more than this test holds\n", .{listed.len});
+            return error.TestUnexpectedResult;
+        }
+        if (field(defs, name) == null) {
             std.debug.print("the Schema section lists \"{s}\", which sh-fx.schema.json doesn't define\n", .{name});
             return error.TestUnexpectedResult;
         }
@@ -1204,7 +1307,7 @@ fn tableValues(doc: []const u8, comptime header: []const u8, out: [][]const u8) 
 test "the value tables in sh-fx.md give the values of the schema's enums" {
     const parsed = try parseSpecFile(fx_schema);
     defer parsed.deinit();
-    const defs = field(parsed.value, "$defs") orelse return error.TestUnexpectedResult;
+    const defs = try requireField(parsed.value, fx_schema.path, "$defs");
     const tables = .{
         .{ "| `sh.fx/delivery` |", "PromptDelivery" },
         .{ "| `sh.fx/steeringDelivery` |", "SteeringDelivery" },
@@ -1214,8 +1317,8 @@ test "the value tables in sh-fx.md give the values of the schema's enums" {
     inline for (tables) |table| {
         var buffer: [16][]const u8 = undefined;
         const values = try tableValues(fx_spec.bytes, table[0], &buffer);
-        const def = field(defs, table[1]) orelse return error.TestUnexpectedResult;
-        const want = field(def, "enum") orelse return error.TestUnexpectedResult;
+        const def = try requireField(defs, fx_schema.path, table[1]);
+        const want = try requireField(def, fx_schema.path, "enum");
         try std.testing.expect(want == .array);
         if (want.array.items.len != values.len) {
             std.debug.print("the table under {s} gives {d} values, and {s} has {d}\n", .{ table[0], values.len, table[1], want.array.items.len });
@@ -1233,8 +1336,8 @@ test "checkRefs accepts a $ref to a type that exists and counts it" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     const doc = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"$ref\": \"#/$defs/Capability\"}", .{});
     defer doc.deinit();
     var refs: usize = 0;
@@ -1247,8 +1350,8 @@ test "checkRefs fails on a $ref to a type that does not exist" {
     defer fx.deinit();
     const acp = try parseSpecFile(acp_schema);
     defer acp.deinit();
-    const fx_defs = field(fx.value, "$defs") orelse return error.TestUnexpectedResult;
-    const acp_defs = field(acp.value, "$defs") orelse return error.TestUnexpectedResult;
+    const fx_defs = try requireField(fx.value, fx_schema.path, "$defs");
+    const acp_defs = try requireField(acp.value, acp_schema.path, "$defs");
     for ([_][]const u8{
         "{\"$ref\": \"#/$defs/NoSuchType\"}",
         "{\"$ref\": \"acp/v1/schema.json#/$defs/NoSuchType\"}",

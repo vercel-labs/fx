@@ -63,6 +63,35 @@ extern "fx" fn fx_session_remove(
     id_len: usize,
 ) i32;
 
+/// The host's snapshot store as functions. fx-core.wasm's entry hands
+/// `wire` to the session sink, which keeps it behind an opaque door
+/// (`session_sink.SnapshotDoor`), so only the entry names these imports and
+/// no other build links them.
+pub const Wire = struct {
+    load_fn: *const fn (alloc: Allocator, id: []const u8) anyerror!?Loaded,
+    commit_fn: *const fn (alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8,
+    list_fn: *const fn (alloc: Allocator) anyerror![]Metadata,
+    remove_fn: *const fn (id: []const u8) anyerror!void,
+};
+
+pub const wire: Wire = .{ .load_fn = loadAny, .commit_fn = commitAny, .list_fn = listAny, .remove_fn = removeAny };
+
+fn loadAny(alloc: Allocator, id: []const u8) anyerror!?Loaded {
+    return load(alloc, id);
+}
+
+fn commitAny(alloc: Allocator, state: session_codec.DurableSessionState, expected_revision: ?[]const u8) anyerror![]u8 {
+    return commit(alloc, state, expected_revision);
+}
+
+fn listAny(alloc: Allocator) anyerror![]Metadata {
+    return list(alloc);
+}
+
+fn removeAny(id: []const u8) anyerror!void {
+    return remove(id);
+}
+
 pub fn load(alloc: Allocator, id: []const u8) !?Loaded {
     var encoded_capacity = initial_session_bytes;
     var revision_capacity = initial_revision_bytes;
@@ -114,7 +143,7 @@ pub fn commit(
 ) ![]u8 {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    _ = try session_codec.encodeState(state, &encoded.writer);
+    try session_codec.encodeState(state, &encoded.writer);
     if (encoded.written().len > max_session_bytes) return error.SessionTooLarge;
 
     const revision_buffer = try alloc.alloc(u8, max_revision_bytes);
@@ -173,7 +202,7 @@ pub fn list(alloc: Allocator) ![]Metadata {
     }
 }
 
-pub fn remove(id: []const u8) !void {
+fn remove(id: []const u8) !void {
     const status = fx_session_remove(id.ptr, id.len);
     if (status < 0) return error.SessionStoreUnavailable;
 }

@@ -1,0 +1,55 @@
+{
+  "about": "Cases that scripts/check_boundaries.py (the tmux-door rule, in scripts/tests/test_check_boundaries.py) and tests/e2e/tmux-call-scan.ts (in tests/e2e/tmux-helpers.test.ts) both run, so the two scans catch the same tmux commands. shell holds a shell command's text, which each test puts in a string of its language; argv holds the words of an argv, which each test puts in an argv of its language. catch must be found, pass must not.",
+  "shell": {
+    "catch": [
+      "tmux -L x ls",
+      "tmux -Ldefault kill-server",
+      "tmux -uS /tmp/tmux-1000/default ls",
+      "tmux -2 kill-server",
+      "tmux -f/dev/null new -d",
+      "tmux kill-ser",
+      "tmux clearhist -t %0",
+      "tmux \"$@\"",
+      "tmux $cmd",
+      "/usr/bin/tmux kill-server",
+      "doas /usr/local/bin/tmux -2 ls",
+      "cd /tmp && tmux kill-server; true",
+      "TMUX= tmux attach",
+      "nohup tmux capturep -p -t %0",
+      "echo $(tmux ls)",
+      "tmux swap-pane -s a",
+      "tmux next-window",
+      "tmux confirm-before kill-server",
+      "tmux if-shell true 'kill-server'",
+      "tmux show-hooks",
+      "tmux lock-session"
+    ],
+    "pass": [
+      "tmux -V",
+      "tmux has no clipboard here",
+      "tmux set-clipboard is off, so copy may not reach the system",
+      "the tmux display is narrower than fx needs",
+      "tmux ls-files is not a tmux command",
+      "xtmux -L x ls",
+      "my-tmux kill-server",
+      "edit tmux.conf -L x"
+    ]
+  },
+  "argv": {
+    "catch": [
+      ["tmux", "ls"],
+      ["/opt/homebrew/bin/tmux", "kill-server"],
+      ["env", "-u", "TMUX", "tmux", "kill-server"],
+      ["timeout", "5", "tmux", "-L", "x", "ls"],
+      ["doas", "tmux", "kill-server"],
+      ["chrt", "-f", "1", "/usr/bin/tmux", "-uS", "/tmp/s", "ls"],
+      ["ionice", "tmux", "kill-ser"],
+      ["doas", "tmux", "next-window"]
+    ],
+    "pass": [
+      ["echo", "tmux", "-V"],
+      ["vim", "tmux", "screen"],
+      ["grep", "tmux", "notes.txt"]
+    ]
+  }
+}

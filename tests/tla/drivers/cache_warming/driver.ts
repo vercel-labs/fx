@@ -29,7 +29,8 @@ type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; init: stri
 type Op = Record<string, unknown>;
 type Result = {
   plan: { kind: string; at: number | null; stop: string | null } | null;
-  state: { armed: boolean; pings: number; in_flight: boolean; stopped: string; last_touch: number; request_started: number };
+  resend: string | null;
+  state: { armed: boolean; epoch: number; pings: number; in_flight: boolean; stopped: string; last_touch: number; request_started: number };
   error: string | null;
 };
 type Step = { label: string; from: string; to: string; ops: Op[] };
@@ -45,6 +46,7 @@ const MaxSleep = 3;
 const MaxPing = 2;
 const SlowPing = 2;
 const Interval = TTL - Math.floor(TTL / 10);
+const Late = Math.floor((TTL - Interval) / 2);
 const MaxPings = Math.floor(Cap / Interval);
 
 function flag(name: string): boolean {
@@ -110,7 +112,8 @@ async function loadGraph(out: string): Promise<Graph> {
   let init = "";
   const unescape = (label: string) => label.replace(/\\(.)/g, (_, char) => (char === "n" ? "\n" : char));
   for (const line of dot.split("\n")) {
-    const edge = /^(-?\d+) -> (-?\d+) \[label="(\w+)"/.exec(line);
+    // TLC2 2026.12+ includes arguments on parameterized action labels (e.g. Answer("read")).
+    const edge = /^(-?\d+) -> (-?\d+) \[label="(\w+)(?:\(|")/.exec(line);
     if (edge) {
       const [, from, to, label] = edge;
       if (!next.has(from!)) next.set(from!, []);
@@ -135,8 +138,8 @@ async function loadGraph(out: string): Promise<Graph> {
 
 // What the planner can see of a model state: everything but the world.
 const plannerView = (s: Model) =>
-  JSON.stringify([s.awake, s.sending, s.sendAge, s.armed, s.touchAge, s.reqAge, s.pings, s.inflight,
-    s.pingAge, s.pingStale, s.pingHit, s.stopped]);
+  JSON.stringify([s.awake, s.sending, s.sendAge, s.sendStale, s.armed, s.touchAge, s.reqAge, s.pings, s.inflight,
+    s.pingAge, s.pingStale, s.pingHit, s.pingRefused, s.stopped]);
 
 // How far the clock moved in a step: the largest change of an age that did
 // not saturate. A step whose ages all saturated changes no planner decision,
@@ -156,6 +159,7 @@ function elapsed(label: string, s: Model, t: Model): number {
 // The ping's answer as the next state shows it. A stale answer changes
 // nothing the planner holds, so any outcome the provider allows will do.
 function outcomeOf(s: Model, t: Model): string {
+  if (s.pingRefused) return "failed";
   if (s.pingStale) return s.pingHit ? "read" : "missed";
   if (t.stopped === "failed" || t.stopped === "missed") return t.stopped;
   return "read";
@@ -163,12 +167,18 @@ function outcomeOf(s: Model, t: Model): string {
 
 // The operations one model step becomes, at the driver's clock `now` after
 // the step's time has passed.
-function opsFor(label: string, s: Model, t: Model, now: number): Op[] {
+function opsFor(label: string, s: Model, t: Model, now: number, sendEpoch: number): Op[] {
   switch (label) {
-    case "Send": case "Reset": case "Shutdown": return [{ op: "disarmed", now }];
-    case "Complete": return [{ op: "armed", now, started: now - s.sendAge }];
+    case "Send": case "Shutdown": return [{ op: "disarmed", now }];
+    case "Reset": case "Cancel": return [{ op: "invalidated", now }];
+    case "Complete": return [{ op: "armed", now, started: now - s.sendAge, epoch: sendEpoch }];
     case "Wake": return [{ op: "woke", now }];
-    case "Answer": return [{ op: "answered", now, outcome: outcomeOf(s, t) }];
+    // A refused ping that fails was not resent: the planner must say why.
+    case "Answer": return [
+      ...(s.pingRefused ? [{ op: "resend", now, probe: true }] : []),
+      { op: "answered", now, outcome: outcomeOf(s, t) },
+    ];
+    case "Resend": return [{ op: "resend", now }];
     case "PingTimeout": return [{ op: "answered", now, outcome: "failed" }];
     case "Fail": case "Tick": case "Sleep": case "Evict": case "Closed": return [];
     default: throw new Error(`no mapping for model action ${label}`);
@@ -183,11 +193,15 @@ const initStep = (graph: Graph): Step =>
 function stepsFor(graph: Graph, hops: { from: string; to: string; label: string }[]): Step[] {
   const steps: Step[] = [initStep(graph)];
   let now = Start;
+  let curEpoch = 0;
+  let sendEpoch = 0;
   for (const hop of hops) {
     const s = graph.states.get(hop.from)!;
     const t = graph.states.get(hop.to)!;
     now += elapsed(hop.label, s, t);
-    steps.push({ ...hop, ops: opsFor(hop.label, s, t, now) });
+    if (hop.label === "Send") sendEpoch = curEpoch;
+    if (hop.label === "Reset" || hop.label === "Cancel") curEpoch += 1;
+    steps.push({ ...hop, ops: opsFor(hop.label, s, t, now, sendEpoch) });
   }
   return steps;
 }
@@ -282,10 +296,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
   walks.forEach((walk, w) => {
     let failed = false;
     let now = Start;
+    let epoch = 0;
     walk.steps.forEach((step, i) => {
       const own = results.slice(r, r + step.ops.length);
       r += step.ops.length;
       for (const op of step.ops) if (typeof op.now === "number") now = op.now;
+      if (step.label === "Reset" || step.label === "Cancel") epoch += 1;
       if (failed) return;
       seen.set(step.label, (seen.get(step.label) ?? 0) + 1);
       const s = graph.states.get(step.from)!;
@@ -303,6 +319,7 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       const plan = last.plan;
 
       expect("armed", t.armed, real.armed);
+      expect("epoch", epoch, real.epoch);
       expect("why warming last stopped", t.stopped, real.stopped);
       // A shutdown cancels the ping; the planner never hears its answer.
       if (t.awake) expect("ping on the wire", tamper && step.label === "Wake" ? s.inflight : t.inflight, real.in_flight);
@@ -310,6 +327,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
         expect("pings since the arm", t.pings, Math.min(real.pings, MaxPings + 2));
         if (t.touchAge <= TTL) expect("last touch", now - t.touchAge, real.last_touch);
         if (t.reqAge <= Cap + TTL) expect("armed request start", now - t.reqAge, real.request_started);
+      }
+      // Whether a refused ping may go out again (CacheWarming.tla ResendAllowed).
+      if (step.label === "Resend") expect("resend", "allowed", own[0]!.resend);
+      if (step.label === "Answer" && s.pingRefused) {
+        const why = !s.armed || s.pingStale ? "stale" : s.touchAge > Interval + Late ? "late" : "allowed";
+        expect("resend refused for", why, own[0]!.resend);
       }
       // The plan the warmer carries out.
       if (step.label === "Wake" && t.inflight && !s.inflight) expect("plan", "ping", plan?.kind);
@@ -367,6 +390,21 @@ if (options.selfCheck) {
       name: "lets a stale answer reach a newer arm",
       target: "if (!state.armed or answered.generation != state.generation) return next(state, timing);",
       planted: "if (!state.armed) return next(state, timing);",
+    },
+    {
+      name: "resends a refused ping after the session moved on",
+      target: "if (!state.armed or state.in_flight != generation or state.generation != generation) return .stale;",
+      planted: "if (state.in_flight != generation) return .stale;",
+    },
+    {
+      name: "resends a refused ping past the late cutoff",
+      target: "if (now_ms > due(state, timing) + timing.late()) return .late;",
+      planted: "_ = .{ timing, now_ms };",
+    },
+    {
+      name: "arms a completion from a stale epoch after invalidation",
+      target: "if (armed.epoch != state.epoch) return next(state, timing);",
+      planted: "",
     },
   ];
   let mutantsCaught = true;

@@ -6,7 +6,6 @@ pub const default_startup_timeout_ms: u32 = 30_000;
 /// How long a request may go without an answer or progress. Tools such as
 /// browser automation run for minutes without reporting progress.
 pub const default_operation_timeout_ms: u32 = 5 * 60_000;
-pub const default_elicitation_timeout_ms: u32 = 30 * 60_000;
 pub const default_restart_limit: u8 = 1;
 
 test "MCP default startup timeout allows thirty-second cold starts" {
@@ -76,17 +75,14 @@ pub const McpHttpHeaderEnv = struct {
 
 pub const McpAuthConfig = struct {
     resource: ?[]u8 = null,
-    issuer: ?[]u8 = null,
     client_id: ?[]u8 = null,
     client_secret_env: ?[]u8 = null,
     client_metadata_url: ?[]u8 = null,
     scopes: [][]u8 = &.{},
-    scopes_configured: bool = false,
     callback_port: ?u16 = null,
 
     pub fn deinit(self: *McpAuthConfig, alloc: Allocator) void {
         if (self.resource) |value| alloc.free(value);
-        if (self.issuer) |value| alloc.free(value);
         if (self.client_id) |value| alloc.free(value);
         if (self.client_secret_env) |value| alloc.free(value);
         if (self.client_metadata_url) |value| alloc.free(value);
@@ -187,25 +183,14 @@ pub const McpServerConfig = struct {
     /// copy per session, as before (`tests/tla/mcp_host/SharedServers.tla`).
     shared: bool = true,
     workspace_admission: ?WorkspaceAdmission = null,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    needs_pin: bool = false,
     startup_timeout_ms: u32 = default_startup_timeout_ms,
     operation_timeout_ms: u32 = default_operation_timeout_ms,
     restart_limit: u8 = default_restart_limit,
 
-    pub fn stdioCommand(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport != .stdio) return error.McpInvalidServerConfig;
-        const command = self.command orelse return error.McpInvalidServerConfig;
-        if (command.len == 0) return error.McpInvalidServerConfig;
-        return command;
-    }
-
-    pub fn remoteUrl(self: *const McpServerConfig) error{McpInvalidServerConfig}![]const u8 {
-        if (self.transport == .stdio) return error.McpInvalidServerConfig;
-        const url = self.url orelse return error.McpInvalidServerConfig;
-        if (url.len == 0) return error.McpInvalidServerConfig;
-        return url;
-    }
-
-    pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
+    pub noinline fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
         if (self.command) |command| alloc.free(command);
         freeOwnedStrings(alloc, self.args);
@@ -220,30 +205,6 @@ pub const McpServerConfig = struct {
         self.* = undefined;
     }
 };
-
-test "MCP server configuration exposes only the active transport target" {
-    const stdio: McpServerConfig = .{ .name = "stdio", .command = "node" };
-    try std.testing.expectEqualStrings("node", try stdio.stdioCommand());
-    try std.testing.expectError(error.McpInvalidServerConfig, stdio.remoteUrl());
-
-    const remote: McpServerConfig = .{
-        .name = "remote",
-        .transport = .http,
-        .url = "https://example.test/mcp",
-    };
-    try std.testing.expectEqualStrings("https://example.test/mcp", try remote.remoteUrl());
-    try std.testing.expectError(error.McpInvalidServerConfig, remote.stdioCommand());
-
-    const missing_stdio: McpServerConfig = .{ .name = "missing" };
-    try std.testing.expectError(error.McpInvalidServerConfig, missing_stdio.stdioCommand());
-
-    const empty_remote: McpServerConfig = .{
-        .name = "empty",
-        .transport = .sse,
-        .url = "",
-    };
-    try std.testing.expectError(error.McpInvalidServerConfig, empty_remote.remoteUrl());
-}
 
 test "profile config warning owns a bounded key inline" {
     const warning = ProfileConfigWarning.init(
@@ -310,22 +271,48 @@ pub fn freeHttpHeaderEnv(alloc: Allocator, headers: []const McpHttpHeaderEnv) vo
     alloc.free(headers);
 }
 
+/// Frees `vars`. A value can be a credential written in the config, such as
+/// an API key, so each goes back wiped (`RULES.md` S3).
 pub fn freeEnvVars(alloc: Allocator, vars: []const McpEnvVar) void {
     if (vars.len == 0) return;
     for (vars) |entry| {
         alloc.free(entry.key);
-        alloc.free(entry.value);
+        wipeAndFree(alloc, entry.value);
     }
     alloc.free(vars);
 }
 
+/// Frees `headers`. A value can be a credential written in the config, such
+/// as a bearer token, so each goes back wiped (`RULES.md` S3).
 pub fn freeHttpHeaders(alloc: Allocator, headers: []const McpHttpHeader) void {
     if (headers.len == 0) return;
     for (headers) |header| {
         alloc.free(header.name);
-        alloc.free(header.value);
+        wipeAndFree(alloc, header.value);
     }
     alloc.free(headers);
+}
+
+/// This module imports only `std`, so it zeroes the block itself, as
+/// `secret.zeroAndFree` does.
+fn wipeAndFree(alloc: Allocator, value: []u8) void {
+    std.crypto.secureZero(u8, @volatileCast(value));
+    alloc.free(value);
+}
+
+test "a server config gives back wiped every env value and header value, which can hold a credential" {
+    // Safe build modes overwrite every block `free` gives back, so this test
+    // tells a wipe from that overwrite only in ReleaseFast and ReleaseSmall builds.
+    const ReleaseScan = @import("../shared/testing_allocator.zig").ReleaseScan;
+    var scan: ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const a = scan.allocator();
+    const env = try a.alloc(McpEnvVar, 1);
+    env[0] = .{ .key = try a.dupe(u8, "API_KEY"), .value = try a.dupe(u8, "SECRET_MARK-env") };
+    const headers = try a.alloc(McpHttpHeader, 1);
+    headers[0] = .{ .name = try a.dupe(u8, "authorization"), .value = try a.dupe(u8, "Bearer SECRET_MARK-header") };
+    var config: McpServerConfig = .{ .name = try a.dupe(u8, "s"), .env = env, .headers = headers };
+    config.deinit(a);
+    try scan.expectWiped();
 }
 
 test "JSON-RPC response envelopes require version 2.0 and one payload member" {

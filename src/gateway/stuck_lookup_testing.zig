@@ -7,7 +7,7 @@ const io_mod = @import("../core/shared/io.zig");
 
 /// The longest a lookup hangs, so a test of code that waits lookups out
 /// fails on its time bound instead of hanging.
-pub const max_stall_ms = 3_000;
+const max_stall_ms = 3_000;
 
 /// Makes every lookup through `io_mod.getIo()` hang from `install` until
 /// `deinit`. One at a time.
@@ -28,11 +28,18 @@ pub const StuckLookups = struct {
         return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
     }
 
+    /// Lets every hung lookup fail, and leaves this Io in place for the work
+    /// that outlives a lookup, such as an open job.
+    pub fn release(_: *const StuckLookups) void {
+        released.store(true, .seq_cst);
+    }
+
     /// Lets every hung lookup fail, waits for them to return, and puts the
     /// previous Io back. Work that outlives a lookup, such as an open job,
-    /// is the test's to wait for.
+    /// reads the Io until it ends, so the test waits for it after `release`
+    /// and before this call.
     pub fn deinit(self: *StuckLookups) void {
-        released.store(true, .seq_cst);
+        self.release();
         while (active.load(.acquire) != 0) io_mod.sleep(std.time.ns_per_ms);
         io_mod.restoreIoForTest(self.previous);
         self.* = undefined;

@@ -134,6 +134,9 @@ try {
     assert.equal(headers.has("x-vercel-gateway-extended-time"), false, "libfx must not opt into extended Gateway execution time");
     assert.ok(headers.get("x-session-id"), "libfx must retain its session identity header");
     assert.equal(headers.get("x-session-affinity"), headers.get("x-session-id"), "libfx must retain Gateway session affinity");
+    assert.equal(headers.get("x-ai-trace-id"), headers.get("x-session-id"), "libfx must name its agent's trace to Gateway");
+    assert.equal(headers.get("x-ai-trace-kind"), "main", "a libfx agent's own requests are the main agent's");
+    assert.equal(headers.get("x-ai-parent-trace-id"), null, "the main agent has no parent trace");
   }
   assert.deepEqual(systemText(requestBodies[0]), [], "omitted instructions must not add hidden system context");
   assert.deepEqual(systemText(requestBodies[1]), ["HOST_INSTRUCTIONS_ONLY"], "host instructions must be the complete system context");

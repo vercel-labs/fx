@@ -35,12 +35,18 @@
 (* been reused could name another one. macOS ends a PTY's output when the     *)
 (* session leader exits, even while a late child holds the PTY, so the host   *)
 (* cannot count on the drain to wait for it.                                  *)
+(* The exit close decides that the entry is held (`ExitKill`) and ends the     *)
+(* session in a step of its own (`ExitSweep`). The host collects no launcher   *)
+(* between the two (`exit_mutex`): a collect there frees the pid, another      *)
+(* program can take it (`TakePid`), and the sweep would end that program's     *)
+(* processes.                                                                 *)
 (*                                                                          *)
 (* What holds a terminal's PTY keeps its backend from draining. The shell *)
-(* does until the hangup. A process the shell starts between the record    *)
-(* and the hangup, in its own process group and out of the shell's job     *)
-(* table (`lateKid`), does until something kills it: the record does not   *)
-(* list it and the hangup misses it. The launcher, which leads the         *)
+(* does until the hangup. A process the shell starts in its own process    *)
+(* group and out of the shell's job table (`lateKid`), before or after the *)
+(* record, does until something kills it: the hangup misses it, and a      *)
+(* terminal that ends by itself first is never recorded or hung up, so     *)
+(* only the sweep of its session ends it. The launcher, which leads the    *)
 (* terminal's session, does until it exits. It waits for the release byte  *)
 (* that lets its command run, and it stops waiting once its shell has      *)
 (* ended: the watchdog that reads the byte stops with the shell, so no     *)
@@ -48,17 +54,32 @@
 (* the PTY. The drain is bounded, so the process may end while something   *)
 (* still holds the PTY: the kill step has to leave nothing.                *)
 (*                                                                          *)
+(* A process of the recorded tree that moved to a session of its own      *)
+(* (`setsid`) ignores the hangup, and may start a process after the record *)
+(* (`awayKid`) that holds the PTY too. Neither the record nor the sweep of *)
+(* the terminal's session has it, so the kill step stops what it recorded  *)
+(* and lists their tree again until nothing is new                         *)
+(* (`Tracker.stopUntilNoneNew`), as the terminal kill does. Its rounds are *)
+(* bounded: a tree that never stops starting more is killed as far as the  *)
+(* listings found it, which this model leaves out.                         *)
+(*                                                                          *)
 (* `Mutation` enables one deliberately broken rule. "daemon_survives" is   *)
 (* the behavior with a host daemon: terminals outlive a clean fx exit.      *)
 (* "list_in_flight" is the behavior before `starting` existed: a list shows *)
 (* a start that has not finished. "end_at_return" ends `starting` when the *)
 (* start returns, before its caller has indexed the terminal.               *)
 (* "record_once" is the exit close that kills only the tree it recorded:   *)
-(* a late child survives it. "launcher_wait" is the launcher that waits for *)
-(* the release byte even when its shell is gone. "early_reap" is the host   *)
+(* a late child survives it. "no_relist" is the exit close that kills the  *)
+(* tree it recorded without listing it again: a process that moved to its  *)
+(* own session leaves behind what it started after the record.            *)
+(* "launcher_wait" is the launcher that waits for the release byte even    *)
+(* when its shell is gone. "early_reap" is the host                         *)
 (* that collects the launcher as soon as it has ended, whatever its         *)
 (* session still holds: the exit close finds no entry to end the late       *)
-(* child by.                                                                *)
+(* child by. "reap_in_sweep" is the host that collects the launcher         *)
+(* between the exit close's decision and its sweep. "skip_ended" is the     *)
+(* exit close that kills only the terminals it hung up: a late child of a   *)
+(* terminal that ended by itself before the close survives it.              *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, TLC
 
@@ -67,7 +88,8 @@ CONSTANTS Procs, Ttys, MaxInst, Mutation
 ASSUME MaxInst \in Nat \ {0}
 ASSUME Mutation \in {"none", "daemon_survives", "exit_skips_close",
                      "profile_wide_recover", "reattach", "list_in_flight",
-                     "end_at_return", "record_once", "launcher_wait", "early_reap"}
+                     "end_at_return", "record_once", "no_relist", "launcher_wait",
+                     "early_reap", "reap_in_sweep", "skip_ended"}
 
 VARIABLES
     run,          \* fx process slot state
@@ -83,12 +105,15 @@ VARIABLES
     early,        \* a second caller indexed the terminal before the start's caller
     badInteract,  \* input reached a terminal not owned by the caller instance
     wrongEnd,     \* reconciliation ended a terminal whose owner is running
-    phase,        \* the exit close: "none", "recorded", "hungup", or "killed"
-    lateKid,      \* a process started after the record holds the PTY
+    phase,        \* the exit close: "none", "recorded", "hungup", "sweeping", "skipping", or "killed"
+    lateKid,      \* a process the shell left in its session out of its job table, which the hangup misses
+    awayKid,      \* a process that a recorded process outside the session started after the record holds the PTY
     stuck,        \* the launcher waits for a release that cannot come, and holds the PTY
-    launcher      \* the host's entry for the terminal's launcher: "none", "held", or "collected"
+    launcher,     \* the host's entry for the terminal's launcher: "none", "held", or "collected"
+    stranger,     \* another program took the collected launcher's pid and leads a session there
+    wrongSweep    \* an exit close's sweep ended a process of another program's session
 
-exitVars == <<phase, lateKid, stuck, launcher>>
+exitVars == <<phase, lateKid, awayKid, stuck, launcher, stranger, wrongSweep>>
 
 vars == <<run, inst, crashedInst, owner, alive, rec, shown, starting, pending,
           returned, early, badInteract, wrongEnd, exitVars>>
@@ -109,10 +134,13 @@ TypeOK ==
     /\ early \in [Ttys -> BOOLEAN]
     /\ badInteract \in BOOLEAN
     /\ wrongEnd \in BOOLEAN
-    /\ phase \in [Ttys -> {"none", "recorded", "hungup", "killed"}]
+    /\ phase \in [Ttys -> {"none", "recorded", "hungup", "sweeping", "skipping", "killed"}]
     /\ lateKid \in [Ttys -> BOOLEAN]
+    /\ awayKid \in [Ttys -> BOOLEAN]
     /\ stuck \in [Ttys -> BOOLEAN]
     /\ launcher \in [Ttys -> {"none", "held", "collected"}]
+    /\ stranger \in [Ttys -> BOOLEAN]
+    /\ wrongSweep \in BOOLEAN
 
 Init ==
     /\ run = [x \in Procs |-> "off"]
@@ -130,8 +158,11 @@ Init ==
     /\ wrongEnd = FALSE
     /\ phase = [t \in Ttys |-> "none"]
     /\ lateKid = [t \in Ttys |-> FALSE]
+    /\ awayKid = [t \in Ttys |-> FALSE]
     /\ stuck = [t \in Ttys |-> FALSE]
     /\ launcher = [t \in Ttys |-> "none"]
+    /\ stranger = [t \in Ttys |-> FALSE]
+    /\ wrongSweep = FALSE
 
 OwnedBy(t, x) == owner[t].p = x /\ owner[t].i = inst[x]
 
@@ -162,7 +193,7 @@ OpenBegin(x, t) ==
     /\ pending' = [pending EXCEPT ![t] = TRUE]
     /\ launcher' = [launcher EXCEPT ![t] = "held"]
     /\ UNCHANGED <<run, inst, crashedInst, shown, returned, early, badInteract,
-                   wrongEnd, phase, lateKid, stuck>>
+                   wrongEnd, phase, lateKid, awayKid, stuck, stranger, wrongSweep>>
 
 \* Second step: the registry's start returns its result to the caller.
 ReturnStart(x, t) ==
@@ -247,22 +278,39 @@ ExitRecord(x, t) ==
     /\ phase' = [phase EXCEPT ![t] = "recorded"]
     /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
                    pending, returned, early, badInteract, wrongEnd, lateKid,
-                   stuck, launcher>>
+                   awayKid, stuck, launcher, stranger, wrongSweep>>
 
-\* Between the record and the hangup, the shell may start a process in its own
-\* process group and out of its job table (`sleep 30 & disown`), which the
-\* hangup misses. Only a live shell starts one, so no process joins the
-\* session once the shell has ended.
+\* Before the hangup, the shell may start a process in its own process group
+\* and out of its job table (`sleep 30 & disown`), which the hangup misses.
+\* Only a live shell starts one, so no process joins the session once the
+\* shell has ended. Before the record, the terminal can then end by itself
+\* (`EndNatural`) and leave it behind. Such a process can start long before
+\* the exit begins; the model starts it only once the exit began, which keeps
+\* the owner's run finite for the liveness properties. Before that only the
+\* launcher's collect reads it, and the collect waits for it either way.
 ForkLate(x, t) ==
     /\ run[x] = "exiting"
     /\ OwnedBy(t, x)
-    /\ phase[t] = "recorded"
+    /\ phase[t] \in {"none", "recorded"}
     /\ alive[t]
     /\ ~lateKid[t]
     /\ lateKid' = [lateKid EXCEPT ![t] = TRUE]
     /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
                    pending, returned, early, badInteract, wrongEnd, phase,
-                   stuck, launcher>>
+                   awayKid, stuck, launcher, stranger, wrongSweep>>
+
+\* A recorded process that moved to its own session ignores the hangup, so it
+\* may start a process at any time until the kill step: after the record,
+\* before or after the hangup. The shell has no part in it.
+ForkAway(x, t) ==
+    /\ run[x] = "exiting"
+    /\ OwnedBy(t, x)
+    /\ phase[t] \in {"recorded", "hungup"}
+    /\ ~awayKid[t]
+    /\ awayKid' = [awayKid EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
+                   pending, returned, early, badInteract, wrongEnd, phase,
+                   lateKid, stuck, launcher, stranger, wrongSweep>>
 
 \* Second step: hang up the shell's process group and the recorded tree. The
 \* shell ends, and the launcher with it. The shell may also have ended before
@@ -278,30 +326,60 @@ ExitHangup(x, t) ==
           /\ stuck' = [stuck EXCEPT ![t] = TRUE]
        \/ stuck' = stuck
     /\ UNCHANGED <<run, inst, crashedInst, owner, rec, shown, starting, pending,
-                   returned, early, badInteract, wrongEnd, lateKid, launcher>>
+                   returned, early, badInteract, wrongEnd, lateKid, awayKid,
+                   launcher, stranger, wrongSweep>>
 
 \* Third step, after the grace: kill what the hangup left, record the terminal
-\* as lost, and end every process of the launcher's session, which a late
-\* child is in. A program that moved to its own session is not in it. The
+\* as lost, and decide whether to end every process of the launcher's session,
+\* which a late child is in. A program that moved to its own session is not in
+\* it, so the kill stops the recorded tree and lists it again until nothing is
+\* new first, which finds what such a program started after the record. The
 \* session's processes are ended only while the host still holds the
 \* launcher's entry, which is what proves whose session the pid names.
+\* A terminal that ended by itself before the close was not recorded or hung
+\* up, and gets this step too, for what it left in its session; the planted
+\* `skip_ended` leaves it out.
 ExitKill(x, t) ==
     /\ run[x] = "exiting"
     /\ OwnedBy(t, x)
-    /\ phase[t] = "hungup"
-    /\ phase' = [phase EXCEPT ![t] = "killed"]
+    /\ \/ phase[t] = "hungup"
+       \/ /\ phase[t] = "none"
+          /\ ~alive[t]
+          /\ Mutation # "skip_ended"
+    /\ phase' = [phase EXCEPT ![t] = IF launcher[t] = "held" THEN "sweeping" ELSE "skipping"]
     /\ rec' = [rec EXCEPT ![t] = "ended"]
     /\ shown' = [shown EXCEPT ![t] = IF shown[t] = "hidden" THEN "hidden" ELSE "ended"]
-    /\ lateKid' = IF Mutation = "record_once" \/ launcher[t] # "held"
-                  THEN lateKid ELSE [lateKid EXCEPT ![t] = FALSE]
+    /\ awayKid' = IF Mutation \in {"record_once", "no_relist"}
+                  THEN awayKid ELSE [awayKid EXCEPT ![t] = FALSE]
     /\ UNCHANGED <<run, inst, crashedInst, owner, alive, starting, pending,
-                   returned, early, badInteract, wrongEnd, stuck, launcher>>
+                   returned, early, badInteract, wrongEnd, lateKid, stuck,
+                   launcher, stranger, wrongSweep>>
+
+\* Fourth step, the same closer's: end the processes of the session that the
+\* launcher's pid names, as `ExitKill` decided (`endLauncherSession`). When
+\* another program has taken the pid, the end reaches that program's session.
+ExitSweep(x, t) ==
+    /\ run[x] = "exiting"
+    /\ OwnedBy(t, x)
+    /\ phase[t] \in {"sweeping", "skipping"}
+    /\ phase' = [phase EXCEPT ![t] = "killed"]
+    /\ lateKid' = IF Mutation = "record_once" \/ phase[t] # "sweeping"
+                  THEN lateKid ELSE [lateKid EXCEPT ![t] = FALSE]
+    /\ wrongSweep' = (wrongSweep \/ (phase[t] = "sweeping" /\ stranger[t]))
+    /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
+                   pending, returned, early, badInteract, wrongEnd, awayKid,
+                   stuck, launcher, stranger>>
 
 \* The host collects an ended launcher, once, and so gives up its entry. The
 \* design does it when the session can hold no process any more (nothing
 \* joins an empty session), or after the exit close has ended what was left
-\* in it. A terminal's close and the freeing of its session are the same
-\* step here. The planted `early_reap` does it as soon as the launcher ended.
+\* in it. A terminal's close and the freeing of its session, when a later
+\* start takes its slot, are the same step here: a slot whose terminal still
+\* holds its launcher is not freed until this step collects it. The planted
+\* `early_reap` does it as soon as the launcher ended, as a freeing that ignored
+\* the hold would.
+\* It waits for an exit close between its decision and its sweep, which holds
+\* the terminal's exit lock; the planted `reap_in_sweep` does not.
 ReapLauncher(x, t) ==
     /\ OwnerRunning(t)
     /\ OwnedBy(t, x)
@@ -310,10 +388,25 @@ ReapLauncher(x, t) ==
     /\ \/ ~lateKid[t]
        \/ phase[t] = "killed"
        \/ Mutation = "early_reap"
+    /\ \/ phase[t] \notin {"sweeping", "skipping"}
+       \/ Mutation = "reap_in_sweep"
     /\ launcher' = [launcher EXCEPT ![t] = "collected"]
     /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
                    pending, returned, early, badInteract, wrongEnd, phase,
-                   lateKid, stuck>>
+                   lateKid, awayKid, stuck, stranger, wrongSweep>>
+
+\* Once its launcher is collected, the pid is free: another program can take
+\* it, lead a session there, and start a process in it. Only a sweep that is
+\* still to come reads the pid, so the model lets the program take it only
+\* then; at any other time it changes nothing that a property reads.
+TakePid(t) ==
+    /\ launcher[t] = "collected"
+    /\ phase[t] = "sweeping"
+    /\ ~stranger[t]
+    /\ stranger' = [stranger EXCEPT ![t] = TRUE]
+    /\ UNCHANGED <<run, inst, crashedInst, owner, alive, rec, shown, starting,
+                   pending, returned, early, badInteract, wrongEnd, phase,
+                   lateKid, awayKid, stuck, launcher, wrongSweep>>
 
 \* The process ends, and its in-memory set of starts and its callers go with it.
 FinishExit(x) ==
@@ -321,8 +414,10 @@ FinishExit(x) ==
     \* The drain is bounded: what still holds the PTY (`lateKid`, `stuck`) does
     \* not hold the exit back.
     /\ \/ Mutation \in {"daemon_survives", "exit_skips_close"}
-       \/ \A t \in Ttys :
-             OwnedBy(t, x) => (~alive[t] /\ phase[t] \in {"none", "killed"})
+       \/ /\ Mutation = "skip_ended"
+          /\ \A t \in Ttys :
+                OwnedBy(t, x) => (~alive[t] /\ phase[t] \in {"none", "killed"})
+       \/ \A t \in Ttys : OwnedBy(t, x) => (~alive[t] /\ phase[t] = "killed")
     /\ run' = [run EXCEPT ![x] = "off"]
     /\ starting' = [t \in Ttys |-> IF OwnedBy(t, x) THEN FALSE ELSE starting[t]]
     /\ pending' = [t \in Ttys |-> IF OwnedBy(t, x) THEN FALSE ELSE pending[t]]
@@ -332,7 +427,7 @@ FinishExit(x) ==
                      IF OwnedBy(t, x) /\ launcher[t] = "held"
                      THEN "collected" ELSE launcher[t]]
     /\ UNCHANGED <<inst, crashedInst, owner, alive, rec, shown, early, badInteract,
-                   wrongEnd, phase, lateKid, stuck>>
+                   wrongEnd, phase, lateKid, awayKid, stuck, stranger, wrongSweep>>
 
 Crash(x) ==
     /\ run[x] \in {"on", "exiting"}
@@ -346,7 +441,7 @@ Crash(x) ==
                      IF OwnedBy(t, x) /\ launcher[t] = "held"
                      THEN "collected" ELSE launcher[t]]
     /\ UNCHANGED <<inst, owner, alive, rec, shown, early, badInteract, wrongEnd,
-                   lateKid, stuck>>
+                   lateKid, awayKid, stuck, stranger, wrongSweep>>
 
 \* Kernel PTY hangup plus the launcher's stdin-EOF watchdog once the owner
 \* is gone. Nobody is left to update the record. A process that ignores the
@@ -359,7 +454,7 @@ Hangup(t) ==
     /\ stuck' = [stuck EXCEPT ![t] = FALSE]
     /\ UNCHANGED <<run, inst, crashedInst, owner, rec, shown, starting, pending,
                    returned, early, badInteract, wrongEnd, phase, lateKid,
-                   launcher>>
+                   awayKid, launcher, stranger, wrongSweep>>
 
 \* Resume (or first terminal use) in process x reconciles stale records.
 Reconcile(x, t) ==
@@ -385,10 +480,12 @@ Next ==
     \/ \E x \in Procs, t \in Ttys :
           OpenBegin(x, t) \/ ReturnStart(x, t) \/ Index(x, t) \/ Sync(x, t)
               \/ Interact(x, t) \/ Reconcile(x, t)
-              \/ ExitRecord(x, t) \/ ForkLate(x, t) \/ ExitHangup(x, t)
+              \/ ExitRecord(x, t) \/ ForkLate(x, t) \/ ForkAway(x, t)
+              \/ ExitHangup(x, t)
               \/ ExitKill(x, t)
+              \/ ExitSweep(x, t)
               \/ ReapLauncher(x, t)
-    \/ \E t \in Ttys : EndNatural(t) \/ Hangup(t)
+    \/ \E t \in Ttys : EndNatural(t) \/ Hangup(t) \/ TakePid(t)
     \/ Done
 
 Fairness ==
@@ -396,6 +493,7 @@ Fairness ==
     /\ \A x \in Procs, t \in Ttys : WF_vars(ExitRecord(x, t))
     /\ \A x \in Procs, t \in Ttys : WF_vars(ExitHangup(x, t))
     /\ \A x \in Procs, t \in Ttys : WF_vars(ExitKill(x, t))
+    /\ \A x \in Procs, t \in Ttys : WF_vars(ExitSweep(x, t))
     /\ \A x \in Procs, t \in Ttys : WF_vars(ReapLauncher(x, t))
     /\ \A x \in Procs, t \in Ttys : WF_vars(ReturnStart(x, t))
     /\ \A x \in Procs, t \in Ttys : WF_vars(Index(x, t))
@@ -413,12 +511,13 @@ OrphansOnlyAfterCrash ==
         (alive[t] /\ ~OwnerRunning(t)) => <<owner[t].p, owner[t].i>> \in crashedInst
 
 \* After a normal exit nothing of the terminal holds the PTY, which would keep
-\* its backend from draining: no process started after the exit close recorded
-\* the tree, and not a launcher that went on waiting. A crash can leave a
-\* process that ignores the hangup.
+\* its backend from draining: no process the hangup missed, in the terminal's
+\* session or out of it, also of a terminal that ended by itself, and not a
+\* launcher that went on waiting. A crash can leave a process that ignores the
+\* hangup.
 NoHolderAfterCleanExit ==
     \A t \in Ttys :
-        (~OwnerRunning(t) /\ (lateKid[t] \/ stuck[t]))
+        (~OwnerRunning(t) /\ (lateKid[t] \/ awayKid[t] \/ stuck[t]))
             => <<owner[t].p, owner[t].i>> \in crashedInst
 
 \* While its owner runs, a terminal's session that still holds a process keeps
@@ -439,6 +538,10 @@ NoBadInteract == ~badInteract
 
 \* Reconciliation never ends a terminal owned by another running fx process.
 NoWrongEnd == ~wrongEnd
+
+\* An exit close ends only the processes of its own terminal's session, never
+\* those of a program that took a freed launcher pid.
+NoStrangerSwept == ~wrongSweep
 
 \* No other call of the process indexes a terminal before the start's caller
 \* has: the caller indexes it once, from the start's own result. The name

@@ -9,10 +9,12 @@
 \*   edit {server, change}    `fx mcp add|remove` run outside the session
 \*   lease {}, release {}     `/mcp show NAME` started, and printed its answer
 \*   status {k, who, why, r, e}  the status line, read once it stopped changing
+\*   prompt {}         the first prompt sent (FirstUse); a `/mcp` command's
+\*                     starts are hidden Needs
 \*   quit {}           Ctrl+C twice
-\* Both kinds of change are an Edit of the files. The first frame, a need, a
-\* server the engine gives up on, and the host's reload at a check are
-\* hidden steps: they may happen between records without advancing `i`.
+\* Both kinds of change are an Edit of the files. A need, a server the engine
+\* gives up on, and the host's reload at a check are hidden steps: they may
+\* happen between records without advancing `i`.
 \* `bad` collects the stated safety properties broken on the way; trace.ts
 \* asks whether some complete match keeps them all.
 EXTENDS HostLifecycle, TraceObs, Sequences
@@ -21,7 +23,8 @@ VARIABLES i, bad
 
 Viol ==
     (IF HeldNeverSpawned THEN {} ELSE {"HeldNeverSpawned"}) \cup
-    (IF StartedAfterFirstFrame THEN {} ELSE {"StartedAfterFirstFrame"}) \cup
+    (IF QuietLaunch THEN {} ELSE {"QuietLaunch"}) \cup
+    (IF UnlistedStartedAfterUse THEN {} ELSE {"UnlistedStartedAfterUse"}) \cup
     (IF QuitSignalsEveryServer THEN {} ELSE {"QuitSignalsEveryServer"}) \cup
     (IF RemovedNotRunning THEN {} ELSE {"RemovedNotRunning"}) \cup
     (IF AtMostOneOwner THEN {} ELSE {"AtMostOneOwner"}) \cup
@@ -38,11 +41,11 @@ Step(rec) ==
       [] rec.event = "lease" -> Lease
       [] rec.event = "release" -> \E h \in Hosts : Release(h)
       [] rec.event = "status" -> RefreshStatus /\ shown' = AsLine(rec.data)
+      [] rec.event = "prompt" -> FirstUse
       [] rec.event = "quit" -> Quit
       [] OTHER -> FALSE
 
 Hidden ==
-    \/ FirstFrame
     \/ \E s \in Servers : Need(s)
     \/ \E h \in Hosts, s \in Servers : GiveUp(h, s)
     \/ Reload

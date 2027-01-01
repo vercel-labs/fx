@@ -6,6 +6,10 @@ const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
+const anthropic_messages_protocol = @import("anthropic_messages_protocol.zig");
+const chat_completions_protocol = @import("chat_completions_protocol.zig");
+const error_codes = @import("error_codes.zig");
+const gemini_errors = @import("gemini_errors.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
@@ -16,24 +20,24 @@ const configured_provider = @import("../core/config/configured_provider.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ThinkingLevel = enum { minimal, low, medium, high, xhigh };
 
-pub const Options = struct {
+const Options = struct {
     provider: model_provider.ProviderId,
     thinking_level: ?ThinkingLevel = null,
 };
 
-pub const Error = error{
+const Error = error{
     OutOfMemory,
     InvalidProviderPrompt,
     InvalidModel,
     UnsupportedProviderOption,
     UnsupportedVision,
     UnsupportedResponseFormat,
-    UnsupportedReplay,
     InvalidProviderState,
     ReplayTooLarge,
     UnsupportedToolProvenance,
@@ -69,7 +73,6 @@ pub const Error = error{
     ReadFailed,
 };
 
-const max_history_arguments_bytes: usize = 1024 * 1024;
 const max_error_detail_bytes: usize = 64 * 1024;
 
 fn validate_request(request: stream_provider.RequestData, has_thinking_level: bool) Error!void {
@@ -77,7 +80,7 @@ fn validate_request(request: stream_provider.RequestData, has_thinking_level: bo
     configured_provider.validate_model_id(request.model) catch return error.InvalidModel;
     const options = request.provider_options;
     if (options.reasoning != null and !has_thinking_level) return error.UnsupportedProviderOption;
-    if (options.fast or options.ultrafast or options.prompt_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
+    if (options.fast or options.ultrafast or options.prompt_caching or options.explicit_prefix_caching or options.cache_markers != .none) return error.UnsupportedProviderOption;
     if (options.provider_order.len != 0) return error.UnsupportedProviderOption;
     if (request.response_format) |format| if (format.schema != .object) return error.UnsupportedResponseFormat;
     if (request.verified_images) |images| if (images.len != 0) {
@@ -98,54 +101,13 @@ fn check_json_depth(text: []const u8) Error!void {
     if (json_depth.exceeds(text)) return error.JsonTooDeep;
 }
 
-fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
-    try check_json_depth(text);
-    if (try types.ToolArgumentIntegrity.classifyFunctionInput(alloc, text) != .valid) return error.InvalidToolArguments;
-}
-
-fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
-    defer pending.deinit(alloc);
-    for (messages) |message| {
-        if (message.role == .tool) {
-            const id = message.tool_call_id orelse return error.InvalidToolCallId;
-            const name = pending.get(id) orelse return error.InvalidToolHistory;
-            if (message.tool_name) |tool_name| if (!std.mem.eql(u8, tool_name, name)) return error.InvalidToolHistory;
-            _ = pending.remove(id);
-            continue;
-        }
-        if (pending.count() != 0) return error.InvalidToolHistory;
-        if (message.tool_calls.len > function_tools.max_selected_tools) return error.TooManyTools;
-        for (message.tool_calls) |call| {
-            if (call.provenance != .fx_local or call.provider_result != null) return error.UnsupportedToolProvenance;
-            if (call.id.len == 0 or call.final_identity != .valid) return error.InvalidToolCallId;
-            try function_tools.validate_name(call.name);
-            if (call.arguments_json.len > max_history_arguments_bytes) return error.ArgumentsTooLarge;
-            try validate_arguments(alloc, call.arguments_json);
-            const entry = try pending.getOrPut(alloc, call.id);
-            if (entry.found_existing) return error.InvalidToolHistory;
-            entry.value_ptr.* = call.name;
-        }
-    }
-    if (pending.count() != 0) return error.InvalidToolHistory;
-}
-
 /// Parses one assistant message's replay: the JSON array of `thought` steps
 /// `Reducer.provider_state` wrote, in the reply's order.
 fn parse_replay(alloc: Allocator, raw: []const u8) Error!std.json.Parsed(std.json.Value) {
-    if (raw.len > types.ProviderReplay.max_bytes) return error.ReplayTooLarge;
-    try check_json_depth(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidProviderState,
-    };
-    errdefer parsed.deinit();
-    if (parsed.value != .array or parsed.value.array.items.len == 0) return error.InvalidProviderState;
-    for (parsed.value.array.items) |step| try validate_replay_step(step);
-    return parsed;
+    return anthropic_messages_protocol.parse_replay_array(alloc, raw, validate_replay_step);
 }
 
-fn validate_replay_step(step: std.json.Value) Error!void {
+fn validate_replay_step(step: std.json.Value) error{InvalidProviderState}!void {
     if (step != .object) return error.InvalidProviderState;
     const fields = step.object;
     const kind = fields.get("type") orelse return error.InvalidProviderState;
@@ -186,7 +148,7 @@ pub fn build_request(alloc: Allocator, input: stream_provider.RequestData, optio
     defer if (projected) |messages| alloc.free(messages);
     var request = input;
     request.messages = projected orelse input.messages;
-    try validate_history(alloc, request.messages);
+    try chat_completions_protocol.validate_history(alloc, request.messages);
     var functions = try function_tools.select_functions(alloc, request.tools, request.tool_choice, request.vision_mode);
     defer functions.deinit(alloc);
     var projection = tool_call_ids.Projection.init(alloc, request.messages) catch |err| switch (err) {
@@ -226,7 +188,7 @@ fn write_request(
             try writer.writeAll(",\"parameters\":");
             switch (function.schema) {
                 .builtin => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
-                .dynamic => |schema| try std.json.Stringify.value(schema, .{}, writer),
+                .dynamic => |schema| try text_utils.writeJsonCompact(schema, writer),
             }
             try writer.writeByte('}');
         }
@@ -234,7 +196,7 @@ fn write_request(
     }
     if (request.response_format) |format| {
         try writer.writeAll(",\"response_format\":{\"type\":\"text\",\"mime_type\":\"application/json\",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeByte('}');
     }
     try write_generation_config(writer, request, options, functions.len != 0);
@@ -325,6 +287,14 @@ fn write_user(
     try writer.writeAll("]}");
 }
 
+/// Gemini 3 and newer refuse a function call in history with no signed
+/// thought step before it (HTTP 400 "Function call is missing a
+/// thought_signature"). Calls Gemini did not make, such as another model's
+/// calls shown to the safety reviewer, have no signature, so they carry the
+/// placeholder Google documents for that case
+/// (aistudio.google.com/docs/thought-signatures, FAQ 1).
+const unsigned_calls_thought_step = "{\"type\":\"thought\",\"signature\":\"skip_thought_signature_validator\"}";
+
 fn write_assistant(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -337,7 +307,7 @@ fn write_assistant(
         defer parsed.deinit();
         for (parsed.value.array.items) |step| {
             try write_comma(writer, first);
-            try std.json.Stringify.value(step, .{}, writer);
+            try text_utils.writeJsonCompact(step, writer);
         }
     }
     if (non_empty(message.content)) |text| {
@@ -345,6 +315,10 @@ fn write_assistant(
         try writer.writeAll("{\"type\":\"model_output\",\"content\":[");
         try write_text_block(writer, text);
         try writer.writeAll("]}");
+    }
+    if (message.provider_replay == null and message.tool_calls.len != 0) {
+        try write_comma(writer, first);
+        try writer.writeAll(unsigned_calls_thought_step);
     }
     for (message.tool_calls) |call| {
         try write_comma(writer, first);
@@ -357,6 +331,12 @@ fn write_assistant(
     }
 }
 
+/// Google's limit for a request with inline images, prompt included
+/// (aistudio.google.com/docs/image-understanding).
+pub const max_request_bytes: usize = 20 * 1000 * 1000;
+
+/// A tool's retained images ride inside its result, after its text, except on
+/// a permission denial.
 fn write_tool_result(
     writer: *std.Io.Writer,
     first: *bool,
@@ -371,8 +351,27 @@ fn write_tool_result(
     try write_comma(writer, first);
     try write_json_string(writer, "{\"type\":\"function_result\",\"call_id\":", projection.resolve(call_id));
     try write_json_string(writer, ",\"name\":", name);
-    try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
-    try writer.writeAll("},\"is_error\":");
+    const retained: []const types.ToolImage = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
+    const images = if (function_tools.toolResultDenied(message)) &.{} else retained;
+    if (images.len == 0) {
+        try write_json_string(writer, ",\"result\":{\"content\":", message.content.?);
+        try writer.writeByte('}');
+    } else {
+        try writer.writeAll(",\"result\":[");
+        var first_part = true;
+        if (non_empty(message.content)) |text| {
+            try write_comma(writer, &first_part);
+            try write_text_block(writer, text);
+        }
+        for (images) |image| {
+            try write_comma(writer, &first_part);
+            try write_json_string(writer, "{\"type\":\"image\",\"mime_type\":", image.mime_type);
+            try write_json_string(writer, ",\"data\":", image.data);
+            try writer.writeByte('}');
+        }
+        try writer.writeByte(']');
+    }
+    try writer.writeAll(",\"is_error\":");
     try writer.writeAll(if (is_error) "true" else "false");
     try writer.writeByte('}');
 }
@@ -398,9 +397,9 @@ fn write_comma(writer: *std.Io.Writer, first: *bool) !void {
     first.* = false;
 }
 
-fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
+noinline fn write_json_string(writer: *std.Io.Writer, prefix: []const u8, value: []const u8) !void {
     try writer.writeAll(prefix);
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 fn write_text_block(writer: *std.Io.Writer, text: []const u8) !void {
@@ -414,7 +413,7 @@ fn write_image_block(writer: *std.Io.Writer, media_type: []const u8, bytes: []co
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}");
@@ -425,9 +424,10 @@ fn non_empty(text: ?[]const u8) ?[]const u8 {
     return if (value.len == 0) null else value;
 }
 
-pub const Limits = struct {
-    /// One event's data, and all wire between two dispatched events.
-    event_bytes: usize = 1024 * 1024,
+const Limits = struct {
+    /// One event's data, and all wire between two dispatched events. An image
+    /// a model makes arrives whole in one event.
+    event_bytes: usize = 24 * 1024 * 1024,
     total_wire_bytes: usize = 32 * 1024 * 1024,
     events: usize = 100_000,
     /// Steps of every type, known or not.
@@ -443,12 +443,7 @@ pub const Limits = struct {
 
 /// What one event adds for presentation. Slices borrow reducer storage until
 /// the next accept, finish, or deinit.
-const Deltas = struct {
-    content: ?[]const u8 = null,
-    reasoning: ?[]const u8 = null,
-    tool_started: ?struct { id: []const u8, name: []const u8 } = null,
-    tool_input: ?[]const u8 = null,
-};
+const Deltas = anthropic_messages_protocol.Deltas;
 
 const Step = struct {
     kind: enum { model_output, thought, function_call, ignored },
@@ -499,15 +494,14 @@ const Thought = struct {
     signature: std.ArrayList(u8) = .empty,
 };
 
-const Stop = struct {
-    reason: types.ProviderFinishReason,
-    raw: types.ProviderFinishRaw,
-};
+const Stop = anthropic_messages_protocol.Stop;
 
 const Failure = struct {
     kind: stream_provider.FailureKind,
-    /// Owned: the error event or failed interaction payload as sent.
+    /// Owned: the error event or failed interaction payload as sent. It can
+    /// quote the key, and only the caller masks it, so a drop wipes it.
     detail: []u8,
+    image_refusal: stream_provider.ImageRefusal,
 };
 
 const Counts = struct {
@@ -534,6 +528,8 @@ const Reducer = struct {
     counts: Counts = .{},
     stop: ?Stop = null,
     failure: ?Failure = null,
+    /// The reply holds an image, sound, or video, which fx drops.
+    dropped_media: bool = false,
     phase: enum { initial, streaming, completed, done, failed, closed } = .initial,
     event_count: usize = 0,
     json_bytes: usize = 0,
@@ -564,7 +560,7 @@ const Reducer = struct {
         self.thoughts.deinit(self.alloc);
         self.content.deinit(self.alloc);
         if (self.generation_id) |id| self.alloc.free(id);
-        if (self.failure) |failure| self.alloc.free(failure.detail);
+        if (self.failure) |failure| secret.zeroAndFree(self.alloc, failure.detail);
         self.* = undefined;
     }
 
@@ -583,7 +579,10 @@ const Reducer = struct {
             return .{};
         }
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the event type
+        // says it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DuplicateField => return error.InvalidEvent,
             else => return error.MalformedInteractionsEvent,
@@ -661,7 +660,7 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .thought, .slot = self.thoughts.items.len - 1 });
         const part = &self.thoughts.items[self.thoughts.items.len - 1];
         if (non_null(step, "signature")) |value| _ = try self.append_reasoning(&part.signature, try string(value));
-        return .{ .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
+        return .{ .reasoning_started = true, .reasoning = try self.append_step_text_parts(step, "summary", &part.summary, true) };
     }
 
     fn append_step_text_parts(
@@ -677,7 +676,10 @@ const Reducer = struct {
         for (value.array.items) |item| {
             const fields = try object(item);
             const item_type = try string(fields.get("type") orelse return error.InvalidEvent);
-            if (!std.mem.eql(u8, item_type, "text")) continue;
+            if (!std.mem.eql(u8, item_type, "text")) {
+                if (is_media(item_type)) self.dropped_media = true;
+                continue;
+            }
             const text = try string(fields.get("text") orelse return error.InvalidEvent);
             _ = if (reasoning) try self.append_reasoning(destination, text) else try self.append_text(text);
         }
@@ -707,7 +709,8 @@ const Reducer = struct {
         self.steps.appendAssumeCapacity(.{ .kind = .function_call, .slot = self.tools.items.len });
         self.tools.appendAssumeCapacity(tool);
         const stored = &self.tools.items[self.tools.items.len - 1];
-        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.? } };
+        if (stored.name.?.len == 0) return .{};
+        return .{ .tool_started = .{ .id = stored.id.?, .name = stored.name.?, .arguments_json = stored.start_input } };
     }
 
     fn tool_source_id(self: *const Reducer, value: ?std.json.Value) Error!?[]const u8 {
@@ -737,7 +740,10 @@ const Reducer = struct {
             .{ "thought_signature", .thought_signature },
             .{ "arguments_delta", .arguments_delta },
         });
-        const delta_kind = delta_kinds.get(kind) orelse return .{};
+        const delta_kind = delta_kinds.get(kind) orelse {
+            if (is_media(kind)) self.dropped_media = true;
+            return .{};
+        };
         if (step.kind == .ignored) return .{};
         switch (delta_kind) {
             .text => {
@@ -750,7 +756,11 @@ const Reducer = struct {
                 const partial = try string(delta.get("arguments") orelse return error.InvalidEvent);
                 const start = tool.arguments.items.len;
                 try append_bounded(self.alloc, &tool.arguments, partial, self.limits.arguments_bytes, error.ArgumentsTooLarge);
-                return .{ .tool_input = if (partial.len == 0) null else tool.arguments.items[start..] };
+                if (partial.len == 0) return .{};
+                return .{
+                    .tool_input = tool.arguments.items[start..],
+                    .tool_input_progress = if (tool.name.?.len > 0) .{ .id = tool.id.?, .arguments = tool.arguments.items } else null,
+                };
             },
             .thought_signature => {
                 if (step.kind != .thought) return error.InvalidEvent;
@@ -809,7 +819,7 @@ const Reducer = struct {
         if (non_null(interaction, "usage")) |usage| try self.accept_usage(usage);
         const status = try string(interaction.get("status") orelse return error.InvalidEvent);
         if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "cancelled")) {
-            try self.set_failure(.provider_error, data);
+            try self.set_failure(.provider_error, data, first_error(interaction));
             return;
         }
         const finish_reasons = std.StaticStringMap(types.ProviderFinishReason).initComptime(.{
@@ -832,20 +842,38 @@ const Reducer = struct {
     }
 
     fn accept_error(self: *Reducer, data: []const u8, root: std.json.ObjectMap) Error!void {
-        const kind = if (error_code(root)) |code| failure_kind(code) else .provider_error;
-        try self.set_failure(kind, data);
+        const kind = if (cause_text(non_null(root, "error"), "code")) |code| failure_kind(code) else .provider_error;
+        try self.set_failure(kind, data, non_null(root, "error"));
     }
 
-    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8) Allocator.Error!void {
-        const detail = try self.alloc.dupe(u8, if (data.len > max_error_detail_bytes) "Provider error details exceeded the local limit" else data);
-        self.failure = .{ .kind = kind, .detail = detail };
+    fn set_failure(self: *Reducer, kind: stream_provider.FailureKind, data: []const u8, cause: ?std.json.Value) Allocator.Error!void {
+        const message = cause_text(cause, "message") orelse "";
+        const too_long = gemini_errors.namesContextOverflow(message);
+        // Copied first: a failed copy must leave no half-set failure.
+        const detail = try self.alloc.dupe(u8, if (too_long)
+            context_overflow_message
+        else if (data.len > max_error_detail_bytes)
+            "Provider error details exceeded the local limit"
+        else
+            data);
+        self.failure = .{
+            .kind = if (too_long) .invalid_request else kind,
+            .detail = detail,
+            .image_refusal = if (too_long) .other_cause else gemini_errors.imageRefusal(cause_text(cause, "code"), message),
+        };
         self.phase = .failed;
     }
 
     fn final_usage(self: *const Reducer) types.Usage {
+        // Gemini counts thought tokens apart from `total_output_tokens`;
+        // `types.Usage` counts them in the output, as every other route does.
+        const output: ?u64 = if (self.counts.output) |visible|
+            visible +| (self.counts.reasoning orelse 0)
+        else
+            self.counts.reasoning;
         return .{
             .input_tokens = self.counts.input,
-            .output_tokens = self.counts.output,
+            .output_tokens = output,
             .cache_read_tokens = self.counts.cache_read,
             .reasoning_tokens = self.counts.reasoning,
         };
@@ -888,7 +916,7 @@ const Reducer = struct {
                 const failure = self.failure.?;
                 self.failure = null;
                 self.phase = .closed;
-                return .{ .failed = .{ .kind = failure.kind, .detail = failure.detail, .ownership = .owned } };
+                return .{ .failed = .{ .kind = failure.kind, .detail = failure.detail, .image_refusal = failure.image_refusal, .ownership = .owned } };
             },
             .completed, .done => {},
             .initial, .streaming => return error.IncompleteStream,
@@ -939,6 +967,7 @@ const Reducer = struct {
                 .generation_id = generation_id,
                 .finish_reason = reason,
                 .finish_reason_raw = stop.raw,
+                .only_media = self.dropped_media and content == null and owned_calls.len == 0,
                 .usage = self.final_usage(),
                 .provider_state_json = state,
             },
@@ -947,37 +976,42 @@ const Reducer = struct {
     }
 };
 
-fn error_code(root: std.json.ObjectMap) ?[]const u8 {
-    const value = non_null(root, "error") orelse return null;
-    if (value != .object) return null;
-    const code = non_null(value.object, "code") orelse return null;
-    return if (code == .string) code.string else null;
+/// Worded as `stream_provider.isContextOverflow` reads it, so the turn makes
+/// the conversation shorter and goes on.
+pub const context_overflow_message = "Gemini request exceeds the context window.";
+
+/// The first of a failed interaction's `errors`.
+fn first_error(interaction: std.json.ObjectMap) ?std.json.Value {
+    const errors = non_null(interaction, "errors") orelse return null;
+    if (errors != .array or errors.array.items.len == 0) return null;
+    return errors.array.items[0];
+}
+
+/// Whether a reply part holds an image, sound, or video, which fx has no use
+/// for (aistudio.google.com/docs/streaming).
+fn is_media(kind: []const u8) bool {
+    for ([_][]const u8{ "image", "audio", "video" }) |media| if (std.mem.eql(u8, media, kind)) return true;
+    return false;
+}
+
+/// The text under `key` in an error object of the stream.
+fn cause_text(cause: ?std.json.Value, key: []const u8) ?[]const u8 {
+    const fields = cause orelse return null;
+    if (fields != .object) return null;
+    const value = fields.object.get(key) orelse return null;
+    return if (value == .string) value.string else null;
 }
 
 fn failure_kind(code: []const u8) stream_provider.FailureKind {
-    const kinds = std.StaticStringMap(stream_provider.FailureKind).initComptime(.{
-        .{ "invalid_request", .invalid_request },
-        .{ "invalid_argument", .invalid_request },
-        .{ "unauthenticated", .unauthorized },
-        .{ "unauthorized", .unauthorized },
-        .{ "permission_denied", .forbidden },
-        .{ "forbidden", .forbidden },
-        .{ "request_too_large", .request_too_large },
-        .{ "payload_too_large", .request_too_large },
-        .{ "rate_limit_exceeded", .rate_limited },
-        .{ "resource_exhausted", .rate_limited },
-        .{ "too_many_requests", .rate_limited },
-        .{ "internal_error", .server_error },
-        .{ "internal", .server_error },
-        .{ "server_error", .server_error },
-        .{ "bad_gateway", .bad_gateway },
-        .{ "service_unavailable", .unavailable },
-        .{ "unavailable", .unavailable },
-        .{ "overloaded", .unavailable },
-        .{ "gateway_timeout", .gateway_timeout },
-        .{ "deadline_exceeded", .gateway_timeout },
-    });
-    return kinds.get(code) orelse .provider_error;
+    return error_codes.kindOf(code) orelse .provider_error;
+}
+
+test "a Gemini error code reads as the same failure as other providers' codes" {
+    try std.testing.expectEqual(stream_provider.FailureKind.unavailable, failure_kind("unavailable"));
+    try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure_kind("overloaded_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.gateway_timeout, failure_kind("timeout_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, failure_kind("authentication_error"));
+    try std.testing.expectEqual(stream_provider.FailureKind.provider_error, failure_kind("something_new"));
 }
 
 fn object(value: std.json.Value) Error!std.json.ObjectMap {
@@ -993,50 +1027,23 @@ fn non_null(fields: std.json.ObjectMap, key: []const u8) ?std.json.Value {
     return if (value == .null) null else value;
 }
 
-fn integer(value: std.json.Value) Error!i64 {
-    return switch (value) {
-        .integer => value.integer,
-        .number_string => std.fmt.parseInt(i64, value.number_string, 10) catch error.InvalidEvent,
-        else => error.InvalidEvent,
-    };
-}
-
 fn index_value(value: std.json.Value) Error!usize {
-    return std.math.cast(usize, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(usize, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn token_count(fields: std.json.ObjectMap, key: []const u8) Error!?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, try integer(value)) orelse error.InvalidEvent;
+    return std.math.cast(u64, try anthropic_messages_protocol.integer(value)) orelse error.InvalidEvent;
 }
 
 fn detail_count(fields: std.json.ObjectMap, key: []const u8) ?u64 {
     const value = non_null(fields, key) orelse return null;
-    return std.math.cast(u64, integer(value) catch return null);
+    return std.math.cast(u64, anthropic_messages_protocol.integer(value) catch return null);
 }
 
 fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []const u8, limit: usize, failure: Error) Error!void {
     if (text.len > limit - destination.items.len) return failure;
     try destination.appendSlice(alloc, text);
-}
-
-fn emit(sink: stream_provider.EventSink, deltas: Deltas, cancel_flag: *const std.atomic.Value(bool)) Error!void {
-    if (deltas.tool_started) |tool| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_started = .{ .id = tool.id, .name = tool.name } });
-    }
-    if (deltas.reasoning) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .reasoning_delta = text });
-    }
-    if (deltas.content) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .content_delta = text });
-    }
-    if (deltas.tool_input) |text| {
-        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-        sink.emit(.{ .tool_input_delta = text });
-    }
 }
 
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
@@ -1072,7 +1079,7 @@ pub fn consume_stream(
             return error.IncompleteStream;
         };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
-        if (events) |sink| try emit(sink, deltas, cancel_flag);
+        if (events) |sink| try anthropic_messages_protocol.emit(sink, deltas, cancel_flag);
         if (reducer.phase == .done or reducer.phase == .failed) return reducer.finish(cancel_flag.load(.seq_cst));
     }
 }
@@ -1111,17 +1118,17 @@ const test_completed =
 const test_done = "[DONE]";
 
 const test_functions = [_]model_tool_schema.FunctionSchema{
-    .{ .name = "read_file", .description = "Read a file.", .input_schema = .{
+    .{ .name = "read_file", .description = "Read a file.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "path", .json_type = .string }},
         .required = &.{"path"},
         .additional_properties = false,
-    } },
-    .{ .name = "shell", .description = "Run a command.", .input_schema = .{
+    }) },
+    .{ .name = "shell", .description = "Run a command.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "request", .json_type = .object, .shape = &.{ .object = &.{
             .properties = &.{.{ .name = "command", .json_type = .string }},
             .required = &.{"command"},
         } } }},
-    } },
+    }) },
 };
 
 fn test_request() stream_provider.RequestData {
@@ -1156,6 +1163,8 @@ const Recorder = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tool_input: std.ArrayList(u8) = .empty,
     started: std.ArrayList(u8) = .empty,
+    /// The name of each event, in order, such as `reasoning_started;content_delta;`.
+    kinds: std.ArrayList(u8) = .empty,
     failed: bool = false,
 
     fn sink(self: *Recorder) stream_provider.EventSink {
@@ -1164,6 +1173,9 @@ const Recorder = struct {
 
     fn emit_event(context: *anyopaque, event: stream_provider.Event) void {
         const self: *Recorder = @ptrCast(@alignCast(context));
+        self.kinds.print(self.alloc, "{s};", .{@tagName(event)}) catch {
+            self.failed = true;
+        };
         self.record(event) catch {
             self.failed = true;
         };
@@ -1175,7 +1187,7 @@ const Recorder = struct {
             .reasoning_delta => |text| try self.reasoning.appendSlice(self.alloc, text),
             .tool_input_delta => |text| try self.tool_input.appendSlice(self.alloc, text),
             .tool_started => |tool| try self.started.print(self.alloc, "{s}:{s};", .{ tool.id, tool.name }),
-            .tool_input_progress => {},
+            .tool_input_progress, .provider_tool_result, .reasoning_started => {},
         }
     }
 
@@ -1184,6 +1196,7 @@ const Recorder = struct {
         self.reasoning.deinit(self.alloc);
         self.tool_input.deinit(self.alloc);
         self.started.deinit(self.alloc);
+        self.kinds.deinit(self.alloc);
     }
 };
 
@@ -1270,6 +1283,76 @@ test "gemini interactions writes tools and tool_choice inside generation_config"
     try std.testing.expectError(error.RequiredToolMissing, build_request(alloc, missing, .{ .provider = .google }));
 }
 
+test "gemini interactions puts the skip signature before function calls Gemini did not sign" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "run pwd" },
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+                .{ .id = "call_2", .name = "shell", .arguments_json = "{\"request\":{\"command\":\"pwd\"}}" },
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "file text", .tool_result_status = .success },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "shell", .content = "/tmp", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "thought", "function_call", "function_call", "function_result", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("skip_thought_signature_validator", steps[1].object.get("signature").?.string);
+    try std.testing.expectEqual(@as(usize, 2), steps[1].object.count());
+}
+
+test "gemini interactions adds no thought step to a text-only turn without replay" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .content = "Hello." },
+        .{ .role = .user, .content = "again" },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "model_output", "user_input" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+}
+
+test "gemini interactions drops another model's replay and puts the skip signature between its prose and calls" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    // A turn another model wrote before the session switched to Gemini: its
+    // replay cannot go to Google, so its calls have no signature.
+    const other_model_state = "[{\"type\":\"thought\",\"signature\":\"sig-from-other-model\"}]";
+    request.messages = &.{
+        .{ .role = .user, .content = "read a" },
+        .{
+            .role = .assistant,
+            .content = "Reading a first.",
+            .provider_replay = .{ .source = .{ .provider = .google, .model = "gemini-3.5-flash-lite" }, .parts_json = other_model_state },
+            .tool_calls = &.{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }},
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "file text", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    try std.testing.expect(std.mem.find(u8, body.bytes, "sig-from-other-model") == null);
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "model_output", "thought", "function_call", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("Reading a first.", steps[1].object.get("content").?.array.items[0].object.get("text").?.string);
+    try expect_keys(steps[2].object, &.{ "type", "signature" });
+    try std.testing.expectEqualStrings("skip_thought_signature_validator", steps[2].object.get("signature").?.string);
+    try std.testing.expectEqualStrings("call_1", steps[3].object.get("id").?.string);
+}
+
 test "gemini interactions serializes replay thoughts, model_output, function_call, and function_result in order" {
     const alloc = std.testing.allocator;
     const provider: model_provider.ProviderId = .google;
@@ -1323,6 +1406,164 @@ test "gemini interactions serializes replay thoughts, model_output, function_cal
     try std.testing.expectEqualStrings("shell", steps[6].object.get("name").?.string);
     try std.testing.expectEqualStrings("boom", steps[6].object.get("result").?.object.get("content").?.string);
     try std.testing.expect(steps[6].object.get("is_error").?.bool);
+}
+
+test "gemini interactions puts a tool's images in its result, after the text, unless the call was denied" {
+    const alloc = std.testing.allocator;
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast("aGVsbG8="), .mime_type = @constCast("image/png") },
+        .{ .data = @constCast("d29ybGQ="), .mime_type = @constCast("image/webp") },
+    };
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "read them" },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "call_1", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_2", .name = "read_file", .arguments_json = "{}" },
+            .{ .id = "call_3", .name = "read_file", .arguments_json = "{}" },
+        } },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "two images", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = &images } },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "read_file", .content = "", .tool_result_status = .success, .tool_result_memory = .{ .tool_images = images[0..1] } },
+        .{ .role = .tool, .tool_call_id = "call_3", .tool_name = "read_file", .content = denial, .tool_result_status = .failure, .tool_result_memory = .{ .tool_images = &images } },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const results = steps[steps.len - 3 ..];
+    const parts = results[0].object.get("result").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), parts.len);
+    try std.testing.expectEqualStrings("two images", parts[0].object.get("text").?.string);
+    for (images, parts[1..]) |image, part| {
+        try expect_keys(part.object, &.{ "type", "mime_type", "data" });
+        try std.testing.expectEqualStrings("image", part.object.get("type").?.string);
+        try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+        try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+    }
+    try std.testing.expectEqual(@as(usize, 1), results[1].object.get("result").?.array.items.len);
+    try std.testing.expectEqualStrings(denial, results[2].object.get("result").?.object.get("content").?.string);
+}
+
+const gemini_tool_images_buffer_bytes = 512;
+
+/// Random results of parallel calls, each with random images, go through the
+/// image check and into a request. Each result keeps its call, its text, and in
+/// order the images Google takes, and a denied call keeps none.
+fn fuzzToolImages(_: void, smith: *std.testing.Smith) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw_buf: [gemini_tool_images_buffer_bytes]u8 = undefined;
+    const raw = raw_buf[0..smith.slice(&raw_buf)];
+    const denial = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}";
+    const request_image_budget = @import("../core/agent/runtime/request_image_budget.zig");
+    const limits = @import("vercel_model_policy.zig").geminiStudioImageLimits("gemini-4-hydrogen");
+    const image_data = @import("../core/images/image_data.zig");
+    const known = [_][]const u8{ "image/png", "image/jpeg", "image/webp", "image/gif", "IMAGE/PNG", "" };
+    const png = image_data.testPngHeader(2, 3);
+    const headers = [_][]const u8{ &png, "GIF89a\x01\x00\x01\x00", "" };
+
+    const Result = struct { text: []const u8, denied: bool, taken: []const types.ToolImage };
+    var results: [3]Result = undefined;
+    const count = smith.valueRangeAtMost(u8, 1, results.len);
+    var calls: [results.len]types.ToolCall = undefined;
+    var messages: [results.len + 2]types.ChatMessage = undefined;
+    for (results[0..count], calls[0..count], messages[2..][0..count], 0..) |*result, *call, *message, at| {
+        call.* = .{ .id = try arena.print("call_{d}", .{at}), .name = "read_file", .arguments_json = "{}" };
+        const images = try arena.alloc(types.ToolImage, smith.valueRangeAtMost(u8, 0, 3));
+        var taken: std.ArrayList(types.ToolImage) = .empty;
+        for (images) |*image| {
+            const from = smith.valueRangeAtMost(u16, 0, @intCast(raw.len));
+            const pick = smith.valueRangeAtMost(u8, 0, known.len);
+            const header = headers[smith.valueRangeLessThan(u8, 0, headers.len)];
+            const bytes = try std.mem.concat(arena, u8, &.{ header, raw[from..] });
+            const encoder = std.base64.standard.Encoder;
+            const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+            _ = encoder.encode(data, bytes);
+            image.* = .{
+                .data = data,
+                // Another tool's server names the type, so it can be any text.
+                .mime_type = try arena.dupe(u8, if (pick < known.len) known[pick] else try arena.print("{f}", .{std.unicode.fmtUtf8(raw[from..])})),
+            };
+            const dimensions = image_data.encodedImageDimensions(data) orelse continue;
+            if (dimensions.exceeds(limits.max_dimension_px)) continue;
+            for (known[0..3]) |name| if (std.mem.eql(u8, name, image.mime_type)) try taken.append(arena, image.*);
+        }
+        const failed = smith.boolWeighted(1, 1);
+        // A tool that worked can return a denial's text too.
+        const denial_text = smith.boolWeighted(3, 1);
+        const denied = failed and denial_text;
+        const text = if (denial_text) denial else try arena.print("{f}", .{std.unicode.fmtUtf8(raw)});
+        result.* = .{ .text = text, .denied = denied, .taken = taken.items };
+        message.* = .{
+            .role = .tool,
+            .tool_call_id = call.id,
+            .tool_name = "read_file",
+            .content = text,
+            .tool_result_status = if (failed) .failure else .success,
+            .tool_result_memory = .{ .tool_images = images },
+        };
+    }
+    messages[0] = .{ .role = .user, .content = "read them" };
+    messages[1] = .{ .role = .assistant, .tool_calls = calls[0..count] };
+
+    var request = test_tool_request();
+    var cache: @import("../core/images/image_attachments.zig").AttachmentDimensionCache = .empty;
+    request.messages = (try request_image_budget.projectNativeImages(arena, arena, &cache, messages[0 .. count + 2], limits, null, 4096)).messages;
+    var body = try build_parsed(std.testing.allocator, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    for (results[0..count], calls[0..count], steps[steps.len - count ..]) |result, call, step| {
+        try std.testing.expectEqualStrings(call.id, step.object.get("call_id").?.string);
+        const content = step.object.get("result").?;
+        if (result.denied or result.taken.len == 0) {
+            try std.testing.expect(std.mem.endsWith(u8, content.object.get("content").?.string, result.text));
+            continue;
+        }
+        const parts = content.array.items;
+        const texts = parts.len - result.taken.len;
+        try std.testing.expect(texts <= 1);
+        if (texts == 1) try std.testing.expect(std.mem.endsWith(u8, parts[0].object.get("text").?.string, result.text));
+        for (result.taken, parts[texts..]) |image, part| {
+            try std.testing.expectEqualStrings(image.mime_type, part.object.get("mime_type").?.string);
+            try std.testing.expectEqualStrings(image.data, part.object.get("data").?.string);
+        }
+    }
+}
+
+test "a tool's images reach a Gemini request whole, in order, and only of a type Google takes" {
+    // Two calls: one with a PNG and a GIF, and one that failed with a denial's text, a GIF, and a PNG.
+    const reads: []const []const @import("fuzz_seed").Read = &.{
+        &.{},
+        &.{
+            .{ .int = 2 },
+            // Each image: where its bytes start, its type, and its header.
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 2 },
+            .{ .int = 0 },
+            .{ .int = 3 },
+            .{ .int = 1 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 0 },
+            .{ .int = 1 },
+            .{ .int = 1 },
+        },
+    };
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "an image", "\xff\"\\\n\x00" }, reads);
+    try std.testing.fuzz({}, fuzzToolImages, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_tool_images.*) });
+}
+
+test "every saved input of the gemini_tool_images fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_tool_images, gemini_tool_images_buffer_bytes);
 }
 
 test "gemini interactions serializes user images and verified snapshots" {
@@ -1474,10 +1715,126 @@ test "gemini interactions consume_stream streams text deltas and maps usage" {
         try std.testing.expectEqualStrings("completed", completion.finish_reason_raw.slice());
         try std.testing.expect(completion.provider_state_json == null);
         try std.testing.expectEqual(@as(?u64, 11), completion.usage.input_tokens);
-        try std.testing.expectEqual(@as(?u64, 7), completion.usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, 27), completion.usage.output_tokens);
         try std.testing.expectEqual(@as(?u64, 4), completion.usage.cache_read_tokens);
         try std.testing.expectEqual(@as(?u64, null), completion.usage.cache_write_tokens);
         try std.testing.expectEqual(@as(?u64, 20), completion.usage.reasoning_tokens);
+    }
+}
+
+test "gemini interactions usage counts thought tokens once in the output, across step.stop and the final count" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, stop: []const u8, completed: []const u8, output: ?u64, reasoning: ?u64 };
+    const cases = [_]Case{
+        .{ .name = "output and thoughts", .stop = test_stop_0, .completed = test_completed, .output = 27, .reasoning = 20 },
+        .{
+            .name = "thoughts only",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_thought_tokens":20}}}
+            ,
+            .output = 20,
+            .reasoning = 20,
+        },
+        .{
+            .name = "output only",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":7}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .name = "no output or thought count",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_input_tokens":5}}}
+            ,
+            .output = null,
+            .reasoning = null,
+        },
+        .{
+            .name = "a negative thought count",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":-3}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .name = "a thought count that is a string",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":"many"}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+        .{
+            .name = "thoughts on step.stop, output on the final count",
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .name = "the same thought count on both events",
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":5}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .name = "step.stop with output and thoughts",
+            .stop =
+            \\{"event_type":"step.stop","index":0,"usage":{"total_output_tokens":3,"total_thought_tokens":5}}
+            ,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7}}}
+            ,
+            .output = 12,
+            .reasoning = 5,
+        },
+        .{
+            .name = "a null thought count",
+            .stop = test_stop_0,
+            .completed =
+            \\{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"completed","usage":{"total_output_tokens":7,"total_thought_tokens":null}}}
+            ,
+            .output = 7,
+            .reasoning = null,
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(alloc);
+        for ([_][]const u8{ test_created, test_text_start, test_text_delta, case.stop, case.completed, test_done }) |event| {
+            try wire.appendSlice(alloc, "data: ");
+            try wire.appendSlice(alloc, event);
+            try wire.appendSlice(alloc, "\n\n");
+        }
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire.items);
+        var source = fixed.limited(.unlimited, &buffer);
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        const cancelled = std.atomic.Value(bool).init(false);
+        var result = try consume_stream(alloc, &source.interface, test_request(), .{}, recorder.sink(), &cancelled, null);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqual(case.output, usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
     }
 }
 
@@ -1559,6 +1916,71 @@ test "gemini interactions consume_stream saves thought steps in order and round-
     try std.testing.expectEqualStrings("model_output", steps[3].object.get("type").?.string);
 }
 
+test "gemini interactions reasoning start: a thought step with only a signature says so before the answer" {
+    const alloc = std.testing.allocator;
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"thought"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"sig-0"}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Answer."}}
+        ,
+        \\{"event_type":"step.stop","index":1}
+        ,
+        test_completed,
+        test_done,
+    });
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var result = try test_consume(alloc, wire, test_request(), recorder.sink());
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorder.failed);
+    try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorder.kinds.items);
+    try std.testing.expectEqualStrings("", recorder.reasoning.items);
+}
+
+test "gemini interactions reasoning start: a cancel before a thought step's start ends the stream with no start" {
+    const alloc = std.testing.allocator;
+    // The start checks the cancel flag before it reaches the sink, as every event does.
+    {
+        var recorder: Recorder = .{ .alloc = alloc };
+        defer recorder.deinit();
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Cancelled, anthropic_messages_protocol.emit(recorder.sink(), .{ .reasoning_started = true }, &cancelled));
+        try std.testing.expectEqualStrings("", recorder.kinds.items);
+    }
+    const Canceller = struct {
+        recorder: *Recorder,
+        flag: *std.atomic.Value(bool),
+        fn emit_event(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            Recorder.emit_event(self.recorder, event);
+            if (event == .content_delta) self.flag.store(true, .seq_cst);
+        }
+    };
+    var recorder: Recorder = .{ .alloc = alloc };
+    defer recorder.deinit();
+    var flag = std.atomic.Value(bool).init(false);
+    var canceller: Canceller = .{ .recorder = &recorder, .flag = &flag };
+    const wire = sse_wire(&.{
+        test_created,
+        \\{"event_type":"step.start","index":0,"step":{"type":"model_output"}}
+        ,
+        \\{"event_type":"step.delta","index":0,"delta":{"type":"text","text":"Answer."}}
+        ,
+        test_stop_0,
+        \\{"event_type":"step.start","index":1,"step":{"type":"thought"}}
+        ,
+    });
+    var source = std.Io.Reader.fixed(wire);
+    try std.testing.expectError(error.Cancelled, consume_stream(alloc, &source, test_request(), .{}, .{ .context = &canceller, .emit_fn = Canceller.emit_event }, &flag, null));
+    try std.testing.expectEqualStrings("content_delta;", recorder.kinds.items);
+}
+
 test "gemini interactions consume_stream assembles function call from arguments_delta and requires_action" {
     const alloc = std.testing.allocator;
     const wire = sse_wire(&.{
@@ -1613,12 +2035,13 @@ test "gemini interactions consume_stream handles incomplete status" {
 
 test "gemini interactions consume_stream fails on error event or failed status without partial output" {
     const alloc = std.testing.allocator;
-    for ([_]struct { event: []const u8, kind: stream_provider.FailureKind }{
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
-        .{ .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
-        .{ .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
+    for ([_]struct { name: []const u8, event: []const u8, kind: stream_provider.FailureKind }{
+        .{ .name = "a gateway timeout", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"gateway_timeout\",\"message\":\"Timeout\"}}", .kind = .gateway_timeout },
+        .{ .name = "a rate limit", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow\"}}", .kind = .rate_limited },
+        .{ .name = "a missing model", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"Missing\"}}", .kind = .provider_error },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\"}}", .kind = .provider_error },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const wire = try test_wire(alloc, &.{ test_created, test_text_start, test_text_delta, case.event, test_done });
         defer alloc.free(wire);
         var result = try test_consume(alloc, wire, test_request(), null);
@@ -1629,15 +2052,56 @@ test "gemini interactions consume_stream fails on error event or failed status w
     }
 }
 
+test "gemini interactions consume_stream wipes the frame and parse of an error event that quotes the key, read in small pieces" {
+    // Read a few bytes at a time, the event's lines grow in the framing's
+    // buffers, and each block a growth gives back holds part of the key.
+    const quoting_error = "event: error\ndata: {\"event_type\":\"error\",\"error\":{\"message\":\"refused SECRET_MARK\",\ndata: \"code\":\"unauthenticated\"}}\n\n";
+    const wire = comptime sse_wire(&.{test_created}) ++ quoting_error;
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        const cancelled = std.atomic.Value(bool).init(false);
+        var result = try consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null);
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        // The caller masks the detail and gives it back wiped (`google_gemini.zig` finishConsumedStream).
+        secret.zeroAndFree(scan.allocator(), result.failed.detail.?);
+        result.failed.detail = null;
+        result.deinit(scan.allocator());
+        try scan.expectWiped();
+    }
+}
+
+test "gemini interactions reducer wipes the unmasked detail of an error that a late cancel drops" {
+    // A cancel between the failing event and `finish` leaves the detail,
+    // the event as sent, for `deinit` to give back.
+    for ([_]struct { name: []const u8, event: []const u8 }{
+        .{ .name = "an error event", .event = "{\"event_type\":\"error\",\"error\":{\"code\":\"unauthenticated\",\"message\":\"refused SECRET_MARK\"}}" },
+        .{ .name = "a failed status", .event = "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"failed\",\"error\":{\"message\":\"refused SECRET_MARK\"}}}" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const event = case.event;
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var reducer = try Reducer.init(scan.allocator(), test_request(), .{});
+        try test_accept(&reducer, test_created);
+        try test_accept(&reducer, event);
+        try std.testing.expectError(error.Cancelled, reducer.finish(true));
+        reducer.deinit();
+        try scan.expectWiped();
+    }
+}
+
 test "gemini interactions consume_stream rejects closed or incomplete stream and stops at DONE" {
     const alloc = std.testing.allocator;
-    for ([_][]const []const u8{
-        &.{},
-        &.{test_created},
-        &.{ test_created, test_text_start, test_text_delta, test_stop_0 },
-        &.{ test_created, test_done },
-    }) |events| {
-        const wire = try test_wire(alloc, events);
+    for ([_]struct { name: []const u8, events: []const []const u8 }{
+        .{ .name = "no events", .events = &.{} },
+        .{ .name = "created only", .events = &.{test_created} },
+        .{ .name = "a step and no completion", .events = &.{ test_created, test_text_start, test_text_delta, test_stop_0 } },
+        .{ .name = "created, then DONE", .events = &.{ test_created, test_done } },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(error.IncompleteStream, test_consume(alloc, wire, test_request(), null));
     }
@@ -1652,18 +2116,19 @@ test "gemini interactions consume_stream rejects closed or incomplete stream and
 
 test "gemini interactions consume_stream rejects delta before step.start and out-of-range index" {
     const alloc = std.testing.allocator;
-    for ([_]struct { events: []const []const u8, failure: Error }{
-        .{ .events = &.{"not json"}, .failure = error.MalformedInteractionsEvent },
-        .{ .events = &.{"[]"}, .failure = error.InvalidEvent },
-        .{ .events = &.{test_text_start}, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_created }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_start, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"x\"}}" }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"read_file\"}}", test_text_delta }, .failure = error.InvalidEvent },
-        .{ .events = &.{ test_created, test_completed, test_completed }, .failure = error.InvalidEvent },
+    for ([_]struct { name: []const u8, events: []const []const u8, failure: Error }{
+        .{ .name = "not JSON", .events = &.{"not json"}, .failure = error.MalformedInteractionsEvent },
+        .{ .name = "a JSON array", .events = &.{"[]"}, .failure = error.InvalidEvent },
+        .{ .name = "a step before the interaction", .events = &.{test_text_start}, .failure = error.InvalidEvent },
+        .{ .name = "the interaction created twice", .events = &.{ test_created, test_created }, .failure = error.InvalidEvent },
+        .{ .name = "a delta before any step", .events = &.{ test_created, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a step that skips an index", .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a delta for a step that never started", .events = &.{ test_created, test_text_start, "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"x\"}}" }, .failure = error.InvalidEvent },
+        .{ .name = "a delta after its step stopped", .events = &.{ test_created, test_text_start, test_stop_0, test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "a text delta in a function call step", .events = &.{ test_created, "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"read_file\"}}", test_text_delta }, .failure = error.InvalidEvent },
+        .{ .name = "the interaction completed twice", .events = &.{ test_created, test_completed, test_completed }, .failure = error.InvalidEvent },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         const wire = try test_wire(alloc, case.events);
         defer alloc.free(wire);
         try std.testing.expectError(case.failure, test_consume(alloc, wire, test_tool_request(), null));
@@ -1828,8 +2293,12 @@ test "gemini interactions allocation failures release every partial reply" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, test_consume_allocations, .{});
 }
 
+/// The most bytes of an input that `fuzzConsumeStream` reads. A saved input past it
+/// reads as empty.
+const gemini_interactions_stream_buffer_bytes = 8192;
+
 fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
-    var input_buf: [8192]u8 = undefined;
+    var input_buf: [gemini_interactions_stream_buffer_bytes]u8 = undefined;
     const len = smith.slice(&input_buf);
     const bytes = input_buf[0..len];
     var read_buf: [64]u8 = undefined;
@@ -1855,6 +2324,8 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
         .completed => |completed| {
             const completion = completed.completion;
             if (completion.content) |text| try std.testing.expect(text.len <= limits.content_bytes);
+            if (completion.only_media) try std.testing.expect(completion.content == null and completion.tool_calls.len == 0);
+            if (completion.usage.reasoning_tokens) |reasoning| try std.testing.expect(completion.usage.output_tokens.? >= reasoning);
             if (completion.provider_state_json) |state| {
                 var parsed = try parse_replay(alloc, state);
                 parsed.deinit();
@@ -1869,7 +2340,108 @@ fn fuzzConsumeStream(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly" {
-    try std.testing.fuzz({}, fuzzConsumeStream, .{
-        .corpus = &(@import("fuzz_seed").slices(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }) ++ @import("fuzz_corpus").gemini_interactions_stream.*),
+    // Each stream read a byte at a time, 7 bytes at a time, and 64 bytes at a time.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 7 }}, &.{.{ .int = 64 }} };
+    const seeds = @import("fuzz_seed").slicesThen(.{ "", "data: [DONE]\n\n", "data: {\"event_type\":\"error\"}\n\n" }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzConsumeStream, &seeds);
+    try std.testing.fuzz({}, fuzzConsumeStream, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gemini_interactions_stream.*) });
+}
+
+test "every saved input of the gemini_interactions_stream fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gemini_interactions_stream, gemini_interactions_stream_buffer_bytes);
+}
+
+test "gemini interactions reports complete function_call steps and argument progress once per request before completion" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        alloc: Allocator,
+        started: std.ArrayList(u8) = .empty,
+        progress: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.started.deinit(self.alloc);
+            self.progress.deinit(self.alloc);
+        }
+
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (event) {
+                .tool_started => |tool| self.started.print(self.alloc, "{s}:{s}:{s};", .{ tool.id, tool.name, tool.arguments_json orelse "" }) catch @panic("test oom"),
+                .tool_input_progress => |p| self.progress.print(self.alloc, "{s}={s};", .{ p.id, p.arguments }) catch @panic("test oom"),
+                else => {},
+            }
+        }
+    };
+
+    const wire = sse_wire(&.{
+        test_created,
+        // Call 0: complete arguments on step.start.
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"write_file\",\"arguments\":{\"path\":\"a.txt\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        // Call 1: empty start followed by partial argument deltas.
+        "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"function_call\",\"id\":\"c2\",\"name\":\"read_file\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\"}}",
+        "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"\\\"b.txt\\\"}\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":1}",
+        // Call 2: repeated id gets distinct fx id.
+        "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"c1\",\"name\":\"grep_files\",\"arguments\":{\"pattern\":\"x\"}}}",
+        "{\"event_type\":\"step.stop\",\"index\":2}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
     });
+
+    var sink: Sink = .{ .alloc = alloc };
+    defer sink.deinit();
+    var source = std.Io.Reader.fixed(wire);
+    const cancelled = std.atomic.Value(bool).init(false);
+    var result = try consume_stream(alloc, &source, test_tool_request(), .{}, .{ .context = &sink, .emit_fn = Sink.emit }, &cancelled, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqualStrings(
+        "c1:write_file:{\"path\":\"a.txt\"};c2:read_file:;fx_call_1:grep_files:{\"pattern\":\"x\"};",
+        sink.started.items,
+    );
+    try std.testing.expectEqualStrings(
+        "c2={\"path\":;c2={\"path\":\"b.txt\"};",
+        sink.progress.items,
+    );
+
+    // Empty tool name never emits a guessed start before finish rejects it.
+    var empty_sink: Sink = .{ .alloc = alloc };
+    defer empty_sink.deinit();
+    const empty_wire = sse_wire(&.{
+        test_created,
+        "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"function_call\",\"id\":\"c0\",\"name\":\"\"}}",
+        "{\"event_type\":\"step.stop\",\"index\":0}",
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_1\",\"status\":\"requires_action\"}}",
+        test_done,
+    });
+    var empty_source = std.Io.Reader.fixed(empty_wire);
+    try std.testing.expectError(error.InvalidToolName, consume_stream(alloc, &empty_source, test_tool_request(), .{}, .{ .context = &empty_sink, .emit_fn = Sink.emit }, &cancelled, null));
+    try std.testing.expectEqualStrings("", empty_sink.started.items);
+}
+
+test "a gemini reply of only media says so, and one with text or a call keeps it" {
+    const alloc = std.testing.allocator;
+    const image = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"image\",\"mime_type\":\"image/png\",\"data\":\"aGk=\"}}";
+    const image_start = "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"audio\",\"data\":\"aGk=\"}]}}";
+    const unknown = "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"something_new\"}}";
+    const Case = struct { events: []const []const u8, only_media: bool };
+    for ([_]Case{
+        .{ .events = &.{ test_created, test_text_start, image, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, image_start, test_stop_0, test_completed, test_done }, .only_media = true },
+        .{ .events = &.{ test_created, test_text_start, image, test_text_delta, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, unknown, test_stop_0, test_completed, test_done }, .only_media = false },
+        .{ .events = &.{ test_created, test_text_start, test_stop_0, test_completed, test_done }, .only_media = false },
+    }) |case| {
+        const wire = try test_wire(alloc, case.events);
+        defer alloc.free(wire);
+        var source = std.Io.Reader.fixed(wire);
+        const cancelled: std.atomic.Value(bool) = .init(false);
+        var result = try consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(case.only_media, result.completed.completion.only_media);
+        // The reply is billed, so its token counts stay.
+        try std.testing.expectEqual(@as(?u64, 11), result.completed.completion.usage.input_tokens);
+    }
 }

@@ -1,6 +1,7 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const types = @import("../core/shared/types.zig");
 const limits = @import("../core/config/context_limits.zig");
@@ -74,11 +75,11 @@ pub const Bridge = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         std.json.Stringify.value(WireEvent{ .bridge = self, .step = step, .event = event }, .{}, &out.writer) catch |err| {
-            debug_trace.logf("hooks", "event encoding failed err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "event encoding failed err={t}", .{err});
             return;
         };
         self.writer.writeNotification(self.alloc, "libfx/hook", out.written()) catch |err| {
-            debug_trace.logf("hooks", "event delivery failed err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "event delivery failed err={t}", .{err});
         };
     }
 };
@@ -179,7 +180,8 @@ const Content = struct {
             schemas.writeObjectSchema(self.alloc, &out, value) catch break :blk false;
             break :blk true;
         } else blk: {
-            std.json.Stringify.value(value, .{}, &out) catch break :blk false;
+            if (jsonrpc.exceedsValueDepth(value)) break :blk false;
+            text_utils.writeJsonCompact(value, &out) catch break :blk false;
             break :blk true;
         };
         if (!success or out.buffered().len > self.remaining) {
@@ -457,6 +459,19 @@ const WireEvent = struct {
         try writer.endObject();
     }
 };
+
+test "a tool schema nested 257 levels deep is not sent to the hook" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 2 * 257);
+    defer alloc.free(text);
+    @memset(text[0..257], '[');
+    @memset(text[257..], ']');
+    const schema = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
+    defer schema.deinit();
+    var content: Content = .{ .alloc = alloc, .enabled = true };
+    try std.testing.expectEqual(@as(?[]const u8, null), try content.schema(alloc, schema.value));
+    try std.testing.expect(content.truncated);
+}
 
 test "libfx hook content is opt in bounded and excludes opaque provider state" {
     const alloc = std.testing.allocator;

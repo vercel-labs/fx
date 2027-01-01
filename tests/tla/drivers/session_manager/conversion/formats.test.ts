@@ -123,7 +123,7 @@ scenario("a subagent's own subagent, written by fx v0.0.7, is kept as it is and 
   const reason = `it is a subagent of the earlier subagent ${helper}, which no fx opens`;
   expect(JSON.parse(converted.run.stdout).kept).toEqual([{ id: inner, reason }]);
   expect(f.fingerprint(inner)).toBe(kept);
-  const doctor = await f.fx(true, ["doctor"]);
+  const doctor = await f.fx(true, ["doctor", "sessions"]);
   expect(doctor.stdout).toContain(`session ${inner}, a subagent an older fx saved, is kept as it is: ${reason}`);
 });
 

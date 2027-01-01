@@ -4,6 +4,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 /// 9999-12-31 23:59:59.999 UTC, the last time a four-digit year can show.
 pub const max_timestamp_ms: i64 = 253_402_300_799_999;
@@ -12,7 +13,7 @@ pub const max_timestamp_ms: i64 = 253_402_300_799_999;
 const max_zone_name_len = 10;
 
 /// A fixed offset from UTC and its abbreviation.
-pub const Zone = struct {
+const Zone = struct {
     /// Seconds east of UTC.
     offset_s: i32,
     /// The abbreviation, such as `PDT`.
@@ -46,7 +47,7 @@ pub const Reading = struct {
 
     /// `2026-10-16 13:31:49.123 PDT`.
     pub fn format(self: Reading, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
+        try fmt_rt.print(writer, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {s}", .{
             self.year,
             self.month.numeric(),
             self.day,
@@ -58,6 +59,38 @@ pub const Reading = struct {
         });
     }
 };
+
+/// Longest text `formatUtc` writes: `9999-12-31T23:59:59.999Z`.
+pub const utc_text_max_bytes = 24;
+
+/// `ms` as an ISO 8601 UTC time to the millisecond, such as
+/// `2023-11-14T22:13:20.123Z`, written into `buf`.
+pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > max_timestamp_ms) return error.TimestampOutOfRange;
+    const secs: u64 = @intCast(@divFloor(ms, 1000));
+    const ms_part: u64 = @intCast(@mod(ms, 1000));
+    const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
+    const day_seconds = epoch_secs.getDaySeconds();
+    const year_day = epoch_secs.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return std.mem.print(buf, "{d}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+        day_seconds.getSecondsIntoMinute(),
+        ms_part,
+    });
+}
+
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [utc_text_max_bytes]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, max_timestamp_ms));
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00.000Z", try formatUtc(&buf, 0));
+}
 
 /// Reads `timestamp_ms` in the local time zone in effect at that moment, so
 /// daylight saving time follows each timestamp's own date. Returns null

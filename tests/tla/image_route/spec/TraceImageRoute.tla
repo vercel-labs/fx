@@ -3,11 +3,11 @@
 (* Checks traces the real core produced against ImageRoute.                *)
 (*                                                                         *)
 (* tests/tla/drivers/image_route/code-to-spec.ts runs event sequences,     *)
-(* with crashes, duplicates, stale replies, and catalog outages, through   *)
-(* the harness around src/core/images/image_route.zig and writes each run  *)
-(* as one sequence of states into TraceData.tla. Each state is what the    *)
-(* core showed (abstract(state) and the effects of the step) plus the      *)
-(* event the driver sent.                                                  *)
+(* with crashes, duplicates, stale replies, model picks, and catalog       *)
+(* outages, through the harness around src/core/images/image_route.zig and *)
+(* writes each run as one sequence of states into TraceData.tla. Each      *)
+(* state is what the core showed (abstract(state) and the effects of the   *)
+(* step) plus the event the driver sent.                                   *)
 (*                                                                         *)
 (* TLC walks every trace. ConformsToSpec holds when every recorded step is *)
 (* a step of ImageRoute's Next, so each trace is a behavior of the model;  *)
@@ -74,4 +74,5 @@ ResolveOncePerTurn == IR!ResolveOncePerTurn
 NotifyOncePerTurn == IR!NotifyOncePerTurn
 DuplicateRequestIsQuiet == IR!DuplicateRequestIsQuiet
 StaleReplyIsQuiet == IR!StaleReplyIsQuiet
+ModelChangeResets == IR!ModelChangeResets
 =============================================================================

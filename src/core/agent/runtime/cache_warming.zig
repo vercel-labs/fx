@@ -33,7 +33,7 @@ pub const Timing = struct {
     /// A wake later than this past its planned time, as after the machine
     /// sleeps, leaves too little of the entry's life to trust: the ping
     /// could arrive after expiry and pay for a full write.
-    pub fn late(self: Timing) i64 {
+    fn late(self: Timing) i64 {
         return @divTrunc(self.ttl_ms - self.interval(), 2);
     }
 };
@@ -58,8 +58,11 @@ pub const Outcome = enum { read, missed, failed };
 
 pub const State = struct {
     armed: bool = false,
-    /// Bumped by every arm and disarm, so an answer to a ping sent for an
-    /// earlier request is recognized as stale.
+    /// Bumped by every invalidation (auth, route, or setting change) so an
+    /// in-flight turn that started before the change cannot re-arm the planner.
+    epoch: u64 = 0,
+    /// Bumped by every arm, disarm, and invalidation, so an answer to a ping
+    /// sent for an earlier request is recognized as stale.
     generation: u64 = 0,
     request_started_ms: i64 = 0,
     /// Start of the newest request known to have touched the entry: the
@@ -76,10 +79,14 @@ pub const State = struct {
 
 pub const Event = union(enum) {
     /// A real request completed. It started at `started_ms`; the provider
-    /// keeps the entry for the lifetime from then.
-    armed: struct { now_ms: i64, started_ms: i64 },
-    /// The armed request no longer matches the next one.
+    /// keeps the entry for the lifetime from then. Ignored when `epoch` no
+    /// longer matches `State.epoch`.
+    armed: struct { now_ms: i64, started_ms: i64, epoch: u64 = 0 },
+    /// The armed request no longer matches the next one (same epoch).
     disarmed: struct { now_ms: i64 },
+    /// Authority, route, or turn settings changed: disarm and advance `epoch`
+    /// so in-flight turns stamped earlier cannot arm.
+    invalidated: struct { now_ms: i64 },
     /// The timer fired.
     woke: struct { now_ms: i64 },
     /// A ping answered.
@@ -102,6 +109,7 @@ pub const Plan = union(enum) {
 pub fn step(state: *State, timing: Timing, event: Event) Plan {
     switch (event) {
         .armed => |armed| {
+            if (armed.epoch != state.epoch) return next(state, timing);
             state.generation +%= 1;
             state.armed = true;
             state.request_started_ms = armed.started_ms;
@@ -114,6 +122,12 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
             return afterTouch(state, timing);
         },
         .disarmed => {
+            state.generation +%= 1;
+            if (!state.armed) return next(state, timing);
+            return stop(state, .disarmed);
+        },
+        .invalidated => {
+            state.epoch +%= 1;
             state.generation +%= 1;
             if (!state.armed) return next(state, timing);
             return stop(state, .disarmed);
@@ -146,6 +160,35 @@ pub fn step(state: *State, timing: Timing, event: Event) Plan {
     }
 }
 
+/// Why a ping the gateway refused is not sent again.
+const ResendSkip = enum {
+    /// The session moved on while the ping was out: it was disarmed or
+    /// armed with another request.
+    stale,
+    /// The refusal came past the late cutoff. A refused ping did not touch
+    /// the entry, so a resend could reach an expired one and pay for a full
+    /// write.
+    late,
+};
+
+/// Why the ping of `generation`, which the gateway refused with 401, may not
+/// go out again at `now_ms`, or null when it may
+/// (`tests/tla/cache_warming/CacheWarming.tla` NoStaleResend, NoWritingPing).
+pub fn resendSkip(state: *const State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
+    if (!state.armed or state.in_flight != generation or state.generation != generation) return .stale;
+    if (now_ms > due(state, timing) + timing.late()) return .late;
+    return null;
+}
+
+/// Lets the refused ping of `generation` go out again at `now_ms`, unless
+/// `resendSkip` says why not. The resend is the ping that touches the entry,
+/// so its start replaces the refused one's.
+pub fn resend(state: *State, timing: Timing, generation: u64, now_ms: i64) ?ResendSkip {
+    if (resendSkip(state, timing, generation, now_ms)) |skip| return skip;
+    state.in_flight_started_ms = now_ms;
+    return null;
+}
+
 fn due(state: *const State, timing: Timing) i64 {
     return state.last_touch_ms + timing.interval();
 }
@@ -169,13 +212,13 @@ fn stop(state: *State, reason: Stop) Plan {
     return .{ .stopped = reason };
 }
 
-/// What the agent loop knows about a request it might keep warm.
+/// What the agent loop knows about a request it might keep warm. Which
+/// conversations warm at all is the host's choice: it gives a conversation a
+/// warmer or none, so a subagent the app keeps open warms as its parent does.
 pub const Candidate = struct {
     /// The request went through AI Gateway with fx's own credential.
     gateway_with_direct_credential: bool,
     model: []const u8,
-    /// The request was a root turn's, not a subagent's.
-    root_turn: bool,
     prompt_caching: bool,
     /// The request carried a reasoning effort.
     reasoning: bool,
@@ -183,7 +226,7 @@ pub const Candidate = struct {
     model_has_efforts: bool,
 };
 
-pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, budget_thinking };
+pub const Skip = enum { not_claude, not_gateway, no_prompt_caching, budget_thinking };
 
 /// Why a request is not kept warm, or null when it is. Claude models with
 /// only budget-based thinking derive the thinking budget apart from the
@@ -193,7 +236,6 @@ pub const Skip = enum { not_claude, not_gateway, subagent, no_prompt_caching, bu
 pub fn skipReason(candidate: Candidate) ?Skip {
     if (!std.mem.startsWith(u8, candidate.model, "anthropic/")) return .not_claude;
     if (!candidate.gateway_with_direct_credential) return .not_gateway;
-    if (!candidate.root_turn) return .subagent;
     if (!candidate.prompt_caching) return .no_prompt_caching;
     if (candidate.reasoning and !candidate.model_has_efforts) return .budget_thinking;
     return null;
@@ -283,6 +325,44 @@ test "the timer never starts a second ping while one is on the wire" {
     try testing.expectEqual(@as(u32, 1), state.pings);
 }
 
+test "a refused ping goes out again until the late cutoff, and the resend's start is the touch" {
+    var state: State = .{};
+    _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    // The cutoff is 285 seconds after the touch, as for a late wake.
+    try testing.expectEqual(@as(?ResendSkip, .late), resendSkip(&state, claude, generation, 285_001));
+    try testing.expectEqual(@as(?ResendSkip, null), resend(&state, claude, generation, 285_000));
+    try testing.expectEqual(@as(i64, 285_000), state.in_flight_started_ms);
+    try testing.expectEqual(@as(u32, 1), state.pings);
+    try testing.expectEqual(Plan{ .wait_until = 285_000 + 270_000 }, step(&state, claude, .{ .answered = .{ .now_ms = 286_000, .generation = generation, .outcome = .read } }));
+}
+
+test "a refused ping past the late cutoff is not sent again and changes nothing" {
+    var state: State = .{};
+    _ = step(&state, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const generation = step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    const before = state;
+    try testing.expectEqual(@as(?ResendSkip, .late), resend(&state, claude, generation, 330_000));
+    try testing.expectEqual(before, state);
+    try testing.expectEqual(Plan{ .stopped = .failed }, step(&state, claude, .{ .answered = .{ .now_ms = 330_000, .generation = generation, .outcome = .failed } }));
+}
+
+test "a refused ping is not sent again after a disarm or a newer arm" {
+    var disarmed: State = .{};
+    _ = step(&disarmed, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    const old = step(&disarmed, claude, .{ .woke = .{ .now_ms = 270_000 } }).ping;
+    _ = step(&disarmed, claude, .{ .disarmed = .{ .now_ms = 270_100 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 270_200));
+    // A newer request armed the planner while the old ping was out.
+    _ = step(&disarmed, claude, .{ .armed = .{ .now_ms = 272_000, .started_ms = 270_100 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&disarmed, claude, old, 272_100));
+    try testing.expectEqual(@as(i64, 270_000), disarmed.in_flight_started_ms);
+    // No ping is on the wire at all.
+    var idle: State = .{};
+    _ = step(&idle, claude, .{ .armed = .{ .now_ms = 1_000, .started_ms = 0 } });
+    try testing.expectEqual(@as(?ResendSkip, .stale), resend(&idle, claude, idle.generation, 2_000));
+}
+
 test "nothing pings without an arm" {
     var state: State = .{};
     try testing.expectEqual(Plan.idle, step(&state, claude, .{ .woke = .{ .now_ms = 270_000 } }));
@@ -293,21 +373,17 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     const base: Candidate = .{
         .gateway_with_direct_credential = true,
         .model = "anthropic/claude-opus-5.5",
-        .root_turn = true,
         .prompt_caching = true,
         .reasoning = true,
         .model_has_efforts = true,
     };
     try testing.expectEqual(@as(?Skip, null), skipReason(base));
     var other = base;
-    other.model = "openai/gpt-6.1";
+    other.model = "openai/gpt-6.1-sol";
     try testing.expectEqual(@as(?Skip, .not_claude), skipReason(other));
     other = base;
     other.gateway_with_direct_credential = false;
     try testing.expectEqual(@as(?Skip, .not_gateway), skipReason(other));
-    other = base;
-    other.root_turn = false;
-    try testing.expectEqual(@as(?Skip, .subagent), skipReason(other));
     other = base;
     other.prompt_caching = false;
     try testing.expectEqual(@as(?Skip, .no_prompt_caching), skipReason(other));
@@ -317,4 +393,45 @@ test "only Claude requests through AI Gateway with fx's credential are kept warm
     try testing.expectEqual(@as(?Skip, .budget_thinking), skipReason(other));
     other.reasoning = false;
     try testing.expectEqual(@as(?Skip, null), skipReason(other));
+}
+
+test "cache warming stop: invalidated advances epoch, disarmed preserves epoch, and stale arm is ignored" {
+    var state: State = .{};
+    // Disarming when idle keeps epoch at 0 and bumps generation.
+    const gen0 = state.generation;
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .disarmed = .{ .now_ms = 1_000 } }));
+    try testing.expectEqual(@as(u64, 0), state.epoch);
+    try testing.expect(state.generation != gen0);
+    try testing.expectEqual(@as(?Stop, null), state.stopped);
+
+    // Invalidating while idle bumps epoch and generation and leaves stopped null.
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .invalidated = .{ .now_ms = 1_100 } }));
+    try testing.expectEqual(@as(u64, 1), state.epoch);
+    try testing.expectEqual(@as(?Stop, null), state.stopped);
+
+    // Arming with stale epoch 0 is ignored and does not bump generation.
+    const gen1 = state.generation;
+    try testing.expectEqual(Plan.idle, step(&state, claude, .{ .armed = .{ .now_ms = 1_200, .started_ms = 1_000, .epoch = 0 } }));
+    try testing.expect(!state.armed);
+    try testing.expectEqual(gen1, state.generation);
+
+    // Arming with current epoch 1 succeeds; a later stale arm does not overwrite it.
+    try testing.expectEqual(Plan{ .wait_until = 271_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 1_200, .started_ms = 1_000, .epoch = 1 } }));
+    try testing.expect(state.armed);
+    const gen2 = state.generation;
+    try testing.expectEqual(Plan{ .wait_until = 271_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 5_000, .started_ms = 4_000, .epoch = 0 } }));
+    try testing.expectEqual(gen2, state.generation);
+    try testing.expectEqual(@as(i64, 1_000), state.request_started_ms);
+
+    // Disarming while armed preserves epoch 1 so a compaction's next step can arm.
+    try testing.expectEqual(Plan{ .stopped = .disarmed }, step(&state, claude, .{ .disarmed = .{ .now_ms = 6_000 } }));
+    try testing.expectEqual(@as(u64, 1), state.epoch);
+    try testing.expect(!state.armed);
+    try testing.expectEqual(Plan{ .wait_until = 277_000 }, step(&state, claude, .{ .armed = .{ .now_ms = 7_500, .started_ms = 7_000, .epoch = 1 } }));
+
+    // Invalidating while armed stops with .disarmed and bumps epoch to 2.
+    try testing.expectEqual(Plan{ .stopped = .disarmed }, step(&state, claude, .{ .invalidated = .{ .now_ms = 8_000 } }));
+    try testing.expectEqual(@as(u64, 2), state.epoch);
+    try testing.expect(!state.armed);
+    try testing.expectEqual(@as(?Stop, .disarmed), state.stopped);
 }

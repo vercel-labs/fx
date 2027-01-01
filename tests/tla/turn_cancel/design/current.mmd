@@ -1,0 +1,11 @@
+%% Today's cancel flow at 79825aadd, and where it breaks (B11 to B14).
+flowchart LR
+  Stop["parent stop / Esc / close<br/>worker_runtime.zig:1506-1569"] -->|locked step, by turn id| W["WorkerRuntime<br/>stopped_turns, active turn"]
+  W -->|sets one bool| CI["cancel_intent: bool<br/>worker_runtime.zig:1069"]
+  CI -.->|pointer, read without lock<br/>watchCancel :3651| M["cancel marker<br/>markCancelled :3681"]
+  Host["host: watchCancelSynced(turn)<br/>app_agent_runtime.zig:1681"] -->|watched_host_turn :2369| S
+  M -->|marks whatever log turn is open<br/>B13| S["Session: open log turn<br/>label open_host_turn :2372"]
+  Later["later turn's write"] -->|continues when writes match<br/>streamedPrefix :4726, B11, B12| S
+  Later -->|relabels before write lands<br/>adoptOpenTurnLocked :4750, B14| S
+  S -->|synced: label of the open turn| Ack["cancel_mark_synced: u64<br/>worker_runtime.zig:1074"]
+  Ack --> Screen["finishCancelNotice<br/>app_worker_runtime.zig:1228"]

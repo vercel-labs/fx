@@ -55,7 +55,8 @@
 #   ./check.sh
 #   ./check.sh agents-menu agents-menu-mutation-move-only
 set -eu
-cd "$(dirname "$0")/spec"
+CDPATH='' cd -- "$(dirname -- "$0")/spec"
+# shellcheck source-path=SCRIPTDIR/spec source=../../lib/tlc.sh
 . ../../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 MCAgentsMenu agents-menu -

@@ -13,7 +13,7 @@
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 
 jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
 if [ ! -f "$jar" ]; then
@@ -37,12 +37,22 @@ if [ -z "$java" ]; then
     exit 2
 fi
 
-all="SessionLog TurnLifecycle WriterLock ResumeSnapshot Fork ForkChildren Subagents Catalog Lifecycle Wiring MoveSideFiles V1Conversion PromptImages"
+all="SessionLog TurnLifecycle WriterLock ResumeSnapshot Fork ForkChildren Subagents Catalog RecentPage Lifecycle Wiring MoveSideFiles V1Conversion PromptImages"
 specs="${*:-$all}"
 # A new private folder per run for TLC state, so nothing planted in the temp
 # folder can redirect it. TLC prints to the terminal, so it is removed.
 work="$(mktemp -d "${TMPDIR:-/tmp}/session-manager-tlc.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+
+# A spec whose own config cannot hold the whole state space keeps a second,
+# smaller config for the properties that need one; both must pass.
+extra_configs() {
+    case "$1" in
+        Catalog) echo "Catalog.mutants" ;;
+        Fork) echo "Fork.mutants" ;;
+        *) ;;
+    esac
+}
 
 status=0
 for spec in $specs; do
@@ -56,5 +66,14 @@ for spec in $specs; do
         -config "$spec.cfg" "$spec.tla"; then
         status=1
     fi
+    for config in $(extra_configs "$spec"); do
+        echo "== $spec ($config)"
+        if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+            -deadlock -workers auto -cleanup \
+            -metadir "$work/$config" \
+            -config "$config.cfg" "$spec.tla"; then
+            status=1
+        fi
+    done
 done
 exit "$status"

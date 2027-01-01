@@ -5,6 +5,34 @@
 
 const std = @import("std");
 
+/// Only the shutdown thread reports its synchronous work, including the
+/// index writes of final replies saved before Session.close. Other workers
+/// never see the borrowed sink. The callback must not block or reenter.
+pub const CloseTrace = struct {
+    context: *anyopaque,
+    begin_fn: *const fn (*anyopaque, []const u8) void,
+
+    threadlocal var active: ?CloseTrace = null;
+
+    pub const Scope = struct {
+        previous: ?CloseTrace,
+
+        pub fn end(scope: Scope) void {
+            active = scope.previous;
+        }
+    };
+
+    pub fn start(trace: CloseTrace) Scope {
+        const previous = active;
+        active = trace;
+        return .{ .previous = previous };
+    }
+
+    pub fn begin(comptime name: []const u8) void {
+        if (active) |trace| trace.begin_fn(trace.context, name);
+    }
+};
+
 pub const Kind = enum {
     /// A torn or bad-checksum final line was cut on open. `count`: bytes cut.
     torn_tail_cut,
@@ -16,14 +44,36 @@ pub const Kind = enum {
     held_lines_dropped,
     /// The index named a session whose folder is gone; the entry was removed.
     index_healed,
-    /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
-    rebuild_swept,
+    /// The index named a session whose folder or log could not be read, so
+    /// its entry could not be checked against the log. The listing goes on
+    /// with the entry as it stands (D107).
+    index_unreadable,
     /// An index write failed after the session change it records had
     /// succeeded; the entry is stale until the next change or a rebuild.
     index_stale,
     /// The folded state did not fit in one line, so no snapshot was written;
     /// resume folds from the previous one. `count`: the encoded state bytes.
     snapshot_skipped,
+    /// A snapshot could not be written: one after an append's or an
+    /// import's batch, or one written to keep what a load found (what an
+    /// older one lacked, D114, or where the report lines start, D115). The
+    /// log was cut back to where the snapshot began, and the session went
+    /// on; a later snapshot writes it again. `count`: the line's bytes.
+    /// `err`: why the write failed.
+    snapshot_write_failed,
+    /// A snapshot's place for the report lines (D115) was dropped, and the
+    /// open reads them from line 1: its shape can't be read
+    /// (`unreadable_shape`), it names a line at or before a fork's fork
+    /// point (`fork_point`), or a line at or past the snapshot
+    /// (`past_snapshot`). `err`: that reason. `offset`: the snapshot's end.
+    reports_from_dropped,
+    /// A first page could not come from the recent file, and the listing
+    /// reads the whole index instead (D124). `err`: why, such as
+    /// `index_replaced` or `too_far_behind`.
+    recent_file_unused,
+    /// The recent file could not be written; readers list from the index
+    /// until a later write. `err`: why the write failed.
+    recent_file_not_written,
 };
 
 pub const Event = struct {
@@ -32,6 +82,9 @@ pub const Event = struct {
     session_id: []const u8,
     count: u64 = 0,
     offset: u64 = 0,
+    /// The error's name, for an event a failed call caused, or why a drop
+    /// was made; else empty.
+    err: []const u8 = "",
 };
 
 pub const Sink = struct {

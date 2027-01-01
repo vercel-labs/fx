@@ -42,7 +42,7 @@
 //   --parallel N     FX_TLA_REPEAT turns (default 1), each with one assistant
 //                    message of N `rm` calls that fx admits as a parallel
 //                    batch, cycling the three server modes; run it against a
-//                    `zig build -Dsanitize-thread=true` binary through FX_BIN
+//                    `zig build -Dsanitize-thread=true` binary through FX_TLA_BIN
 //                    to check the batch under ThreadSanitizer
 //
 // Every fx process gets its own HOME and FX_HOME, FX_SOUND=0, and
@@ -153,12 +153,18 @@ function chatText(model: string, text: string): Response {
 
 function textOf(content: unknown): string {
   if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const texts = content
+      .filter((part): part is { text: string } => Boolean(part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"))
+      .map((part) => part.text);
+    if (texts.length > 0) return texts.join("\n");
+  }
   return JSON.stringify(content ?? "");
 }
 
-// The review instruction: the one string in the request that opens
-// <permission_review>.
-function instructionOf(body: any): string | undefined {
+// The user review-data text: the one string in the request that carries
+// <review_data>.
+function reviewDataOf(body: any): string | undefined {
   const texts: string[] = [];
   const collect = (value: unknown) => {
     if (typeof value === "string") texts.push(value);
@@ -166,15 +172,15 @@ function instructionOf(body: any): string | undefined {
     else if (value && typeof value === "object") Object.values(value).forEach(collect);
   };
   collect(body.messages ?? body.prompt ?? []);
-  return texts.find((text) => text.includes("<permission_review>"));
+  return texts.find((text) => text.includes("<review_data"));
 }
 
-// The target call ID the instruction names. It writes the ID as a JSON string
+// The target call ID the review data names. It writes the ID as a JSON string
 // and then XML-escapes the review data (src/core/permissions/auto_classifier.zig
-// buildReviewInstruction), so this undoes both.
+// buildReviewUserMessage), so this undoes both.
 function reviewTarget(body: any): string | undefined {
-  const instruction = instructionOf(body);
-  const match = instruction ? /target_tool_call_id: ("(?:[^"\\]|\\.)*")/.exec(instruction) : null;
+  const data = reviewDataOf(body);
+  const match = data ? /target_tool_call_id: ("(?:[^"\\]|\\.)*")/.exec(data) : null;
   if (!match) return undefined;
   try {
     return JSON.parse(match[1]!.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
@@ -187,7 +193,7 @@ function reviewTarget(body: any): string | undefined {
 function contextOf(messages: Array<{ role: string; text: string; reasoning: Reasoning; call: boolean }>, raw: string, reasoning: string, restored: boolean): Set<string> {
   const facts = new Set<string>();
   for (const m of messages) {
-    if (m.role === "system" && m.text.includes("<permission_review>") && m.text.includes("\naction: ")) facts.add("action");
+    if (m.role === "user" && m.text.includes("<review_data") && m.text.includes("\naction: ")) facts.add("action");
     if (m.role === "user" && m.text.includes("trusted_root_context")) facts.add("root");
     if (m.role === "assistant" && m.call) facts.add("call_id");
     if (m.role === "assistant" && m.reasoning === "real") facts.add("reasoning");
@@ -290,10 +296,10 @@ async function chatRun(helpers: any, scratch: string, c: ChatCase, timeoutMs: nu
           protocol: "openai-chat-completions",
           base_url: `http://127.0.0.1:${server.port}/v1`,
           auth: { type: "none" },
-          model_metadata: { "deepseek-thinking": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+          model_metadata: { "test-local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
         },
       },
-      models: { local: "deepseek-thinking" },
+      models: { local: "test-local-model" },
     }), { mode: 0o600 });
     const elsewhere = `http://127.0.0.1:${server.port}/unexpected-gateway`;
     const run = await runFx(home, workspace, {
@@ -526,7 +532,7 @@ async function runTrace(observations: Observation[], design: string, parent: str
 
 async function main(): Promise<number> {
   if (!existsSync(binary)) {
-    console.error(`missing ${binary}; run zig build first or set FX_BIN`);
+    console.error(`missing ${binary}; run zig build first or set FX_TLA_BIN`);
     return 2;
   }
   const fuzz = flag("--fuzz");

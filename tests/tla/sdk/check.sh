@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-checks DurableSession.tla, DurableHandOff.tla, PromptIntake.tla,
-# ImageStore.tla, DurableSteer.tla, AgentRouting.tla and UiStreamOrder.tla
-# with TLC, confirms each witness is violated, and writes the state graphs
+# ImageStore.tla, DurableSteer.tla, AgentRouting.tla, UiStreamOrder.tla,
+# CancelMark.tla and IdRetention.tla with TLC, confirms each witness is violated, and writes the state graphs
 # the drivers in ../drivers/ walk against the code.
 #
 # Needs Java 11+ and tla2tools.jar:
@@ -22,8 +22,9 @@
 #   bun ../drivers/drive-steer.mjs ideal && bun ../drivers/drive-steer.mjs faults   # DurableSteer
 #   bun ../drivers/drive-tenants.mjs   # TenantIsolation
 #   bun ../drivers/sdk/ui-order.ts   # UiStreamOrder, with TLC checking each run
+#   bun ../drivers/sdk/id-retention.ts   # IdRetention, which writes its own graph
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 
 jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
 [ -f "$jar" ] || { echo "tla2tools.jar not found at $jar (set TLA2TOOLS_JAR)" >&2; exit 2; }
@@ -218,6 +219,8 @@ done
 # config, and each witness breaks RunsOnOwner: NoNames is routing without
 # names, as before them, and NoOwnerCheck a worker that runs any session it
 # is handed.
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in send; do
     echo "== AgentRouting ($config)"
     if ! "$java" -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers 1 -cleanup \
@@ -227,6 +230,8 @@ for config in send; do
     fi
     grep -E 'distinct states|depth of' "$work/agents-$config.log"
 done
+# One config today; the loop keeps the shape of the other config loops.
+# shellcheck disable=SC2043
 for config in drains-send; do
     if "$java" -cp "$jar" tlc2.TLC -deadlock -workers auto -cleanup -metadir "$work/agents-$config" \
         -config "AgentRouting-$config.cfg" AgentRouting.tla > "$work/agents-$config.log" 2>&1; then
@@ -292,11 +297,117 @@ done
 # which the World delivers again. ../drivers/sdk/queue-recovery.ts checks
 # runs of the real SDK against it through QueueRecoveryTrace.tla.
 echo "== QueueRecovery"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
+# Every QueueRecovery check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
 tlc_verdicts <<'VERDICTS' || status=1
 QueueRecovery QueueRecovery -
 QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed
 QueueRecovery QueueRecovery-NoBareAck RecoveryAckedFirstTime
+VERDICTS
+
+# CancelMark.tla: once fx says a turn is cancelled, or its cancel is on
+# record, no start after that sends a model request for it, for the engine
+# with a host journal on each core and for a durable session. Each planted bug breaks its
+# rule: NoMark is fx before the journal mark, ResumeIgnoresMark a resume
+# that continues a marked turn, ResumeThenCancel durable.js resuming and only
+# then cancelling, SnapshotDropsMark a snapshot taken while the mark stands,
+# ResultSkipsSettle a result that says cancelled before the mark is stored,
+# SayAtYield a result that says cancelled for a turn the core kept open at
+# its yield, AbortFirst a host that aborts the native core's open request
+# before the core has the cancel, so the turn ends as a finished one while fx
+# says it is cancelled, and WebReadEndsFinished a web core that ends a turn
+# whose read the host's cancel aborted as a finished one. A run ends in a state with nothing left to do, so deadlock is
+# not checked.
+echo "== CancelMark"
+# Every CancelMark check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CancelMark CancelMark-engine - -deadlock
+CancelMark CancelMark-durable - -deadlock
+CancelMark CancelMark-NoMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeIgnoresMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResumeThenCancel CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-SnapshotDropsMark CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-ResultSkipsSettle SaidAfterMark -deadlock
+CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
+CancelMark CancelMark-AbortFirst SaidCancelledEndsCancelled -deadlock
+CancelMark CancelMark-web - -deadlock
+CancelMark CancelMark-WebReadEndsFinished SaidCancelledEndsCancelled -deadlock
+VERDICTS
+
+# IdRetention.tla: what a durable session remembers of the message ids it
+# took, across checkpoints. Window is libfx before it kept every id, which
+# forgot one past a checkpoint's ordered list and ran it again on a retry,
+# and WorkerWrites its worker, which wrote an input with no content for a
+# delivery the log forgot; KeepAndWorkerWrites is that worker with every id
+# kept. OlderTakesHeld and OlderFromOrder are bugs planted in the fix. Each
+# must break its rule. A run ends with nothing left to do, so deadlock is not
+# checked. The drive config is the graph ../drivers/sdk/id-retention.ts has
+# TLC write and walks.
+echo "== IdRetention"
+# Every IdRetention check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+IdRetention IdRetention - -deadlock
+IdRetention IdRetention-drive - -deadlock
+IdRetention IdRetention-KeepAndWorkerWrites - -deadlock
+IdRetention IdRetention-Window RunsOnce -deadlock
+IdRetention IdRetention-WorkerWrites NoBlankTurn -deadlock
+IdRetention IdRetention-OlderTakesHeld NothingLost -deadlock
+IdRetention IdRetention-OlderFromOrder RemembersTaken -deadlock
+VERDICTS
+
+# TerminalEntryFence.tla: fencing of `failed`, `ended`, and `stopped` log
+# entries in sdk/durable.js across all-new workers, saved 0.0.21 logs (where
+# `a` is omitted), and mixed-version rolling upgrades. Compares Option A
+# (AdvanceHead = TRUE: terminal entries advance `head`) and Option B
+# (AdvanceHead = FALSE: terminal entries are fenced against `head` without
+# advancing it). Option B (NoAdvance) preserves head agreement and handoff
+# with 0.0.21 workers during a rolling upgrade, whereas Option A breaks both
+# (Mixed-Advance, Mixed-Advance-Handoff). NoAdvance-EarlyClaim records the
+# tradeoff of Option B: a concurrent claim using a pre-terminal read still
+# wins because `head` did not move. Each planted defect must break its rule:
+# UnchainedWrite omits `a` on new writes, DropLegacy rejects legacy entries,
+# and LegacyAdvancesHead lets legacy entries advance `head`. The log stops
+# growing at initLen + MaxExtra, so deadlock is not checked.
+echo "== TerminalEntryFence"
+# Every TerminalEntryFence check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+TerminalEntryFence TerminalEntryFence-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyLog-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-NoAdvance - -deadlock
+TerminalEntryFence TerminalEntryFence-Advance - -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyLog-Advance - -deadlock
+TerminalEntryFence TerminalEntryFence-NoAdvance-EarlyClaim ClaimSeesPrecedingTerminal -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-Advance OldAndNewAgreeOnHead -deadlock
+TerminalEntryFence TerminalEntryFence-Mixed-Advance-Handoff OldAndNewCanHandOff -deadlock
+TerminalEntryFence TerminalEntryFence-UnchainedWrite NoStaleNewWorkerKillsLiveTurn -deadlock
+TerminalEntryFence TerminalEntryFence-DropLegacy LegacyEntriesPreserved -deadlock
+TerminalEntryFence TerminalEntryFence-LegacyAdvancesHead ChainedAfterLegacyPreserved -deadlock
+VERDICTS
+
+# CheckpointFence.tla: fencing and scoping durable-session checkpoints without
+# advancing the chain head, so seed and legacy checkpoints stay readable and
+# older and newer workers coexist. CheckpointFence checks an out-of-band store
+# (where stale checkpoints may land and must be skipped), InBand an in-band
+# store (where they are refused before landing), and Mixed a rolling upgrade
+# with one older and one newer worker. Each planted defect must break its rule.
+# A run ends with nothing left to do, so deadlock is not checked.
+echo "== CheckpointFence"
+# Every CheckpointFence check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CheckpointFence CheckpointFence - -deadlock
+CheckpointFence CheckpointFence-InBand - -deadlock
+CheckpointFence CheckpointFence-Mixed - -deadlock
+CheckpointFence CheckpointFence-UnfencedCheckpoint StaleCheckpointIgnored -deadlock
+CheckpointFence CheckpointFence-FoldPastThrough OpenTurnContextPreserved -deadlock
+CheckpointFence CheckpointFence-MutableHolder CheckpointHolderMatchesEpoch -deadlock
+CheckpointFence CheckpointFence-AllowRewind CheckpointThroughMonotonic -deadlock
+CheckpointFence CheckpointFence-DropLegacyCheckpoint LegacyAndSeedPreserved -deadlock
+CheckpointFence CheckpointFence-SkipRecheckAfterSnapshot NoCheckpointAfterHandoffOrFailure -deadlock
 VERDICTS
 exit "$status"

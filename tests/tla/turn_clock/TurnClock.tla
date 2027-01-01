@@ -137,7 +137,10 @@ Sync ==
                               ELSE started
     /\ UNCHANGED <<now, turn, prompt, phase, origin, opStart, compStart, counted, pct>>
 
-\* A turn begins: resetStream, then turn_started_ms = now.
+\* A turn begins: resetStream, then turn_started_ms = its start: the waiting
+\* prompt's clock from Enter when the turn is that prompt's, else now
+\* (`turn_clock.turnStartMs`). This model starts each turn at its own zero;
+\* TurnRow.tla checks the hand-off from Enter.
 TurnStart ==
     /\ ~turn
     /\ turn' = TRUE /\ started' = now /\ since' = 0 /\ counted' = 0

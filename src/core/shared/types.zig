@@ -1,10 +1,16 @@
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const durable_model = @import("durable_model.zig");
+const provider_order = @import("provider_order.zig");
+const agent_steps = @import("../config/agent_steps.zig");
+const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const json_decode = @import("json_decode.zig");
+const json_depth = @import("json_depth.zig");
+const tls_roots = @import("tls_roots.zig");
 
 pub const Layout = struct {
     rows: u16,
@@ -12,15 +18,15 @@ pub const Layout = struct {
     content_bottom: u16,
     divider_top_row: u16,
     input_row: u16,
-    divider_bottom_row: u16,
-    hint_row: u16,
 };
 
 pub const Metrics = struct {
     ansi_bytes: usize = 0,
     full_redraws: usize = 0,
     debounced_resizes: usize = 0,
+    /// Footer rows the screen wrote: every footer row of a full repaint, and each one a frame changed.
     footer_line_updates: usize = 0,
+    /// Pieces of replies the screen got in this process: text, tables, code blocks, and rules.
     stream_chunks: usize = 0,
 };
 
@@ -49,18 +55,35 @@ pub const SemanticNotice = struct {
     detail: []const u8 = "",
     /// Where the detail row shows; `.full_only` keeps it to the full transcript.
     detail_visibility: NoticeVisibility = .compact_and_full,
+    /// When what the notice reports happened, in Unix milliseconds, for a
+    /// notice that shows after it, such as a model call's line, which waits
+    /// until fx knows what came of the call. Null for now.
+    at_ms: ?i64 = null,
+    /// Whether the notice tells of the turn the person stopped with Esc,
+    /// after fx wrote that turn's `Cancelled` line, as the line of a call
+    /// that settled as the turn stopped does. A notice that shows only in
+    /// the full transcript goes just above that line, where a resume shows
+    /// it; any other one, such as a later command's, goes after it.
+    of_stopped_turn: bool = false,
+    /// Whether AI Gateway refused the request with a 403 whose JSON error
+    /// message says the team has no active Token Pass. Only the code that
+    /// reads AI Gateway's reply sets it; the Token Pass check reads this and
+    /// never the body, which can quote any text, such as a profile's.
+    gateway_no_active_token_pass: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
-/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
+/// so notices use other marks. A neutral notice leads with "»", a quiet mark
+/// that no other part of the screen uses, and a warning with "!". The renderer
+/// draws every glyph bold.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "⚠",
+        .warning => "!",
         .@"error" => "✗",
         .cancelled => "⊘",
-        .neutral => "*",
+        .neutral => "»",
     };
 }
 
@@ -78,6 +101,9 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .visibility = notice.visibility,
         .detail = try alloc.dupe(u8, notice.detail),
         .detail_visibility = notice.detail_visibility,
+        .at_ms = notice.at_ms,
+        .of_stopped_turn = notice.of_stopped_turn,
+        .gateway_no_active_token_pass = notice.gateway_no_active_token_pass,
     };
 }
 
@@ -128,7 +154,38 @@ pub const CredentialSource = enum {
     configured,
 };
 
-pub const DirectCredentialLease = struct {
+/// The billing mode a request's credential implies, or null when fx cannot
+/// tell, as for a custom connection or a host's own credential.
+pub fn billingOf(source: ?CredentialSource) ?session_usage.Billing {
+    const known = source orelse return null;
+    return switch (known) {
+        .chatgpt_subscription, .grok_subscription, .google_subscription => .subscription,
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key, .gemini_api_key => .metered,
+        .host_managed, .configured => null,
+    };
+}
+
+test "a credential names its billing mode only when fx can tell" {
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.chatgpt_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.google_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.gemini_api_key));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.fx_login));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.configured));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.host_managed));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(null));
+}
+
+test "the session usage record's limits follow the providers and the call record" {
+    const model_provider = @import("../config/model_provider.zig");
+    const configured_provider = @import("../config/configured_provider.zig");
+    const built_in = @typeInfo(model_provider.ProviderId).@"union".field_names.len - 1;
+    const billing_modes = @typeInfo(session_usage.Billing).@"enum".field_names.len;
+    try std.testing.expectEqual(built_in * (billing_modes + 1) + configured_provider.max_providers, session_usage.max_rows);
+    try std.testing.expectEqual(configured_provider.max_id_bytes, session_usage.max_provider_bytes);
+    try std.testing.expectEqual(model_call_text_max_bytes, session_usage.max_request_id_bytes);
+}
+
+const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
     source: ?CredentialSource = null,
     account_id: ?[]const u8 = null,
@@ -216,12 +273,20 @@ pub const TurnPresentationOutcome = enum {
     paused,
 };
 
+pub const OpusFallback = recovery.OpusFallback;
 pub const TurnFinished = struct {
     turn_id: u64,
     outcome: TurnPresentationOutcome,
     /// How the turn's last model reply ended, when one did. A subagent's
     /// parent reads it to say why a failed turn failed.
     disposition: ?ProviderCompletionDisposition = null,
+    /// The provider's own words for the error that ended a failed turn, such
+    /// as `cyber_policy: This content was flagged...`, masked and cut as a
+    /// status line shows them. Null when no provider error ended it.
+    failure: ?ModelFailureDiagnostic = null,
+    /// True when a completed turn recovered from at least one automatic retry.
+    recovered_from_retry: bool = false,
+    refusal_fallback: OpusFallback = .{},
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -229,9 +294,11 @@ pub const TurnFinished = struct {
 const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
 
 /// The failure a turn that ended this way reports, when its own reason says
-/// more than that it failed.
+/// more than that it failed: the provider's error first, then a reply cut
+/// off at the output limit.
 pub fn turnFailureFor(finished: TurnFinished) ?ModelFailureDiagnostic {
     if (finished.outcome != .failed) return null;
+    if (finished.failure) |failure| return failure;
     const disposition = finished.disposition orelse return null;
     return switch (disposition) {
         .length_limited => ModelFailureDiagnostic.init(output_limit_failure),
@@ -249,9 +316,37 @@ test "a turn that a cut reply failed reports the output limit" {
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .completed }) == null);
 }
 
+test "a turn a provider error ended reports the provider's words before any other reason" {
+    const refusal = ModelFailureDiagnostic.init("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    try std.testing.expectEqualStrings(
+        refusal.view(),
+        turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .length_limited, .failure = refusal }).?.view(),
+    );
+    // Only a failed turn reports one.
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .interrupted, .failure = refusal }) == null);
+}
+
 pub const ToolLifecycleId = struct {
     turn_id: u64,
+    /// Model step within the turn (0 when unset or replayed from a saved
+    /// session). Keeps a same-turn repeated tool call separate from an earlier
+    /// step's completed row while preserving the canonical `call_id`.
+    /// In-memory only; saved sessions never write it (RULES H2).
+    step_id: u64 = 0,
     call_id: []const u8,
+
+    pub fn eql(self: ToolLifecycleId, other: ToolLifecycleId) bool {
+        return self.turn_id == other.turn_id and
+            self.step_id == other.step_id and
+            std.mem.eql(u8, self.call_id, other.call_id);
+    }
+
+    pub fn hash(self: ToolLifecycleId) u64 {
+        var hasher = std.hash.Wyhash.init(self.turn_id);
+        hasher.update(std.mem.asBytes(&self.step_id));
+        hasher.update(self.call_id);
+        return hasher.final();
+    }
 };
 
 pub const ToolPresentationGroupId = struct {
@@ -279,10 +374,28 @@ pub const McpToolName = struct {
     tool: []const u8,
 };
 
+/// The two names an MCP tool's rules and hooks match, and its exact
+/// identity, which its session grants match
+/// (`src/core/permissions/permissions.zig` `mcpRuleDecision`). A rule or a
+/// hook that denies or asks applies when it matches either name. One that
+/// allows applies when it matches the alias, which names only this tool, or
+/// the permission name when `unique` says no other tool could have it.
+pub const McpPermission = struct {
+    /// `mcp_<server>_<tool>` from the tool's identity
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`), never cut or hashed.
+    name: []const u8,
+    /// The name the model calls the tool by; empty when the host has no
+    /// catalog, and then `name` is the call's own name.
+    alias: []const u8 = "",
+    /// `{server byte length}:{server}{tool}`; empty when the host does not
+    /// know the server and tool.
+    identity: []const u8 = "",
+};
+
 /// Where an admitted shell command runs: on this machine (`local`), in the
 /// kept remote sandbox (`remote`), or in a fresh isolated sandbox (`isolated`).
 /// Live lifecycle events and in-memory transcript records carry it; saved
-/// sessions never write it (R3.5).
+/// sessions never write it (RULES H2).
 pub const CommandPlacement = enum {
     local,
     remote,
@@ -297,6 +410,14 @@ pub const CommandPlacement = enum {
             .isolated => "on isolated",
         };
     }
+};
+
+/// Position of a tool call within one model step so provisional rows for later
+/// known calls keep exact model order when an earlier unknown call creates its
+/// transcript entry only at authoritative start. In-memory only (RULES H2).
+pub const ToolStepOrder = struct {
+    step_id: u64,
+    ordinal: u32,
 };
 
 pub const ToolLifecycleEvent = union(enum) {
@@ -314,6 +435,30 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// What the call's arguments name so far, as its row names it: a
+        /// path, a skill or tool, an agent, a URL, or a pattern; null until
+        /// they name one. The transcript places the call's row by this and
+        /// `toolbox_entry`, never by the words of its label, so a frame that
+        /// paints before the label changes still has the call on its row
+        /// (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink). Borrowed for
+        /// this push only.
+        target: ?[]const u8 = null,
+        /// What a toolbox open names, a skill, a tool, or an MCP server, once
+        /// its target is whole and the catalog can tell; null for any other
+        /// call.
+        toolbox_entry: ?ToolboxEntryKind = null,
+        /// True when the provider runs this call itself as it streams (e.g.
+        /// provider web search), never when fx executes the tool locally.
+        /// Only the transcript's compact rows read it.
+        provider_executed: bool = false,
+        /// Whether this provisional start keeps steering waiting until a tool boundary.
+        blocks_steering: bool = true,
+        /// Reserved step ordinal so later known provisional rows keep exact
+        /// model order beside earlier non-provisional calls.
+        step_order: ?ToolStepOrder = null,
+        /// As `authoritative_started.cancelled_summary`, for a call that a
+        /// cancel stops before it starts (`finishTrackedCancelled`).
+        cancelled_summary: ?[]const u8 = null,
     },
     authoritative_started: struct {
         id: ToolLifecycleId,
@@ -321,19 +466,50 @@ pub const ToolLifecycleEvent = union(enum) {
         reconciles_provisional_call_id: ?[]const u8,
         tool_name: []const u8,
         activity_kind: ToolActivityKind,
+        /// The call's arguments with secrets masked
+        /// (`execution_memory.redactToolArgumentsJson`): what a host sends
+        /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// Whether the call's own arguments read as a JSON object. When they
+        /// do not, `arguments_json` holds the `{}` the runtime stood in for
+        /// them, which no host shows as the call's arguments.
+        argument_integrity: ToolArgumentIntegrity = .valid,
+        /// The call's own arguments when the masked copy differs from them,
+        /// else null. Only the terminal's transcript reads it, and keeps it
+        /// as the call's arguments, as its provisional row and a resumed
+        /// session do, so its rows name the command core's status line
+        /// names. Hosts never send it out of fx.
+        own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies
         /// omit it.
         resolved_display_target: ?[]const u8 = null,
+        toolbox_entry: ?ToolboxEntryKind = null,
+        mcp_server_hint: []const u8 = "",
         /// As `provisional.mcp_tool`.
         mcp_tool: ?McpToolName = null,
         /// Where an admitted shell command runs, when admission placed it.
-        /// Live memory only; saved sessions never write it (R3.5).
+        /// Live memory only; saved sessions never write it (RULES H2).
         command_placement: ?CommandPlacement = null,
+        /// As `provisional.step_order`.
+        step_order: ?ToolStepOrder = null,
+        /// The words the call's row reads if a cancel stops it, such as
+        /// `Cancelled ./hold.sh`: the summary its cancelled end carries
+        /// (`finishCancelledToolStatus`). The cancel key shows them at
+        /// once, and nothing writes the row again. Borrowed for this push
+        /// only.
+        cancelled_summary: ?[]const u8 = null,
     },
     progress: struct {
+        id: ToolLifecycleId,
+        text: []const u8,
+    },
+    /// The status line of the command a shell call runs or follows (`fx
+    /// session status`): the row shows `text` after its own line until the
+    /// next one or the call's end, and empty clears it. The bridge cleaned
+    /// the text. Transient: nothing saves it, and the model never reads it.
+    command_status: struct {
         id: ToolLifecycleId,
         text: []const u8,
     },
@@ -363,22 +539,52 @@ pub const ToolLifecycleEvent = union(enum) {
 };
 
 pub const TurnPhase = enum {
+    /// The turn runs, and its model has not reasoned, written, or called a
+    /// tool in the current request yet, or no tool call it made runs here,
+    /// as after a failed attempt or a provider-run tool. It ends the step's
+    /// tools phase, so a steer cuts the turn short again.
+    working,
     thinking,
     generating,
     running,
-    waiting_for_subagent,
 };
 
 pub const TurnPhaseUpdate = struct {
     turn_id: u64,
     step_id: u64,
     phase: TurnPhase,
+    /// Whether a `.running` phase holds steering until the step's tool boundary.
+    blocks_steering: bool = true,
+};
+
+pub const HeldBlockProgress = struct {
+    kind: Kind,
+    lines: usize = 0,
+
+    pub const Kind = enum {
+        code,
+        table,
+    };
+};
+
+/// Incremental update published while a code block or table is held off screen.
+/// `progress` drives the transient footer status; `language`, `committed_delta`,
+/// and `open_line` keep a non-rendered cancel buffer in O(new bytes) so
+/// `Ctrl+C` / `Esc Esc` freezes the received block once before `Cancelled`.
+pub const HeldBlockUpdate = struct {
+    progress: ?HeldBlockProgress = null,
+    reset: bool = false,
+    language: []const u8 = "",
+    committed_delta: []const u8 = "",
+    open_line: []const u8 = "",
 };
 
 pub const StreamState = struct {
     active: bool = false,
-    phase: TurnPhase = .thinking,
+    phase: TurnPhase = .working,
     phase_step_id: u64 = 0,
+    held_block: ?HeldBlockProgress = null,
+    /// The pieces this reply streamed to the screen: text, tables, code blocks, rules, and tool activities.
     chunks: usize = 0,
     read_count: usize = 0,
     list_count: usize = 0,
@@ -451,6 +657,11 @@ pub const ModelRecoveryAction = enum {
     delivering_response,
 };
 
+/// The most of a provider's own failure text fx keeps, cut by
+/// `text_utils.cutOutsideLinks`. It holds a whole provider message, such as
+/// OpenAI's `cyber_policy` refusal with its link, so the person reads all of it.
+pub const provider_failure_detail_max_bytes: usize = 600;
+
 pub const ModelFailureDiagnostic = struct {
     pub const max_bytes: usize = 256;
 
@@ -473,17 +684,11 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        if (text.len <= max_bytes) {
-            @memcpy(diagnostic.bytes[0..text.len], text);
-            diagnostic.len = @intCast(text.len);
-            return diagnostic;
-        }
-
-        const marker = "...";
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes - marker.len);
-        @memcpy(diagnostic.bytes[0..prefix.len], prefix);
-        @memcpy(diagnostic.bytes[prefix.len .. prefix.len + marker.len], marker);
-        diagnostic.len = @intCast(prefix.len + marker.len);
+        var masked_buf: [max_bytes * 2]u8 = undefined;
+        const masked = text_utils.maskSecretsCutShortInto(masked_buf.len, &masked_buf, text);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, masked);
+        if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
+        diagnostic.len = @intCast(kept.len);
         return diagnostic;
     }
 
@@ -498,60 +703,140 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// The words `parseEnvBool` reads, as fx lists them.
+const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+
+/// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
+/// or `no`, in any case. The caller trims the text.
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+test "parseEnvBool reads every word env_bool_words lists, in any case, and nothing else" {
+    var words = std.mem.splitSequence(u8, env_bool_words, ", ");
+    var count: usize = 0;
+    while (words.next()) |listed| : (count += 1) {
+        const word = if (std.mem.startsWith(u8, listed, "or ")) listed["or ".len..] else listed;
+        // The list names the four true words first, then the four false ones.
+        try std.testing.expectEqual(@as(?bool, count < 4), parseEnvBool(word));
+    }
+    try std.testing.expectEqual(@as(usize, 8), count);
+    try std.testing.expectEqual(true, parseEnvBool("TRUE"));
+    try std.testing.expectEqual(false, parseEnvBool("Off"));
+    for ([_][]const u8{ "", "maybe", " 1", "2" }) |raw| try std.testing.expect(parseEnvBool(raw) == null);
+}
+
+/// The `FX_*` variables whose value startup refuses when fx cannot use it, so
+/// that such a value never falls back to a saved setting or a default without
+/// the person knowing: a routing list must not turn into no restriction, and
+/// a mistyped permission mode must not turn into a saved full access, and a
+/// step limit or compaction percent fx cannot read must not turn into the
+/// saved one. The settings loader records each refusal as a configuration diagnostic
+/// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
+/// rule for the startup error, in `fx doctor`, and in `fx status`.
+pub const RefusedEnvOverride = enum {
+    provider_order,
+    provider_strict,
+    review_model,
+    ultrafast_mode,
+    permission_mode,
+    max_agent_steps,
+    auto_compact_percent,
+
+    const Error = error{
+        InvalidProviderOrderOverride,
+        InvalidProviderStrictOverride,
+        InvalidReviewModelOverride,
+        InvalidUltrafastOverride,
+        InvalidPermissionModeOverride,
+        InvalidMaxAgentStepsOverride,
+        InvalidAutoCompactPercentOverride,
+    };
+
+    pub fn variable(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => "FX_PROVIDER_ORDER",
+            .provider_strict => "FX_PROVIDER_STRICT",
+            .review_model => "FX_REVIEW_MODEL",
+            .ultrafast_mode => "FX_ULTRAFAST",
+            .permission_mode => "FX_PERMISSION_MODE",
+            .max_agent_steps => "FX_MAX_AGENT_STEPS",
+            .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+        };
+    }
+
+    /// What the variable accepts, such as "FX_PERMISSION_MODE accepts ask,
+    /// auto, or full-access".
+    pub fn rule(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
+        };
+    }
+
+    /// The values the variable takes, such as "ask, auto, or full-access".
+    pub fn accepts(self: RefusedEnvOverride) []const u8 {
+        return switch (self) {
+            .provider_order => provider_order.text_rule,
+            .provider_strict, .ultrafast_mode => env_bool_words,
+            .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
+            .permission_mode => PermissionMode.names,
+            .max_agent_steps => agent_steps.rule,
+            .auto_compact_percent => auto_compact_percent.rule,
+        };
+    }
+
+    /// The error startup refuses the value with.
+    pub fn startupError(self: RefusedEnvOverride) Error {
+        return switch (self) {
+            .provider_order => error.InvalidProviderOrderOverride,
+            .provider_strict => error.InvalidProviderStrictOverride,
+            .review_model => error.InvalidReviewModelOverride,
+            .ultrafast_mode => error.InvalidUltrafastOverride,
+            .permission_mode => error.InvalidPermissionModeOverride,
+            .max_agent_steps => error.InvalidMaxAgentStepsOverride,
+            .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+        };
+    }
+
+    /// The override a startup error name refuses, or null for another name.
+    pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
+        inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
+            if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
+        }
+        return null;
+    }
+};
+
+test "each refused FX_ override's startup error reads as its rule, which names its variable" {
+    var buf: [64]u8 = undefined;
+    for (std.enums.values(RefusedEnvOverride)) |override| {
+        const name = @errorName(override.startupError());
+        try std.testing.expectEqualStrings(override.rule(), plainErrorText(name, &buf));
+        try std.testing.expectEqual(override, RefusedEnvOverride.fromErrorName(name).?);
+        try std.testing.expect(std.mem.startsWith(u8, override.rule(), override.variable()));
+    }
+    try std.testing.expectEqualStrings(
+        "FX_PROVIDER_ORDER accepts comma-separated provider slugs (letters, digits, '-'), at most 8, with no repeats",
+        RefusedEnvOverride.provider_order.rule(),
+    );
+    try std.testing.expectEqualStrings("FX_PERMISSION_MODE accepts ask, auto, or full-access", RefusedEnvOverride.permission_mode.rule());
+    try std.testing.expectEqualStrings("FX_ULTRAFAST accepts 1, true, on, yes, 0, false, off, or no", RefusedEnvOverride.ultrafast_mode.rule());
+    try std.testing.expectEqualStrings("FX_MAX_AGENT_STEPS accepts a whole number, or 0 for no limit", RefusedEnvOverride.max_agent_steps.rule());
+    try std.testing.expectEqualStrings("FX_AUTO_COMPACT_PERCENT accepts a whole number from 10 to 80", RefusedEnvOverride.auto_compact_percent.rule());
+    try std.testing.expect(RefusedEnvOverride.fromErrorName("InvalidProfileConfiguration") == null);
+}
+
 /// Plain words for an error name fx shows people: the phrase for a name it
 /// knows, else the name split into lowercase words, so `InvalidModelReply`
 /// reads "invalid model reply". Text that is not an error name, such as a
 /// provider's own message, passes through unchanged. Raw names stay in trace
 /// logs. `buf` holds a split name; one too long for it is cut short.
 pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
-    const pairs = .{
-        .{ "ReadFailed", "connection dropped" },
-        .{ "WriteFailed", "connection dropped" },
-        .{ "EndOfStream", "connection closed" },
-        .{ "HttpConnectionClosing", "connection closed" },
-        .{ "ConnectionResetByPeer", "connection reset" },
-        .{ "ConnectionRefused", "connection refused" },
-        .{ "ConnectionTimedOut", "connection timed out" },
-        .{ "ConnectionSetupTimedOut", "connection took too long to open" },
-        .{ "TlsInitializationFailed", "couldn't make a secure connection" },
-        .{ "CertificateBundleLoadFailure", "couldn't load trusted certificates" },
-        .{ "Timeout", "timed out" },
-        .{ "StreamStalled", "stream stalled" },
-        .{ "UnknownHostName", "cannot resolve host" },
-        .{ "NameServerFailure", "DNS lookup failed" },
-        .{ "NetworkUnreachable", "network unreachable" },
-        .{ "NetworkDown", "network is down" },
-        .{ "HostUnreachable", "host unreachable" },
-        .{ "NetworkInterrupted", "network interrupted" },
-        .{ "StreamInterrupted", "stream interrupted" },
-        .{ "InvalidGatewaySseEvent", "unreadable reply" },
-        .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
-        .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
-        .{ "MalformedGatewaySseEvent", "unreadable reply" },
-        .{ "MalformedOpenAICodexSseEvent", "unreadable reply" },
-        .{ "MalformedXaiGrokSseEvent", "unreadable reply" },
-        .{ "MalformedChatCompletionsChunk", "unreadable reply" },
-        .{ "InvalidResponsesEvent", "unreadable reply" },
-        .{ "MalformedResponsesEvent", "unreadable reply" },
-        .{ "MalformedMessagesEvent", "unreadable reply" },
-        .{ "ResponsesEventTooLarge", "reply too large to read" },
-        .{ "InvalidProviderFinishReason", "unreadable reply" },
-        .{ "GatewaySseEventTooLarge", "reply too large to read" },
-        .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
-        .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
-        // Storage faults read as fx says them on startup and in ACP.
-        .{ "AccessDenied", "permission denied" },
-        .{ "ReadOnlyFileSystem", "the disk is read-only" },
-        .{ "NoSpaceLeft", "the disk is full" },
-        .{ "FileTooBig", "a file-size limit was reached" },
-        .{ "InputOutput", "a disk read or write failed" },
-        // A write to fx's own stdout or stderr, which a command reports in
-        // place of `WriteFailed` (`cli_surface.runIfRequested`).
-        .{ "OutputWriteFailed", "couldn't write the output" },
-    };
-    inline for (pairs) |pair| {
-        if (std.mem.eql(u8, raw, pair[0])) return pair[1];
-    }
+    if (knownErrorText(raw)) |text| return text;
     if (!isErrorName(raw)) return raw;
     var len: usize = 0;
     for (raw, 0..) |c, i| {
@@ -567,6 +852,115 @@ pub fn plainErrorText(raw: []const u8, buf: []u8) []const u8 {
         len += 1;
     }
     return buf[0..len];
+}
+
+/// The phrase fx has for an error name, such as "DNS lookup failed" for
+/// `NameServerFailure`, or null when it has none. Unlike `plainErrorText`, it
+/// never makes words from the name itself, so a caller can add it to a fixed
+/// message only when fx knows what the error means.
+pub fn knownErrorText(raw: []const u8) ?[]const u8 {
+    const pairs = .{
+        .{ "ReadFailed", "connection dropped" },
+        .{ "WriteFailed", "connection dropped" },
+        .{ "EndOfStream", "connection closed" },
+        .{ "HttpConnectionClosing", "connection closed" },
+        .{ "SocketUnconnected", "connection closed" },
+        .{ "ConnectionResetByPeer", "connection reset" },
+        .{ "ConnectionRefused", "connection refused" },
+        .{ "ConnectionTimedOut", "connection timed out" },
+        .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "OpenJobLimitReached", "too many pending connections" },
+        .{ "LocalAddressGone", "network changed" },
+        .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
+        .{ "TlsConnectionTruncated", "secure connection ended early" },
+        .{ "TlsAlert", "secure connection closed with an alert" },
+        .{ "TlsBadRecordMac", "corrupted secure reply" },
+        .{ "TlsBadLength", "secure connection error" },
+        .{ "TlsDecodeError", "secure connection error" },
+        .{ "TlsRecordOverflow", "secure connection error" },
+        .{ "TlsUnexpectedMessage", "secure connection error" },
+        .{ "TlsIllegalParameter", "secure connection error" },
+        .{ "TlsSequenceOverflow", "secure connection error" },
+        .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
+        .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
+        .{ "ProxyConnectFailed", "the proxy refused the connection" },
+        .{ "Timeout", "timed out" },
+        .{ "StreamStalled", "stream stalled" },
+        .{ "UnknownHostName", "cannot resolve host (check network)" },
+        .{ "NameServerFailure", "DNS lookup failed" },
+        .{ "NoAddressReturned", "DNS returned no address" },
+        .{ "NetworkUnreachable", "network unreachable" },
+        .{ "NetworkDown", "network is down" },
+        .{ "HostUnreachable", "host unreachable" },
+        .{ "SummaryUnreachable", "couldn't reach the provider to compact the conversation" },
+        .{ "NetworkInterrupted", "network interrupted" },
+        .{ "StreamInterrupted", "stream interrupted" },
+        .{ "HttpChunkTruncated", "response ended early" },
+        .{ "HttpChunkInvalid", "unreadable reply" },
+        .{ "InvalidGatewaySseEvent", "unreadable reply" },
+        .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
+        .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
+        .{ "MalformedGatewaySseEvent", "unreadable reply" },
+        .{ "MalformedOpenAICodexSseEvent", "unreadable reply" },
+        .{ "MalformedXaiGrokSseEvent", "unreadable reply" },
+        .{ "MalformedChatCompletionsChunk", "unreadable reply" },
+        .{ "InvalidResponsesEvent", "unreadable reply" },
+        .{ "MalformedResponsesEvent", "unreadable reply" },
+        .{ "MalformedMessagesEvent", "unreadable reply" },
+        .{ "ResponsesEventTooLarge", "reply too large to read" },
+        .{ "InvalidProviderFinishReason", "unreadable reply" },
+        .{ "GatewaySseEventTooLarge", "reply too large to read" },
+        .{ "GatewayStreamTooLarge", "reply too large to read" },
+        .{ "GatewayStreamRepetition", "repeated output" },
+        .{ "OpenAICodexSseEventTooLarge", "reply too large to read" },
+        .{ "XaiGrokSseEventTooLarge", "reply too large to read" },
+        // Storage faults read as fx says them on startup and in ACP.
+        .{ "AccessDenied", "permission denied" },
+        .{ "ReadOnlyFileSystem", "the disk is read-only" },
+        .{ "NoSpaceLeft", "the disk is full" },
+        .{ "FileTooBig", "a file-size limit was reached" },
+        .{ "InputOutput", "a disk read or write failed" },
+        // A compaction's save that may have reached the log
+        // (`session_adapter.Session.commitCompaction`), as `/compact` says it.
+        .{ "SessionPersistenceUncertain", "compaction could not confirm saved context; reopen the session before retrying" },
+        // A write to fx's own stdout or stderr, which a command reports in
+        // place of `WriteFailed` (`cli_surface.runIfRequested`).
+        .{ "OutputWriteFailed", "couldn't write the output" },
+        // A turn that needed a new summary a PreCompact hook stopped, whether it denied or had changed since trust.
+        .{ "CompactionBlockedByHook", "a PreCompact hook stopped the summary this session needs" },
+    };
+    inline for (pairs) |pair| {
+        if (std.mem.eql(u8, raw, pair[0])) return pair[1];
+    }
+    // Startup refuses an `FX_*` value fx cannot use.
+    if (RefusedEnvOverride.fromErrorName(raw)) |override| return override.rule();
+    return null;
+}
+
+test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
+    try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
+    try std.testing.expectEqualStrings("cannot resolve host (check network)", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("too many pending connections", knownErrorText("OpenJobLimitReached").?);
+    try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
+    try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
+    try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
+    try std.testing.expectEqualStrings("response ended early", knownErrorText("HttpChunkTruncated").?);
+    try std.testing.expectEqualStrings("unreadable reply", knownErrorText("HttpChunkInvalid").?);
+    try std.testing.expectEqualStrings("secure connection ended early", knownErrorText("TlsConnectionTruncated").?);
+    try std.testing.expectEqualStrings("secure connection closed with an alert", knownErrorText("TlsAlert").?);
+    try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
+    try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
+    try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
+    try std.testing.expectEqualStrings(
+        "the server's certificate does not allow digital signatures",
+        knownErrorText("TlsCertificateKeyUsageNotAllowed") orelse "",
+    );
+    try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
+    try std.testing.expect(knownErrorText("a provider's own message") == null);
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("o auth request failed", plainErrorText("OAuthRequestFailed", &buf));
 }
 
 /// A Zig error name, as `@errorName` gives it: one ASCII word that starts
@@ -617,6 +1011,9 @@ pub const RouteRecoveryStatus = struct {
     text: recovery.Text = .{},
     /// A form of `text` that fits 46 columns; empty when `text` already does.
     short: recovery.Text = .{},
+    /// With `need_user` and a rejected request whose model is missing: the ID
+    /// of the model fx requested. Empty otherwise.
+    model_missing: recovery.Text = .{},
     /// Sends of the request so far, including the first.
     attempt: usize = 0,
     /// The kind of the last failure the recovery module handled for this
@@ -627,6 +1024,29 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// A terminal content-filter diagnostic the provider supplied for display.
+    has_refusal_explanation: bool = false,
+    /// Set with `retrying` for a send the module made on its own after a
+    /// failure (`recovery.nextAutomaticTry`). Not reported.
+    own_resend: bool = false,
+    /// The status is a safety review's wait to try again
+    /// (`tool_admission.zig` `ReviewWaitLine`), not the model request's.
+    /// Not reported.
+    safety_review: bool = false,
+
+    /// Whether a cancel while this status shows stops a model request that
+    /// failed: fx waits to send it again or for the user, or sends it again
+    /// on its own and no answer came yet. A resend after a relaunch or after
+    /// the user's answer is fx's own work, and so is a safety review. The
+    /// one rule for `CancelQuestion`.
+    pub fn stopsFailedRequest(self: RouteRecoveryStatus) bool {
+        if (self.safety_review) return false;
+        return switch (self.kind) {
+            .waiting, .need_user => true,
+            .retrying => self.own_resend,
+            .recovered, .failed, .terminal_provider_error, .unsafe_assistant_output, .unsafe_tool_start, .content_filter => false,
+        };
+    }
 
     /// Null for `clear`, which hosts receive as the clear event.
     pub fn fromRecovery(status: recovery.Status, attempt: usize) ?RouteRecoveryStatus {
@@ -641,6 +1061,7 @@ pub const RouteRecoveryStatus = struct {
             .need = status.need,
             .text = status.text,
             .short = status.short,
+            .model_missing = status.model_missing,
             .attempt = attempt,
         };
     }
@@ -663,7 +1084,7 @@ pub const RouteRecoveryStatus = struct {
     /// `_meta.fx.modelResponseRecovery`. Every key is one word, so both
     /// spell them the same way, and `need` keeps the module's snake_case
     /// tags.
-    pub const Report = struct {
+    const Report = struct {
         state: ReportedState,
         attempt: usize,
         /// The status's `failure`, by its tag name.
@@ -675,19 +1096,19 @@ pub const RouteRecoveryStatus = struct {
 
         pub fn writeJson(self: Report, writer: *std.Io.Writer) !void {
             try writer.writeAll("{\"state\":");
-            try std.json.Stringify.value(@tagName(self.state), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(self.state), writer);
             try writer.print(",\"attempt\":{d}", .{self.attempt});
             if (self.cause) |cause| {
                 try writer.writeAll(",\"cause\":");
-                try std.json.Stringify.value(@tagName(cause), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(cause), writer);
             }
             if (self.need) |need| {
                 try writer.writeAll(",\"need\":");
-                try std.json.Stringify.value(@tagName(need), .{}, writer);
+                try text_utils.writeJsonCompact(@tagName(need), writer);
             }
             if (self.message) |message| {
                 try writer.writeAll(",\"message\":");
-                try std.json.Stringify.value(message, .{}, writer);
+                try text_utils.writeJsonCompact(message, writer);
             }
             try writer.writeByte('}');
         }
@@ -706,7 +1127,7 @@ pub const RouteRecoveryStatus = struct {
     }
 
     /// The `state` that `fx ask --json` and ACP report, written as its tag.
-    pub const ReportedState = enum {
+    const ReportedState = enum {
         waiting,
         retrying,
         need_user,
@@ -792,7 +1213,7 @@ pub const RouteRecoveryStatus = struct {
         return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
     }
 
-    fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
+    pub fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
         return switch (cause) {
             .network_interrupted => "Network interrupted",
             .connectivity_lost => "Connection lost",
@@ -824,6 +1245,22 @@ pub const RouteRecoveryStatus = struct {
         ) catch "⚠ Model response recovery ended";
     }
 };
+
+test "only a model request that failed makes a cancel ask nothing" {
+    const cases = [_]struct { status: RouteRecoveryStatus, stops: bool }{
+        .{ .status = .{ .kind = .waiting }, .stops = true },
+        .{ .status = .{ .kind = .need_user, .need = .sign_in }, .stops = true },
+        .{ .status = .{ .kind = .retrying, .own_resend = true }, .stops = true },
+        // A resend after a relaunch or after the user's answer.
+        .{ .status = .{ .kind = .retrying }, .stops = false },
+        // A safety review's wait and its resend are fx's own work.
+        .{ .status = .{ .kind = .waiting, .safety_review = true }, .stops = false },
+        .{ .status = .{ .kind = .retrying, .own_resend = true, .safety_review = true }, .stops = false },
+        .{ .status = .{ .kind = .recovered }, .stops = false },
+        .{ .status = .{ .kind = .failed }, .stops = false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.stops, case.status.stopsFailedRequest());
+}
 
 /// Tests build module status text with this. A string longer than
 /// `recovery.Text` holds fails to compile.
@@ -896,8 +1333,8 @@ test "recovery reports write the shape fx ask and ACP share" {
 
     const cases = [_]struct { status: RouteRecoveryStatus, json: []const u8 }{
         .{
-            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 2s · attempt 1 · 0s"), .attempt = 1 },
-            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · next try in 2s · attempt 1 · 0s\"}",
+            .status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · retrying in 2s (try 2) · 0s"), .attempt = 1 },
+            .json = "{\"state\":\"waiting\",\"attempt\":1,\"message\":\"Gateway error · retrying in 2s (try 2) · 0s\"}",
         },
         .{
             .status = .{ .kind = .need_user, .need = .content_filter, .text = testRecoveryText("Blocked by the content filter · press Esc and rephrase"), .attempt = 2 },
@@ -932,6 +1369,7 @@ test "model failure diagnostics read as plain words" {
         .{ .raw = "ReadFailed", .plain = "connection dropped" },
         .{ .raw = "TlsInitializationFailed", .plain = "couldn't make a secure connection" },
         .{ .raw = "NoSpaceLeft", .plain = "the disk is full" },
+        .{ .raw = "SessionPersistenceUncertain", .plain = "compaction could not confirm saved context; reopen the session before retrying" },
         // A failed write reads as a dropped connection unless fx knows the
         // write was to its own output.
         .{ .raw = "WriteFailed", .plain = "connection dropped" },
@@ -966,6 +1404,29 @@ test "model failure diagnostic truncation is bounded and utf8 safe" {
     try std.testing.expect(diagnostic.view().len <= ModelFailureDiagnostic.max_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(diagnostic.view()));
     try std.testing.expect(std.mem.endsWith(u8, diagnostic.view(), "..."));
+}
+
+test "model failure diagnostic masks secrets while keeping normal text byte-for-byte identical" {
+    const normal_cases = [_][]const u8{
+        "no profile named 'reviewer'",
+        "HTTP 401 Unauthorized",
+        "/Users/example/src/main.zig:12:3",
+        "step_limit",
+        "Tool state needs review: UnexpectedToolCallDuringReconciliation",
+        "Provider returned invalid JSON",
+    };
+    for (normal_cases) |case| {
+        try std.testing.expectEqualStrings(case, ModelFailureDiagnostic.init(case).view());
+    }
+    const sk = ModelFailureDiagnostic.init("HTTP 401 Bearer sk-proj-SyntheticFixtureSecret9876543210abcdef");
+    try std.testing.expect(std.mem.find(u8, sk.view(), "SyntheticFixture") == null);
+    try std.testing.expect(std.mem.find(u8, sk.view(), "HTTP 401") != null);
+    const bearer = ModelFailureDiagnostic.init("HTTP 401 Authorization: Bearer my-synthetic-bearer-token-1234567890");
+    try std.testing.expect(std.mem.find(u8, bearer.view(), "my-synthetic-bearer-token") == null);
+    const with_link = text_utils.repeat("a", 240) ++ " https://example.com/docs/path/that/crosses/the/limit";
+    const cut = ModelFailureDiagnostic.init(with_link);
+    try std.testing.expect(cut.view().len <= ModelFailureDiagnostic.max_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, cut.view(), "..."));
 }
 
 pub const ChatRole = enum {
@@ -1012,6 +1473,8 @@ pub const ToolArgumentIntegrity = enum {
         alloc: std.mem.Allocator,
         serialized: []const u8,
     ) std.mem.Allocator.Error!ToolArgumentIntegrity {
+        // Deeper arguments cannot be stringified into a session or an ACP frame, so they fail as invalid JSON, before the parse.
+        if (json_depth.exceedsDepth(serialized, json_depth.stringify_max_depth)) return .malformed_json;
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, serialized, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .malformed_json,
@@ -1030,6 +1493,19 @@ pub const ToolArgumentIntegrity = enum {
         return if (std.mem.trimStart(u8, serialized, " \t\r\n")[0] == '{') .valid else .non_object_json;
     }
 };
+
+const SavedArguments = struct {
+    arguments_json: []const u8,
+    argument_integrity: ToolArgumentIntegrity,
+};
+
+/// Arguments a saved call hands back, with the depth limit applied. A saved call was valid JSON when fx wrote it, so only the depth limit can refuse it now. Scanning depth alone keeps the load cheap, and the result matches parseToolCall in session_codec.zig.
+pub fn savedArguments(arguments_json: []const u8, argument_integrity: ToolArgumentIntegrity) SavedArguments {
+    if (argument_integrity == .valid and json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) {
+        return .{ .arguments_json = "{}", .argument_integrity = .malformed_json };
+    }
+    return .{ .arguments_json = arguments_json, .argument_integrity = argument_integrity };
+}
 
 /// Explains why raw function arguments were `malformed_json`, captured before
 /// fx replaces them with `{}`. It carries positions only: rejected argument
@@ -1089,13 +1565,6 @@ pub const McpToolBinding = struct {
     auth_generation: u64,
     authority_id: u64 = 0,
     definition_digest: [32]u8 = @splat(0),
-
-    /// Transport renewal may change epochs without changing the advertised action.
-    pub fn sameDefinition(self: McpToolBinding, other: McpToolBinding) bool {
-        return self.runtime_generation == other.runtime_generation and
-            self.authority_id == other.authority_id and
-            std.mem.eql(u8, &self.definition_digest, &other.definition_digest);
-    }
 };
 
 /// A `toolbox` open or search as the tool it replaced: `skill` with the
@@ -1105,6 +1574,8 @@ pub const ToolboxLookup = struct {
     permission: []const u8,
     target: []const u8,
 };
+
+pub const ToolboxEntryKind = enum { skill, mcp_server, tool };
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -1118,6 +1589,9 @@ pub const ToolCall = struct {
     provider_result: ?[]const u8 = null,
     final_identity: FinalToolIdentity = .valid,
     provenance: ToolExecutionProvenance = .fx_local,
+    /// False when decoded from a legacy record that omitted `provenance`.
+    /// Copies keep it; durable encodings omit `provenance` when false.
+    provenance_known: bool = true,
     /// What this action works on, resolved from earlier results, such as the
     /// command whose saved output a `read_tool_result` call reads. Borrowed
     /// only for this action. Copies and durable/provider encodings omit it.
@@ -1132,13 +1606,45 @@ pub const ToolCall = struct {
     /// decide it as the tool it replaced. Borrowed only for this action.
     /// Copies and durable/provider encodings omit it.
     toolbox_lookup: ?ToolboxLookup = null,
+    /// Display only. A replay infers this from the result, not the current menu.
+    toolbox_entry: ?ToolboxEntryKind = null,
+    /// Borrowed display hint only, never a tool identity or an authority.
+    mcp_server_hint: []const u8 = "",
     /// Where an admitted shell command runs, when admission placed it.
-    /// Action-scoped only; copies and durable/provider encodings omit it (R3.5).
+    /// Action-scoped only; copies and durable/provider encodings omit it (RULES H2).
     command_placement: ?CommandPlacement = null,
+    /// Model call position within its step, for live transcript ordering.
+    /// Action-scoped only; copies and durable/provider encodings omit it (RULES H2).
+    step_order: ?ToolStepOrder = null,
+    /// The server and tool's own name of the MCP tool this call runs or a
+    /// toolbox open opens, when a host knows them, so its lines name it in
+    /// words (`src/core/mcp/tool_words.zig`). Borrowed only for this action.
+    /// Copies and durable/provider encodings omit it.
+    mcp_tool: ?McpToolName = null,
+    /// The permission name of the MCP tool this call runs or a toolbox open
+    /// opens, set by admission from the catalog's identity of the tool
+    /// (`src/core/tooling/tool_admission.zig` `withMcpPermission`).
+    /// Borrowed only for this action. Copies and durable/provider encodings
+    /// omit it.
+    mcp_permission: ?McpPermission = null,
 
     /// The name the model called, which this call's result goes back under.
     pub fn calledName(self: ToolCall) []const u8 {
         return self.carried_by orelse self.name;
+    }
+
+    /// Effective execution provenance for trust decisions. Older session
+    /// formats omit `provenance`; a call without recorded provenance or
+    /// carrying a `provider_result` never counts as locally executed.
+    pub fn executionProvenance(self: ToolCall) ToolExecutionProvenance {
+        return if (!self.provenance_known or self.provenance != .fx_local or self.provider_result != null) .provider_executed else .fx_local;
+    }
+
+    /// Provenance written to durable storage, or null when a legacy record
+    /// omitted it and carried no `provider_result`.
+    pub fn persistedProvenance(self: ToolCall) ?ToolExecutionProvenance {
+        if (self.provenance != .fx_local or self.provider_result != null) return .provider_executed;
+        return if (self.provenance_known) .fx_local else null;
     }
 };
 
@@ -1331,7 +1837,47 @@ pub const PersistedToolResult = struct {
     /// A `subagent` message that made a new subagent, which a v2 session
     /// saves as an item of its own beside the result (D101).
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, which a v2
+    /// session saves as an item of its own beside the result (D105). Owned.
+    opened_record: ?OpenedRecord = null,
+    /// Plain human-facing output when it differs from the scalar-encoded
+    /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
+    display_output: ?[]u8 = null,
+    /// Inline view cap the store used when it cut this result above the 4 KiB
+    /// saved preview, saved as a separate v2 `tool_result_view_cap` item.
+    view_cap_bytes: ?usize = null,
 };
+
+/// What the saved tool call a `read_tool_result` call reopened by its record
+/// ID did, read from the record's head when the call ran, so its row can say
+/// it the same way live and after a resume (D105). The model never sees it.
+pub const OpenedRecord = struct {
+    kind: Kind,
+    /// The one argument that names the saved call, such as the path it read
+    /// or the command it ran, as the call sent it.
+    target: []const u8,
+
+    pub const Kind = enum { read, search, run, fetch, edit, write, mcp };
+
+    /// The most bytes of a target fx saves; a call named by more gets no
+    /// record name.
+    pub const max_target_bytes = 1024;
+
+    /// Whether fx saves `target`, and reads it back on resume.
+    pub fn validTarget(target: []const u8) bool {
+        return target.len > 0 and target.len <= max_target_bytes and std.unicode.utf8ValidateSlice(target);
+    }
+};
+
+/// The caller owns the copy; free it with `freeOpenedRecord`.
+pub fn dupeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) !?OpenedRecord {
+    const value = record orelse return null;
+    return .{ .kind = value.kind, .target = try alloc.dupe(u8, value.target) };
+}
+
+pub fn freeOpenedRecord(alloc: std.mem.Allocator, record: ?OpenedRecord) void {
+    if (record) |value| alloc.free(value.target);
+}
 
 pub const CommandOutputReplayDescriptor = struct {
     handle: []const u8,
@@ -1444,6 +1990,7 @@ pub const target_changed_tool_result_output = "Not executed: the target of this 
 pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
 pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
 pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
+pub const stale_concurrent_read_tool_result_output = "File changed while an earlier call in this step was running; call read_file again.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -1543,11 +2090,44 @@ test "mid-step target freshness reasons stay true for both internal and external
     }
 }
 
+/// A tool image as a file the person's terminal reads to draw it
+/// (`src/core/images/tool_image_display.zig`).
+pub const ToolImageView = struct {
+    /// The file's absolute path.
+    path: []const u8,
+    width_px: u32,
+    height_px: u32,
+};
+
+pub fn freeToolImageViews(alloc: std.mem.Allocator, views: []const ToolImageView) void {
+    for (views) |view| alloc.free(view.path);
+    alloc.free(views);
+}
+
+/// A copy of `views` and each path. The caller frees it with `freeToolImageViews`.
+pub fn dupeToolImageViews(alloc: std.mem.Allocator, views: []const ToolImageView) ![]const ToolImageView {
+    if (views.len == 0) return &.{};
+    const copies = try alloc.alloc(ToolImageView, views.len);
+    var copied: usize = 0;
+    errdefer {
+        for (copies[0..copied]) |view| alloc.free(view.path);
+        alloc.free(copies);
+    }
+    for (views) |view| {
+        copies[copied] = .{ .path = try alloc.dupe(u8, view.path), .width_px = view.width_px, .height_px = view.height_px };
+        copied += 1;
+    }
+    return copies;
+}
+
 pub const ToolResultMemory = struct {
     /// Host review feedback is retained for the agent, not security evidence.
     review_feedback: bool = false,
     tool_images: []const ToolImage = &.{},
     tool_image_handle: ?[]const u8 = null,
+    /// The call's images for a host whose terminal draws them, else empty.
+    /// Live memory only; saved sessions never write it (RULES H2).
+    tool_image_views: []const ToolImageView = &.{},
     output_handle: ?[]const u8 = null,
     preview: ?[]const u8 = null,
     /// The notice lines of a shell run's result, joined by newlines, without the shell snapshot
@@ -1556,6 +2136,9 @@ pub const ToolResultMemory = struct {
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
     truncated: bool = false,
+    /// Inline view cap used when the store cut this result above the 4 KiB
+    /// saved preview. Null when the saved preview already matches the live view.
+    view_cap_bytes: ?usize = null,
     model_view_covers_full_file: ?bool = null,
     committed_file_presentation: ?CommittedFilePresentation = null,
     command_output_replay: ?CommandOutputReplay = null,
@@ -1569,9 +2152,16 @@ pub const ToolResultMemory = struct {
     /// A `subagent` message that made a new subagent, so its row reads
     /// "Started" rather than "Messaged". The model never sees it.
     subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did (D105).
+    opened_record: ?OpenedRecord = null,
     /// Where an admitted shell command ran, when admission placed it.
-    /// Live memory only; saved sessions never write it (R3.5).
+    /// Live memory only; saved sessions never write it (RULES H2).
     command_placement: ?CommandPlacement = null,
+    /// Plain human-facing output when it differs from the scalar-encoded model text.
+    display_output: ?[]const u8 = null,
+    /// Uncut sanitized JSON of an answered `ask_user_question` call; live memory
+    /// only so the safety reviewer applies its own size rule independent of model truncation.
+    user_answer_text: ?[]const u8 = null,
 };
 
 /// A shell command that crossed the quiet limit during a wait: its command
@@ -1625,13 +2215,62 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// A request's images in the order it sent them: how many, and one digest of
+/// their digests in that order (`prompt_context.RequestTokenCalibration.applies`).
+pub const ImageOrderDigest = struct {
+    count: u64,
+    digest: u64,
+};
+
+/// What fx estimated for one request before the provider answered: its
+/// serialized size, its uncalibrated text tokens, its estimated input tokens,
+/// and the identity of its images (null when it has none).
+pub const RequestEstimate = struct {
+    serialized_bytes: u64,
+    text_tokens: u64,
+    estimated_input_tokens: u64,
+    image_identity: ?[32]u8 = null,
+    /// How many compactions the request's conversation had been through. A
+    /// later compaction replaced what it measured. Null when an fx from
+    /// before this count saved the estimate; the call's place in the history
+    /// then decides (`Agent.restoreRequestTokenCalibration`).
+    compaction_count: ?u64 = null,
+    /// The request's images in order, so a resumed calibration anchors a
+    /// later request that only adds images. Null when an fx from before it
+    /// saved the estimate, or the request had too many images to order.
+    image_order: ?ImageOrderDigest = null,
+    opaque_bytes: ?u64 = null,
+
+    /// An image identity is a hash, which is seldom UTF-8, so `std.json`
+    /// writes it as an array of numbers, which the session log's text-only
+    /// reader refuses. The estimate holds no text, so it reads with
+    /// `json_decode.innerParse` (without `text_only`, over a
+    /// `*std.json.Scanner` source), in both forms.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RequestEstimate {
+        const Wire = struct {
+            serialized_bytes: u64,
+            text_tokens: u64,
+            estimated_input_tokens: u64,
+            image_identity: ?[32]u8 = null,
+            compaction_count: ?u64 = null,
+            image_order: ?ImageOrderDigest = null,
+            opaque_bytes: ?u64 = null,
+        };
+        const wire = try json_decode.innerParse(Wire, alloc, source, options);
+        var estimate: RequestEstimate = undefined;
+        inline for (@typeInfo(RequestEstimate).@"struct".field_names) |name| @field(estimate, name) = @field(wire, name);
+        return estimate;
+    }
+};
+
 /// One settled model call, shown in Ctrl+O where it happened and never sent
 /// to the model. A turn's records sit at a tool step boundary, as context
 /// notes do: the calls made for step `after_tool_step_count`, which a
 /// replay places with that step: failed attempts before its text, the call
 /// that wrote it after (`tests/tla/full_detail/FullDetailOrder.tla`
-/// ReplayMatchesSaved). Strings come from the provider and are checked
-/// before they are saved or shown (`validModelCallText`).
+/// ReplayMatchesSaved). Provider strings are checked before they are saved
+/// or shown (`validModelCallText`); the requested model is checked with
+/// `validModelCallModel`.
 pub const ModelCallRecord = struct {
     /// When the call settled, in Unix milliseconds.
     at_ms: i64,
@@ -1639,15 +2278,71 @@ pub const ModelCallRecord = struct {
     purpose: ModelCallPurpose = .turn,
     outcome: ModelCallOutcome = .completed,
     provider: []const u8,
+    /// The model the request asked for: a model ID of up to
+    /// `durable_model.max_bytes` (`validModelCallModel`).
     model: []const u8,
     served_by: ?[]const u8 = null,
+    /// The model that answered in place of the requested one, when a custom
+    /// connection's reply named a different model. Null otherwise.
+    served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
     finish: ?[]const u8 = null,
     /// The failure kind's name for a failed call.
     failure: ?[]const u8 = null,
+    /// Beside `failure`: what the provider said, masked and cut to one line
+    /// of `validModelCallText`, such as `cyber_policy: This content was
+    /// flagged...`. Null when the provider said nothing, and in records an
+    /// older fx saved.
+    failure_detail: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
+    /// For a failed call shown live: the try fx sends the request again as,
+    /// on its own. Null when fx does not send it again by itself, so the
+    /// failure is final or waits for the user. fx learns it after the record
+    /// is saved, and the session log never rewrites a record, so a saved one
+    /// leaves it null; a resume sets it from the write before that send
+    /// (`own_resend` items) or reads it from the call after
+    /// (`full_transcript_metadata.savedNextTry`).
+    next_try: ?u32 = null,
+    /// Beside `next_try`: the status line's name for what failed, such as
+    /// `Gateway error`, which Ctrl+O shows in place of `failure` on the
+    /// call's first line. Null when the status line names none; set only
+    /// where `next_try` is.
+    retry_cause: ?[]const u8 = null,
+    /// For a call that answered on a later try than its request's first: the
+    /// try that worked, counted as the status line counts it.
+    recovered_on_try: ?u32 = null,
+    /// On the first record of a send fx made on its own after a failure: the
+    /// try that send was. Null for a first send, a send the user asked for, a
+    /// resume, and a resend fx makes inside that try, such as after a
+    /// compaction. A replay reads from it that the failed call before it was
+    /// retried (`full_transcript_metadata.savedNextTry`).
+    resent_as_try: ?u32 = null,
+    /// Beside `resent_as_try`: the status line's name for the failure that
+    /// send went after, which a replay gives the failed call before it as
+    /// its `retry_cause` (`full_transcript_metadata.savedRetryCause`). Null
+    /// in records an older fx saved.
+    resent_cause: ?[]const u8 = null,
+    /// The call's reply showed text before the call settled. Ctrl+O shows
+    /// its line under that text, live and in a replay, which places the
+    /// step's text above the last call that showed some
+    /// (`full_transcript_metadata.stepModelCalls`). False in records an
+    /// older fx saved.
+    showed_text: bool = false,
+    /// Whether this call ran or started a provider-executed tool, whose
+    /// `input_tokens` can sum across internal provider steps rather than
+    /// measure the single request fx sent. Null in records an older fx saved;
+    /// a resume then inspects the tool step at `after_tool_step_count`.
+    provider_executed_tools: ?bool = null,
+    /// First-request prompt token count when a reply spanned automatic
+    /// continuation hops (such as Gemini 4 long decode), where `input_tokens`
+    /// sums across hops for billing. Stored only when `1 <= initial < input_tokens`
+    /// (`continuedInitialInputTokens`) and used for context-window calibration
+    /// instead of `input_tokens`. Null when absent, equal to `input_tokens`, or
+    /// in records an older fx saved.
+    initial_input_tokens: ?u64 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -1655,33 +2350,83 @@ pub const ModelCallRecord = struct {
     /// its boundary, so a message delivered after it, at the same boundary,
     /// is saved after it.
     after_steering_count: usize = 0,
+    /// The estimate of the turn request this call measured, saved beside its
+    /// usage so a resumed process calibrates its first request the way the
+    /// process that made the call did. Absent in records an older fx wrote.
+    request_estimate: ?RequestEstimate = null,
+
+    pub fn calibrationInputTokens(self: ModelCallRecord) ?u64 {
+        return continuedInitialInputTokens(self.initial_input_tokens, self.input_tokens) orelse self.input_tokens;
+    }
 };
 
 pub const model_call_text_max_bytes = 256;
 
-/// Whether `text` may be saved and shown in a call record: short, valid
-/// UTF-8, and free of control characters, so provider text cannot move the
-/// cursor or forge a line.
+/// Whether `text` may be saved and shown as a call record's provider text:
+/// at most `model_call_text_max_bytes`, valid UTF-8, and free of control
+/// characters, so provider text cannot move the cursor or forge a line.
 pub fn validModelCallText(text: []const u8) bool {
-    if (text.len == 0 or text.len > model_call_text_max_bytes) return false;
+    return validCallRecordText(text, model_call_text_max_bytes);
+}
+
+/// `record` without a `failure_detail`, `retry_cause`, or `resent_cause`
+/// that is not `validModelCallText`. Those words only describe a failure, so
+/// unsafe ones are left out and `failure` names it instead; the record and
+/// its tries are kept. Borrows `record`'s strings and frees nothing.
+pub fn withShowableFailureWords(record: ModelCallRecord) ModelCallRecord {
+    var kept = record;
+    if (kept.failure_detail) |text| if (!validModelCallText(text)) {
+        kept.failure_detail = null;
+    };
+    if (kept.retry_cause) |text| if (!validModelCallText(text)) {
+        kept.retry_cause = null;
+    };
+    if (kept.resent_cause) |text| if (!validModelCallText(text)) {
+        kept.resent_cause = null;
+    };
+    return kept;
+}
+
+/// Whether `text` may be saved as a call record's requested model: a model ID
+/// up to `durable_model.max_bytes`, under the same rule as provider text. Edge
+/// spaces stay readable, because sessions saved before this rule hold them.
+pub fn validModelCallModel(text: []const u8) bool {
+    return validCallRecordText(text, durable_model.max_bytes);
+}
+
+fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
+    if (text.len == 0 or text.len > max_bytes) return false;
     if (!std.unicode.utf8ValidateSlice(text)) return false;
     for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
     return true;
 }
 
-/// Caller owns the copy; free it with `freeModelCallRecords`.
-pub fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
-    const copies = try alloc.alloc(ModelCallRecord, records.len);
+/// Deep-copies a slice of records using `dupe_item`, rolling back initialized
+/// items with `free_item` on error. Caller owns the returned slice.
+fn dupeOwnedSlice(
+    comptime T: type,
+    alloc: std.mem.Allocator,
+    items: []const T,
+    comptime dupe_item: anytype,
+    comptime free_item: anytype,
+) ![]T {
+    if (items.len == 0) return &.{};
+    const copies = try alloc.alloc(T, items.len);
     var done: usize = 0;
     errdefer {
-        for (copies[0..done]) |copy| freeModelCallRecordStrings(alloc, copy);
+        for (copies[0..done]) |copy| free_item(alloc, copy);
         alloc.free(copies);
     }
-    for (records, copies) |record, *copy| {
-        copy.* = try dupeModelCallRecord(alloc, record);
+    for (items, copies) |item, *copy| {
+        copy.* = try dupe_item(alloc, item);
         done += 1;
     }
     return copies;
+}
+
+/// Caller owns the copy; free it with `freeModelCallRecords`.
+fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+    return dupeOwnedSlice(ModelCallRecord, alloc, records, dupeModelCallRecord, freeModelCallRecordStrings);
 }
 
 /// Caller owns the copy's strings; free them with `freeModelCallRecordStrings`.
@@ -1693,11 +2438,21 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer alloc.free(copy.model);
     copy.served_by = try dupeOptionalText(alloc, record.served_by);
     errdefer if (copy.served_by) |text| alloc.free(text);
+    copy.served_model = try dupeOptionalText(alloc, record.served_model);
+    errdefer if (copy.served_model) |text| alloc.free(text);
+    copy.routed_model = try dupeOptionalText(alloc, record.routed_model);
+    errdefer if (copy.routed_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
+    errdefer if (copy.failure) |text| alloc.free(text);
+    copy.failure_detail = try dupeOptionalText(alloc, record.failure_detail);
+    errdefer if (copy.failure_detail) |text| alloc.free(text);
+    copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
+    errdefer if (copy.retry_cause) |text| alloc.free(text);
+    copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
     return copy;
 }
 
@@ -1708,7 +2463,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -1772,21 +2527,11 @@ pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallR
 }
 
 /// Caller owns the copy; free it with `freeBridgeCallRecords`.
-pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
-    const copies = try alloc.alloc(BridgeCallRecord, records.len);
-    var done: usize = 0;
-    errdefer {
-        for (copies[0..done]) |copy| freeBridgeCallRecordStrings(alloc, copy);
-        alloc.free(copies);
-    }
-    for (records, copies) |record, *copy| {
-        copy.* = try dupeBridgeCallRecord(alloc, record);
-        done += 1;
-    }
-    return copies;
+fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
+    return dupeOwnedSlice(BridgeCallRecord, alloc, records, dupeBridgeCallRecord, freeBridgeCallRecordStrings);
 }
 
-pub fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
+fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
     for (records) |record| freeBridgeCallRecordStrings(alloc, record);
     alloc.free(records);
 }
@@ -1811,6 +2556,73 @@ pub const SavedToolboxMenu = struct {
     /// `toolbox.entriesHash` of what the menu lists.
     entries_hash: u64,
 };
+
+/// One rule file as the model holds it (`src/core/agent/runtime/sent_rules.zig`).
+pub const SavedRuleCopy = struct {
+    path: []u8,
+    stamp: u64,
+    /// Null when fx knew only the file's stamp.
+    text: ?[]u8 = null,
+    /// The copy came from the gather that the instructions hold, and no turn
+    /// has checked it yet.
+    seeded: bool = false,
+};
+
+/// The project rules a conversation's instructions hold and the copy of each
+/// rule file the model holds, as a turn left them. A resumed conversation in
+/// the same workspace sends these instructions again and notes what changed
+/// since (D93, `tests/tla/prompt_context/PromptCache.tla` closed_edit).
+pub const SavedSentRules = struct {
+    workspace_root: []u8,
+    /// The project-rules text of the instructions, empty when they held none.
+    instructions: []u8,
+    copies: []SavedRuleCopy = &.{},
+    /// The conversation's compactions before the turn gathered them: a
+    /// compaction gathers the rules again (D93), so only rules saved since
+    /// the newest one are restored.
+    compaction_count: usize = 0,
+};
+
+/// A copy of the rules with these parts. Caller owns the result; free it with
+/// `freeSavedSentRules`.
+pub fn dupeSavedSentRules(
+    alloc: std.mem.Allocator,
+    workspace_root_source: []const u8,
+    instructions_source: []const u8,
+    copies_source: []const SavedRuleCopy,
+    compaction_count: usize,
+) std.mem.Allocator.Error!SavedSentRules {
+    const workspace_root = try alloc.dupe(u8, workspace_root_source);
+    errdefer alloc.free(workspace_root);
+    const instructions = try alloc.dupe(u8, instructions_source);
+    errdefer alloc.free(instructions);
+    const copies = try alloc.alloc(SavedRuleCopy, copies_source.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (copies[0..initialized]) |copy| freeSavedRuleCopy(alloc, copy);
+        alloc.free(copies);
+    }
+    for (copies_source, copies) |source, *copy| {
+        const path = try alloc.dupe(u8, source.path);
+        errdefer alloc.free(path);
+        const text: ?[]u8 = if (source.text) |value| try alloc.dupe(u8, value) else null;
+        copy.* = .{ .path = path, .stamp = source.stamp, .text = text, .seeded = source.seeded };
+        initialized += 1;
+    }
+    return .{ .workspace_root = workspace_root, .instructions = instructions, .copies = copies, .compaction_count = compaction_count };
+}
+
+pub fn freeSavedSentRules(alloc: std.mem.Allocator, saved: SavedSentRules) void {
+    for (saved.copies) |copy| freeSavedRuleCopy(alloc, copy);
+    alloc.free(saved.copies);
+    alloc.free(saved.instructions);
+    alloc.free(saved.workspace_root);
+}
+
+fn freeSavedRuleCopy(alloc: std.mem.Allocator, copy: SavedRuleCopy) void {
+    alloc.free(copy.path);
+    if (copy.text) |text| alloc.free(text);
+}
 
 /// What a toolbox change note told the conversation the toolbox holds (D103).
 pub const ToolboxNoted = struct {
@@ -1839,6 +2651,21 @@ pub const ExecutionMemory = struct {
     toolbox_menu: ?SavedToolboxMenu = null,
     /// What this turn's toolbox change note told the conversation (D103).
     toolbox_noted: ?ToolboxNoted = null,
+    /// The reasoning effort this turn asked for, saved only for a model that
+    /// takes effort changes as messages (`vercel_model_policy.effortUpdates`).
+    /// Every save of the turn carries it. Every request names the session's
+    /// first saved effort as its own (D106).
+    turn_effort: ?ReasoningEffort = null,
+    /// The update this turn sent right before its message, decided once from
+    /// saved data, or null for none. Every later request sends it the same
+    /// way, so the turn's bytes never change (D106). Set only with
+    /// `turn_effort`.
+    effort_update: ?ReasoningEffort = null,
+    /// The project rules this turn gathered for the conversation's
+    /// instructions and the copy of each rule file the model held then.
+    /// Every save of that turn carries them, and a resumed conversation
+    /// sends the newest ones saved since the last compaction (D93).
+    sent_rules: ?SavedSentRules = null,
     turn_summary: ?TurnSummary = null,
     /// The turn's settled model calls, in order, for Ctrl+O. Display data:
     /// never part of what the model is sent.
@@ -1920,6 +2747,8 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
     errdefer freeToolImages(alloc, tool_images);
     const tool_image_handle = if (memory.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const tool_image_views = try dupeToolImageViews(alloc, memory.tool_image_views);
+    errdefer freeToolImageViews(alloc, tool_image_views);
     const output_handle = if (memory.output_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (output_handle) |handle| alloc.free(handle);
     const preview = if (memory.preview) |value| try alloc.dupe(u8, value) else null;
@@ -1938,15 +2767,24 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .{ .command = try alloc.dupe(u8, crossing.command), .quiet_ms = crossing.quiet_ms, .activity = crossing.activity }
     else
         null;
+    errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
+    const opened_record = try dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
+    const user_answer_text = if (memory.user_answer_text) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (user_answer_text) |value| alloc.free(value);
     return .{
         .review_feedback = memory.review_feedback,
         .tool_images = tool_images,
         .tool_image_handle = tool_image_handle,
+        .tool_image_views = tool_image_views,
         .output_handle = output_handle,
         .preview = preview,
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
+        .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
         .committed_file_presentation = committed_file_presentation,
         .command_output_replay = command_output_replay,
@@ -1954,7 +2792,10 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .terminal_action_presentation = memory.terminal_action_presentation,
         .quiet_crossing = quiet_crossing,
         .subagent_started = memory.subagent_started,
+        .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
+        .user_answer_text = user_answer_text,
     };
 }
 
@@ -1963,11 +2804,15 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
 pub fn freeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) void {
     freeToolImages(alloc, memory.tool_images);
     if (memory.tool_image_handle) |handle| alloc.free(handle);
+    freeToolImageViews(alloc, memory.tool_image_views);
     if (memory.output_handle) |handle| alloc.free(handle);
     if (memory.preview) |value| alloc.free(value);
     if (memory.committed_file_presentation) |presentation| freeCommittedFilePresentation(alloc, presentation);
     if (memory.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     if (memory.quiet_crossing) |crossing| alloc.free(crossing.command);
+    freeOpenedRecord(alloc, memory.opened_record);
+    if (memory.display_output) |value| alloc.free(value);
+    if (memory.user_answer_text) |value| alloc.free(value);
 }
 
 test "dupeToolResultMemory copies survive teardown of every source allocation" {
@@ -1982,11 +2827,13 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
         .review_feedback = true,
         .tool_images = source_images,
         .tool_image_handle = try alloc.dupe(u8, "image-result-1"),
+        .tool_image_views = try dupeToolImageViews(alloc, &.{.{ .path = "/tmp/fx-images-test/a.png", .width_px = 30, .height_px = 20 }}),
         .output_handle = try alloc.dupe(u8, "result-1"),
         .preview = try alloc.dupe(u8, "preview text"),
         .output_bytes = 128,
         .stored_output_bytes = 64,
         .truncated = true,
+        .view_cap_bytes = 8192,
         .model_view_covers_full_file = false,
         .command_output_replay = .{ .available = .{ .handle = try alloc.dupe(u8, "cmd-replay-1"), .framed_bytes = 42 } },
         .command_process_presentation = .{ .exit_code = 3 },
@@ -1997,11 +2844,15 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
     // freed memory, so an aliased copy reads garbage below.
     freeToolImages(alloc, source_images);
     alloc.free(source.tool_image_handle.?);
+    freeToolImageViews(alloc, source.tool_image_views);
     alloc.free(source.output_handle.?);
     alloc.free(source.preview.?);
     freeCommandOutputReplay(alloc, source.command_output_replay.?);
 
     try std.testing.expect(copy.review_feedback);
+    try std.testing.expectEqual(@as(usize, 1), copy.tool_image_views.len);
+    try std.testing.expectEqualStrings("/tmp/fx-images-test/a.png", copy.tool_image_views[0].path);
+    try std.testing.expectEqual(@as(u32, 20), copy.tool_image_views[0].height_px);
     try std.testing.expectEqual(@as(usize, 1), copy.tool_images.len);
     try std.testing.expectEqualStrings("aW1hZ2UtZGF0YQ==", copy.tool_images[0].data);
     try std.testing.expectEqualStrings("image/png", copy.tool_images[0].mime_type);
@@ -2012,6 +2863,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
     try std.testing.expectEqual(@as(usize, 128), copy.output_bytes);
     try std.testing.expectEqual(@as(usize, 64), copy.stored_output_bytes);
     try std.testing.expect(copy.truncated);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
     try std.testing.expectEqual(@as(?bool, false), copy.model_view_covers_full_file);
     switch (copy.command_output_replay.?) {
         .available => |descriptor| {
@@ -2075,6 +2927,10 @@ pub const ImageAttachment = struct {
     /// session store owns the file: fx never writes or deletes through this
     /// path.
     blob_path: ?[]u8 = null,
+    /// Set by the capture that stored a smaller copy because the original
+    /// was larger than a model takes, so the notice can say what fx did.
+    /// Never saved or copied.
+    fitted: ?ImageFit = null,
 
     /// Whether the session no longer holds this image: a libfx session with
     /// an image store keeps only its newest images, and an older one keeps
@@ -2082,6 +2938,26 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+
+    /// The file the model may open for this image, or null: a session's
+    /// blob (D89), otherwise the snapshot of an image not held inline.
+    /// Inline bytes without a blob own the image, and a snapshot beside them
+    /// lasts only as long as the process.
+    pub fn savedPath(self: ImageAttachment) ?[]const u8 {
+        if (self.blob_path) |path| return path;
+        if (self.inline_data != null) return null;
+        return self.snapshot_path;
+    }
+};
+
+/// An image capture replaced with a smaller JPEG copy.
+pub const ImageFit = struct {
+    original_bytes: u64,
+    original_width: u32,
+    original_height: u32,
+    copy_bytes: u64,
+    copy_width: u32,
+    copy_height: u32,
 };
 
 /// Who wrote a message an agent receives. A model frames each message by its
@@ -2117,6 +2993,12 @@ pub const UserTurn = struct {
 /// Borrows both strings; use dupeProviderReplay/freeProviderReplay for ownership.
 pub const ProviderReplay = struct {
     pub const max_bytes: usize = 4 * 1024 * 1024;
+    /// The longest model ID a replay keeps. A replay keeps the model fx sent,
+    /// which settings and custom connections allow up to
+    /// `durable_model.max_bytes`. The rule stays `ConversationIdentity`'s,
+    /// because a subagent override may hold control bytes and older sessions
+    /// must still load.
+    pub const max_source_model_bytes: usize = durable_model.max_bytes;
     /// Joins distinct provider messages in assistant content. Replayed text
     /// spans exclude it, so each message returns to its provider unchanged.
     pub const message_separator = "\n\n";
@@ -2160,6 +3042,14 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// A person's opening prompt, not a report or a resume note. Only for
+    /// request presentation, never permission authority or saved data.
+    human_prompt: bool = false,
+    /// Who wrote the message that opened a turn (`context_origin =
+    /// .user_turn`). Another agent's report or message is not the user's
+    /// words: a compaction summarizes it instead of keeping it word for
+    /// word. In-memory only; never sent to a provider or saved.
+    author: MessageAuthor = .user,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -2187,11 +3077,20 @@ pub const ChatMessage = struct {
     /// In-memory only: links steering to `input_accepted` until persisted into
     /// `PersistedSteering.input_id`. Never sent to providers or written to JSON.
     input_id: ?u64 = null,
+    /// In-memory only: this message's index in the request before the
+    /// request's own projection merged, dropped, or rewrote any message, so a
+    /// provider compaction finds where the sent request's compacted turns
+    /// end. Never sent to providers or written to JSON.
+    request_source: ?u32 = null,
     /// What a request to any model but the replay's own sends in place of
     /// this message, as a user message: fx's exact text of the turns a
     /// provider's compaction block stands for, which only the model that
     /// wrote it can read (`tests/tla/compaction/ProviderCompaction.tla` Wire).
     replay_fallback: ?[]const u8 = null,
+    /// On a turn's first user message, for a model that takes effort changes
+    /// as messages: the update the turn sent, which the Gateway request
+    /// writer prints right before this message (D106).
+    effort_update: ?ReasoningEffort = null,
     /// The user's own answer to a question fx asked, which the security
     /// review and compaction take as the user's words. Set from the call
     /// that ran and its result (`isUserAnswer`), where the result is made and
@@ -2199,12 +3098,18 @@ pub const ChatMessage = struct {
     /// counts too and fx's note for a cancelled question never does. Never
     /// saved or sent to a provider.
     user_answer: bool = false,
-    /// A question's result that fx stored outside the session behind a
-    /// preview (`ToolResultMemory.output_handle`), so its answers are not in
-    /// `content`. The security review reads them by handle before it takes
-    /// them as the user's words (`isStoredUserAnswer`). Never saved or sent
-    /// to a provider.
-    stored_user_answer: bool = false,
+    /// Authoritative source of an answered `ask_user_question` result for the
+    /// security reviewer (`userAnswerSource`). Never saved or sent to a provider.
+    user_answer_source: ?UserAnswerSource = null,
+};
+
+/// Where the security reviewer reads an `ask_user_question` result's full
+/// bytes, independent of what the model saw (`tests/tla/auto_classifier/ResultViewsTrust.tla`).
+pub const UserAnswerSource = union(enum) {
+    /// Complete uncut canonical JSON in memory (live saved, live `--no-save`, or restored whole).
+    text: []const u8,
+    /// Resumed behind a preview: full copy lives in the session's result store under `handle`.
+    stored: struct { handle: []const u8, bytes: usize },
 };
 
 /// The tool that asks the user questions.
@@ -2213,9 +3118,11 @@ pub const user_question_tool_name = "ask_user_question";
 /// The answered questions in a question tool's result, in its order. Null for
 /// any other text, such as fx's note that the user cancelled the question or
 /// that no one could answer it. Only the answers must be there; a missing
-/// question reads as empty. The strings borrow `output` or `arena`.
+/// question reads as empty. fx writes each question and answer as a JSON
+/// string (`question_answer.encodeJson`), so a list with one as an array of
+/// numbers is no answer list. The strings borrow `output` or `arena`.
 pub fn answeredQuestions(arena: std.mem.Allocator, output: []const u8) std.mem.Allocator.Error!?[]const QuestionAnswer {
-    return json_decode.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    return json_decode.text_only.parseFromSliceLeaky([]const QuestionAnswer, arena, output, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -2230,43 +3137,153 @@ pub fn questionAnswers(arena: std.mem.Allocator, output: []const u8) std.mem.All
     return answers;
 }
 
-/// Whether a result with `status` and `output` is the user's own answer to a
-/// question fx asked: one that lists the user's answers (`questionAnswers`).
+/// Whether a result with `provenance`, `status`, and `output` is the user's own
+/// answer to a question fx asked: one that lists the user's answers
+/// (`questionAnswers`) from a local execution (`provenance == .fx_local`).
 /// `ran_tool` is the tool that ran: for a toolbox run, the one it carries,
 /// not `toolbox`, the name its result goes back under.
-pub fn isUserAnswer(alloc: std.mem.Allocator, ran_tool: []const u8, status: ?PersistedToolStatus, output: []const u8) std.mem.Allocator.Error!bool {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
+pub fn isUserAnswer(
+    alloc: std.mem.Allocator,
+    ran_tool: []const u8,
+    provenance: ToolExecutionProvenance,
+    status: ?PersistedToolStatus,
+    output: []const u8,
+) std.mem.Allocator.Error!bool {
+    if (provenance != .fx_local or !std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     return try answeredQuestions(scratch.allocator(), output) != null;
 }
 
-/// Whether a result is a question's answers that fx stored behind a preview:
-/// the question tool ran (`ran_tool`, as for `isUserAnswer`), it did not
-/// fail, the model saw only a preview (`truncated`), and the whole output has
-/// a stored handle. fx saves a short result under a handle too, but the model
-/// sees all of it, so that result is not one.
-pub fn isStoredUserAnswer(ran_tool: []const u8, status: ?PersistedToolStatus, memory: ?ToolResultMemory) bool {
-    if (!std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return false;
-    const stored = memory orelse return false;
-    return stored.truncated and stored.output_handle != null;
+/// Resolves the reviewer's authoritative source for an `ask_user_question`
+/// result executed locally by fx without coupling trust to model-view
+/// truncation. Borrows `content` or `memory`.
+pub fn userAnswerSource(
+    alloc: std.mem.Allocator,
+    ran_tool: []const u8,
+    provenance: ToolExecutionProvenance,
+    status: ?PersistedToolStatus,
+    content: []const u8,
+    memory: ?ToolResultMemory,
+) std.mem.Allocator.Error!?UserAnswerSource {
+    if (provenance != .fx_local or !std.mem.eql(u8, ran_tool, user_question_tool_name) or status == .failure) return null;
+    if (memory) |info| {
+        if (info.user_answer_text) |raw| return .{ .text = raw };
+    }
+    if (try isUserAnswer(alloc, ran_tool, provenance, status, content)) return .{ .text = content };
+    if (memory) |info| {
+        if (info.truncated) {
+            if (info.output_handle) |handle| {
+                return .{ .stored = .{ .handle = handle, .bytes = info.stored_output_bytes } };
+            }
+        }
+    }
+    return null;
 }
 
 test "only a question's listed answers are the user's answer" {
     const alloc = std.testing.allocator;
     const answered = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
-    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .success, answered));
-    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", null, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .failure, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "toolbox", .success, answered));
-    try std.testing.expect(!try isUserAnswer(alloc, "shell", .success, answered));
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .fx_local, .success, answered));
+    try std.testing.expect(try isUserAnswer(alloc, "ask_user_question", .fx_local, null, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .provider_executed, .success, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .provider_executed, null, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .fx_local, .failure, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "toolbox", .fx_local, .success, answered));
+    try std.testing.expect(!try isUserAnswer(alloc, "shell", .fx_local, .success, answered));
+    const stored_memory: ToolResultMemory = .{ .output_handle = "answers-1", .stored_output_bytes = answered.len, .truncated = true, .user_answer_text = answered };
+    try std.testing.expect(try userAnswerSource(alloc, "ask_user_question", .provider_executed, .success, answered, stored_memory) == null);
+    try std.testing.expectEqual(ToolExecutionProvenance.fx_local, (ToolCall{ .id = "1", .name = "ask_user_question", .arguments_json = "{}" }).executionProvenance());
+    try std.testing.expectEqual(ToolExecutionProvenance.provider_executed, (ToolCall{ .id = "2", .name = "ask_user_question", .arguments_json = "{}", .provenance = .provider_executed }).executionProvenance());
+    try std.testing.expectEqual(ToolExecutionProvenance.provider_executed, (ToolCall{ .id = "3", .name = "ask_user_question", .arguments_json = "{}", .provider_result = answered }).executionProvenance());
     // fx's own notes, which the question tool returns as a success.
     for ([_][]const u8{
         "(user cancelled the question)",
         "(ask_user_question is only available in the interactive shell; ask the user freeform instead)",
         "(ask_user_question: invalid arguments; provide {questions})",
         "[{\"question\":\"Choose next step?\"}]",
-    }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .success, note));
+    }) |note| try std.testing.expect(!try isUserAnswer(alloc, "ask_user_question", .fx_local, .success, note));
+}
+
+test "seeded fuzz: provider-executed provenance never yields a user answer or source" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5f201225);
+    const rand = prng.random();
+    const names = [_][]const u8{ user_question_tool_name, "toolbox", "exa_search", "" };
+    const statuses = [_]?PersistedToolStatus{ .success, .failure, null };
+    const samples = [_][]const u8{
+        "[{\"question\":\"Q?\",\"answer\":\"A\"}]",
+        "[{\"answer\":\"A\"}]",
+        "[]",
+        "not json",
+        "[{\"question\":\"Q?\",\"answer\":\"",
+    };
+    for (0..500) |_| {
+        var buf: [256]u8 = undefined;
+        const output = if (rand.boolean()) samples[rand.uintLessThan(usize, samples.len)] else blk: {
+            const len = rand.intRangeAtMost(usize, 0, buf.len);
+            rand.bytes(buf[0..len]);
+            break :blk buf[0..len];
+        };
+        const name = names[rand.uintLessThan(usize, names.len)];
+        const status = statuses[rand.uintLessThan(usize, statuses.len)];
+        const memory: ?ToolResultMemory = if (rand.boolean()) .{
+            .output_handle = if (rand.boolean()) "h-1" else null,
+            .stored_output_bytes = output.len,
+            .truncated = rand.boolean(),
+            .user_answer_text = if (rand.boolean()) output else null,
+        } else null;
+        try std.testing.expect(!try isUserAnswer(alloc, name, .provider_executed, status, output));
+        try std.testing.expect(try userAnswerSource(alloc, name, .provider_executed, status, output, memory) == null);
+    }
+}
+
+/// The most bytes of an input that `fuzzAnsweredQuestions` reads. A saved input past it
+/// reads as empty.
+const question_answers_saved_buffer_bytes = 2048;
+
+fn fuzzAnsweredQuestions(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [question_answers_saved_buffer_bytes]u8 = undefined;
+    const output = buffer[0..@intCast(smith.slice(&buffer))];
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const pairs = try answeredQuestions(arena_state.allocator(), output);
+    // A local result is the user's answer exactly when it lists answers.
+    try std.testing.expectEqual(pairs != null, try isUserAnswer(std.testing.allocator, user_question_tool_name, .fx_local, .success, output));
+    // A provider-executed result never counts as the user's answer or source.
+    try std.testing.expect(!try isUserAnswer(std.testing.allocator, user_question_tool_name, .provider_executed, .success, output));
+    try std.testing.expect(!try isUserAnswer(std.testing.allocator, user_question_tool_name, .provider_executed, null, output));
+    try std.testing.expect(try userAnswerSource(std.testing.allocator, user_question_tool_name, .provider_executed, .success, output, .{
+        .output_handle = "answers-1",
+        .stored_output_bytes = output.len,
+        .truncated = true,
+        .user_answer_text = output,
+    }) == null);
+    // What lists answers holds text, as fx writes it.
+    for (pairs orelse &.{}) |pair| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.question));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(pair.answer));
+    }
+}
+
+test "a question's saved result lists answers that are text, or none, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzAnsweredQuestions, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]",
+            "[{\"answer\":\"Run tests\"}]",
+            "[]",
+            "(user cancelled the question)",
+            // Text as an array of numbers, which fx never writes, and an
+            // escape of half a surrogate pair.
+            "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+            "[{\"answer\":[255]}]",
+            "[{\"answer\":\"\\ud800\"}]",
+        }) ++ @import("fuzz_corpus").question_answers_saved.*),
+    });
+}
+
+test "every saved input of the question_answers_saved fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").question_answers_saved, question_answers_saved_buffer_bytes);
 }
 
 test "a question's result gives each question with its answer, in order" {
@@ -2284,6 +3301,17 @@ test "a question's result gives each question with its answer, in order" {
     try std.testing.expect(try answeredQuestions(arena, "(user cancelled the question)") == null);
     // A question that is not a string makes the text no answer list.
     try std.testing.expect(try answeredQuestions(arena, "[{\"question\":5,\"answer\":\"Run tests\"}]") == null);
+    // So does a question or an answer as an array of numbers, which fx never
+    // writes: "yes", a byte that is not UTF-8, and "Ship?".
+    for ([_][]const u8{
+        "[{\"question\":\"Ship?\",\"answer\":[121,101,115]}]",
+        "[{\"answer\":[255]}]",
+        "[{\"question\":[83,104,105,112,63],\"answer\":\"yes\"}]",
+    }) |text| {
+        try std.testing.expect(try answeredQuestions(arena, text) == null);
+        try std.testing.expect(try questionAnswers(arena, text) == null);
+        try std.testing.expect(!try isUserAnswer(std.testing.allocator, "ask_user_question", .fx_local, .success, text));
+    }
     // An empty list is a list of no answers.
     try std.testing.expectEqual(@as(usize, 0), (try answeredQuestions(arena, "[]")).?.len);
     // A full batch of 20 reads whole, in order.
@@ -2359,23 +3387,8 @@ test "provider replay projection preserves matching origin and excludes other ro
     }.check, .{});
 }
 
-pub const Usage = struct {
-    input_tokens: ?u64 = null,
-    output_tokens: ?u64 = null,
-    cache_read_tokens: ?u64 = null,
-    cache_write_tokens: ?u64 = null,
-    reasoning_tokens: ?u64 = null,
-
-    /// Adds each count `other` reports, saturating at the maximum. A count
-    /// neither side reports stays null.
-    pub fn add(self: *Usage, other: Usage) void {
-        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
-            if (@field(other, name)) |amount| {
-                @field(self, name) = std.math.add(u64, @field(self, name) orelse 0, amount) catch std.math.maxInt(u64);
-            }
-        }
-    }
-};
+/// A reply's provider token counts, owned by the session's usage record.
+pub const Usage = session_usage.Usage;
 
 /// Absolute per-turn token totals. Input covers only user-submitted prompt text
 /// and stays estimated; output may become exact from provider usage.
@@ -2416,12 +3429,6 @@ pub const ProviderFinishReason = enum {
         if (std.mem.eql(u8, raw, "error")) return .provider_error;
         if (std.mem.eql(u8, raw, "other")) return .other;
         return null;
-    }
-
-    pub fn parse_legacy(raw: []const u8) ?ProviderFinishReason {
-        if (std.mem.eql(u8, raw, "tool_calls")) return .tool_calls;
-        if (std.mem.eql(u8, raw, "content_filter")) return .content_filter;
-        return parse_unified(raw);
     }
 
     pub fn label(self: ProviderFinishReason) []const u8 {
@@ -2477,6 +3484,12 @@ pub fn isMalformedToolCallFinish(
         std.mem.eql(u8, finish_reason_raw.slice(), malformed_function_call_reason);
 }
 
+/// Whether a saved or live model call record represents a handled malformed tool
+/// call whose notice was already emitted separately.
+pub noinline fn isMalformedToolCallRecord(record: ModelCallRecord) bool {
+    return record.outcome == .failed and std.mem.eql(u8, record.failure orelse "", malformed_function_call_reason);
+}
+
 test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool call" {
     const malformed = ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL");
     try std.testing.expect(isMalformedToolCallFinish(.provider_error, malformed));
@@ -2487,6 +3500,11 @@ test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool ca
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("malformed_function_call")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL_X")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("")));
+    try std.testing.expect(isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .completed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .cancelled, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "provider_error" }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = null }));
 }
 
 test "provider finish raw keeps a bounded printable copy" {
@@ -2497,8 +3515,12 @@ test "provider finish raw keeps a bounded printable copy" {
     try std.testing.expectEqualStrings(text_utils.repeat("X", ProviderFinishRaw.capacity), long.slice());
 }
 
+/// The most bytes of an input that `fuzzProviderFinishRaw` reads. A saved input past it
+/// reads as empty.
+const provider_finish_raw_buffer_bytes = 256;
+
 fn fuzzProviderFinishRaw(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [256]u8 = undefined;
+    var input_buffer: [provider_finish_raw_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     const raw = ProviderFinishRaw.init(input);
@@ -2529,6 +3551,10 @@ test "fuzz provider finish raw" {
     });
 }
 
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").provider_finish_raw, provider_finish_raw_buffer_bytes);
+}
+
 pub const ProviderFailureCause = enum {
     gateway_stream_timeout,
     non_retryable,
@@ -2538,6 +3564,10 @@ pub const ProviderFailureCause = enum {
     uncoded_error,
     /// A stream that finished with an error that no error event explained.
     unexplained_error_finish,
+    /// The provider removed the request's compaction block, which it cannot
+    /// send, and said so only in a warning when the stream started
+    /// (vercel/ai#26605). fx stopped reading before any output.
+    removed_compaction_block,
 };
 
 pub const ProviderServiceTier = enum {
@@ -2573,6 +3603,25 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
+pub const RefusalFallback = enum {
+    allow,
+    cyber,
+    bio,
+    frontier_llm,
+    cryptanalysis,
+    stop,
+    no_fallback,
+
+    pub fn minIndex(self: RefusalFallback) ?u2 {
+        return switch (self) {
+            .allow => 0,
+            .frontier_llm, .cryptanalysis => 1,
+            .bio => 2,
+            .cyber => 3,
+            .stop, .no_fallback => null,
+        };
+    }
+};
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
@@ -2581,6 +3630,15 @@ pub const ModelCompletion = struct {
     /// gateway's routing finalProvider/resolvedProvider). Null when the
     /// provider did not report routing metadata.
     resolved_provider: ?[]const u8 = null,
+    /// Owned name of the model the reply said answered, from a custom
+    /// connection's reply (`config/served_model.zig` `fromReply`). Null when
+    /// the reply named none or the requested model.
+    served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
+    /// AI Gateway skipped Token Pass for this request because the team's
+    /// Token Pass is used up for now, so AI Gateway credit paid for the reply
+    /// (`token_pass.skippedAsUsedUp`).
+    token_pass_used_up: bool = false,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -2589,14 +3647,126 @@ pub const ModelCompletion = struct {
     delivery_ambiguous: bool = false,
     provider_result_identity_failure: ?ProviderResultIdentityFailure = null,
     provider_failure_cause: ?ProviderFailureCause = null,
+    /// The provider's own words for the failure, at most
+    /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
+    /// The detail is the provider's user-facing refusal explanation, not an earlier error.
+    has_refusal_explanation: bool = false,
+    refusal_fallback: RefusalFallback = .allow,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
+    /// The reply held no text and no tool call, only an image, sound, or
+    /// video, which fx cannot show.
+    only_media: bool = false,
     usage: Usage = .{},
+    /// Prompt token count of the first request when the provider automatically
+    /// continued one reply across multiple hops (for example Gemini 4 long
+    /// decode via `initialPromptTokenCount`). Kept separate from
+    /// `usage.input_tokens`, which stays the summed billed total.
+    initial_input_tokens: ?u64 = null,
+    /// What the reply says the request cost. Only AI Gateway's stream
+    /// decoder sets it (`src/gateway/gateway_charge.zig`).
+    price: session_usage.Price = .unavailable,
+
+    /// Prompt token count for context-window sizing and calibration: prefers
+    /// `initial_input_tokens` when `continuedInitialInputTokens` accepts it
+    /// (`1 <= initial < usage.input_tokens`), else falls back to
+    /// `usage.input_tokens`.
+    pub fn calibrationInputTokens(self: *const ModelCompletion) ?u64 {
+        return continuedInitialInputTokens(self.initial_input_tokens, self.usage.input_tokens) orelse self.usage.input_tokens;
+    }
+
+    /// Usage projected for the context meter (`deps.report_usage`): replaces
+    /// the summed billed `input_tokens` with `calibrationInputTokens()` so a
+    /// continued reply does not inflate displayed context occupancy, and clears
+    /// `cache_read_tokens` and `cache_write_tokens` when `input_tokens` changes
+    /// so `Usage` keeps its cached-within-input invariant.
+    pub fn contextUsage(self: *const ModelCompletion) Usage {
+        var projected = self.usage;
+        projected.input_tokens = self.calibrationInputTokens();
+        if (projected.input_tokens != self.usage.input_tokens) {
+            projected.cache_read_tokens = null;
+            projected.cache_write_tokens = null;
+        }
+        return projected;
+    }
+
+    /// The request as fx records it. A reply whose generation metadata
+    /// conflicts is recorded without an id: its first frame can name an
+    /// earlier request's generation, whose record it would replace
+    /// (`tests/tla/gateway_charge/GatewayCharge.tla` TrustedId).
+    pub fn receipt(self: *const ModelCompletion) session_usage.Receipt {
+        const id = if (self.generation_metadata_invalid) null else self.generation_id;
+        return .init(self.usage, self.price, id);
+    }
 };
+
+/// Returns `initial` only when both `initial` and `total` are reported and
+/// `1 <= initial < total`. When `initial == total`, the single-hop total
+/// already carries the exact prompt token count.
+pub fn continuedInitialInputTokens(initial: ?u64, total: ?u64) ?u64 {
+    const first = initial orelse return null;
+    const summed = total orelse return null;
+    if (first == 0 or first >= summed) return null;
+    return first;
+}
+
+test "a reply with conflicting generation metadata is recorded without its id" {
+    var completion: ModelCompletion = .{ .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", .usage = .{ .input_tokens = 3 } };
+    const trusted = completion.receipt().reply("gateway", .metered);
+    try std.testing.expectEqualStrings("gen_01ARZ3NDEKTSV4RRFFQ69G5FAV", trusted.source.?.request_id.?);
+
+    completion.generation_metadata_invalid = true;
+    const conflicting = completion.receipt().reply("gateway", .metered);
+    try std.testing.expect(conflicting.source.?.request_id == null);
+    try std.testing.expectEqual(@as(?u64, 3), conflicting.usage.input_tokens);
+}
+
+test "continued completion calibrates and projects context usage from initial_input_tokens while keeping receipt billed total" {
+    const completion: ModelCompletion = .{
+        .generation_id = "gen_01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        .usage = .{
+            .input_tokens = 91_394,
+            .output_tokens = 67_110,
+            .cache_read_tokens = 70_000,
+            .cache_write_tokens = 5_000,
+            .reasoning_tokens = 66_991,
+        },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, 13_600), completion.calibrationInputTokens());
+    const context = completion.contextUsage();
+    try std.testing.expectEqual(@as(?u64, 13_600), context.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 67_110), context.output_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, null), context.cache_write_tokens);
+    try std.testing.expectEqual(@as(?u64, 66_991), context.reasoning_tokens);
+    // Billed receipt preserves summed input_tokens and cache counts.
+    const billed = completion.receipt().reply("gateway", .metered).usage;
+    try std.testing.expectEqual(@as(?u64, 91_394), billed.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 70_000), billed.cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 5_000), billed.cache_write_tokens);
+
+    // Unchanged input_tokens (single hop or equal initial) preserves cache counts.
+    const unchanged: ModelCompletion = .{
+        .usage = .{ .input_tokens = 13_600, .cache_read_tokens = 10_000, .cache_write_tokens = 500 },
+        .initial_input_tokens = 13_600,
+    };
+    try std.testing.expectEqual(@as(?u64, null), continuedInitialInputTokens(13_600, 13_600));
+    try std.testing.expectEqual(@as(?u64, 13_600), unchanged.calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 10_000), unchanged.contextUsage().cache_read_tokens);
+    try std.testing.expectEqual(@as(?u64, 500), unchanged.contextUsage().cache_write_tokens);
+
+    // Invalid, equal, or unbounded (total == null / total == 0) initial counts fall back to total.
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 0 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 91_394), (ModelCompletion{ .usage = .{ .input_tokens = 91_394 }, .initial_input_tokens = 91_395 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, 0), (ModelCompletion{ .usage = .{ .input_tokens = 0 }, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 13_600 }).calibrationInputTokens());
+    try std.testing.expectEqual(@as(?u64, null), (ModelCompletion{ .usage = .{}, .initial_input_tokens = 0 }).calibrationInputTokens());
+}
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
     if (id.len != 30 or !std.mem.startsWith(u8, id, "gen_")) return false;
@@ -2607,17 +3777,7 @@ pub fn validGatewayGenerationId(id: []const u8) bool {
     return true;
 }
 
-/// Team identifiers reach the gateway as a query value, so reject anything that
-/// would need percent-encoding rather than build a malformed URL. Accepts both
-/// the `team_` id form and the slug form.
-pub fn validGatewayTeam(team: []const u8) bool {
-    if (team.len == 0 or team.len > 128) return false;
-    for (team) |char| switch (char) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-        else => return false,
-    };
-    return true;
-}
+pub const validGatewayTeam = @import("gateway_team.zig").valid;
 
 /// The name fx shows for a Vercel team: the slug when it is a valid team
 /// name, else the id when it is, else none. A saved login's slug is not
@@ -2643,8 +3803,12 @@ test "displayGatewayTeam shows only a valid team name" {
     try std.testing.expectEqualStrings("team_123", displayGatewayTeam(text_utils.repeat("a", 129), "team_123").?);
 }
 
+/// The most bytes of an input that `fuzzDisplayGatewayTeam` reads. A saved input past it
+/// reads as empty.
+const gateway_team_display_buffer_bytes = 192;
+
 fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
-    var slug_buffer: [192]u8 = undefined;
+    var slug_buffer: [gateway_team_display_buffer_bytes]u8 = undefined;
     const slug_len: usize = @intCast(smith.slice(&slug_buffer));
     var id_buffer: [192]u8 = undefined;
     const id_len: usize = @intCast(smith.slice(&id_buffer));
@@ -2660,14 +3824,21 @@ fn fuzzDisplayGatewayTeam(_: void, smith: *std.testing.Smith) anyerror!void {
 }
 
 test "fuzzed team slugs and ids show only a valid team name" {
-    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "vercel-labs",
-            "",
-            "\x1b]2;title\x07\x1b[2J",
-            "\xe2\x80\xaeslug",
-        }) ++ @import("fuzz_corpus").gateway_team_display.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    // Each slug with no id, a valid id, and an id with escape bytes.
+    const tails: []const []const fuzz_seed.Read = &.{ &.{}, &.{.{ .bytes = "team_123" }}, &.{.{ .bytes = "\x1b[2Jteam" }} };
+    const seeds = fuzz_seed.slicesThen(.{
+        "vercel-labs",
+        "",
+        "\x1b]2;title\x07\x1b[2J",
+        "\xe2\x80\xaeslug",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzDisplayGatewayTeam, &seeds);
+    try std.testing.fuzz({}, fuzzDisplayGatewayTeam, .{ .corpus = &(seeds ++ @import("fuzz_corpus").gateway_team_display.*) });
+}
+
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").gateway_team_display, gateway_team_display_buffer_bytes);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -2684,7 +3855,24 @@ pub const ProviderCompletionDisposition = enum {
     interrupted,
     provider_failure,
     invalid_completion,
+    /// The turn stopped at the agent step limit. No model request has this
+    /// disposition: only the step-limit finish passes it, so a host can tell
+    /// the stop from every other failed turn.
+    step_limited,
+    /// The turn ended as failed and fx saved it, so the history holds its
+    /// prompt, its tool calls, and the notice. No model request has this
+    /// disposition: `TurnFinalizationGuard.finish` sets it for a failed finish
+    /// that carries a finished prompt and no disposition of its own, so a host
+    /// can tell the turn from one fx left out of the history.
+    kept_failure,
 };
+
+pub fn hasProviderExecutedCall(tool_calls: []const ToolCall) bool {
+    for (tool_calls) |call| {
+        if (call.provenance == .provider_executed) return true;
+    }
+    return false;
+}
 
 pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
     if (tool_calls.len == 0) return false;
@@ -2807,17 +3995,21 @@ test "ProviderFinishReason accepts only the canonical provider domain" {
     }
     try std.testing.expect(ProviderFinishReason.parse_unified("") == null);
     try std.testing.expect(ProviderFinishReason.parse_unified("future-reason") == null);
-    try std.testing.expectEqual(ProviderFinishReason.tool_calls, ProviderFinishReason.parse_legacy("tool_calls").?);
-    try std.testing.expectEqual(ProviderFinishReason.content_filter, ProviderFinishReason.parse_legacy("content_filter").?);
 }
 
 pub const ConversationIdentity = struct {
     pub const max_bytes: usize = 256;
-    pub const Failure = enum { empty, too_long, invalid_utf8 };
+    const Failure = enum { empty, too_long, invalid_utf8 };
 
     pub fn invalidReason(value: []const u8) ?Failure {
+        return invalidReasonWithin(value, max_bytes);
+    }
+
+    /// `invalidReason` with the caller's byte bound. Only the length changes
+    /// with `max`: the empty and UTF-8 checks stay the same.
+    pub fn invalidReasonWithin(value: []const u8, max: usize) ?Failure {
         if (value.len == 0) return .empty;
-        if (value.len > max_bytes) return .too_long;
+        if (value.len > max) return .too_long;
         if (!std.unicode.utf8ValidateSlice(value)) return .invalid_utf8;
         return null;
     }
@@ -2827,6 +4019,17 @@ pub const ConversationIdentity = struct {
         return std.mem.trim(u8, value, " \t\r\n").len == 0;
     }
 };
+
+test "ConversationIdentity's bounded form keeps its three checks at every bound" {
+    const oversized: [257]u8 = @splat('m');
+    for ([_][]const u8{ "", "\xff", "a", "a\nb", "\x00", " leading" }) |value| {
+        try std.testing.expectEqual(ConversationIdentity.invalidReason(value), ConversationIdentity.invalidReasonWithin(value, ConversationIdentity.max_bytes));
+    }
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .too_long), ConversationIdentity.invalidReasonWithin(&oversized, ConversationIdentity.max_bytes));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, null), ConversationIdentity.invalidReasonWithin(&oversized, 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .empty), ConversationIdentity.invalidReasonWithin("", 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .invalid_utf8), ConversationIdentity.invalidReasonWithin("\xff", 1024));
+}
 
 pub const AuthoritativeToolAdmission = union(enum) {
     admitted,
@@ -2841,6 +4044,22 @@ pub const AuthoritativeToolAdmission = union(enum) {
 };
 
 pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeToolAdmission {
+    const before_results = admissionBeforeProviderResults(completion);
+    if (before_results != .admitted) return before_results;
+
+    for (completion.tool_calls) |call| {
+        if (call.provenance == .provider_executed and call.provider_result == null) {
+            return .{ .reject_malformed_provider_result = .missing_result };
+        }
+    }
+
+    return .admitted;
+}
+
+/// Every rule of `authoritativeToolAdmission` but that each provider-run
+/// call has its result, so a stream can ask it of the calls it read so far
+/// while results of later calls may still come.
+pub fn admissionBeforeProviderResults(completion: ModelCompletion) AuthoritativeToolAdmission {
     if (completion.provider_result_identity_failure) |failure| {
         return .{ .reject_malformed_provider_result = failure };
     }
@@ -2888,12 +4107,6 @@ pub fn authoritativeToolAdmission(completion: ModelCompletion) AuthoritativeTool
             call.argument_integrity == .malformed_json)
         {
             return .reject_malformed_provider_arguments;
-        }
-    }
-
-    for (completion.tool_calls) |call| {
-        if (call.provenance == .provider_executed and call.provider_result == null) {
-            return .{ .reject_malformed_provider_result = .missing_result };
         }
     }
 
@@ -3082,24 +4295,62 @@ pub const AssistantHistoryTurn = struct {
     saved_execution: ?ExecutionMemory = null,
 };
 
-/// What a turn write does with the recovery module's record for the model
-/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
-/// save these bytes, or clear it because the request's response is complete.
 /// A model request a previous fx process left unfinished, which a turn
-/// resumes: the record its turn saved last, if any, and whether it was
-/// interrupted more than a day ago.
+/// resumes: the record its turn saved last, if any, and the turn's abrupt
+/// deaths that the host counted.
 pub const RecoveryResume = struct {
     record: ?[32]u8 = null,
-    stale: bool = false,
+    /// The turn's abrupt deaths that the host counted (`recovery.zig`
+    /// `Start.crashes`).
+    crashes: u8 = 0,
     /// The request continues a turn that stopped between steps for the
     /// host's restart (`recovery.zig` `Start.continues`).
     continues: bool = false,
 };
 
+/// What a turn write does with the recovery module's record for the model
+/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
+/// save it, or clear it because the request's response is complete.
 pub const RecoveryRecordWrite = union(enum) {
     keep,
-    save: [32]u8,
+    save: SavedRecoveryRecord,
     clear,
+};
+
+const SavedRecoveryRecord = struct {
+    record: [32]u8,
+    /// When the write goes before a send the recovery module made on its own
+    /// after a failure: that send's try and cause. The session keeps them
+    /// beside the record, so a resume after fx died with the send on the
+    /// wire names the failed call before it `<cause> · retrying (try N)`, as
+    /// Ctrl+O did live (`tests/tla/full_detail/RetryRows.tla` CrashKeepsLive).
+    own_resend: ?OwnResend = null,
+};
+
+/// A send the recovery module made on its own after a failure
+/// (`recovery.nextAutomaticTry`): its try, and the status line's name for
+/// what failed (`recovery.automaticRetryCause`), empty when it names none.
+pub const OwnResend = struct {
+    try_number: u16,
+    cause: recovery.Text = .{},
+
+    /// The resend of `state`'s latest failure, or null when the module
+    /// makes none on its own.
+    pub fn of(state: *const recovery.State) ?OwnResend {
+        var resend: OwnResend = .{ .try_number = recovery.nextAutomaticTry(state) orelse return null };
+        const words = recovery.automaticRetryCause(state) orelse return resend;
+        const len = @min(words.len, recovery.Text.capacity);
+        @memcpy(resend.cause.bytes[0..len], words[0..len]);
+        resend.cause.len = @intCast(len);
+        return resend;
+    }
+
+    /// The cause as a call record may keep it (`validModelCallText`), or
+    /// null when there is none or it is not such text. Borrows `self`.
+    pub fn recordCause(self: *const OwnResend) ?[]const u8 {
+        const words = self.cause.slice();
+        return if (validModelCallText(words)) words else null;
+    }
 };
 
 pub const InterruptedTerminalReason = enum {
@@ -3112,6 +4363,12 @@ pub const CancellationOrigin = enum {
     compaction,
 };
 
+/// Whether a turn's "Cancelled" line asks what fx can do differently. The
+/// TUI decides once, when the person cancels: it asks unless the cancel
+/// stopped a request that failed (`RouteRecoveryStatus.stopsFailedRequest`).
+/// The turn saves that decision, so a resume shows the same line.
+pub const CancelQuestion = enum { ask, none };
+
 pub const InterruptedHistoryTurn = struct {
     user: UserTurn,
     assistant: ?[]u8 = null,
@@ -3121,8 +4378,19 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_command: ?CancelledCommandPresentation = null,
     /// Set only when `tool_call` is that wait.
     cancelled_wait: ?CancelledWaitPresentation = null,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. Presentation-only: replay shows their cancelled rows
+    /// beside `tool_call` so resume matches live; model history never sends them.
+    cancelled_pending_calls: []ToolCall = &.{},
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
+    /// Steering stopped the request, not the task. An in-flight compaction
+    /// can still have been cancelled, so this is independent of its origin.
+    steering_handoff: bool = false,
+    /// What the turn's "Cancelled" line asked, live and in a replay. A v2
+    /// session saves `none` as a `cancel_question` item right before the
+    /// turn's interruption piece; a turn without one asks.
+    cancel_question: CancelQuestion = .ask,
     /// fx stopped before the turn ended, by a crash or a closed window,
     /// rather than the turn failing or being cancelled. Only a session's
     /// replay sets it, and nothing saves it.
@@ -3139,16 +4407,21 @@ pub const CompactedSummaryHistoryTurn = struct {
     summary: []u8,
     removed_turn_count: usize,
     compaction_count: usize,
-    /// Legacy compacted root text retained for storage compatibility. It is
-    /// model context only and never permission authority.
-    root_user_messages: [][]u8 = &.{},
-    /// Legacy completeness marker retained for storage compatibility.
-    root_user_messages_complete: bool = true,
     /// Legacy compacted feedback retained for storage compatibility. It is not
     /// permission authority.
     permission_feedback: [][]u8 = &.{},
-    /// Legacy completeness marker retained for storage compatibility.
-    permission_feedback_complete: bool = true,
+    /// The raw turns right after this summary that its compaction kept: the
+    /// log held them before it. The compaction sets it in the session that
+    /// ran it, and a restore from the log counts it again; it is never saved.
+    kept_turns: usize = 0,
+    /// The kept turns go without their reasoning, as another model's turns
+    /// do: fx's own summary replaced a provider's block or kept a turn whose
+    /// reasoning a provider binds, and that reasoning would follow a summary
+    /// its model never read (`compactor.withoutReasoning`). Set in the
+    /// session that ran the compaction and never saved: a restore gets the
+    /// turns with their reasoning, and fx summarizes them again
+    /// (`compactor.keptReasoningToRefold`).
+    kept_without_reasoning: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -3179,9 +4452,12 @@ pub fn historyTurnSummary(turn: HistoryTurn) ?TurnSummary {
     };
 }
 
-pub const FinishedPromptProjection = enum {
-    history_default,
-    assistant_text,
+/// Whether a finished prompt carries the runtime's synthetic empty-reply
+/// placeholder (`"Done."`) instead of model-written text. In-memory only.
+pub const SyntheticEmpty = enum {
+    none,
+    history_only,
+    all,
 };
 
 pub const SnapshotFileOwnership = struct {
@@ -3210,19 +4486,28 @@ pub const FinishedPrompt = struct {
     /// Owned display-only text; never serialized as conversation history.
     presentation_text: ?[]const u8 = null,
     summary: ?TurnSummary = null,
-    terminal_projection: FinishedPromptProjection = .history_default,
     terminal_outcome: ?TurnPresentationOutcome = null,
     snapshot_file_ownership: ?SnapshotFileOwnership = null,
     /// The workspace capture token of this turn (D98), set by the app as
     /// the turn's end capture is taken, so the commit writes only this
     /// turn's captures however late it runs; 0 when it has none.
     capture_turn: u64 = 0,
+    /// Whether this finish used the synthetic empty-reply placeholder instead
+    /// of model-written text. In-memory only; never persisted.
+    synthetic_empty: SyntheticEmpty = .none,
+    /// The worker's id of the turn this finishes, so the host knows which
+    /// turn's end it saved; 0 when unknown.
+    turn_id: u64 = 0,
 };
 
 pub const PermissionMode = enum {
     ask,
     auto,
     yolo,
+
+    /// The modes `parse` reads, as fx lists them. It also reads "full access"
+    /// and the older "yolo".
+    pub const names = "ask, auto, or full-access";
 
     pub fn parse(raw: []const u8) ?PermissionMode {
         if (std.ascii.eqlIgnoreCase(raw, "ask")) return .ask;
@@ -3276,7 +4561,7 @@ pub const ReasoningEffort = union(enum) {
     pub const max_name_bytes = 64;
     pub const max_options = 16;
 
-    pub const Name = struct {
+    const Name = struct {
         bytes: [max_name_bytes]u8,
         len: u8,
 
@@ -3358,6 +4643,8 @@ pub const ReasoningEffort = union(enum) {
 
 pub const ToolPermissionDenialReason = enum {
     user_denied,
+    parent_denied,
+    parent_unanswered,
     auto_denied,
     review_caution,
     review_evidence_incomplete,
@@ -3408,6 +4695,8 @@ pub const PermissionRule = struct {
     permission: []u8,
     pattern: []u8,
     action: PermissionAction,
+    /// True for trailing `deny`/`ask` rules carried from an earlier layer (uses tail padding).
+    inherited: bool = false,
 };
 
 pub const PermissionRuleSet = struct {
@@ -3416,6 +4705,21 @@ pub const PermissionRuleSet = struct {
     pub fn deinit(self: *PermissionRuleSet, alloc: std.mem.Allocator) void {
         freePermissionRuleSlice(alloc, self.rules);
         self.* = .{};
+    }
+
+    pub fn inheritedStart(self: PermissionRuleSet) usize {
+        for (self.rules, 0..) |rule, i| if (rule.inherited) return i;
+        return self.rules.len;
+    }
+
+    pub fn eql(self: PermissionRuleSet, other: PermissionRuleSet) bool {
+        if (self.rules.len != other.rules.len) return false;
+        for (self.rules, other.rules) |a, b| {
+            if (a.action != b.action or a.inherited != b.inherited) return false;
+            if (!std.mem.eql(u8, a.permission, b.permission)) return false;
+            if (!std.mem.eql(u8, a.pattern, b.pattern)) return false;
+        }
+        return true;
     }
 };
 
@@ -3467,7 +4771,6 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
     switch (turn) {
         .compacted_summary => |entry| {
             alloc.free(entry.summary);
-            freeCompletedToolNames(alloc, entry.root_user_messages);
             freePermissionFeedback(alloc, entry.permission_feedback);
         },
         .assistant => |entry| {
@@ -3488,6 +4791,7 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
                 freeCancelledCommandPresentation(alloc, presentation);
             }
             if (entry.cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
+            freeToolCallSlice(alloc, entry.cancelled_pending_calls);
         },
     }
 }
@@ -3541,11 +4845,6 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
         .compacted_summary => |entry| blk: {
             const summary = try alloc.dupe(u8, entry.summary);
             errdefer alloc.free(summary);
-            const root_user_messages = try dupeCompletedToolNames(
-                alloc,
-                entry.root_user_messages,
-            );
-            errdefer freeCompletedToolNames(alloc, root_user_messages);
             const permission_feedback = try dupePermissionFeedback(
                 alloc,
                 entry.permission_feedback,
@@ -3554,10 +4853,9 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .summary = summary,
                 .removed_turn_count = entry.removed_turn_count,
                 .compaction_count = entry.compaction_count,
-                .root_user_messages = root_user_messages,
-                .root_user_messages_complete = entry.root_user_messages_complete,
                 .permission_feedback = permission_feedback,
-                .permission_feedback_complete = entry.permission_feedback_complete,
+                .kept_turns = entry.kept_turns,
+                .kept_without_reasoning = entry.kept_without_reasoning,
             } };
         },
         .assistant => |entry| blk: {
@@ -3607,6 +4905,9 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 null;
             errdefer if (cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
 
+            const cancelled_pending_calls = try dupeToolCallSlice(alloc, entry.cancelled_pending_calls);
+            errdefer freeToolCallSlice(alloc, cancelled_pending_calls);
+
             const execution = try dupeExecutionMemory(alloc, entry.execution);
             errdefer freeExecutionMemory(alloc, execution);
             const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
@@ -3619,8 +4920,11 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .execution = execution,
                 .cancelled_command = cancelled_command,
                 .cancelled_wait = cancelled_wait,
+                .cancelled_pending_calls = cancelled_pending_calls,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
+                .steering_handoff = entry.steering_handoff,
+                .cancel_question = entry.cancel_question,
                 .stopped_by_exit = entry.stopped_by_exit,
                 .yielded = entry.yielded,
                 .saved_execution = saved_execution,
@@ -3629,7 +4933,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
     };
 }
 
-pub fn dupeCancelledCommandPresentation(
+fn dupeCancelledCommandPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledCommandPresentation,
 ) !CancelledCommandPresentation {
@@ -3655,7 +4959,7 @@ pub fn freeCancelledCommandPresentation(
     if (presentation.command_artifact_handle) |handle| alloc.free(@constCast(handle));
 }
 
-pub fn dupeCancelledWaitPresentation(
+fn dupeCancelledWaitPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledWaitPresentation,
 ) !CancelledWaitPresentation {
@@ -3678,14 +4982,15 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .turn = turn,
         .presentation_text = presentation_text,
         .summary = finished.summary,
-        .terminal_projection = finished.terminal_projection,
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
+        .synthetic_empty = finished.synthetic_empty,
+        .turn_id = finished.turn_id,
     };
 }
 
-pub fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
+fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
     if (items.len == 0) return &.{};
 
     const copy = try alloc.alloc([]u8, items.len);
@@ -3727,6 +5032,8 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
     else
         null;
     errdefer if (toolbox_menu) |menu| alloc.free(menu.text);
+    const sent_rules = if (memory.sent_rules) |saved| try dupeSavedSentRules(alloc, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count) else null;
+    errdefer if (sent_rules) |saved| freeSavedSentRules(alloc, saved);
     const model_calls = try dupeModelCallRecords(alloc, memory.model_calls);
     errdefer freeModelCallRecords(alloc, model_calls);
     const bridge_calls = try dupeBridgeCallRecords(alloc, memory.bridge_calls);
@@ -3738,6 +5045,9 @@ pub fn dupeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) !E
         .runtime_context = runtime_context,
         .toolbox_menu = toolbox_menu,
         .toolbox_noted = memory.toolbox_noted,
+        .turn_effort = memory.turn_effort,
+        .effort_update = memory.effort_update,
+        .sent_rules = sent_rules,
         .turn_summary = memory.turn_summary,
         .model_calls = model_calls,
         .bridge_calls = bridge_calls,
@@ -3753,6 +5063,7 @@ pub fn freeExecutionMemory(alloc: std.mem.Allocator, memory: ExecutionMemory) vo
     freePersistedContextNotes(alloc, memory.context_notes);
     if (memory.runtime_context) |texts| freeRuntimeContext(alloc, texts);
     if (memory.toolbox_menu) |menu| alloc.free(menu.text);
+    if (memory.sent_rules) |saved| freeSavedSentRules(alloc, saved);
 }
 
 /// Caller owns the result; free it with `freeRuntimeContext`.
@@ -3773,6 +5084,54 @@ pub fn dupeRuntimeContext(alloc: std.mem.Allocator, texts: []const []const u8) !
 pub fn freeRuntimeContext(alloc: std.mem.Allocator, texts: []const []u8) void {
     for (texts) |text| alloc.free(text);
     alloc.free(texts);
+}
+
+/// Caller owns the returned slice and every copied string; free each element
+/// and then the slice with `alloc`.
+pub fn dupeStrings(
+    alloc: std.mem.Allocator,
+    texts: []const []const u8,
+) std.mem.Allocator.Error![]const []const u8 {
+    return try dupeRuntimeContext(alloc, texts);
+}
+
+/// Deep-copies a slice of skill span records whose `name` and `path` slices
+/// are duplicated with `alloc`. Caller owns the result; free it with
+/// `freeSkillSpans`.
+pub fn dupeSkillSpans(
+    comptime Span: type,
+    alloc: std.mem.Allocator,
+    spans: []const Span,
+) std.mem.Allocator.Error![]Span {
+    const Ops = struct {
+        fn dupe(a: std.mem.Allocator, span: Span) std.mem.Allocator.Error!Span {
+            const name = try a.dupe(u8, span.name);
+            errdefer a.free(name);
+            return .{
+                .raw_start = span.raw_start,
+                .raw_end = span.raw_end,
+                .name = name,
+                .path = try a.dupe(u8, span.path),
+                .display_source = span.display_source,
+                .owns_trailing_separator = span.owns_trailing_separator,
+            };
+        }
+
+        fn free(a: std.mem.Allocator, span: Span) void {
+            a.free(span.name);
+            a.free(span.path);
+        }
+    };
+    return dupeOwnedSlice(Span, alloc, spans, Ops.dupe, Ops.free);
+}
+
+/// Frees a slice of skill span records allocated by `dupeSkillSpans`.
+pub fn freeSkillSpans(comptime Span: type, alloc: std.mem.Allocator, spans: []const Span) void {
+    for (spans) |span| {
+        alloc.free(span.name);
+        alloc.free(span.path);
+    }
+    if (spans.len > 0) alloc.free(spans);
 }
 
 /// Caller owns the result; free it with `freePersistedContextNotes`.
@@ -3827,7 +5186,7 @@ pub fn freePersistedContextNote(alloc: std.mem.Allocator, note: PersistedContext
     freeNoteSources(alloc, note.sources);
 }
 
-pub fn dupePersistedSteering(
+fn dupePersistedSteering(
     alloc: std.mem.Allocator,
     steering: []const PersistedSteering,
 ) ![]PersistedSteering {
@@ -3867,22 +5226,7 @@ pub fn freePersistedSteering(alloc: std.mem.Allocator, steering: []PersistedStee
 }
 
 pub fn dupeToolExecutionSteps(alloc: std.mem.Allocator, steps: []const ToolExecutionStep) ![]ToolExecutionStep {
-    if (steps.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ToolExecutionStep, steps.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeToolExecutionStep(alloc, copy[i]);
-    }
-
-    for (steps, 0..) |step, i| {
-        copy[i] = try dupeToolExecutionStep(alloc, step);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ToolExecutionStep, alloc, steps, dupeToolExecutionStep, freeToolExecutionStep);
 }
 
 pub fn freeToolExecutionSteps(alloc: std.mem.Allocator, steps: []ToolExecutionStep) void {
@@ -3915,22 +5259,7 @@ fn freeToolExecutionStep(alloc: std.mem.Allocator, step: ToolExecutionStep) void
 }
 
 pub fn dupeToolCallSlice(alloc: std.mem.Allocator, calls: []const ToolCall) ![]ToolCall {
-    if (calls.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ToolCall, calls.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeToolCall(alloc, copy[i]);
-    }
-
-    for (calls, 0..) |call, i| {
-        copy[i] = try dupeToolCall(alloc, call);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ToolCall, alloc, calls, dupeToolCall, freeToolCall);
 }
 
 pub fn freeToolCallSlice(alloc: std.mem.Allocator, calls: []ToolCall) void {
@@ -4014,6 +5343,7 @@ pub fn dupeCommittedFilePresentation(
     errdefer if (after_content) |content| alloc.free(content);
     const lifecycle_id: ?ToolLifecycleId = if (presentation.lifecycle_id) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(@constCast(id.call_id));
@@ -4079,6 +5409,10 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
     errdefer if (command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     const tool_image_handle = if (result.tool_image_handle) |handle| try alloc.dupe(u8, handle) else null;
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
+    const opened_record = try dupeOpenedRecord(alloc, result.opened_record);
+    errdefer freeOpenedRecord(alloc, opened_record);
+    const display_output = if (result.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     const tool_images = try dupeToolImages(alloc, result.tool_images);
     return .{
         .tool_images = tool_images,
@@ -4101,6 +5435,9 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
+        .opened_record = opened_record,
+        .display_output = display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 
@@ -4117,6 +5454,27 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
         freeCommittedFilePresentation(alloc, presentation);
     }
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
+    freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
+}
+
+test "dupePersistedToolResult preserves view_cap_bytes" {
+    const alloc = std.testing.allocator;
+    const source: PersistedToolResult = .{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("preview"),
+        .output_handle = @constCast("result-1"),
+        .preview = @constCast("preview"),
+        .output_bytes = 24_000,
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    };
+    const copy = try dupePersistedToolResult(alloc, source);
+    defer freePersistedToolResult(alloc, copy);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
 }
 
 pub fn dupeCommandOutputReplay(
@@ -4142,7 +5500,7 @@ pub fn freeCommandOutputReplay(
     }
 }
 
-pub fn dupePermissionFeedback(
+fn dupePermissionFeedback(
     alloc: std.mem.Allocator,
     feedback: []const []const u8,
 ) ![][]u8 {
@@ -4168,22 +5526,7 @@ pub fn freePermissionFeedback(alloc: std.mem.Allocator, feedback: [][]u8) void {
 }
 
 pub fn dupeFileEvidenceSlice(alloc: std.mem.Allocator, files: []const FileEvidence) ![]FileEvidence {
-    if (files.len == 0) return &.{};
-
-    const copy = try alloc.alloc(FileEvidence, files.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) freeFileEvidence(alloc, copy[i]);
-    }
-
-    for (files, 0..) |file, i| {
-        copy[i] = try dupeFileEvidence(alloc, file);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(FileEvidence, alloc, files, dupeFileEvidence, freeFileEvidence);
 }
 
 pub fn freeFileEvidenceSlice(alloc: std.mem.Allocator, files: []FileEvidence) void {
@@ -4240,6 +5583,7 @@ pub fn dupeToolCall(alloc: std.mem.Allocator, call: ToolCall) !ToolCall {
         .provider_result = provider_result,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .provenance_known = call.provenance_known,
     };
 }
 
@@ -4288,12 +5632,16 @@ test "dupeToolCall drops action scoped bindings" {
         .toolbox_lookup = .{ .permission = "skill", .target = "workflow" },
         .resolved_display_target = "more output from zig build test",
         .command_placement = .remote,
+        .step_order = .{ .step_id = 3, .ordinal = 1 },
+        .mcp_tool = .{ .server = "fixture", .tool = "echo" },
     };
     const copy = try dupeToolCall(std.testing.allocator, source);
     defer freeToolCall(std.testing.allocator, copy);
     try std.testing.expect(copy.toolbox_lookup == null);
     try std.testing.expect(copy.resolved_display_target == null);
     try std.testing.expect(copy.command_placement == null);
+    try std.testing.expect(copy.step_order == null);
+    try std.testing.expect(copy.mcp_tool == null);
     try std.testing.expectEqualStrings(source.arguments_json, copy.arguments_json);
 }
 
@@ -4411,8 +5759,34 @@ test "dupeToolCall keeps the argument diagnostic" {
     try std.testing.expectEqual(diagnostic, copy.argument_diagnostic.?);
 }
 
+test "classifySerialized refuses arguments nested past the stringify limit, as invalid JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, at_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifySerialized(std.testing.allocator, past_limit));
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, past_limit));
+}
+
+test "savedArguments keeps depth 256 and stores depth 257 as malformed JSON" {
+    const at_limit = "{\"a\":" ++ text_utils.repeat("[", 255) ++ text_utils.repeat("]", 255) ++ "}";
+    const past_limit = "{\"a\":" ++ text_utils.repeat("[", 256) ++ text_utils.repeat("]", 256) ++ "}";
+    const kept = savedArguments(at_limit, .valid);
+    try std.testing.expectEqualStrings(at_limit, kept.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.valid, kept.argument_integrity);
+    const stored = savedArguments(past_limit, .valid);
+    try std.testing.expectEqualStrings("{}", stored.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, stored.argument_integrity);
+    const already_malformed = savedArguments(past_limit, .malformed_json);
+    try std.testing.expectEqualStrings(past_limit, already_malformed.arguments_json);
+    try std.testing.expectEqual(ToolArgumentIntegrity.malformed_json, already_malformed.argument_integrity);
+}
+
+/// The most bytes of an input that `fuzzToolArgumentDiagnostic` reads. A saved input past it
+/// reads as empty.
+const tool_argument_diagnostic_buffer_bytes = 1024;
+
 fn fuzzToolArgumentDiagnostic(_: void, smith: *std.testing.Smith) anyerror!void {
-    var input_buffer: [1024]u8 = undefined;
+    var input_buffer: [tool_argument_diagnostic_buffer_bytes]u8 = undefined;
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const input = input_buffer[0..input_len];
     if (try ToolArgumentIntegrity.classifyFunctionInput(std.testing.allocator, input) != .malformed_json) return;
@@ -4432,6 +5806,10 @@ test "fuzz tool argument diagnostic" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").tool_argument_diagnostic.*),
     });
+}
+
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tool_argument_diagnostic, tool_argument_diagnostic_buffer_bytes);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {
@@ -4460,24 +5838,7 @@ pub fn dupeUserTurn(alloc: std.mem.Allocator, user: UserTurn) !UserTurn {
 }
 
 pub fn dupeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []const ImageAttachment) ![]ImageAttachment {
-    if (attachments.len == 0) return &.{};
-
-    const copy = try alloc.alloc(ImageAttachment, attachments.len);
-    errdefer alloc.free(copy);
-
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) {
-            freeImageAttachment(alloc, copy[i]);
-        }
-    }
-
-    for (attachments, 0..) |attachment, i| {
-        copy[i] = try dupeImageAttachment(alloc, attachment);
-        copied += 1;
-    }
-    return copy;
+    return dupeOwnedSlice(ImageAttachment, alloc, attachments, dupeImageAttachment, freeImageAttachment);
 }
 
 /// A copy of `attachment` that owns every field it has; free it with
@@ -4538,10 +5899,69 @@ pub fn freeImageAttachment(alloc: std.mem.Allocator, attachment: ImageAttachment
     if (attachment.blob_path) |path| alloc.free(path);
 }
 
-pub fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
+pub noinline fn freeImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []ImageAttachment) void {
     if (attachments.len == 0) return;
     for (attachments) |attachment| freeImageAttachment(alloc, attachment);
     alloc.free(attachments);
+}
+
+/// A copy of `grant`. The caller owns both strings.
+pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std.mem.Allocator.Error!PermissionGrant {
+    const tool_name = try alloc.dupe(u8, grant.tool_name);
+    errdefer alloc.free(tool_name);
+    return .{
+        .tool_name = tool_name,
+        .target_path = try alloc.dupe(u8, grant.target_path),
+        .shell_epoch = grant.shell_epoch,
+    };
+}
+
+test "a grant's copy frees what it copied when an allocation fails" {
+    // The one copy of a grant that every grant copy uses, with its own sweep.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            const copy = try dupePermissionGrant(alloc, grant);
+            defer {
+                freePermissionGrant(alloc, copy);
+            }
+            try std.testing.expectEqualStrings("read_file", copy.tool_name);
+            try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
+            try std.testing.expectEqual(@as(u64, 3), copy.shell_epoch);
+        }
+    }.run, .{});
+}
+
+/// Frees the two strings of a grant that `dupePermissionGrant` copied.
+pub fn freePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) void {
+    alloc.free(grant.tool_name);
+    alloc.free(grant.target_path);
+}
+
+/// Appends a copy of `grant` to `grants`. When an allocation fails, nothing
+/// is appended and the copy is freed.
+pub fn appendPermissionGrantCopy(alloc: std.mem.Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) std.mem.Allocator.Error!void {
+    const copy = try dupePermissionGrant(alloc, grant);
+    errdefer freePermissionGrant(alloc, copy);
+    try grants.append(alloc, copy);
+}
+
+test "a grant appended to a list frees its copy when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var grants: std.ArrayList(PermissionGrant) = .empty;
+            defer {
+                for (grants.items) |grant| freePermissionGrant(alloc, grant);
+                grants.deinit(alloc);
+            }
+            try appendPermissionGrantCopy(alloc, &grants, .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 });
+            try appendPermissionGrantCopy(alloc, &grants, .{ .tool_name = @constCast("shell"), .target_path = @constCast("git status"), .shell_epoch = 4 });
+            try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+            try std.testing.expectEqualStrings("shell", grants.items[1].tool_name);
+            try std.testing.expectEqualStrings("git status", grants.items[1].target_path);
+            try std.testing.expectEqual(@as(u64, 4), grants.items[1].shell_epoch);
+        }
+    }.run, .{});
 }
 
 pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const PermissionGrant) ![]PermissionGrant {
@@ -4552,21 +5972,12 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     errdefer {
         var i: usize = 0;
         while (i < copied) : (i += 1) {
-            alloc.free(copy[i].tool_name);
-            alloc.free(copy[i].target_path);
+            freePermissionGrant(alloc, copy[i]);
         }
     }
 
     for (grants, 0..) |grant, i| {
-        const tool_name = try alloc.dupe(u8, grant.tool_name);
-        errdefer alloc.free(tool_name);
-
-        const target_path = try alloc.dupe(u8, grant.target_path);
-        copy[i] = .{
-            .tool_name = tool_name,
-            .target_path = target_path,
-            .shell_epoch = grant.shell_epoch,
-        };
+        copy[i] = try dupePermissionGrant(alloc, grant);
         copied += 1;
     }
 
@@ -4575,13 +5986,12 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
 
 pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }
 
-pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
+fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
     if (rules.len == 0) return &.{};
 
     const copy = try alloc.alloc(PermissionRule, rules.len);
@@ -4605,6 +6015,7 @@ pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const Permissi
             .permission = permission,
             .pattern = pattern,
             .action = rule.action,
+            .inherited = rule.inherited,
         };
         copied += 1;
     }
@@ -4612,7 +6023,7 @@ pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const Permissi
     return copy;
 }
 
-pub fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
+fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
     if (rules.len == 0) return;
     for (rules) |rule| {
         alloc.free(rule.permission);
@@ -4680,24 +6091,17 @@ test "HistoryTurn helpers duplicate and free owned turns" {
     freeHistoryTurn(alloc, assistant_copy);
     freeHistoryTurn(alloc, assistant_original);
 
-    var summary_root_messages = try alloc.alloc([]u8, 1);
-    summary_root_messages[0] = try alloc.dupe(u8, "exact root request");
     var summary_feedback = try alloc.alloc([]u8, 1);
     summary_feedback[0] = try alloc.dupe(u8, "deny writes outside the workspace");
     const summary_original: HistoryTurn = .{ .compacted_summary = .{
         .summary = try alloc.dupe(u8, "summary"),
         .removed_turn_count = 3,
         .compaction_count = 2,
-        .root_user_messages = summary_root_messages,
-        .root_user_messages_complete = false,
         .permission_feedback = summary_feedback,
-        .permission_feedback_complete = false,
     } };
     const summary_copy = try dupeHistoryTurn(alloc, summary_original);
     try std.testing.expectEqualStrings("summary", summary_copy.compacted_summary.summary);
     try std.testing.expectEqual(@as(usize, 3), summary_copy.compacted_summary.removed_turn_count);
-    try std.testing.expect(!summary_copy.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!summary_copy.compacted_summary.permission_feedback_complete);
     try std.testing.expectEqualStrings(
         "deny writes outside the workspace",
         summary_copy.compacted_summary.permission_feedback[0],
@@ -4772,13 +6176,13 @@ test "HistoryTurn helpers duplicate and free owned turns" {
             .user = .{ .text = try alloc.dupe(u8, "cancel") },
             .assistant = try alloc.dupe(u8, "I stopped here."),
         } },
-        .terminal_projection = .assistant_text,
         .terminal_outcome = .completed,
+        .synthetic_empty = .history_only,
         .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
     };
     const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
-    try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
     try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
+    try std.testing.expectEqual(SyntheticEmpty.history_only, finished_copy.synthetic_empty);
     try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
     try std.testing.expect(finished_original.presentation_text.?.ptr != finished_copy.presentation_text.?.ptr);
     freeFinishedPrompt(alloc, finished_copy);
@@ -4947,6 +6351,30 @@ test "Permission helpers duplicate and free grants rules and rule sets" {
     try std.testing.expectEqual(@as(usize, 0), empty_ruleset.rules.len);
 }
 
+test "PermissionRuleSet.eql compares rules in order" {
+    const r_edit_deny = PermissionRule{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .deny };
+    const r_bash_allow = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .allow };
+    const r_bash_ask = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo ok"), .action = .ask };
+    const r_bash_other = PermissionRule{ .permission = @constCast("bash"), .pattern = @constCast("echo no"), .action = .allow };
+    const r_read_allow = PermissionRule{ .permission = @constCast("read"), .pattern = @constCast("echo ok"), .action = .allow };
+
+    var a_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var b_items = [_]PermissionRule{ r_edit_deny, r_bash_allow };
+    var reordered = [_]PermissionRule{ r_bash_allow, r_edit_deny };
+    var shorter = [_]PermissionRule{r_edit_deny};
+    var diff_action = [_]PermissionRule{ r_edit_deny, r_bash_ask };
+    var diff_pattern = [_]PermissionRule{ r_edit_deny, r_bash_other };
+    var diff_perm = [_]PermissionRule{ r_edit_deny, r_read_allow };
+
+    try std.testing.expect((PermissionRuleSet{}).eql(.{}));
+    try std.testing.expect((PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &b_items }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &reordered }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &shorter }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_action }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_pattern }));
+    try std.testing.expect(!(PermissionRuleSet{ .rules = &a_items }).eql(.{ .rules = &diff_perm }));
+}
+
 test "public types remain constructible" {
     const layout: Layout = .{
         .rows = 24,
@@ -4954,8 +6382,6 @@ test "public types remain constructible" {
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     try std.testing.expectEqual(@as(u16, 80), layout.cols);
 

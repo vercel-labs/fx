@@ -46,7 +46,7 @@ pub const State = struct {
     /// The level in use when the menu opened.
     in_use: types.ReasoningEffort = .auto,
     /// The options that match the query, in their order.
-    shown: [max_options]types.ReasoningEffort = @splat(.auto),
+    shown: [max_options]types.ReasoningEffort = undefined,
     shown_count: usize = 0,
     /// Index of `in_use` in `shown`, or null when the query leaves it out.
     current: ?usize = null,
@@ -55,9 +55,10 @@ pub const State = struct {
     /// The first level shown when they do not all fit.
     window_start: usize = 0,
 
-    /// Opens the menu on `model`'s levels with `current` highlighted. A level
-    /// the model does not offer highlights `default`. Leaves the state as it
-    /// was when the copy of `model` fails.
+    /// Opens the menu on `model`'s levels with the level the model runs at for
+    /// `current` highlighted (`model_capabilities.effectiveEffort`), or
+    /// `default` when none fits. Leaves the state as it was when the copy of
+    /// `model` fails.
     pub fn open(
         self: *State,
         alloc: Allocator,
@@ -111,9 +112,18 @@ pub const State = struct {
         return self.shown[0..self.shown_count];
     }
 
+    fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "options") or
+                std.mem.eql(u8, field_name, "shown")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
     pub fn close(self: *State, alloc: Allocator) void {
         self.model.deinit(alloc);
-        self.* = .{};
+        self.initInto();
     }
 };
 

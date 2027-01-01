@@ -1,0 +1,31 @@
+{
+  "run_seconds": {
+    "acp/history_pages": 8.4,
+    "builtins/mcp": 12.2,
+    "core/agent/runtime": 16.7,
+    "core/app": 24.1,
+    "core/auth": 12.0,
+    "core/execution": 83.3,
+    "core/flight_recorder": 5.1,
+    "core/hooks_host": 7.4,
+    "core/images": 5.1,
+    "core/mcp": 9.3,
+    "core/mcp_host": 34.0,
+    "core/runner/vercel": 17.5,
+    "core/session": 49.2,
+    "core/shared": 11.7,
+    "core/shell_command": 8.6,
+    "core/subagent": 15.9,
+    "core/terminal": 11.6,
+    "core/upgrade": 6.1,
+    "core/workspace": 499.8,
+    "gateway/client": 19.0,
+    "main": 12.0,
+    "mcp/core": 15.7,
+    "mcp/io": 7.3,
+    "tools/shell": 58.9,
+    "ui/full_transcript_screen": 13.6,
+    "ui/resize_tests": 242.9,
+    "ui/transcript": 14.9
+  }
+}

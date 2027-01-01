@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const wasm = @import("wasm.zig");
 
@@ -13,7 +14,6 @@ pub const TerminalSupport = enum {
 
 pub const Capabilities = struct {
     process_control: bool,
-    url_open: bool,
     native_url_open: bool,
     terminal: TerminalSupport,
 };
@@ -69,15 +69,6 @@ pub const TerminalTitle = struct {
     }
 };
 
-pub const unavailable_terminal_title: TerminalTitle = .{
-    .set_fn = ignoreTerminalTitleSet,
-    .clear_fn = ignoreTerminalTitleClear,
-};
-
-fn ignoreTerminalTitleSet(_: ?*anyopaque, _: []const u8) void {}
-
-fn ignoreTerminalTitleClear(_: ?*anyopaque) void {}
-
 pub const SecretStoreLoadError = std.mem.Allocator.Error || error{
     StoredKeyInsecure,
     StoredKeyUnreadable,
@@ -85,6 +76,7 @@ pub const SecretStoreLoadError = std.mem.Allocator.Error || error{
 
 pub const SecretStoreWriteError = std.mem.Allocator.Error || error{
     StoredKeyWriteFailed,
+    StoredKeyUnsupportedForKeychain,
 };
 
 pub const SecretStorePresence = enum {
@@ -96,7 +88,7 @@ pub const SecretStorePresence = enum {
 pub const SecretStore = struct {
     context: ?*anyopaque = null,
     backend_label: []const u8,
-    is_disabled_fn: *const fn (?*anyopaque) bool,
+    backend_label_fn: ?*const fn (?*anyopaque) []const u8 = null,
     presence_fn: *const fn (?*anyopaque) SecretStorePresence = unavailableSecretStorePresence,
     load_fn: *const fn (
         ?*anyopaque,
@@ -111,8 +103,10 @@ pub const SecretStore = struct {
         ?*anyopaque,
     ) SecretStoreWriteError!bool,
 
-    pub fn isDisabled(self: SecretStore) bool {
-        return self.is_disabled_fn(self.context);
+    /// Names the backend currently answering for this store.
+    pub fn backendLabel(self: SecretStore) []const u8 {
+        if (self.backend_label_fn) |label_fn| return label_fn(self.context);
+        return self.backend_label;
     }
 
     /// Reports only whether a secret exists. No secret bytes are returned or
@@ -150,16 +144,11 @@ pub const SecretStore = struct {
 
 pub const unavailable_secret_store: SecretStore = .{
     .backend_label = "configured credential store",
-    .is_disabled_fn = unavailableSecretStoreIsDisabled,
     .presence_fn = missingSecretStorePresence,
     .load_fn = unavailableSecretStoreLoad,
     .store_fn = unavailableSecretStoreWrite,
     .store_interactive_fn = unavailableSecretStoreInteractiveWrite,
 };
-
-fn unavailableSecretStoreIsDisabled(_: ?*anyopaque) bool {
-    return false;
-}
 
 fn unavailableSecretStorePresence(_: ?*anyopaque) SecretStorePresence {
     return .unavailable;
@@ -251,7 +240,9 @@ pub const Clipboard = struct {
         return self.copy_file_fn(self.context, alloc, path);
     }
 
-    /// Returns the clipboard text, owned by the caller. Returns null when the host
+    /// Returns the clipboard text, owned by the caller, who frees it with
+    /// `secret.zeroAndFree`: it may be a key the person copied (`RULES.md`
+    /// S3). Returns null when the host
     /// has no clipboard reader, or when the read worked and found no text (the
     /// native host maps xclip's "target STRING not available" to this). A failed
     /// read returns an error instead, so it is never taken for an empty clipboard.
@@ -274,7 +265,6 @@ fn capabilitiesForTarget(
     if (wasm.isTarget(arch)) {
         return .{
             .process_control = wasm.process_control,
-            .url_open = false,
             .native_url_open = false,
             .terminal = terminalSupportForOs(os_tag),
         };
@@ -292,7 +282,6 @@ pub fn terminalSupportForOs(os_tag: std.Target.Os.Tag) TerminalSupport {
 pub fn nativeForOs(os_tag: std.Target.Os.Tag) Capabilities {
     return .{
         .process_control = os_tag != .windows and os_tag != .wasi,
-        .url_open = os_tag == .macos or os_tag == .linux,
         .native_url_open = os_tag == .macos,
         .terminal = terminalSupportForOs(os_tag),
     };
@@ -304,15 +293,12 @@ pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u
     if (comptime wasm.isTarget(builtin.target.cpu.arch)) {
         return wasm.operatingSystemText(alloc, builtin.target.os.tag);
     }
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
-        return alloc.dupe(u8, @tagName(builtin.target.os.tag));
-    }
 
     const uts = std.posix.uname();
     const sysname = std.mem.sliceTo(&uts.sysname, 0);
     const release = std.mem.sliceTo(&uts.release, 0);
     if (release.len == 0) return alloc.dupe(u8, sysname);
-    return alloc.print("{s} {s}", .{ sysname, release });
+    return fmt_rt.allocPrint(alloc, "{s} {s}", .{ sysname, release });
 }
 
 test "terminal title forwards borrowed label bytes and clear" {
@@ -351,33 +337,24 @@ test "terminal title forwards borrowed label bytes and clear" {
     try std.testing.expectEqual(@as(usize, 1), capture.clear_count);
 }
 
-test "unavailable terminal title accepts set and clear" {
-    unavailable_terminal_title.set("provider/model");
-    unavailable_terminal_title.clear();
-}
-
 test "native host capabilities expose process and URL support" {
     const macos = nativeForOs(.macos);
     try std.testing.expect(macos.process_control);
-    try std.testing.expect(macos.url_open);
     try std.testing.expect(macos.native_url_open);
     try std.testing.expectEqual(TerminalSupport.supported, macos.terminal);
 
     const linux = nativeForOs(.linux);
     try std.testing.expect(linux.process_control);
-    try std.testing.expect(linux.url_open);
     try std.testing.expect(!linux.native_url_open);
     try std.testing.expectEqual(TerminalSupport.supported, linux.terminal);
 
     const windows = nativeForOs(.windows);
     try std.testing.expect(!windows.process_control);
-    try std.testing.expect(!windows.url_open);
     try std.testing.expect(!windows.native_url_open);
     try std.testing.expectEqual(TerminalSupport.unsupported, windows.terminal);
 
     const wasi = nativeForOs(.wasi);
     try std.testing.expect(!wasi.process_control);
-    try std.testing.expect(!wasi.url_open);
     try std.testing.expect(!wasi.native_url_open);
     try std.testing.expectEqual(TerminalSupport.unsupported, wasi.terminal);
 
@@ -390,13 +367,11 @@ test "native host capabilities expose process and URL support" {
 test "host boundary routes WebAssembly targets to WASM capabilities" {
     const emscripten = capabilitiesForTarget(.wasm32, .emscripten);
     try std.testing.expect(!emscripten.process_control);
-    try std.testing.expect(!emscripten.url_open);
     try std.testing.expect(!emscripten.native_url_open);
     try std.testing.expectEqual(TerminalSupport.unsupported, emscripten.terminal);
 
     const wasi = capabilitiesForTarget(.wasm64, .wasi);
     try std.testing.expect(!wasi.process_control);
-    try std.testing.expect(!wasi.url_open);
     try std.testing.expect(!wasi.native_url_open);
     try std.testing.expectEqual(TerminalSupport.unsupported, wasi.terminal);
 }
@@ -409,7 +384,7 @@ test "unavailable URL opener keeps the manual fallback available" {
 }
 
 test "unavailable secret store reports absence and refuses writes" {
-    try std.testing.expect(!unavailable_secret_store.isDisabled());
+    try std.testing.expectEqualStrings("configured credential store", unavailable_secret_store.backendLabel());
     try std.testing.expect((try unavailable_secret_store.load(std.testing.allocator)) == null);
     try std.testing.expectError(
         error.StoredKeyWriteFailed,

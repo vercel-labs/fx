@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../shared/types.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,6 +49,9 @@ pub const ProviderRequest = struct {
     max_output_chars: usize = 100_000,
     timeout_ms: u32 = 30_000,
     cancel_flag: *const std.atomic.Value(bool),
+    /// The session's AI Gateway routing for the search's own model request,
+    /// which goes as a side request (`GatewayRouting.apply`).
+    gateway_routing: model_capabilities.GatewayRouting = .{},
 };
 
 pub const Progress = union(enum) {
@@ -70,7 +74,7 @@ pub const Source = struct {
     }
 };
 
-pub const SearchBlock = struct {
+const SearchBlock = struct {
     tool_use_id: []const u8,
     content: []const Source,
 
@@ -81,7 +85,7 @@ pub const SearchBlock = struct {
     }
 };
 
-pub const TerminalIncomplete = struct {
+const TerminalIncomplete = struct {
     stop_reason: []const u8,
     message: []const u8,
 
@@ -92,14 +96,12 @@ pub const TerminalIncomplete = struct {
 };
 
 pub const ResultItem = union(enum) {
-    commentary: []const u8,
     search: SearchBlock,
     error_text: []const u8,
     terminal_incomplete: TerminalIncomplete,
 
     pub fn deinit(self: ResultItem, alloc: Allocator) void {
         switch (self) {
-            .commentary => |text| alloc.free(text),
             .search => |search| search.deinit(alloc),
             .error_text => |text| alloc.free(text),
             .terminal_incomplete => |incomplete| incomplete.deinit(alloc),
@@ -107,11 +109,27 @@ pub const ResultItem = union(enum) {
     }
 };
 
+/// The worker reply's counts. A token count the provider did not report
+/// stays null, so the trace call leaves it out (`src/core/app/trace_report.zig`).
+pub const ProviderUsage = struct {
+    input_tokens: ?u64 = null,
+    output_tokens: ?u64 = null,
+    web_search_requests: u32 = 0,
+
+    pub fn toolUsage(self: ProviderUsage) types.ToolUsage {
+        return .{
+            .input_tokens = self.input_tokens orelse 0,
+            .output_tokens = self.output_tokens orelse 0,
+            .web_search_requests = self.web_search_requests,
+        };
+    }
+};
+
 /// Provider output whose content and stop reason are owned by the caller.
 pub const ProviderResponse = struct {
     content: []const ResultItem = &.{},
     stop_reason: ?[]const u8 = null,
-    usage: ?types.ToolUsage = null,
+    usage: ?ProviderUsage = null,
 
     pub fn takeContent(self: *ProviderResponse) []const ResultItem {
         const content = self.content;
@@ -167,7 +185,7 @@ test "backend identity compares provider-owned values" {
 
 test "provider response transfers ordered results to output" {
     const content = [_]ResultItem{
-        .{ .commentary = "researching" },
+        .{ .search = .{ .tool_use_id = "search_1", .content = &.{} } },
         .{ .error_text = "bounded failure" },
     };
     var response = ProviderResponse{
@@ -181,6 +199,6 @@ test "provider response transfers ordered results to output" {
     };
 
     try std.testing.expectEqual(@as(usize, 0), response.content.len);
-    try std.testing.expectEqualStrings("researching", output.results[0].commentary);
+    try std.testing.expectEqualStrings("search_1", output.results[0].search.tool_use_id);
     try std.testing.expectEqualStrings("bounded failure", output.results[1].error_text);
 }

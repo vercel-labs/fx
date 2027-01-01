@@ -1,166 +1,32 @@
+//! The transport for ACP's JSON-RPC frames: stdin and stdout, or callbacks.
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const io_mod = @import("../core/shared/io.zig");
 const host_target = @import("../core/hosts/target.zig");
+const json_depth = @import("../core/shared/json_depth.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub fn writeJsonStr(s: []const u8, w: *std.Io.Writer) !void {
-    try w.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            0x08 => try w.writeAll("\\b"),
-            0x0c => try w.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try w.print("\\u{x:0>4}", .{c});
-                } else {
-                    try w.writeByte(c);
-                }
-            },
-        }
-    }
-    try w.writeByte('"');
-}
+const codec = @import("protocol").jsonrpc_codec;
 
-/// Writes JSON a caller built into a frame. Frames are newline-delimited, and
-/// valid JSON holds a raw CR or LF only as whitespace between tokens, so each
-/// one is written as a space. A host tool call's input, for example, is the
-/// model's own text and may be pretty-printed.
-fn writeOneLine(w: *std.Io.Writer, json: []const u8) !void {
-    if (std.mem.findScalar(u8, json, '\n') == null and std.mem.findScalar(u8, json, '\r') == null) {
-        return w.writeAll(json);
-    }
-    var rest = json;
-    while (std.mem.findAny(u8, rest, "\r\n")) |index| {
-        try w.writeAll(rest[0..index]);
-        try w.writeByte(' ');
-        rest = rest[index + 1 ..];
-    }
-    try w.writeAll(rest);
-}
+pub const writeErrorObject = codec.writeErrorObject;
+pub const writeJsonStr = codec.writeJsonStr;
+pub const ErrorCode = codec.ErrorCode;
+pub const RequestId = codec.RequestId;
+pub const Message = codec.Message;
+pub const RpcError = codec.RpcError;
+pub const TooDeep = codec.TooDeep;
+pub const freeTooDeep = codec.freeTooDeep;
+pub const parseMessage = codec.parseMessage;
+pub const parseFrame = codec.parseFrame;
+pub const max_value_depth = codec.max_value_depth;
+pub const exceedsValueDepth = codec.exceedsValueDepth;
+pub const freeRequestId = codec.freeRequestId;
+pub const freeMessage = codec.freeMessage;
+const expectAnswerId = codec.expectAnswerId;
 
-pub const ErrorCode = struct {
-    pub const request_frame_too_large: i64 = -32000;
-    pub const parse_error: i64 = -32700;
-    pub const invalid_request: i64 = -32600;
-    pub const method_not_found: i64 = -32601;
-    pub const invalid_params: i64 = -32602;
-    pub const internal_error: i64 = -32603;
-};
-
-pub const RequestId = union(enum) {
-    integer: i64,
-    string: []const u8,
-    null,
-};
-
-pub const Message = struct {
-    id: ?RequestId = null,
-    method: []const u8 = "",
-    params_raw: ?[]const u8 = null,
-    result_raw: ?[]const u8 = null,
-    error_raw: ?[]const u8 = null,
-
-    pub fn isResponse(self: Message) bool {
-        return self.method.len == 0 and self.id != null and
-            (self.result_raw != null or self.error_raw != null);
-    }
-};
-
-pub const RpcError = struct {
-    code: i64,
-    message: []const u8,
-    data: ?struct {
-        code: []const u8,
-        model: []const u8,
-        capability: []const u8,
-    } = null,
-};
-
-pub fn writeErrorObject(w: *std.Io.Writer, err: RpcError) !void {
-    try w.print("{{\"code\":{d},\"message\":", .{err.code});
-    try writeJsonStr(err.message, w);
-    if (err.data) |data| {
-        try w.writeAll(",\"data\":{\"code\":");
-        try writeJsonStr(data.code, w);
-        try w.writeAll(",\"model\":");
-        try writeJsonStr(data.model, w);
-        try w.writeAll(",\"capability\":");
-        try writeJsonStr(data.capability, w);
-        try w.writeByte('}');
-    }
-    try w.writeByte('}');
-}
-
-pub fn parseMessage(alloc: Allocator, line: []const u8) !Message {
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, line, .{}) catch
-        return error.ParseError;
-    defer parsed.deinit();
-
-    const root = parsed.value;
-    if (root != .object) return error.InvalidRequest;
-
-    var msg = Message{};
-    errdefer freeMessage(alloc, &msg);
-
-    if (root.object.get("id")) |id_val| {
-        switch (id_val) {
-            .integer => |n| msg.id = .{ .integer = n },
-            .string => |s| msg.id = .{ .string = try alloc.dupe(u8, s) },
-            .null => msg.id = .null,
-            else => return error.InvalidRequest,
-        }
-    }
-
-    if (root.object.get("method")) |method_val| {
-        switch (method_val) {
-            .string => |s| msg.method = try alloc.dupe(u8, s),
-            else => return error.InvalidRequest,
-        }
-    }
-
-    if (root.object.get("params")) |params_val| {
-        msg.params_raw = try stringifyValueAlloc(alloc, params_val);
-    }
-
-    if (root.object.get("result")) |result_val| {
-        msg.result_raw = try stringifyValueAlloc(alloc, result_val);
-    }
-    if (root.object.get("error")) |error_val| {
-        msg.error_raw = try stringifyValueAlloc(alloc, error_val);
-    }
-    if (msg.result_raw != null and msg.error_raw != null) return error.InvalidRequest;
-    if (msg.method.len > 0 and (msg.result_raw != null or msg.error_raw != null)) return error.InvalidRequest;
-    if (msg.method.len == 0 and !msg.isResponse()) return error.InvalidRequest;
-
-    return msg;
-}
-
-fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
-    return try out.toOwnedSlice();
-}
-
-pub fn freeMessage(alloc: Allocator, msg: *Message) void {
-    if (msg.method.len > 0) alloc.free(msg.method);
-    if (msg.params_raw) |p| alloc.free(p);
-    if (msg.result_raw) |p| alloc.free(p);
-    if (msg.error_raw) |p| alloc.free(p);
-    if (msg.id) |id| {
-        switch (id) {
-            .string => |s| alloc.free(s),
-            else => {},
-        }
-    }
-    msg.* = .{};
+comptime {
+    std.debug.assert(max_value_depth == json_depth.stringify_max_depth);
 }
 
 pub const Writer = struct {
@@ -172,63 +38,9 @@ pub const Writer = struct {
     };
 
     mutex: std.Io.Mutex = .init,
+    serialized: if (host_target.is_wasm) void else bool = if (host_target.is_wasm) {} else true,
     stdout: std.Io.File,
     callback: ?Callback = null,
-
-    const Frame = union(enum) {
-        response: struct {
-            id: ?RequestId,
-            result_json: []const u8,
-        },
-        error_response: struct {
-            id: ?RequestId,
-            err: RpcError,
-        },
-        notification: struct {
-            method: []const u8,
-            params_json: []const u8,
-        },
-        request: struct {
-            id: RequestId,
-            method: []const u8,
-            params_json: []const u8,
-        },
-
-        fn write(self: Frame, w: *std.Io.Writer) !void {
-            switch (self) {
-                .response => |response| {
-                    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-                    try writeId(w, response.id);
-                    try w.writeAll(",\"result\":");
-                    try writeOneLine(w, response.result_json);
-                    try w.writeAll("}\n");
-                },
-                .error_response => |response| {
-                    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-                    try writeId(w, response.id);
-                    try w.writeAll(",\"error\":");
-                    try writeErrorObject(w, response.err);
-                    try w.writeAll("}\n");
-                },
-                .notification => |notification| {
-                    try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":");
-                    try writeJsonStr(notification.method, w);
-                    try w.writeAll(",\"params\":");
-                    try writeOneLine(w, notification.params_json);
-                    try w.writeAll("}\n");
-                },
-                .request => |request| {
-                    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
-                    try writeId(w, request.id);
-                    try w.writeAll(",\"method\":");
-                    try writeJsonStr(request.method, w);
-                    try w.writeAll(",\"params\":");
-                    try writeOneLine(w, request.params_json);
-                    try w.writeAll("}\n");
-                },
-            }
-        }
-    };
 
     pub fn init() Writer {
         return .{ .stdout = std.Io.File.stdout() };
@@ -273,7 +85,7 @@ pub const Writer = struct {
         } });
     }
 
-    fn writeFrame(self: *Writer, alloc: Allocator, frame: Frame) !void {
+    fn writeFrame(self: *Writer, alloc: Allocator, frame: codec.OutgoingFrame) !void {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
@@ -282,6 +94,7 @@ pub const Writer = struct {
         const slice = try out.toOwnedSlice();
         defer alloc.free(slice);
 
+        if (comptime !host_target.is_wasm) if (!self.serialized) if (self.callback) |callback| return callback.write_fn(callback.context, slice);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -292,17 +105,7 @@ pub const Writer = struct {
         }
     }
 
-    pub fn writeId(w: *std.Io.Writer, id: ?RequestId) !void {
-        if (id) |rid| {
-            switch (rid) {
-                .integer => |n| try w.print("{d}", .{n}),
-                .string => |s| try writeJsonStr(s, w),
-                .null => try w.writeAll("null"),
-            }
-        } else {
-            try w.writeAll("null");
-        }
-    }
+    pub const writeId = codec.writeId;
 };
 
 pub const Reader = struct {
@@ -317,11 +120,30 @@ pub const Reader = struct {
     read_context: ?*anyopaque = null,
     read_fn: ReadFn,
     buf: [64 * 1024]u8 = undefined,
+    /// A bigger buffer that `readAhead` moves the bytes to once `buf` is full,
+    /// up to `read_ahead_limit` bytes. Freed once its bytes are all taken.
+    grown: ?Grown = null,
+    /// How many bytes a read ahead may hold: one frame's limit, so a cancel
+    /// sent after that much other input still ends a wait.
+    read_ahead_limit: usize = frame_resource_byte_limit,
     pos: usize = 0,
     len: usize = 0,
+    /// The file `read_fn` reads, so another thread can wait for its input
+    /// (`input_watch`). Null for a reader that reads through a callback.
+    fd: ?std.posix.fd_t = null,
+    /// Set once a read found the end of the input. Nothing reads after it: a
+    /// terminal reports its end only once.
+    ended: bool = false,
+
+    const Grown = struct { bytes: []u8, alloc: Allocator };
 
     pub fn init() Reader {
-        return .{ .read_fn = readStdin };
+        if (comptime host_target.is_wasm) return .{ .read_fn = readStdin };
+        return .{ .read_fn = readStdin, .fd = std.posix.STDIN_FILENO };
+    }
+
+    pub fn deinit(self: *Reader) void {
+        self.freeGrown();
     }
 
     pub fn initCallback(context: ?*anyopaque, read_fn: ReadFn) Reader {
@@ -348,8 +170,64 @@ pub const Reader = struct {
         return std.posix.read(std.posix.STDIN_FILENO, destination) catch return 0;
     }
 
+    fn buffer(self: *Reader) []u8 {
+        return if (self.grown) |grown| grown.bytes else &self.buf;
+    }
+
+    fn freeGrown(self: *Reader) void {
+        const grown = self.grown orelse return;
+        grown.alloc.free(grown.bytes);
+        self.grown = null;
+    }
+
     fn readFromSource(self: *Reader) usize {
-        return self.read_fn(self.read_context, &self.buf);
+        if (self.ended) return 0;
+        const count = self.read_fn(self.read_context, self.buffer());
+        if (count == 0) self.ended = true;
+        return count;
+    }
+
+    /// The bytes read but not yet returned as lines.
+    pub fn unread(self: *const Reader) []const u8 {
+        const all: []const u8 = if (self.grown) |grown| grown.bytes else &self.buf;
+        return all[self.pos..self.len];
+    }
+
+    pub const ReadAhead = enum { read, ended, full };
+
+    /// Reads once more into the buffer, after the bytes not yet returned,
+    /// for a thread that reads while the reader's own thread waits
+    /// (`input_watch`). The lines it reads are returned by `readLine` later,
+    /// in order. A full buffer grows, with `alloc`, up to `read_ahead_limit`
+    /// bytes. `.full` means it holds that much, or memory ran out, and
+    /// nothing was read.
+    pub fn readAhead(self: *Reader, alloc: Allocator) ReadAhead {
+        if (self.ended) return .ended;
+        if (self.pos > 0) {
+            const kept = self.len - self.pos;
+            const all = self.buffer();
+            @memmove(all[0..kept], all[self.pos..self.len]);
+            self.pos = 0;
+            self.len = kept;
+        }
+        if (self.len == self.buffer().len) self.grow(alloc) catch return .full;
+        const count = self.read_fn(self.read_context, self.buffer()[self.len..]);
+        if (count == 0) {
+            self.ended = true;
+            return .ended;
+        }
+        self.len += count;
+        return .read;
+    }
+
+    /// Moves the bytes to a buffer twice as big, up to `read_ahead_limit`.
+    fn grow(self: *Reader, alloc: Allocator) error{ OutOfMemory, ReadAheadFull }!void {
+        const old = self.buffer();
+        if (old.len >= self.read_ahead_limit) return error.ReadAheadFull;
+        const bigger = try alloc.alloc(u8, @min(old.len * 2, self.read_ahead_limit));
+        @memcpy(bigger[0..self.len], old[0..self.len]);
+        self.freeGrown();
+        self.grown = .{ .bytes = bigger, .alloc = alloc };
     }
 
     pub fn readLine(self: *Reader, alloc: Allocator) !?LineRead {
@@ -370,7 +248,7 @@ pub const Reader = struct {
                 if (!overflow and !try appendFrameChunk(
                     alloc,
                     &line_buf,
-                    self.buf[self.pos .. self.pos + nl_pos],
+                    self.buffer()[self.pos .. self.pos + nl_pos],
                     resource_byte_limit,
                 )) {
                     overflow = true;
@@ -385,13 +263,15 @@ pub const Reader = struct {
             if (!overflow and self.pos < self.len and !try appendFrameChunk(
                 alloc,
                 &line_buf,
-                self.buf[self.pos..self.len],
+                self.buffer()[self.pos..self.len],
                 resource_byte_limit,
             )) {
                 overflow = true;
                 line_buf.clearAndFree(alloc);
             }
             self.pos = 0;
+            // Every byte read ahead is taken, so reads go back to `buf`.
+            self.freeGrown();
             self.len = self.readFromSource();
             if (self.len == 0) return if (overflow) .overflow else null;
         }
@@ -411,7 +291,7 @@ pub const Reader = struct {
     }
 
     fn findNewline(self: *Reader) ?usize {
-        for (self.buf[self.pos..self.len], 0..) |c, i| {
+        for (self.buffer()[self.pos..self.len], 0..) |c, i| {
             if (c == '\n') return i;
         }
         return null;
@@ -483,6 +363,127 @@ test "Reader reports one overflow when an oversized frame ends at EOF" {
     try std.testing.expect((try reader.readLineWithLimit(alloc, 8)) == null);
 }
 
+test "Reader returns the lines another thread read ahead, in order" {
+    const alloc = std.testing.allocator;
+    var source = ChunkedTestSource{
+        .bytes = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\"",
+        .max_chunk = 12,
+    };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    defer reader.deinit();
+    const first = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("{\"id\":1}", first);
+    try std.testing.expectEqualStrings("{\"i", reader.unread());
+    while (reader.readAhead(alloc) == .read) {}
+    try std.testing.expect(reader.ended);
+    // What was left of the first read moved to the buffer's start.
+    try std.testing.expectEqual(@as(usize, 0), reader.pos);
+    try std.testing.expectEqualStrings("{\"id\":2}\n{\"id\":3}\n{\"id\"", reader.unread());
+
+    for ([_][]const u8{ "{\"id\":2}", "{\"id\":3}" }) |expected| {
+        const line = (try reader.readLine(alloc)).?.line;
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(expected, line);
+    }
+    // The cut line is dropped at the end, as it is without a read ahead.
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+}
+
+/// A source like a terminal, which gives input again after its end. Each read
+/// gives its next chunk; an empty one is the end.
+const AfterEndSource = struct {
+    chunks: []const []const u8,
+    next: usize = 0,
+
+    fn read(raw: ?*anyopaque, destination: []u8) usize {
+        const self: *AfterEndSource = @ptrCast(@alignCast(raw.?));
+        if (self.next == self.chunks.len) return 0;
+        const chunk = self.chunks[self.next];
+        self.next += 1;
+        @memcpy(destination[0..chunk.len], chunk);
+        return chunk.len;
+    }
+};
+
+test "Reader reads nothing after a read ahead found the end, though a terminal would give input again" {
+    const alloc = std.testing.allocator;
+    var source = AfterEndSource{ .chunks = &.{ "{\"id\":1}\n{\"id\"", ":2}\n", "", "{\"late\":1}\n" } };
+    var reader = Reader.initForTesting(&source, AfterEndSource.read);
+    defer reader.deinit();
+    const first = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(first);
+
+    // Another thread reads ahead to the end, then would read again.
+    try std.testing.expectEqual(Reader.ReadAhead.read, reader.readAhead(alloc));
+    try std.testing.expectEqual(Reader.ReadAhead.ended, reader.readAhead(alloc));
+    try std.testing.expectEqual(Reader.ReadAhead.ended, reader.readAhead(alloc));
+    // The reader's own thread takes the line, then finds the end.
+    const second = (try reader.readLine(alloc)).?.line;
+    defer alloc.free(second);
+    try std.testing.expectEqualStrings("{\"id\":2}", second);
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+    // Neither read the input given after the end.
+    try std.testing.expectEqual(@as(usize, 3), source.next);
+}
+
+/// `count` lines, `{"id":0}` to `{"id":count-1}`, each with its newline.
+fn testLines(alloc: Allocator, count: usize) ![]u8 {
+    var bytes: std.Io.Writer.Allocating = .init(alloc);
+    defer bytes.deinit();
+    for (0..count) |id| try bytes.writer.print("{{\"id\":{d}}}\n", .{id});
+    return bytes.toOwnedSlice();
+}
+
+fn expectTestLines(reader: *Reader, alloc: Allocator, count: usize) !void {
+    for (0..count) |id| {
+        const line = (try reader.readLine(alloc)) orelse return error.TestExpectedLine;
+        defer alloc.free(line.line);
+        const expected = try alloc.print("{{\"id\":{d}}}", .{id});
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, line.line);
+    }
+}
+
+test "Reader grows its buffer for lines read ahead past 64 KiB, and goes back to it once they are taken" {
+    const alloc = std.testing.allocator;
+    // More than twice the buffer, in lines.
+    const count = 15_000;
+    const bytes = try testLines(alloc, count);
+    defer alloc.free(bytes);
+    try std.testing.expect(bytes.len > 2 * 64 * 1024);
+    var source = ChunkedTestSource{ .bytes = bytes, .max_chunk = 4096 };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    defer reader.deinit();
+
+    while (reader.readAhead(alloc) == .read) {}
+    try std.testing.expect(reader.ended);
+    try std.testing.expectEqual(bytes.len, reader.unread().len);
+    try std.testing.expect(reader.grown != null);
+    try expectTestLines(&reader, alloc, count);
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+    try std.testing.expect(reader.grown == null);
+}
+
+test "Reader stops reading ahead at its limit, and the reader still takes every line" {
+    const alloc = std.testing.allocator;
+    const count = 15_000;
+    const bytes = try testLines(alloc, count);
+    defer alloc.free(bytes);
+    var source = ChunkedTestSource{ .bytes = bytes, .max_chunk = 4096 };
+    var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+    defer reader.deinit();
+    reader.read_ahead_limit = 100 * 1024;
+
+    var result = reader.readAhead(alloc);
+    while (result == .read) result = reader.readAhead(alloc);
+    try std.testing.expectEqual(Reader.ReadAhead.full, result);
+    try std.testing.expectEqual(@as(usize, 100 * 1024), source.offset);
+    // The rest is read as without a read ahead.
+    try expectTestLines(&reader, alloc, count);
+    try std.testing.expect((try reader.readLine(alloc)) == null);
+}
+
 test "Reader propagates allocation failure without publishing a partial frame" {
     var source = ChunkedTestSource{
         .bytes = "12345678\n",
@@ -497,208 +498,6 @@ test "Reader propagates allocation failure without publishing a partial frame" {
         error.OutOfMemory,
         reader.readLineWithLimit(failing.allocator(), 8),
     );
-}
-
-test "parseMessage parses request with integer id" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
-    defer freeMessage(alloc, &msg);
-
-    try std.testing.expectEqualStrings("initialize", msg.method);
-    try std.testing.expect(msg.id != null);
-    switch (msg.id.?) {
-        .integer => |n| try std.testing.expectEqual(@as(i64, 1), n),
-        else => return error.TestUnexpectedResult,
-    }
-    try std.testing.expect(msg.params_raw != null);
-}
-
-test "parseMessage parses notification without id" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"abc\"}}");
-    defer freeMessage(alloc, &msg);
-
-    try std.testing.expectEqualStrings("session/cancel", msg.method);
-    try std.testing.expect(msg.id == null);
-}
-
-test "parseMessage rejects messages without a method or response payload" {
-    const alloc = std.testing.allocator;
-    const result = parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1}");
-    try std.testing.expectError(error.InvalidRequest, result);
-}
-
-test "parseMessage accepts correlated client responses" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}");
-    defer freeMessage(alloc, &msg);
-    try std.testing.expect(msg.isResponse());
-    try std.testing.expect(msg.result_raw != null);
-    try std.testing.expectEqual(@as(i64, 7), msg.id.?.integer);
-}
-
-test "parseMessage accepts client error responses" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32601,\"message\":\"nope\"}}");
-    defer freeMessage(alloc, &msg);
-    try std.testing.expect(msg.isResponse());
-    try std.testing.expect(msg.result_raw == null);
-    try std.testing.expect(msg.error_raw != null);
-}
-
-test "parseMessage rejects responses with both result and error" {
-    const alloc = std.testing.allocator;
-    const result = parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{},\"error\":{\"code\":-32603,\"message\":\"nope\"}}");
-    try std.testing.expectError(error.InvalidRequest, result);
-}
-
-test "parseMessage rejects invalid json" {
-    const alloc = std.testing.allocator;
-    const result = parseMessage(alloc, "not json");
-    try std.testing.expectError(error.ParseError, result);
-}
-
-test "parseMessage parses string id" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"test\"}");
-    defer freeMessage(alloc, &msg);
-
-    switch (msg.id.?) {
-        .string => |s| try std.testing.expectEqualStrings("req-1", s),
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "Writer Frame formats protocol lines" {
-    const alloc = std.testing.allocator;
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try (Writer.Frame{ .response = .{
-            .id = .{ .integer = 42 },
-            .result_json = "{\"ok\":true}",
-        } }).write(&out.writer);
-        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"ok\":true}}\n", out.writer.buffered());
-    }
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try (Writer.Frame{ .error_response = .{
-            .id = .{ .string = "req-1" },
-            .err = .{ .code = ErrorCode.invalid_params, .message = "bad \"params\"" },
-        } }).write(&out.writer);
-        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"error\":{\"code\":-32602,\"message\":\"bad \\\"params\\\"\"}}\n", out.writer.buffered());
-    }
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try (Writer.Frame{ .error_response = .{
-            .id = .{ .integer = 7 },
-            .err = .{
-                .code = ErrorCode.invalid_params,
-                .message = "Unsupported fast mode",
-                .data = .{
-                    .code = "LIBFX_MODEL_UNSUPPORTED_FAST",
-                    .model = "provider/quoted\"model",
-                    .capability = "fast",
-                },
-            },
-        } }).write(&out.writer);
-        try std.testing.expectEqualStrings(
-            "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"Unsupported fast mode\",\"data\":{\"code\":\"LIBFX_MODEL_UNSUPPORTED_FAST\",\"model\":\"provider/quoted\\\"model\",\"capability\":\"fast\"}}}\n",
-            out.writer.buffered(),
-        );
-    }
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try (Writer.Frame{ .notification = .{
-            .method = "session/update",
-            .params_json = "{\"ok\":true}",
-        } }).write(&out.writer);
-        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"ok\":true}}\n", out.writer.buffered());
-    }
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try (Writer.Frame{ .request = .{
-            .id = .{ .integer = 3 },
-            .method = "session/request_permission",
-            .params_json = "{\"ok\":true}",
-        } }).write(&out.writer);
-        try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/request_permission\",\"params\":{\"ok\":true}}\n", out.writer.buffered());
-    }
-}
-
-test "writeJsonStr escapes special characters" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeJsonStr("hello \"world\"\nnewline\\backslash", &out.writer);
-    try std.testing.expectEqualStrings("\"hello \\\"world\\\"\\nnewline\\\\backslash\"", out.writer.buffered());
-}
-
-test "writeJsonStr handles empty string" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeJsonStr("", &out.writer);
-    try std.testing.expectEqualStrings("\"\"", out.writer.buffered());
-}
-
-test "writeJsonStr handles tab and carriage return" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeJsonStr("a\tb\rc", &out.writer);
-    try std.testing.expectEqualStrings("\"a\\tb\\rc\"", out.writer.buffered());
-}
-
-test "parseMessage extracts params as raw json" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"init\",\"params\":{\"version\":1,\"caps\":{}}}");
-    defer freeMessage(alloc, &msg);
-    try std.testing.expect(msg.params_raw != null);
-    try std.testing.expect(std.mem.find(u8, msg.params_raw.?, "version") != null);
-}
-
-test "parseMessage handles null id" {
-    const alloc = std.testing.allocator;
-    var msg = try parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"test\"}");
-    defer freeMessage(alloc, &msg);
-    try std.testing.expect(msg.id != null);
-    switch (msg.id.?) {
-        .null => {},
-        else => return error.TestUnexpectedResult,
-    }
-}
-
-test "Writer writeId handles all id types" {
-    const alloc = std.testing.allocator;
-
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try Writer.writeId(&out.writer, .{ .integer = 99 });
-        try std.testing.expectEqualStrings("99", out.writer.buffered());
-    }
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try Writer.writeId(&out.writer, .null);
-        try std.testing.expectEqualStrings("null", out.writer.buffered());
-    }
-    {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try Writer.writeId(&out.writer, null);
-        try std.testing.expectEqualStrings("null", out.writer.buffered());
-    }
 }
 
 test "Writer keeps each frame on one line when caller JSON has line breaks" {
@@ -806,6 +605,7 @@ fn appendFuzzJson(alloc: Allocator, smith: *std.testing.Smith, w: *std.Io.Writer
 fn fuzzAcpFrames(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     try expectFuzzFrame(alloc, smith);
+    try expectFuzzTooDeepFrame(alloc, smith);
     try expectFuzzLines(alloc, smith);
 }
 
@@ -853,19 +653,95 @@ fn expectFuzzFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
         const field = if (kind == 2) "result" else "params";
         const expected = try std.json.parseFromSlice(std.json.Value, alloc, json.written(), .{});
         defer expected.deinit();
-        const expected_text = try stringifyValueAlloc(alloc, expected.value);
+        const expected_text = try codec.stringifyValueAlloc(alloc, expected.value);
         defer alloc.free(expected_text);
-        const actual_text = try stringifyValueAlloc(alloc, object.get(field).?);
+        const actual_text = try codec.stringifyValueAlloc(alloc, object.get(field).?);
         defer alloc.free(actual_text);
         try std.testing.expectEqualStrings(expected_text, actual_text);
     }
 
-    // The server's own parser reads it back.
+    // The server's own parser reads it back, and parseFrame reads the same frame.
     if (kind >= 2 or text.written().len > 0) {
         var message = try parseMessage(alloc, frame[0 .. frame.len - 1]);
         defer freeMessage(alloc, &message);
         if (kind <= 1) try std.testing.expectEqualStrings(text.written(), message.method);
         if (kind >= 2) try std.testing.expect(message.isResponse());
+        switch (try parseFrame(alloc, frame[0 .. frame.len - 1])) {
+            .message => |read| {
+                var copy = read;
+                defer freeMessage(alloc, &copy);
+                try std.testing.expectEqualStrings(message.method, copy.method);
+                try std.testing.expectEqual(message.isResponse(), copy.isResponse());
+            },
+            .too_deep => return error.TestUnexpectedResult,
+        }
+    }
+}
+
+/// A frame too deep to stringify, built from fuzzed bytes: its params, or its
+/// result, sit inside more arrays than max_value_depth allows. parseFrame must
+/// refuse it. A notification needs a method, no id, and no result or error;
+/// any other refused frame is answered with its integer or string id when it
+/// has a method, and with a null id when it has none.
+fn expectFuzzTooDeepFrame(alloc: Allocator, smith: *std.testing.Smith) !void {
+    var text: std.Io.Writer.Allocating = .init(alloc);
+    defer text.deinit();
+    try appendFuzzText(smith, &text.writer);
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try appendFuzzJson(alloc, smith, &json.writer, 0);
+    var id_text: std.Io.Writer.Allocating = .init(alloc);
+    defer id_text.deinit();
+    try appendFuzzText(smith, &id_text.writer);
+    const id: RequestId = switch (smith.valueRangeAtMost(u8, 0, 2)) {
+        0 => .{ .integer = smith.value(i64) },
+        1 => .{ .string = id_text.written() },
+        else => .null,
+    };
+    const with_id = smith.value(bool);
+    // 0: a method with params, a request or a notification by its id.
+    // 1: a response, with no method. 2: a method with a result, a mixed frame.
+    const kind = smith.valueRangeAtMost(u8, 0, 2);
+
+    var line: std.Io.Writer.Allocating = .init(alloc);
+    defer line.deinit();
+    const w = &line.writer;
+    try w.writeAll("{\"jsonrpc\":\"2.0\"");
+    if (with_id) {
+        try w.writeAll(",\"id\":");
+        try Writer.writeId(w, id);
+    }
+    if (kind != 1) {
+        try w.writeAll(",\"method\":");
+        try writeJsonStr(text.written(), w);
+    }
+    try w.writeAll(if (kind == 0) ",\"params\":" else ",\"result\":");
+    for (0..max_value_depth + 1) |_| try w.writeByte('[');
+    try codec.writeOneLine(w, json.written());
+    for (0..max_value_depth + 1) |_| try w.writeByte(']');
+    try w.writeByte('}');
+
+    const method_ok = kind != 1 and text.written().len > 0;
+    const is_notification = kind == 0 and method_ok and !with_id;
+    const expected_id: ?RequestId = if (method_ok and with_id) switch (id) {
+        .integer, .string => id,
+        .null => null,
+    } else null;
+
+    const frame = line.written();
+    try std.testing.expect(std.mem.findScalar(u8, frame, '\n') == null);
+    const too_deep = switch (try parseFrame(alloc, frame)) {
+        .too_deep => |value| value,
+        .message => return error.TestExpectedTooDeep,
+    };
+    defer freeTooDeep(alloc, too_deep);
+    if (is_notification) {
+        switch (too_deep) {
+            .notification => |method| try std.testing.expectEqualStrings(text.written(), method),
+            .answer => return error.TestUnexpectedResult,
+        }
+    } else {
+        try expectAnswerId(too_deep, expected_id);
     }
 }
 
@@ -902,10 +778,18 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
     }
     if (rest.len > limit) try expected.append(alloc, null);
 
-    for ([_]usize{ stream.items.len + 1, smith.valueRangeAtMost(u16, 1, 64) }) |max_chunk| {
+    // The same lines however the reads split the stream, also when another
+    // thread read ahead between them (`input_watch`).
+    const chunks = [_]usize{ stream.items.len + 1, smith.valueRangeAtMost(u16, 1, 64), smith.valueRangeAtMost(u16, 1, 64) };
+    for (chunks, 0..) |max_chunk, pass| {
+        const reads_ahead = pass == 2;
         var source = ChunkedTestSource{ .bytes = stream.items, .max_chunk = max_chunk };
         var reader = Reader.initForTesting(&source, ChunkedTestSource.read);
+        defer reader.deinit();
         for (expected.items) |want| {
+            if (reads_ahead) for (0..smith.valueRangeAtMost(u8, 0, 2)) |_| {
+                _ = reader.readAhead(alloc);
+            };
             const got = (try reader.readLineWithLimit(alloc, limit)) orelse return error.TestExpectedLine;
             switch (got) {
                 .line => |line| {
@@ -915,6 +799,7 @@ fn expectFuzzLines(alloc: Allocator, smith: *std.testing.Smith) !void {
                 .overflow => try std.testing.expect(want == null),
             }
         }
+        if (reads_ahead) _ = reader.readAhead(alloc);
         try std.testing.expect((try reader.readLineWithLimit(alloc, limit)) == null);
     }
 }

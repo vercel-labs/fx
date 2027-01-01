@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
@@ -44,7 +45,7 @@ pub const Member = struct {
 /// the resumed session ran in, and the group's other sessions in their saved
 /// order. `others` is allocated by `chooseRestore`; its strings are borrowed
 /// from the records.
-pub const Restore = struct {
+const Restore = struct {
     group_id: []const u8,
     profile: ?[]const u8,
     others: []const Member,
@@ -118,7 +119,7 @@ fn movedOn(records: []const Record, pick: Record, id: []const u8) bool {
 
 /// Whether `id` is safe as a session or group id, and so as a file name:
 /// 1 to 128 ASCII letters, digits, `-`, or `_`.
-pub fn isValidId(id: []const u8) bool {
+fn isValidId(id: []const u8) bool {
     if (id.len == 0 or id.len > max_id_len) return false;
     for (id) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
@@ -134,7 +135,7 @@ const Wire = struct {
 };
 
 /// The record's file contents. The caller owns the bytes.
-pub fn encode(alloc: Allocator, record: Record) ![]u8 {
+fn encode(alloc: Allocator, record: Record) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(Wire{
@@ -149,12 +150,13 @@ pub fn encode(alloc: Allocator, record: Record) ![]u8 {
 
 /// Reads record `group_id` from `bytes`, copying every string into `arena`.
 /// Rejects another version, a malformed file, any unsafe id or profile name,
-/// and a profile list that doesn't match the sessions.
-pub fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
+/// and a profile list that doesn't match the sessions. `encode` writes each
+/// id and name as a JSON string, so one saved as an array of numbers is not
+/// fx's.
+fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
     if (!isValidId(group_id)) return error.InvalidHostRecord;
-    const parsed = std.json.parseFromSlice(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
+    const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidHostRecord;
-    const wire = parsed.value;
     if (wire.version != format_version) return error.InvalidHostRecord;
     const sessions = try arena.alloc([]const u8, wire.sessions.len);
     for (wire.sessions, sessions) |id, *copy| {
@@ -207,11 +209,11 @@ pub fn loadAll(alloc: Allocator, dir_path: []const u8) !Loaded {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const group_id = entry.name[0 .. entry.name.len - ".json".len];
         const bytes = dir.readFileAlloc(io, entry.name, arena, .limited(max_record_bytes)) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         const record = decode(arena, group_id, bytes) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         try records.append(arena, record);
@@ -237,7 +239,7 @@ pub fn write(alloc: Allocator, dir_path: []const u8, record: Record) !void {
 /// The groups of `records` past the newest `keep`, oldest last written
 /// first, leaving out `keep_group`, which the caller is about to use.
 /// Caller owns the slice; its strings are borrowed from `records`.
-pub fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
+fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
     const order = try alloc.alloc(usize, records.len);
     defer alloc.free(order);
     for (order, 0..) |*slot, index| slot.* = index;
@@ -271,7 +273,7 @@ pub fn pruneOldest(alloc: Allocator, dir_path: []const u8, records: []const Reco
     var removed: usize = 0;
     for (stale) |group| {
         remove(alloc, dir_path, group) catch |err| {
-            debug_trace.logf("host", "host_record_prune_failed group={s} err={s}", .{ group, @errorName(err) });
+            debug_trace.logf("host", "host_record_prune_failed group={s} err={t}", .{ group, err });
             continue;
         };
         removed += 1;
@@ -437,6 +439,20 @@ test "restoring holds for fuzzed sets of records" {
     });
 }
 
+test "a host record reads its session ids and profiles only from JSON strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const record = try decode(arena, "0123456789abcdef", "{\"version\":1,\"updated_ms\":1,\"sessions\":[\"s1\",\"s2\"],\"profiles\":[\"main\",null]}");
+    try std.testing.expectEqualStrings("s1", record.sessions[0]);
+    try std.testing.expectEqualStrings("main", record.profiles[0].?);
+    // "s1" and "main" as arrays of their bytes, which `encode` never writes.
+    for ([_][]const u8{
+        "{\"version\":1,\"updated_ms\":1,\"sessions\":[[115,49],\"s2\"],\"profiles\":[\"main\",null]}",
+        "{\"version\":1,\"updated_ms\":1,\"sessions\":[\"s1\",\"s2\"],\"profiles\":[[109,97,105,110],null]}",
+    }) |bytes| try std.testing.expectError(error.InvalidHostRecord, decode(arena, "0123456789abcdef", bytes));
+}
+
 test "a host record file decodes or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDecode, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -445,15 +461,25 @@ test "a host record file decodes or is refused on fuzzed bytes" {
             "{\"version\":2}",
             "[]",
             "\xff\x00{",
+            // A session id as an array of its bytes, which fx never writes.
+            "{\"version\":1,\"updated_ms\":5,\"sessions\":[[97,98,99]]}",
         }) ++ @import("fuzz_corpus").host_record_decode.*),
     });
 }
+
+test "every saved input of the host_record_decode fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").host_record_decode, host_record_decode_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const host_record_decode_buffer_bytes = 4096;
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var buffer: [4096]u8 = undefined;
+    var buffer: [host_record_decode_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     const record = decode(arena, "0123456789abcdef", bytes) catch return;
     // What decodes is a record fx would write, and it writes back the same.
@@ -464,6 +490,11 @@ fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(record.updated_ms, again.updated_ms);
     try std.testing.expectEqual(record.sessions.len, again.sessions.len);
     for (record.sessions, again.sessions) |a, b| try std.testing.expectEqualStrings(a, b);
+    try std.testing.expectEqual(record.profiles.len, again.profiles.len);
+    for (record.profiles, again.profiles) |a, b| {
+        try std.testing.expectEqual(a == null, b == null);
+        try std.testing.expectEqualStrings(a orelse "", b orelse "");
+    }
 }
 
 fn fuzzRestore(_: void, smith: *std.testing.Smith) !void {

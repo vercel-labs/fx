@@ -26,7 +26,7 @@ runs:
   using: composite
   steps:
     - name: Install Zig
-      uses: mlugg/setup-zig@v2
+      uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: ${{ inputs.version }}
         use-cache: false
@@ -38,7 +38,7 @@ runs:
       shell: bash
       env:
         PREFIX: zig-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.cache-key }}-
-        BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon') }}
+        BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon', 'build_std_tls.zig', 'src/core/shared/cert_chain_check.zig') }}
       run: |
         for dir in "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"; do
           if [ "$dir" != "$GITHUB_WORKSPACE/.zig-cache" ]; then
@@ -53,7 +53,7 @@ runs:
     # snapshot holds one build instead of growing with every build change.
     - name: Restore Zig cache
       id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ${{ github.workspace }}/.zig-cache
         key: ${{ steps.key.outputs.key }}

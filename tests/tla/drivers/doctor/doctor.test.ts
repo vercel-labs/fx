@@ -12,9 +12,10 @@
 // started left behind.
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { endPending, untilStopped } from "../../../e2e/fixtures/held-replies";
+import { runTeardownSync } from "../../../evals/eval-helpers";
 import { fxBin, outDir, REPO_ROOT, runTlc, TLA_ROOT } from "../lib/tlc";
 
 const FIXTURE = join(REPO_ROOT, "tests", "e2e", "fixtures", "mcp-modern-stdio.mjs");
@@ -32,12 +33,20 @@ const GH_GRANDCHILD = "sleep 59.8765";
 const TLC_TIMEOUT_MS = 180_000;
 
 const servers: Array<{ stop: (force?: boolean) => void }> = [];
+// The replies the servers still hold; the stop after all runs ends them.
+const pending = new Set<() => void>();
 afterAll(() => {
   for (const s of servers) s.stop(true);
+  endPending(pending);
 });
 
 function serve(fetch: (req: Request) => Response | Promise<Response>) {
-  const s = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch });
+  const s = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 0,
+    fetch: (req) => untilStopped(pending, Promise.resolve(fetch(req)), "driver ended"),
+  });
   servers.push(s);
   return s.port;
 }
@@ -45,7 +54,19 @@ const never = () => new Promise<Response>(() => {});
 const answering = serve(() => Response.json({ data: [{ id: "fake/m", type: "language", tags: [] }] }));
 const hanging = serve(never);
 
-const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).stdout.toString().trim();
+/**
+ * Processes whose command line contains `marker`. Only pgrep's exit 1 means
+ * none: a pgrep that timed out, was ended by a signal, or failed in another
+ * way throws, so a check for no process cannot pass on a pgrep that did not
+ * answer.
+ */
+function running(marker: string): string {
+  const run = spawnSync("/usr/bin/pgrep", ["-f", marker], { timeout: 10_000 });
+  const code = (run.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT" || run.signal) throw new Error(`pgrep -f ${marker} did not answer: ${code ?? `ended by ${run.signal}`}`, { cause: run.error });
+  if (code || (run.status !== 0 && run.status !== 1)) throw new Error(`pgrep -f ${marker} failed: ${code ?? `exit status ${run.status}`}`, { cause: run.error });
+  return run.stdout.toString().trim();
+}
 
 /**
  * One doctor run where the catalog and the MCP server each answer or hang.
@@ -53,7 +74,9 @@ const running = (marker: string) => spawnSync("/usr/bin/pgrep", ["-f", marker]).
  * it is signed out.
  */
 async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed: Observation; ms: number; span: number; left: string }> {
-  const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-"));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-tla-doctor-")));
+  let bodyFailed = false;
   try {
     const home = join(root, "h");
     const ws = join(root, "w");
@@ -77,7 +100,7 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
       FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "doctor",
     };
     const started = performance.now();
-    const proc = Bun.spawn([fxBin(), "doctor", "--json"], { env, cwd: ws, stdout: "pipe", stderr: "ignore" });
+    const proc = Bun.spawn([fxBin(), "doctor", "--all", "--json"], { env, cwd: ws, stdout: "pipe", stderr: "ignore" });
     const [out] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     const ms = performance.now() - started;
     const exited = Date.now();
@@ -96,8 +119,11 @@ async function run(catalogHangs: boolean, mcpHangs: boolean): Promise<{ observed
     const ghLine = checks.find((c) => c.name === "gh");
     const gh: Outcome = !ghLine ? "none" : ghLine.detail.includes("did not answer") ? "timed_out" : "result";
     return { observed: { catalog, mcp1: mcp, gh }, ms, span, left };
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], bodyFailed);
   }
 }
 
@@ -164,12 +190,14 @@ describe("fx doctor along Doctor.tla", () => {
   }
 
   test("SIGTERM while doctor starts its checks ends it by the signal with nothing left", async () => {
-    const root = mkdtempSync(join(tmpdir(), "fx-tla-doctor-signal-"));
+    // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-tla-doctor-signal-")));
     // Names and a server line unique to this run, so no other fx on the
     // machine matches them.
     const run = `${process.pid}${Date.now() % 100_000}`;
     const check = `mcp show s${run}_`;
     const server = `sleep 58.${run}`;
+    let bodyFailed = false;
     try {
       const home = join(root, "h");
       mkdirSync(join(home, ".fx"), { recursive: true });
@@ -179,7 +207,7 @@ describe("fx doctor along Doctor.tla", () => {
       for (let i = 0; i < 12; i++) mcp[`s${run}_${i}`] = { command: ["/bin/sh", "-c", `trap '' TERM; exec /bin/${server}`] };
       writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
       const env = { HOME: home, PATH: "/usr/bin:/bin", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_DOCTOR_DEADLINE_MS: "30000" };
-      const proc = Bun.spawn([fxBin(), "doctor"], { env, cwd: root, stdout: "ignore", stderr: "ignore" });
+      const proc = Bun.spawn([fxBin(), "doctor", "--all"], { env, cwd: root, stdout: "ignore", stderr: "ignore" });
       const started = performance.now();
       while (running(check) === "" && performance.now() - started < 10_000) await Bun.sleep(1);
       proc.kill("SIGTERM");
@@ -189,10 +217,18 @@ describe("fx doctor along Doctor.tla", () => {
       await Bun.sleep(3000);
       expect(running(server)).toBe("");
       expect(await reaches(`main = "exited" /\\ sig /\\ \\A c \\in Children : child[c] # "running" /\\ server[c] # "untold"`, "signal")).toBe(true);
+    } catch (err) {
+      bodyFailed = true;
+      throw err;
     } finally {
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", server]);
-      spawnSync("/usr/bin/pkill", ["-KILL", "-f", check]);
-      rmSync(root, { recursive: true, force: true });
+      runTeardownSync(
+        [
+          ["pkill server", () => { spawnSync("/usr/bin/pkill", ["-KILL", "-f", server]); }],
+          ["pkill check", () => { spawnSync("/usr/bin/pkill", ["-KILL", "-f", check]); }],
+          ["rmSync(root)", () => rmSync(root, { recursive: true, force: true })],
+        ],
+        bodyFailed,
+      );
     }
   }, TLC_TIMEOUT_MS);
 

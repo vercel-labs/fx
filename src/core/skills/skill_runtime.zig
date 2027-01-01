@@ -1,4 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -6,6 +9,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const io_mod = @import("../shared/io.zig");
 const list_window = @import("../shared/list_window.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
 const skill_contract = @import("skill_contract.zig");
@@ -13,27 +17,31 @@ const context_limits = @import("../config/context_limits.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_event = @import("../shared/testing_event.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const catalog_notice_name_count: usize = 8;
 const diagnostic_notice_item_count: usize = 4;
 const diagnostic_path_max_bytes: usize = 4 * 1024;
 
-pub const skill_menu_max_visible_rows: u16 = 4;
+const skill_menu_max_visible_rows: u16 = 4;
 
 pub const Skill = skill_contract.Skill;
 
 pub const BoundedPromptSection = struct {
     text: []u8,
     notice: ?[]u8 = null,
+    /// The leading part of `notice` about shortened descriptions, before any omissions.
+    description_notice_bytes: usize = 0,
     diagnostic_notice: ?[]u8 = null,
     locations: skill_contract.Locations = .{},
 
     pub fn deinit(self: *BoundedPromptSection, alloc: Allocator) void {
-        alloc.free(self.text);
-        if (self.notice) |notice| alloc.free(notice);
-        if (self.diagnostic_notice) |notice| alloc.free(notice);
-        if (self.locations.roots.len > 0) alloc.free(self.locations.roots);
+        mem_utils.free(alloc, self.text);
+        if (self.notice) |notice| mem_utils.free(alloc, notice);
+        if (self.diagnostic_notice) |notice| mem_utils.free(alloc, notice);
+        if (self.locations.roots.len > 0) mem_utils.free(alloc, self.locations.roots);
         self.* = undefined;
     }
 };
@@ -65,10 +73,7 @@ pub const OpenedSkillCandidate = struct {
         if (invalidResourceSegment(segment)) return error.InvalidSkillResourcePath;
 
         const child_segment = segments.next() orelse {
-            return self.dir.openFile(io_mod.getIo(), segment, .{
-                .allow_directory = false,
-                .follow_symlinks = false,
-            });
+            return openResourceFile(self.dir, segment);
         };
         if (invalidResourceSegment(child_segment)) return error.InvalidSkillResourcePath;
 
@@ -87,14 +92,31 @@ pub const OpenedSkillCandidate = struct {
             current_dir = next_dir;
             segment = next_segment;
         }
-        return current_dir.openFile(io_mod.getIo(), segment, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        });
+        return openResourceFile(current_dir, segment);
     }
 };
 
-pub const SkillCandidateOpenResult = union(enum) {
+/// Opens a skill resource without following a link. The helper refuses every
+/// non-regular file before it opens, so a FIFO cannot hang fx. A directory and
+/// a symlink keep their earlier errors (IsDir, SymLinkLoop). Any other
+/// non-regular file is InvalidSkillResource, the error the caller gives it.
+fn openResourceFile(dir: std.Io.Dir, name: []const u8) !std.Io.File {
+    return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
+        error.DurablePathUnsafe => return unsafeResourceError(dir, name),
+        else => return err,
+    };
+}
+
+fn unsafeResourceError(dir: std.Io.Dir, name: []const u8) error{ IsDir, SymLinkLoop, InvalidSkillResource } {
+    const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch return error.InvalidSkillResource;
+    return switch (stat.kind) {
+        .directory => error.IsDir,
+        .sym_link => error.SymLinkLoop,
+        else => error.InvalidSkillResource,
+    };
+}
+
+const SkillCandidateOpenResult = union(enum) {
     current: OpenedSkillCandidate,
     missing,
     name_mismatch,
@@ -113,9 +135,37 @@ fn invalidResourceSegment(segment: []const u8) bool {
     return std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..");
 }
 
+const diagnostic_prefix = "skill discovery warning: ";
+
+pub fn isDiagnosticSummary(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, diagnostic_prefix);
+}
+
+/// Whether `diagnostics` includes an unreadable skill root or an unreadable
+/// skill entry that should be shown inline as a warning instead of only in
+/// the full transcript (RULES D10).
+pub fn hasUnreadableDiagnostic(diagnostics: []const SkillDiagnostic) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.scope == .root or diagnostic.cause == .unreadable) return true;
+    }
+    return false;
+}
+
+fn unreadableReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.AccessDenied => "permission denied",
+        error.NotDir => "not a directory",
+        error.SymLinkLoop => "symlink loop",
+        error.PathOutsideReadAuthority => "symlink outside authorized folder",
+        error.FileNotFound => "broken symlink",
+        error.NameTooLong => "path too long",
+        else => @errorName(err),
+    };
+}
+
 pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnostics: []const SkillDiagnostic) !void {
     if (diagnostics.len == 0) return;
-    try writer.writeAll("skill discovery warning: ");
+    try writer.writeAll(diagnostic_prefix);
     const shown_count = @min(diagnostics.len, diagnostic_notice_item_count);
     for (diagnostics[0..shown_count], 0..) |diagnostic, index| {
         if (index > 0) try writer.writeAll("; ");
@@ -123,7 +173,11 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
             .root => {
                 try writer.writeAll("inventory incomplete because root \"");
                 try writeBoundedDiagnosticPath(alloc, writer, diagnostic.path);
-                try writer.writeAll("\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills");
+                if (diagnostic.reason) |reason| {
+                    try writer.print("\" could not be read ({s}), so an unknown number of skills may be missing; fix access to the root and reload skills", .{reason});
+                } else {
+                    try writer.writeAll("\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills");
+                }
             },
             .candidate => {
                 try writer.writeAll("candidate \"");
@@ -135,7 +189,12 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
                         .{@tagName(cause)},
                     ),
                     .linked_candidate_unavailable => try writer.writeAll("its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills"),
-                    .unreadable => try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills"),
+                    .link_not_followed => try writer.writeAll("it is a link, and fx follows no links in this folder; move the skill folder here, or link it from ~/.agents/skills instead, then reload skills"),
+                    .unreadable => if (diagnostic.reason) |reason| {
+                        try writer.print("it could not be read ({s}); fix the file type or access, then reload skills", .{reason});
+                    } else {
+                        try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills");
+                    },
                     .oversized => try writer.print(
                         "its frontmatter exceeds the supported {d}-byte metadata header; shorten the name/description header, then reload skills",
                         .{skill_contract.max_frontmatter_bytes},
@@ -168,6 +227,7 @@ fn writeBoundedDiagnosticPath(alloc: Allocator, writer: *std.Io.Writer, path: []
 }
 
 pub fn traceDiagnostics(surface: []const u8, diagnostics: []const SkillDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("skills")) return;
     for (diagnostics) |diagnostic| {
         const path = std.zig.fmtString(diagnostic.path);
         switch (diagnostic.cause) {
@@ -179,6 +239,11 @@ pub fn traceDiagnostics(surface: []const u8, diagnostics: []const SkillDiagnosti
             .linked_candidate_unavailable => debug_trace.logf(
                 "skills",
                 "discovery_diagnostic surface={s} source={s} scope={s} kind=io cause=linked_candidate_unavailable path=\"{f}\" path_bytes={d}",
+                .{ surface, @tagName(diagnostic.source), @tagName(diagnostic.scope), path, diagnostic.path.len },
+            ),
+            .link_not_followed => debug_trace.logf(
+                "skills",
+                "discovery_diagnostic surface={s} source={s} scope={s} kind=io cause=link_not_followed path=\"{f}\" path_bytes={d}",
                 .{ surface, @tagName(diagnostic.source), @tagName(diagnostic.scope), path, diagnostic.path.len },
             ),
             .unreadable => debug_trace.logf(
@@ -213,45 +278,29 @@ pub const SkillResolution = union(enum) {
     name_location_mismatch,
 };
 
-pub const SkillSummaryStyles = struct {
-    source_label_style: []const u8 = "",
-    reset_style: []const u8 = "",
-};
-
 pub const SkillSource = skill_contract.SkillSource;
 
 pub const SkillMenuSourceFilter = enum {
     all,
     fx,
-    workspace,
-    opencode,
-    codex,
-    claude,
     agents,
-    claw,
 };
 
-pub const skill_menu_source_filters = [_]SkillMenuSourceFilter{
+const skill_menu_source_filters = [_]SkillMenuSourceFilter{
     .all,
     .fx,
-    .workspace,
-    .claude,
-    .codex,
     .agents,
-    .opencode,
-    .claw,
 };
 
 pub const SkillMenuOrigin = enum {
     command,
     dollar,
-    slash,
     paste,
 
     pub fn isMention(self: SkillMenuOrigin) bool {
         return switch (self) {
             .dollar, .paste => true,
-            .command, .slash => false,
+            .command => false,
         };
     }
 };
@@ -260,7 +309,6 @@ test "skill menu origins classify mention surfaces exhaustively" {
     try std.testing.expect(SkillMenuOrigin.dollar.isMention());
     try std.testing.expect(SkillMenuOrigin.paste.isMention());
     try std.testing.expect(!SkillMenuOrigin.command.isMention());
-    try std.testing.expect(!SkillMenuOrigin.slash.isMention());
 }
 
 pub const SkillMenuTarget = struct {
@@ -271,8 +319,18 @@ pub const SkillMenuTarget = struct {
 const SkillRoot = struct {
     path: []const u8,
     source: SkillSource,
+    /// Authority governing symlinks on the root path itself.
+    root_read_authority: ?[]const u8,
+    /// Authority governing symlinked candidates / `SKILL.md` inside this root.
+    /// Null for managed roots (`.global_fx`), where candidate links stay `link_not_followed`.
     read_authority: ?[]const u8,
 };
+
+fn freeSkillRoots(alloc: Allocator, roots: []const SkillRoot) void {
+    for (roots) |root| {
+        mem_utils.free(alloc, root.path);
+    }
+}
 
 const SkillEntry = struct {
     name: []u8,
@@ -280,24 +338,26 @@ const SkillEntry = struct {
 };
 
 fn freeSkillEntries(alloc: Allocator, entries: *std.ArrayList(SkillEntry)) void {
-    for (entries.items) |entry| alloc.free(entry.name);
+    for (entries.items) |entry| mem_utils.free(alloc, entry.name);
     entries.deinit(alloc);
 }
 
+/// Lists every folder and link in a root. A root with no read authority
+/// follows no links, but still lists them, so each one gets a diagnostic
+/// instead of a silent skip.
 fn collectSkillEntries(
     alloc: Allocator,
     dir: *std.Io.Dir,
-    allow_linked: bool,
 ) !std.ArrayList(SkillEntry) {
     var entries: std.ArrayList(SkillEntry) = .empty;
     errdefer freeSkillEntries(alloc, &entries);
     var it = dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
         const linked = entry.kind == .sym_link;
-        if (entry.kind != .directory and !(linked and allow_linked)) continue;
+        if (entry.kind != .directory and !linked) continue;
         const name = try alloc.dupe(u8, entry.name);
         entries.append(alloc, .{ .name = name, .linked = linked }) catch |err| {
-            alloc.free(name);
+            mem_utils.free(alloc, name);
             return err;
         };
     }
@@ -313,11 +373,11 @@ fn collectSkillEntries(
 /// share metadata names. Ordered discovery makes the first logical root the
 /// stable source and display path for each canonical candidate directory.
 const CanonicalSkillPaths = struct {
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    paths: collections.StringArrayMap(void) = .empty,
 
     fn deinit(self: *CanonicalSkillPaths, alloc: Allocator) void {
         var keys = self.paths.keyIterator();
-        while (keys.next()) |path| alloc.free(@constCast(path.*));
+        while (keys.next()) |path| mem_utils.free(alloc, @constCast(path.*));
         self.paths.deinit(alloc);
         self.* = .{};
     }
@@ -328,14 +388,109 @@ const CanonicalSkillPaths = struct {
             return true;
         };
         if (self.paths.contains(canonical_path)) {
-            alloc.free(canonical_path);
+            mem_utils.free(alloc, canonical_path);
             return false;
         }
-        errdefer alloc.free(canonical_path);
+        errdefer mem_utils.free(alloc, canonical_path);
         try self.paths.put(alloc, canonical_path, {});
         return true;
     }
 };
+
+/// Tests only: the slow skill directory every discovery waits on
+/// (`SlowDiscovery.install`).
+var test_slow_discovery: ?*SlowDiscovery = null;
+
+/// Tests only: makes each skill discovery wait as a slow skill directory
+/// would, until the test releases it or `hold_limit_ms` passes.
+pub const SlowDiscovery = struct {
+    released: std.Io.Event = .unset,
+    /// Set when a discovery gave up waiting before the test released it.
+    timed_out: std.atomic.Value(bool) = .init(false),
+    /// How many discoveries ran, so a test can tell how often a folder was read.
+    holds: std.atomic.Value(u32) = .init(0),
+    /// Set before the first refresh starts: the directory answers once a
+    /// refresh task is asked to stop, so a test needs no thread of its own
+    /// that watches the task, which `Runtime.deinit` frees.
+    release_on_cancel: bool = false,
+
+    /// Long enough that no discovery outwaits a test that releases it.
+    pub const hold_limit_ms: i64 = 5_000;
+
+    /// `self` must stay in place until `uninstall`.
+    pub fn install(self: *SlowDiscovery) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        test_slow_discovery = self;
+    }
+
+    pub fn uninstall() void {
+        test_slow_discovery = null;
+    }
+
+    pub fn release(self: *SlowDiscovery) void {
+        self.released.set(io_mod.getIo());
+    }
+
+    fn hold(self: *SlowDiscovery) void {
+        _ = self.holds.fetchAdd(1, .acq_rel);
+        self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .raw = .fromMilliseconds(hold_limit_ms),
+            .clock = .awake,
+        } }) catch {
+            self.timed_out.store(true, .release);
+        };
+    }
+};
+
+/// Tests only: the discoveries that fail (`FailingDiscovery.install`).
+var test_failing_discovery: ?*FailingDiscovery = null;
+
+/// Tests only: makes the next `remaining` skill discoveries fail as a
+/// discovery out of memory does, on whichever thread runs them.
+pub const FailingDiscovery = struct {
+    remaining: std.atomic.Value(u32) = .init(0),
+
+    /// `self` must stay in place until `uninstall`.
+    pub fn install(self: *FailingDiscovery) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        test_failing_discovery = self;
+    }
+
+    pub fn uninstall() void {
+        test_failing_discovery = null;
+    }
+
+    fn take(self: *FailingDiscovery) bool {
+        var left = self.remaining.load(.acquire);
+        while (left > 0) {
+            left = self.remaining.cmpxchgWeak(left, left - 1, .acq_rel, .acquire) orelse return true;
+        }
+        return false;
+    }
+};
+
+/// Tests only: makes the next refresh task fail to start.
+var test_fail_refresh_start: bool = false;
+
+/// Tests only: the next refresh's task fails to start, as when the system
+/// has no thread to give.
+pub fn failNextRefreshStartForTest() void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    test_fail_refresh_start = true;
+}
+
+/// Tests only: clears a failure `failNextRefreshStartForTest` set that no
+/// start took, so it never reaches a later test. Call it with `defer`.
+pub fn resetRefreshStartFailureForTest() void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    test_fail_refresh_start = false;
+}
+
+pub fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
+    const suffix = "/.fx/skills";
+    if (!std.mem.endsWith(u8, skills_dir, suffix)) return null;
+    return skills_dir[0 .. skills_dir.len - suffix.len];
+}
 
 pub fn loadVisibleSkills(
     alloc: Allocator,
@@ -344,6 +499,10 @@ pub fn loadVisibleSkills(
     skills_dir: []const u8,
     root_policy: skill_contract.RootPolicy,
 ) !SkillDiscovery {
+    if (comptime @import("builtin").is_test) {
+        if (test_slow_discovery) |slow| slow.hold();
+        if (test_failing_discovery) |failing| if (failing.take()) return error.OutOfMemory;
+    }
     var skills: std.ArrayList(Skill) = .empty;
     errdefer {
         for (skills.items) |skill| freeSkill(alloc, skill);
@@ -351,7 +510,7 @@ pub fn loadVisibleSkills(
     }
     var diagnostics: std.ArrayList(SkillDiagnostic) = .empty;
     errdefer {
-        for (diagnostics.items) |diagnostic| alloc.free(diagnostic.path);
+        for (diagnostics.items) |diagnostic| mem_utils.free(alloc, diagnostic.path);
         diagnostics.deinit(alloc);
     }
     var canonical_skill_paths: CanonicalSkillPaths = .{};
@@ -359,7 +518,7 @@ pub fn loadVisibleSkills(
 
     var roots: std.ArrayList(SkillRoot) = .empty;
     defer {
-        for (roots.items) |root| alloc.free(root.path);
+        freeSkillRoots(alloc, roots.items);
         roots.deinit(alloc);
     }
 
@@ -403,7 +562,11 @@ fn appendConfiguredSkillRoots(
         );
     }
     if (root_policy.managed_root_source) |source| {
-        try appendDupeRoot(alloc, roots, source, skills_dir);
+        const root_authority = if (home) |home_root|
+            if (pathing.pathInside(home_root, skills_dir)) home_root else null
+        else
+            null;
+        try appendDupeRoot(alloc, roots, source, skills_dir, root_authority);
     }
     if (home) |home_root| {
         for (root_policy.global_roots) |spec| {
@@ -418,10 +581,10 @@ fn collectRootFingerprints(
     home: ?[]const u8,
     skills_dir: []const u8,
     root_policy: skill_contract.RootPolicy,
-) ![]RootFingerprint {
+) Allocator.Error![]RootFingerprint {
     var roots: std.ArrayList(SkillRoot) = .empty;
     defer {
-        for (roots.items) |root| alloc.free(root.path);
+        freeSkillRoots(alloc, roots.items);
         roots.deinit(alloc);
     }
     try appendConfiguredSkillRoots(
@@ -436,30 +599,33 @@ fn collectRootFingerprints(
     var filled: usize = 0;
     errdefer {
         for (fingerprints[0..filled]) |*root| root.deinit(alloc);
-        if (fingerprints.len > 0) alloc.free(fingerprints);
+        if (fingerprints.len > 0) mem_utils.free(alloc, fingerprints);
     }
     while (filled < roots.items.len) : (filled += 1) {
         const root = roots.items[filled];
         const path = try alloc.dupe(u8, root.path);
-        errdefer alloc.free(path);
-        const stat = std.Io.Dir.cwd().statFile(
-            io_mod.getIo(),
-            root.path,
-            .{ .follow_symlinks = false },
-        ) catch |err| {
-            if (err == error.FileNotFound or err == error.NotDir) {
-                fingerprints[filled] = .{ .path = path, .exists = false };
-                continue;
-            }
-            return err;
+        errdefer mem_utils.free(alloc, path);
+        var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const missing = (err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root);
+            fingerprints[filled] = .{
+                .path = path,
+                .state = if (missing) .missing else .unreadable,
+            };
+            continue;
         };
-        const candidate_digest = if (stat.kind == .directory)
-            try candidateDirectoryDigest(alloc, root)
-        else
-            @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0));
+        defer dir.close(io_mod.getIo());
+        const stat = dir.stat(io_mod.getIo()) catch {
+            fingerprints[filled] = .{ .path = path, .state = .unreadable };
+            continue;
+        };
+        const candidate_digest = (try candidateDirectoryDigestFromDir(alloc, root, &dir)) orelse {
+            fingerprints[filled] = .{ .path = path, .state = .unreadable };
+            continue;
+        };
         fingerprints[filled] = .{
             .path = path,
-            .exists = true,
+            .state = .present,
             .inode = stat.inode,
             .mtime = stat.mtime,
             .candidate_digest = candidate_digest,
@@ -468,13 +634,15 @@ fn collectRootFingerprints(
     return fingerprints;
 }
 
-fn candidateDirectoryDigest(
+fn candidateDirectoryDigestFromDir(
     alloc: Allocator,
     root: SkillRoot,
-) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var dir = try openSkillRoot(alloc, root, .{ .iterate = true });
-    defer dir.close(io_mod.getIo());
-    var entries = try collectSkillEntries(alloc, &dir, root.read_authority != null);
+    dir: *std.Io.Dir,
+) Allocator.Error!?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var entries = collectSkillEntries(alloc, dir) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
     defer freeSkillEntries(alloc, &entries);
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -482,12 +650,13 @@ fn candidateDirectoryDigest(
         hash.update(entry.name);
         hash.update(if (entry.linked) "\x01" else "\x00");
         const stat = if (entry.linked) linked: {
+            const read_authority = root.read_authority orelse continue;
             const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry.name });
-            defer alloc.free(candidate_path);
+            defer mem_utils.free(alloc, candidate_path);
             var candidate_dir = openContainedDir(
                 alloc,
                 candidate_path,
-                root.read_authority.?,
+                read_authority,
                 .{},
             ) catch {
                 hash.update("unavailable");
@@ -528,7 +697,7 @@ fn appendWorkspaceRoots(
     const last_dir: ?[]const u8 = if (home_above)
         null
     else
-        (try repositoryRoot(alloc, workspace_root)) orelse workspace_root;
+        (try pathing.repositoryRoot(alloc, workspace_root)) orelse workspace_root;
 
     var current: ?[]const u8 = workspace_root;
     while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
@@ -545,27 +714,18 @@ fn appendWorkspaceRoots(
     }
 }
 
-/// The nearest folder at or above `start` that holds a `.git` entry (the
-/// directory, or the file a linked worktree has), as a prefix of `start`, or
-/// null outside a repository. An entry that cannot be inspected counts as
-/// absent, so discovery keeps its out-of-memory-only error set.
-fn repositoryRoot(alloc: Allocator, start: []const u8) Allocator.Error!?[]const u8 {
-    var current: ?[]const u8 = start;
-    while (current) |dir| : (current = std.Io.Dir.path.dirname(dir)) {
-        const marker = try std.Io.Dir.path.join(alloc, &.{ dir, ".git" });
-        defer alloc.free(marker);
-        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), marker, .{ .follow_symlinks = false }) catch continue;
-        return dir;
-    }
-    return null;
-}
-
 fn appendSpecRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), base: []const u8, spec: skill_contract.RootSpec) !void {
-    try appendOwnedRoot(alloc, roots, try std.Io.Dir.path.join(alloc, &.{ base, spec.path }), spec.source, base);
+    try appendOwnedRoot(alloc, roots, try std.Io.Dir.path.join(alloc, &.{ base, spec.path }), spec.source, base, base);
 }
 
-fn appendDupeRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), source: SkillSource, path: []const u8) !void {
-    try appendOwnedRoot(alloc, roots, try alloc.dupe(u8, path), source, null);
+fn appendDupeRoot(
+    alloc: Allocator,
+    roots: *std.ArrayList(SkillRoot),
+    source: SkillSource,
+    path: []const u8,
+    root_read_authority: ?[]const u8,
+) !void {
+    try appendOwnedRoot(alloc, roots, try alloc.dupe(u8, path), source, root_read_authority, null);
 }
 
 fn appendOwnedRoot(
@@ -573,19 +733,21 @@ fn appendOwnedRoot(
     roots: *std.ArrayList(SkillRoot),
     path: []u8,
     source: SkillSource,
+    root_read_authority: ?[]const u8,
     read_authority: ?[]const u8,
 ) !void {
     if (containsRootPath(roots.items, path)) {
-        alloc.free(path);
+        mem_utils.free(alloc, path);
         return;
     }
 
     roots.append(alloc, .{
         .path = path,
         .source = source,
+        .root_read_authority = root_read_authority,
         .read_authority = read_authority,
     }) catch |err| {
-        alloc.free(path);
+        mem_utils.free(alloc, path);
         return err;
     };
 }
@@ -597,7 +759,7 @@ fn openContainedDir(
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
     const canonical_path = try io_mod.realpathAlloc(alloc, logical_path);
-    defer alloc.free(canonical_path);
+    defer mem_utils.free(alloc, canonical_path);
     if (!try canonicalPathHasReadAuthority(alloc, read_authority, canonical_path)) {
         return error.PathOutsideReadAuthority;
     }
@@ -646,7 +808,7 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
     const alloc = std.heap.c_allocator;
     var next: std.ArrayList([]u8) = .empty;
     errdefer {
-        for (next.items) |item| alloc.free(item);
+        for (next.items) |item| mem_utils.free(alloc, item);
         next.deinit(alloc);
     }
     for (paths) |path| {
@@ -656,7 +818,7 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
             else => try alloc.dupe(u8, path),
         };
         next.append(alloc, canonical) catch |err| {
-            alloc.free(canonical);
+            mem_utils.free(alloc, canonical);
             return err;
         };
     }
@@ -668,8 +830,8 @@ pub fn setConfiguredSymlinkAuthorities(paths: []const []const u8) error{OutOfMem
     configured_symlink_authorities = owned;
     configured_symlink_authorities_mutex.unlock(zio);
 
-    for (previous) |item| alloc.free(item);
-    if (previous.len > 0) alloc.free(previous);
+    for (previous) |item| mem_utils.free(alloc, item);
+    if (previous.len > 0) mem_utils.free(alloc, previous);
 }
 
 fn pathInsideConfiguredSymlinkAuthorities(canonical_path: []const u8) bool {
@@ -693,7 +855,7 @@ fn externalSymlinkAuthorities(alloc: Allocator) ![][]const u8 {
 
     var authorities: std.ArrayList([]const u8) = .empty;
     errdefer {
-        for (authorities.items) |item| alloc.free(item);
+        for (authorities.items) |item| mem_utils.free(alloc, item);
         authorities.deinit(alloc);
     }
 
@@ -704,9 +866,9 @@ fn externalSymlinkAuthorities(alloc: Allocator) ![][]const u8 {
         if (!std.Io.Dir.path.isAbsolute(trimmed)) continue;
         if (pathContainsDotDot(trimmed)) continue;
         const owned = try alloc.dupe(u8, trimmed);
-        errdefer alloc.free(owned);
+        errdefer mem_utils.free(alloc, owned);
         authorities.append(alloc, owned) catch |err| {
-            alloc.free(owned);
+            mem_utils.free(alloc, owned);
             return err;
         };
     }
@@ -722,8 +884,8 @@ fn pathContainsDotDot(path: []const u8) bool {
 }
 
 fn freeExternalAuthorities(alloc: Allocator, authorities: [][]const u8) void {
-    for (authorities) |authority| alloc.free(authority);
-    if (authorities.len > 0) alloc.free(authorities);
+    for (authorities) |authority| mem_utils.free(alloc, authority);
+    if (authorities.len > 0) mem_utils.free(alloc, authorities);
 }
 
 fn containsRootPath(roots: []const SkillRoot, path: []const u8) bool {
@@ -739,18 +901,18 @@ fn appendSkillsFromDir(
     diagnostics: ?*std.ArrayList(SkillDiagnostic),
     canonical_skill_paths: *CanonicalSkillPaths,
     root: SkillRoot,
-) !void {
+) Allocator.Error!void {
     var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
-        if ((err == error.FileNotFound or err == error.NotDir) and rootPathIsMissing(root.path)) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
+        if ((err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root)) return;
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
     };
     defer dir.close(io_mod.getIo());
 
-    var entries = collectSkillEntries(alloc, &dir, root.read_authority != null) catch |err| {
+    var entries = collectSkillEntries(alloc, &dir) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
     };
     defer freeSkillEntries(alloc, &entries);
@@ -765,18 +927,38 @@ fn openSkillRoot(
     root: SkillRoot,
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
-    return if (root.read_authority) |authority|
-        openContainedDir(alloc, root.path, authority, options)
-    else
-        io_mod.openDirAbsoluteNoFollow(root.path, options);
+    if (root.root_read_authority) |authority| {
+        return openContainedDir(alloc, root.path, authority, options);
+    }
+    return io_mod.openDirAbsoluteNoFollow(root.path, options) catch |err| {
+        if (err == error.NotDir) {
+            const stat = std.Io.Dir.cwd().statFile(
+                io_mod.getIo(),
+                root.path,
+                .{ .follow_symlinks = false },
+            ) catch return err;
+            if (stat.kind == .sym_link) return classifyUnfollowedRootSymlink(alloc, root.path);
+        }
+        return err;
+    };
 }
 
-fn rootPathIsMissing(path: []const u8) bool {
+/// Classifies an unfollowed root symlink without opening its target so
+/// diagnostics report `broken symlink`, `symlink loop`, or
+/// `symlink outside authorized folder` instead of `not a directory`.
+fn classifyUnfollowedRootSymlink(alloc: Allocator, path: []const u8) anyerror {
+    const canonical = io_mod.realpathAlloc(alloc, path) catch |err| return err;
+    mem_utils.free(alloc, canonical);
+    return error.PathOutsideReadAuthority;
+}
+
+fn rootPathIsMissing(alloc: Allocator, root: SkillRoot) error{OutOfMemory}!bool {
+    const path = root.path;
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
     var components = std.Io.Dir.path.componentIterator(path);
-    const root = components.root() orelse return false;
+    const fs_root = components.root() orelse return false;
     var component = components.next() orelse return false;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return false;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), fs_root, .{}) catch return false;
     defer dir.close(io_mod.getIo());
 
     while (true) {
@@ -784,9 +966,19 @@ fn rootPathIsMissing(path: []const u8) bool {
         const stat = dir.statFile(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
             return err == error.FileNotFound;
         };
-        if (stat.kind != .directory) return false;
         const next_component = components.next() orelse return false;
-        const next_dir = dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false;
+        const next_dir = switch (stat.kind) {
+            .directory => dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false,
+            .sym_link => blk: {
+                const authority = root.root_read_authority orelse return false;
+                const prefix = component.path;
+                break :blk openContainedDir(alloc, prefix, authority, .{}) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return false;
+                };
+            },
+            else => return false,
+        };
         dir.close(io_mod.getIo());
         dir = next_dir;
         component = next_component;
@@ -796,7 +988,7 @@ fn rootPathIsMissing(path: []const u8) bool {
 const PrimarySkillFileOpenResult = union(enum) {
     opened: std.Io.File,
     missing,
-    rejected,
+    rejected: ?[]const u8,
 };
 
 const PrimarySkillFileOpenHook = struct {
@@ -825,52 +1017,52 @@ fn openPrimarySkillFileWithOptions(
 ) error{OutOfMemory}!PrimarySkillFileOpenResult {
     const path_stat = candidate_dir.statFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return if (err == error.FileNotFound) .missing else .rejected;
+        return if (err == error.FileNotFound) .missing else .{ .rejected = unreadableReason(err) };
     };
 
     switch (path_stat.kind) {
         .file => {
             const file = io_mod.openExistingReadOnlyRegularFile(candidate_dir.*, "SKILL.md", .no_follow) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return if (err == error.FileNotFound) .missing else .rejected;
+                return if (err == error.FileNotFound) .missing else .{ .rejected = unreadableReason(err) };
             };
             return .{ .opened = file };
         },
         .sym_link => {
-            const authority = read_authority orelse return .rejected;
+            const authority = read_authority orelse return .{ .rejected = null };
 
             const preflight_path = io_mod.dirRealpathAlloc(alloc, candidate_dir.*, "SKILL.md") catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
-            defer alloc.free(preflight_path);
-            if (!try canonicalPathHasReadAuthority(alloc, authority, preflight_path)) return .rejected;
+            defer mem_utils.free(alloc, preflight_path);
+            if (!try canonicalPathHasReadAuthority(alloc, authority, preflight_path)) return .{ .rejected = null };
             const preflight_stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), preflight_path, .{ .follow_symlinks = false }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
-            if (preflight_stat.kind != .file) return .rejected;
+            if (preflight_stat.kind != .file) return .{ .rejected = null };
             if (options.after_preflight) |hook| hook.run(hook.ctx);
 
             var file = io_mod.openExistingReadOnlyRegularFile(candidate_dir.*, "SKILL.md", .follow) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
             errdefer file.close(io_mod.getIo());
             if (options.after_open) |hook| hook.run(hook.ctx);
             const opened_path = io_mod.openedFilePathAlloc(alloc, file) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 file.close(io_mod.getIo());
-                return .rejected;
+                return .{ .rejected = null };
             };
-            defer alloc.free(opened_path);
+            defer mem_utils.free(alloc, opened_path);
             if (!try canonicalPathHasReadAuthority(alloc, authority, opened_path)) {
                 file.close(io_mod.getIo());
-                return .rejected;
+                return .{ .rejected = null };
             }
             return .{ .opened = file };
         },
-        else => return .rejected,
+        else => return .{ .rejected = null },
     }
 }
 
@@ -883,21 +1075,24 @@ fn appendSkillCandidate(
     root_dir: *std.Io.Dir,
     entry_name: []const u8,
     linked: bool,
-) !void {
+) Allocator.Error!void {
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry_name });
-    defer alloc.free(candidate_path);
+    defer mem_utils.free(alloc, candidate_path);
 
     var candidate_dir = if (linked) linked_candidate: {
-        const read_authority = root.read_authority orelse return;
+        const read_authority = root.read_authority orelse {
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .link_not_followed, null);
+            return;
+        };
         break :linked_candidate openContainedDir(alloc, candidate_path, read_authority, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .linked_candidate_unavailable);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .linked_candidate_unavailable, null);
             return;
         };
     } else root_dir.openDir(io_mod.getIo(), entry_name, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, unreadableReason(err));
         return;
     };
     defer candidate_dir.close(io_mod.getIo());
@@ -905,8 +1100,8 @@ fn appendSkillCandidate(
     var file = switch (try openPrimarySkillFile(alloc, &candidate_dir, root.read_authority)) {
         .opened => |opened| opened,
         .missing => return,
-        .rejected => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+        .rejected => |reason| {
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, reason);
             return;
         },
     };
@@ -921,6 +1116,7 @@ fn appendSkillCandidate(
                 root.source,
                 .candidate,
                 .unreadable,
+                unreadableReason(err),
             );
         }
         return;
@@ -933,33 +1129,38 @@ fn appendSkillCandidate(
         .valid => |value| value,
         .invalid => |cause| {
             if (diagnostics) |items| {
-                try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .{ .invalid_metadata = cause });
+                try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .{ .invalid_metadata = cause }, null);
             }
             return;
         },
         .unreadable => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, null);
             return;
         },
         .oversized => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .oversized);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .oversized, null);
             return;
         },
     };
     defer candidate.deinit(alloc);
 
     const skill_name = try alloc.dupe(u8, candidate.metadata.name);
-    errdefer alloc.free(skill_name);
+    errdefer mem_utils.free(alloc, skill_name);
     const description = try alloc.alloc(u8, candidate.metadata.description_len());
-    errdefer alloc.free(description);
+    errdefer mem_utils.free(alloc, description);
     candidate.metadata.write_description(description);
     const path = try alloc.dupe(u8, candidate_path);
-    errdefer alloc.free(path);
+    errdefer mem_utils.free(alloc, path);
     const read_authority = if (root.read_authority) |authority|
         try alloc.dupe(u8, authority)
     else
         null;
-    errdefer if (read_authority) |authority| alloc.free(authority);
+    errdefer if (read_authority) |authority| mem_utils.free(alloc, authority);
+    const root_read_authority = if (root.root_read_authority) |authority|
+        try alloc.dupe(u8, authority)
+    else
+        null;
+    errdefer if (root_read_authority) |authority| mem_utils.free(alloc, authority);
 
     try skills.append(alloc, .{
         .name = skill_name,
@@ -967,6 +1168,7 @@ fn appendSkillCandidate(
         .path = path,
         .source = root.source,
         .read_authority = read_authority,
+        .root_read_authority = root_read_authority,
         .metadata_inode = file_stat.inode,
         .metadata_size = file_stat.size,
         .metadata_mtime = file_stat.mtime,
@@ -978,7 +1180,7 @@ const CurrentSkillMetadata = struct {
     metadata: skill_contract.SkillMetadata,
 
     fn deinit(self: CurrentSkillMetadata, alloc: Allocator) void {
-        alloc.free(self.content);
+        mem_utils.free(alloc, self.content);
     }
 };
 
@@ -1004,13 +1206,13 @@ fn inspectSkillCandidateFile(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return if (err == error.StreamTooLong) .oversized else .unreadable;
     };
-    errdefer alloc.free(content);
+    errdefer mem_utils.free(alloc, content);
 
     const parsed = skill_contract.parseSkillFile(content);
     const metadata = switch (skill_contract.resolveMetadata(parsed, fallback_name)) {
         .valid => |value| value,
         .invalid => |cause| {
-            alloc.free(content);
+            mem_utils.free(alloc, content);
             return .{ .invalid = cause };
         },
     };
@@ -1030,10 +1232,16 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         };
     } else strict: {
         const parent_path = std.Io.Dir.path.dirname(skill.path) orelse return .{ .skipped = .unreadable };
-        var parent_dir = io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
-        };
+        var parent_dir = if (skill.root_read_authority) |root_authority|
+            openContainedDir(alloc, parent_path, root_authority, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
+            }
+        else
+            io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
+            };
         defer parent_dir.close(io_mod.getIo());
         break :strict parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1085,24 +1293,19 @@ fn appendSkillDiagnostic(
     source: SkillSource,
     scope: SkillDiagnosticScope,
     cause: SkillDiagnosticCause,
-) !void {
+    reason: ?[]const u8,
+) Allocator.Error!void {
     const owned_path = try alloc.dupe(u8, path);
     diagnostics.append(alloc, .{
         .path = owned_path,
         .source = source,
         .scope = scope,
         .cause = cause,
+        .reason = reason,
     }) catch |err| {
-        alloc.free(owned_path);
+        mem_utils.free(alloc, owned_path);
         return err;
     };
-}
-
-pub fn findSkillByName(skills: []const Skill, name: []const u8) ?Skill {
-    for (skills) |skill| {
-        if (std.mem.eql(u8, skill.name, name)) return skill;
-    }
-    return null;
 }
 
 pub fn resolveSkill(skills: []const Skill, name: []const u8, location: ?[]const u8) SkillResolution {
@@ -1128,41 +1331,11 @@ pub fn isManagedInstallSkill(skill: Skill) bool {
     return skill.source == .global_fx;
 }
 
-pub fn skillGroupLabel(source: SkillSource) []const u8 {
-    return switch (source) {
-        .global_fx => "Managed installs",
-        .workspace_fx => "Workspace skills",
-        .workspace_shared => "Workspace skills",
-        .workspace_opencode,
-        .workspace_codex,
-        .workspace_claude,
-        .workspace_agents,
-        .workspace_claw,
-        .global_opencode,
-        .global_codex,
-        .global_claude,
-        .global_agents,
-        .global_claw,
-        => "Compatibility roots",
-    };
-}
-
-pub fn skillGroupRank(source: SkillSource) usize {
+fn skillGroupRank(source: SkillSource) usize {
     return switch (source) {
         .global_fx => 0,
         .workspace_fx => 1,
-        .workspace_shared => 1,
-        .workspace_opencode,
-        .workspace_codex,
-        .workspace_claude,
-        .workspace_agents,
-        .workspace_claw,
-        .global_opencode,
-        .global_codex,
-        .global_claude,
-        .global_agents,
-        .global_claw,
-        => 2,
+        .workspace_agents, .global_agents => 2,
     };
 }
 
@@ -1171,36 +1344,18 @@ const skill_group_count: usize = 3;
 pub fn skillSourceLabel(source: SkillSource) []const u8 {
     return switch (source) {
         .workspace_fx => "workspace .fx/skills",
-        .workspace_shared => "workspace skills/",
-        .workspace_opencode => "workspace .opencode/skills",
-        .workspace_codex => "workspace .codex/skills",
-        .workspace_claude => "workspace .claude/skills",
         .workspace_agents => "workspace .agents/skills",
-        .workspace_claw => "workspace .claw/skills",
         .global_fx => profile_paths.displayText("global ~/.fx/skills"),
-        .global_opencode => "global ~/.config/opencode/skills",
-        .global_codex => "global ~/.codex/skills",
-        .global_claude => "global ~/.claude/skills",
         .global_agents => "global ~/.agents/skills",
-        .global_claw => "global ~/.claw/skills",
     };
 }
 
 pub fn skillSourceShortLabel(source: SkillSource) []const u8 {
     return switch (source) {
-        .workspace_fx => "workspace .fx",
-        .workspace_shared => "workspace skills/",
-        .workspace_opencode => "workspace .opencode",
-        .workspace_codex => "workspace .codex",
-        .workspace_claude => "workspace .claude",
-        .workspace_agents => "workspace .agents",
-        .workspace_claw => "workspace .claw",
-        .global_fx => "global .fx",
-        .global_opencode => "global opencode",
-        .global_codex => "global .codex",
-        .global_claude => "global .claude",
-        .global_agents => "global .agents",
-        .global_claw => "global .claw",
+        .workspace_fx => "Workspace .fx",
+        .workspace_agents => "Workspace .agents",
+        .global_fx => "Global .fx",
+        .global_agents => "Global .agents",
     };
 }
 
@@ -1208,29 +1363,19 @@ pub fn skillMenuFilterLabel(filter: SkillMenuSourceFilter) []const u8 {
     return switch (filter) {
         .all => "All",
         .fx => "fx",
-        .workspace => "Workspace",
-        .opencode => "OpenCode",
-        .codex => "Codex",
-        .claude => "Claude",
         .agents => "Agents",
-        .claw => "Claw",
     };
 }
 
-pub fn skillMenuFilterForSource(source: SkillSource) SkillMenuSourceFilter {
+fn skillMenuFilterForSource(source: SkillSource) SkillMenuSourceFilter {
     return switch (source) {
         .global_fx => .fx,
         .workspace_fx => .fx,
-        .workspace_shared => .workspace,
-        .workspace_opencode, .global_opencode => .opencode,
-        .workspace_codex, .global_codex => .codex,
-        .workspace_claude, .global_claude => .claude,
         .workspace_agents, .global_agents => .agents,
-        .workspace_claw, .global_claw => .claw,
     };
 }
 
-pub fn skillSourceMatchesFilter(source: SkillSource, filter: SkillMenuSourceFilter) bool {
+fn skillSourceMatchesFilter(source: SkillSource, filter: SkillMenuSourceFilter) bool {
     return filter == .all or skillMenuFilterForSource(source) == filter;
 }
 
@@ -1261,20 +1406,16 @@ pub fn skillMenuActualIndexAtQuery(skills: []const Skill, filter: SkillMenuSourc
     return null;
 }
 
-pub fn skillMenuDisplayIndexForActual(skills: []const Skill, filter: SkillMenuSourceFilter, wanted_actual_index: usize) ?usize {
+fn skillMenuDisplayIndexForActual(skills: []const Skill, filter: SkillMenuSourceFilter, wanted_actual_index: usize) ?usize {
     return skillMenuDisplayIndexForActualQuery(skills, filter, "", wanted_actual_index);
 }
 
-pub fn skillMenuDisplayIndexForActualQuery(skills: []const Skill, filter: SkillMenuSourceFilter, query: []const u8, wanted_actual_index: usize) ?usize {
+fn skillMenuDisplayIndexForActualQuery(skills: []const Skill, filter: SkillMenuSourceFilter, query: []const u8, wanted_actual_index: usize) ?usize {
     var it = SkillMenuView.init(skills, filter, query);
     while (it.next()) |entry| {
         if (entry.actual_index == wanted_actual_index) return entry.display_index;
     }
     return null;
-}
-
-pub fn skillMenuSkillAt(skills: []const Skill, filter: SkillMenuSourceFilter, display_index: usize) ?Skill {
-    return skillMenuSkillAtQuery(skills, filter, "", display_index);
 }
 
 pub fn skillMenuSkillAtQuery(skills: []const Skill, filter: SkillMenuSourceFilter, query: []const u8, display_index: usize) ?Skill {
@@ -1315,17 +1456,6 @@ pub const SkillMenuIndex = struct {
         self.* = .{};
     }
 
-    pub fn rebuild(
-        self: *SkillMenuIndex,
-        alloc: Allocator,
-        skills: []const Skill,
-        filter: SkillMenuSourceFilter,
-        query: []const u8,
-    ) Allocator.Error!void {
-        try self.actual_indices.ensureTotalCapacity(alloc, skills.len);
-        self.rebuildAssumeCapacity(skills, filter, query);
-    }
-
     fn rebuildAssumeCapacity(
         self: *SkillMenuIndex,
         skills: []const Skill,
@@ -1342,11 +1472,11 @@ pub const SkillMenuIndex = struct {
         }
     }
 
-    pub fn count(self: *const SkillMenuIndex) usize {
+    fn count(self: *const SkillMenuIndex) usize {
         return self.actual_indices.items.len;
     }
 
-    pub fn skillAt(
+    fn skillAt(
         self: *const SkillMenuIndex,
         skills: []const Skill,
         display_index: usize,
@@ -1369,13 +1499,28 @@ fn skillMatch(skill: Skill, query: []const u8) ?fuzzy_match.Match {
     });
 }
 
+/// Where the name of the `$` mention whose name starts at `start` in
+/// `text` ends: after the bytes of a skill name, and the `.` and `:` a
+/// mention menu's query can hold. A name can hold UTF-8 letters, as
+/// `café-tools` does, so every byte of 0x80 and up continues it; ASCII
+/// whitespace and the other ASCII bytes end it. Typed and pasted mentions
+/// share it.
+pub fn skillTokenEnd(text: []const u8, start: usize) usize {
+    var end = start;
+    while (end < text.len) : (end += 1) {
+        const byte = text[end];
+        if (!(std.ascii.isAlphanumeric(byte) or byte >= 0x80 or byte == '_' or byte == '-' or byte == '.' or byte == ':')) break;
+    }
+    return end;
+}
+
 /// Whether a `$` mention menu stays open for `query`. Sending a prompt ends
 /// a mention at the first byte that cannot continue a skill name
 /// (`matchesSigilSkillAt`), so `$fx-commit.` is a finished mention and Enter
 /// must send it. A query holding such a byte keeps the menu open only for a
 /// skill whose name contains the query as typed, as `$my.sk` does for
-/// `my.skill`.
-fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
+/// `my.skill`. A pasted `$name` opens the menu by the same rule.
+pub fn mentionMenuOpen(skills: []const Skill, query: []const u8) bool {
     for (query) |byte| {
         if (!isSkillNameContinuation(byte)) break;
     } else return skillMenuFilterQueryCount(skills, .all, query) > 0;
@@ -1425,7 +1570,7 @@ const SkillMenuView = struct {
     }
 };
 
-pub const SkillNameCompletion = struct {
+const SkillNameCompletion = struct {
     skill: Skill,
     suffix: []const u8,
 };
@@ -1443,6 +1588,8 @@ pub fn firstSkillNameCompletion(skills: []const Skill, query: []const u8) ?Skill
     return null;
 }
 
+/// The skills menu. Its search is in the composer text, which every reader
+/// passes in as `text`; the menu keeps no copy of it (`query`).
 pub const SkillMenu = struct {
     active: bool = false,
     source_filter: SkillMenuSourceFilter = .all,
@@ -1450,29 +1597,16 @@ pub const SkillMenu = struct {
     window_start: usize = 0,
     origin: SkillMenuOrigin = .command,
     target: ?SkillMenuTarget = null,
-    query_buf: [256]u8 = undefined,
-    query_len: usize = 0,
 
-    pub fn open(self: *SkillMenu, items: []const Skill) void {
-        self.openWithQuery(items, .command, null, "");
-    }
-
-    pub fn openWithQuery(self: *SkillMenu, items: []const Skill, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query_text: []const u8) void {
-        self.beginOpen(origin, target, query_text);
-        self.clamp(items);
-    }
-
-    fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query_text: []const u8) void {
+    /// Every open is a new query, also one that replaces an open list, as a
+    /// new `$` word does, so it starts on the first row.
+    fn beginOpen(self: *SkillMenu, origin: SkillMenuOrigin, target: ?SkillMenuTarget) void {
         self.active = true;
         self.source_filter = .all;
         self.origin = origin;
         self.target = target;
-        self.setQuery(query_text);
-    }
-
-    pub fn openFocused(self: *SkillMenu, items: []const Skill, filter: SkillMenuSourceFilter, index: usize) void {
-        self.beginOpenFocused(filter, index);
-        self.clamp(items);
+        self.selected_index = 0;
+        self.window_start = 0;
     }
 
     fn beginOpenFocused(self: *SkillMenu, filter: SkillMenuSourceFilter, index: usize) void {
@@ -1480,39 +1614,37 @@ pub const SkillMenu = struct {
         self.source_filter = filter;
         self.origin = .command;
         self.target = null;
-        self.setQuery("");
         self.selected_index = index;
         self.window_start = 0;
     }
 
-    pub fn close(self: *SkillMenu) void {
+    fn close(self: *SkillMenu) void {
         self.* = .{};
     }
 
-    pub fn query(self: *const SkillMenu) []const u8 {
-        return self.query_buf[0..self.query_len];
-    }
-
-    pub fn setQuery(self: *SkillMenu, query_text: []const u8) void {
-        const len = @min(query_text.len, self.query_buf.len);
-        if (len > 0) @memmove(self.query_buf[0..len], query_text[0..len]);
-        self.query_len = len;
-    }
-
-    pub fn move(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        return self.moveVisibleRows(items, delta, skill_menu_max_visible_rows);
-    }
-
-    pub fn moveVisibleRows(self: *SkillMenu, items: []const Skill, delta: i32, visible_rows: u16) bool {
-        return self.moveVisibleRowsCount(self.filteredItemCount(items), delta, visible_rows);
+    /// The search in `text`, the composer text: all of it for a menu that
+    /// `/skills` opened, or the name after the `$` that a mention menu
+    /// follows, up to the end of the text a pick replaces when that end is
+    /// inside the name (`Runtime.syncMentionMenu`). Borrows `text`.
+    pub fn query(self: *const SkillMenu, text: []const u8) []const u8 {
+        if (!self.origin.isMention()) return text;
+        const target = self.target orelse return "";
+        if (target.start >= text.len or text[target.start] != '$') return "";
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const end = if (target.end >= name_start and target.end < name_end) target.end else name_end;
+        return text[name_start..end];
     }
 
     fn moveVisibleRowsCount(self: *SkillMenu, item_count: usize, delta: i32, visible_rows: u16) bool {
         if (!self.active or item_count == 0) return false;
         const max_rows: u16 = @max(visible_rows, 1);
+        const current: i32 = @intCast(self.selected_index % item_count);
+        // The move starts from the window these rows draw, which differs
+        // from `window_start` when it was set for more rows.
+        self.window_start = list_window.updateEdgeStart(self.window_start, item_count, @intCast(current), max_rows);
         // Clamp at both ends instead of wrapping: at the top the selection
         // stays on the first skill, at the bottom on the last.
-        const current: i32 = @intCast(self.selected_index % item_count);
         var next = current + delta;
         if (next < 0) next = 0;
         if (next >= @as(i32, @intCast(item_count))) next = @as(i32, @intCast(item_count)) - 1;
@@ -1526,27 +1658,24 @@ pub const SkillMenu = struct {
         return true;
     }
 
-    pub fn moveSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
-        if (!self.advanceSourceFilter(delta)) return false;
-        self.clamp(items);
-        return true;
-    }
-
-    fn advanceSourceFilter(self: *SkillMenu, delta: i32) bool {
+    /// Moves to the next source with skills, skipping empty ones; `All`
+    /// always counts. Returns false when no other source has any.
+    fn advanceSourceFilter(self: *SkillMenu, items: []const Skill, delta: i32) bool {
         if (!self.active) return false;
-        const count = skill_menu_source_filters.len;
-        const current = skillMenuSourceFilterIndex(self.source_filter);
-        var next = @as(i32, @intCast(current)) + delta;
-        if (next < 0) next = @as(i32, @intCast(count)) - 1;
-        if (next >= @as(i32, @intCast(count))) next = 0;
-        self.source_filter = skill_menu_source_filters[@intCast(next)];
-        self.selected_index = 0;
-        self.window_start = 0;
-        return true;
-    }
-
-    pub fn clamp(self: *SkillMenu, items: []const Skill) void {
-        self.clampCount(self.filteredItemCount(items));
+        const count: i32 = @intCast(skill_menu_source_filters.len);
+        const step: i32 = if (delta < 0) -1 else 1;
+        var next: i32 = @intCast(skillMenuSourceFilterIndex(self.source_filter));
+        var tries: i32 = 1;
+        while (tries < count) : (tries += 1) {
+            next = @mod(next + step, count);
+            const candidate = skill_menu_source_filters[@intCast(next)];
+            if (!skillMenuSourceFilterAvailable(items, candidate)) continue;
+            self.source_filter = candidate;
+            self.selected_index = 0;
+            self.window_start = 0;
+            return true;
+        }
+        return false;
     }
 
     fn clampCount(self: *SkillMenu, item_count: usize) void {
@@ -1564,31 +1693,37 @@ pub const SkillMenu = struct {
         );
     }
 
-    pub fn filteredItemCount(self: SkillMenu, items: []const Skill) usize {
-        return skillMenuFilterQueryCount(items, self.source_filter, self.query());
+    pub fn filteredItemCount(self: SkillMenu, items: []const Skill, text: []const u8) usize {
+        return skillMenuFilterQueryCount(items, self.source_filter, self.query(text));
     }
+};
+
+const RootState = enum {
+    missing,
+    present,
+    unreadable,
 };
 
 const RootFingerprint = struct {
     path: []u8,
-    exists: bool,
+    state: RootState,
     inode: std.Io.File.INode = 0,
     mtime: std.Io.Timestamp = .zero,
     candidate_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 =
         @splat(0),
 
     fn deinit(self: *RootFingerprint, alloc: Allocator) void {
-        alloc.free(self.path);
+        mem_utils.free(alloc, self.path);
         self.* = undefined;
     }
 };
 
 fn freeRootFingerprints(alloc: Allocator, roots: []RootFingerprint) void {
     for (roots) |*root| root.deinit(alloc);
-    if (roots.len > 0) alloc.free(roots);
+    if (roots.len > 0) mem_utils.free(alloc, roots);
 }
 
-pub const LoadedCatalog = struct {
+const LoadedCatalog = struct {
     dir: []u8 = &.{},
     skills: []Skill = &.{},
     skill_backing: ?[]u8 = null,
@@ -1596,10 +1731,10 @@ pub const LoadedCatalog = struct {
     root_fingerprints: []RootFingerprint = &.{},
 
     pub fn deinit(self: *LoadedCatalog, alloc: Allocator) void {
-        if (self.dir.len > 0) alloc.free(self.dir);
+        if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
         if (self.skill_backing) |backing| {
-            alloc.free(backing);
-            if (self.skills.len > 0) alloc.free(self.skills);
+            mem_utils.free(alloc, backing);
+            if (self.skills.len > 0) mem_utils.free(alloc, self.skills);
         } else {
             freeSkills(alloc, self.skills);
         }
@@ -1656,23 +1791,13 @@ pub const CatalogLease = struct {
     }
 };
 
-const PendingCatalog = struct {
-    generation: u64,
-    catalog: LoadedCatalog,
-
-    fn deinit(self: *PendingCatalog, alloc: Allocator) void {
-        self.catalog.deinit(alloc);
-        self.* = undefined;
-    }
-};
-
 const PendingRefresh = struct {
     alloc: Allocator,
     generation: u64,
     home: []u8,
 
     fn deinit(self: *PendingRefresh) void {
-        self.alloc.free(self.home);
+        mem_utils.free(self.alloc, self.home);
         self.* = undefined;
     }
 };
@@ -1711,7 +1836,7 @@ fn refreshKnownCatalog(
     )) return .full_discovery;
 
     const changed = try alloc.alloc(bool, base.items.len);
-    defer alloc.free(changed);
+    defer mem_utils.free(alloc, changed);
     var changed_count: usize = 0;
     for (base.items, 0..) |skill, index| {
         const stat = statKnownSkill(skill) catch return .full_discovery;
@@ -1725,7 +1850,7 @@ fn refreshKnownCatalog(
     if (changed_count > 8) return .full_discovery;
 
     const replacements = try alloc.alloc(?Skill, base.items.len);
-    defer alloc.free(replacements);
+    defer mem_utils.free(alloc, replacements);
     @memset(replacements, null);
     errdefer for (replacements) |maybe_skill| {
         if (maybe_skill) |skill| freeSkill(alloc, skill);
@@ -1776,8 +1901,14 @@ fn statKnownSkill(skill: Skill) !std.Io.File.Stat {
 fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
     var candidate_dir = if (previous.read_authority) |authority|
         openContainedDir(alloc, previous.path, authority, .{}) catch return null
-    else
-        io_mod.openDirAbsoluteNoFollow(previous.path, .{}) catch return null;
+    else if (previous.root_read_authority) |root_authority| blk: {
+        const parent_path = std.Io.Dir.path.dirname(previous.path) orelse return null;
+        const candidate_name = std.Io.Dir.path.basename(previous.path);
+        if (candidate_name.len == 0) return null;
+        var parent_dir = openContainedDir(alloc, parent_path, root_authority, .{}) catch return null;
+        defer parent_dir.close(io_mod.getIo());
+        break :blk parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch return null;
+    } else io_mod.openDirAbsoluteNoFollow(previous.path, .{}) catch return null;
     defer candidate_dir.close(io_mod.getIo());
     var file = switch (try openPrimarySkillFile(
         alloc,
@@ -1797,22 +1928,29 @@ fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
     };
     defer candidate.deinit(alloc);
     const name = try alloc.dupe(u8, candidate.metadata.name);
-    errdefer alloc.free(name);
+    errdefer mem_utils.free(alloc, name);
     const description = try alloc.alloc(u8, candidate.metadata.description_len());
-    errdefer alloc.free(description);
+    errdefer mem_utils.free(alloc, description);
     candidate.metadata.write_description(description);
     const path = try alloc.dupe(u8, previous.path);
-    errdefer alloc.free(path);
+    errdefer mem_utils.free(alloc, path);
     const authority = if (previous.read_authority) |value|
         try alloc.dupe(u8, value)
     else
         null;
+    errdefer if (authority) |value| mem_utils.free(alloc, value);
+    const root_authority = if (previous.root_read_authority) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (root_authority) |value| mem_utils.free(alloc, value);
     return .{
         .name = name,
         .description = description,
         .path = path,
         .source = previous.source,
         .read_authority = authority,
+        .root_read_authority = root_authority,
         .metadata_inode = stat.inode,
         .metadata_size = stat.size,
         .metadata_mtime = stat.mtime,
@@ -1824,8 +1962,8 @@ const CompactSkills = struct {
     backing: []u8,
 
     fn deinit(self: CompactSkills, alloc: Allocator) void {
-        alloc.free(self.backing);
-        if (self.skills.len > 0) alloc.free(self.skills);
+        mem_utils.free(alloc, self.backing);
+        if (self.skills.len > 0) mem_utils.free(alloc, self.skills);
     }
 };
 
@@ -1848,11 +1986,15 @@ fn compactCloneSkills(
             byte_count = std.math.add(usize, byte_count, authority.len) catch
                 return error.OutOfMemory;
         }
+        if (skill.root_read_authority) |authority| {
+            byte_count = std.math.add(usize, byte_count, authority.len) catch
+                return error.OutOfMemory;
+        }
     }
     const skills = try alloc.alloc(Skill, source.len);
-    errdefer if (skills.len > 0) alloc.free(skills);
+    errdefer if (skills.len > 0) mem_utils.free(alloc, skills);
     const backing = try alloc.alloc(u8, byte_count);
-    errdefer alloc.free(backing);
+    errdefer mem_utils.free(alloc, backing);
     var cursor: usize = 0;
     for (source, replacements, 0..) |current, replacement, index| {
         const skill = replacement orelse current;
@@ -1863,12 +2005,17 @@ fn compactCloneSkills(
             copyCompactString(backing, &cursor, value)
         else
             null;
+        const root_authority = if (skill.root_read_authority) |value|
+            copyCompactString(backing, &cursor, value)
+        else
+            null;
         skills[index] = .{
             .name = name,
             .description = description,
             .path = path,
             .source = skill.source,
             .read_authority = authority,
+            .root_read_authority = root_authority,
             .metadata_inode = skill.metadata_inode,
             .metadata_size = skill.metadata_size,
             .metadata_mtime = skill.metadata_mtime,
@@ -1898,7 +2045,7 @@ fn cloneRootFingerprints(
     var filled: usize = 0;
     errdefer {
         for (copy[0..filled]) |*root| root.deinit(alloc);
-        if (copy.len > 0) alloc.free(copy);
+        if (copy.len > 0) mem_utils.free(alloc, copy);
     }
     while (filled < roots.len) : (filled += 1) {
         copy[filled] = roots[filled];
@@ -1914,7 +2061,7 @@ pub const RefreshCompletion = enum {
     failed,
 };
 
-pub const RefreshAction = union(enum) {
+const RefreshAction = union(enum) {
     list,
     show: []u8,
     notice: []u8,
@@ -1924,14 +2071,14 @@ pub const RefreshAction = union(enum) {
     pub fn deinit(self: *RefreshAction, alloc: Allocator) void {
         switch (self.*) {
             .list, .startup_notice => {},
-            .show => |value| alloc.free(value),
-            .notice => |value| alloc.free(value),
+            .show => |value| mem_utils.free(alloc, value),
+            .notice => |value| mem_utils.free(alloc, value),
         }
         self.* = undefined;
     }
 };
 
-pub const ReadyRefreshAction = struct {
+const ReadyRefreshAction = struct {
     action: RefreshAction,
     succeeded: bool,
 
@@ -1951,10 +2098,33 @@ const PendingRefreshAction = struct {
     }
 };
 
+/// Why a refresh's result or a queued folder was dropped, as its trace line says.
+const RefreshDrop = enum {
+    /// A newer folder took its place.
+    rebound,
+    /// The newest folder is the one the running scan reads, so the folder
+    /// queued behind that scan is not read.
+    returned_to_active_folder,
+    /// The task was asked to stop: a queued folder it did not reach, or, as
+    /// the runtime closes, a result nobody took and a load still queued.
+    cancelled,
+};
+
+/// Traces a refresh that will not be adopted: its generation, why, and the
+/// generation that is kept, if any.
+fn traceRefreshDrop(reason: RefreshDrop, dropped_generation: u64, kept_generation: ?u64) void {
+    debug_trace.logf(
+        "skills",
+        "refresh dropped reason={s} dropped_generation={d} kept_generation={?d}",
+        .{ @tagName(reason), dropped_generation, kept_generation },
+    );
+}
+
 const CatalogRefreshTask = struct {
     alloc: Allocator,
-    thread: ?std.Thread = null,
+    future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []u8,
     home: []u8,
@@ -1965,6 +2135,38 @@ const CatalogRefreshTask = struct {
     catalog: ?LoadedCatalog = null,
     unchanged: bool = false,
     failure: ?anyerror = null,
+    /// How the last scan read the skills, and when it began on the awake
+    /// clock, for its trace line.
+    scan: ScanKind = .none,
+    scan_started_ms: i64 = 0,
+    /// Guards `chained` and the moment the task sets `done`, so a load handed
+    /// over (`chain`) is either scanned here or refused because the task is done.
+    chain_mutex: std.Io.Mutex = .init,
+    /// A newer folder's load, handed over while this one scans. The worker
+    /// scans it next, in place of finishing, and its result replaces this one's.
+    chained: ?ChainedRefresh = null,
+
+    const ScanKind = enum {
+        none,
+        /// Every root and every known skill file stat as before.
+        unchanged,
+        /// The roots stat as before, and only the changed skill files are read.
+        changed_skills,
+        /// Every root is read again.
+        full,
+    };
+
+    const ChainedRefresh = struct {
+        generation: u64,
+        workspace_root: []u8,
+        home: []u8,
+
+        fn deinit(self: *ChainedRefresh, alloc: Allocator) void {
+            mem_utils.free(alloc, self.workspace_root);
+            mem_utils.free(alloc, self.home);
+            self.* = undefined;
+        }
+    };
 
     fn create(
         alloc: Allocator,
@@ -1978,11 +2180,11 @@ const CatalogRefreshTask = struct {
         const task = try alloc.create(CatalogRefreshTask);
         errdefer alloc.destroy(task);
         const owned_workspace = try alloc.dupe(u8, workspace_root);
-        errdefer alloc.free(owned_workspace);
+        errdefer mem_utils.free(alloc, owned_workspace);
         const owned_home = try alloc.dupe(u8, home);
-        errdefer alloc.free(owned_home);
+        errdefer mem_utils.free(alloc, owned_home);
         const owned_skills_dir = try alloc.dupe(u8, skills_dir);
-        errdefer alloc.free(owned_skills_dir);
+        errdefer mem_utils.free(alloc, owned_skills_dir);
         task.* = .{
             .alloc = alloc,
             .workspace_root = owned_workspace,
@@ -1996,75 +2198,165 @@ const CatalogRefreshTask = struct {
     }
 
     fn start(self: *CatalogRefreshTask) !void {
+        if (comptime @import("builtin").is_test) {
+            if (test_fail_refresh_start) {
+                test_fail_refresh_start = false;
+                return error.SystemResources;
+            }
+        }
         if (comptime @import("builtin").single_threaded) {
             self.run();
             return;
         }
-        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        // An Io task reuses a worker of the process Io instead of starting a
+        // thread for each refresh (RULES D7).
+        self.future = try io_mod.getIo().concurrent(run, .{self});
     }
 
     fn run(self: *CatalogRefreshTask) void {
-        if (self.cancel_requested.load(.acquire)) {
-            self.done.store(true, .release);
-            return;
+        while (true) {
+            self.scan = .none;
+            self.scan_started_ms = io_mod.awakeMilliTimestamp();
+            self.refresh() catch |err| {
+                self.failure = err;
+            };
+            if (!self.takeChained()) return;
         }
-        const known_refresh = refreshKnownCatalog(
+    }
+
+    /// Hands a newer folder's load to this task. False when the task is
+    /// already done, so the caller starts the load itself. A load handed over
+    /// before replaces the older one: the newest folder wins. When the newest
+    /// folder is the one this scan reads, the scan's own result is the
+    /// newest, so nothing waits behind it and the folder is read once.
+    fn chain(
+        self: *CatalogRefreshTask,
+        generation: u64,
+        workspace_root: []const u8,
+        home: []const u8,
+    ) Allocator.Error!bool {
+        const io = io_mod.getIo();
+        self.chain_mutex.lockUncancelable(io);
+        defer self.chain_mutex.unlock(io);
+        if (self.done.load(.acquire)) return false;
+        if (std.mem.eql(u8, self.workspace_root, workspace_root) and std.mem.eql(u8, self.home, home)) {
+            if (self.chained) |*older| {
+                traceRefreshDrop(.returned_to_active_folder, older.generation, generation);
+                older.deinit(self.alloc);
+            }
+            self.chained = null;
+            self.generation = generation;
+            return true;
+        }
+        var next: ChainedRefresh = .{
+            .generation = generation,
+            .workspace_root = try self.alloc.dupe(u8, workspace_root),
+            .home = undefined,
+        };
+        next.home = self.alloc.dupe(u8, home) catch |err| {
+            mem_utils.free(self.alloc, next.workspace_root);
+            return err;
+        };
+        if (self.chained) |*older| {
+            traceRefreshDrop(.rebound, older.generation, generation);
+            older.deinit(self.alloc);
+        }
+        self.chained = next;
+        return true;
+    }
+
+    /// On the worker: moves the task to the load handed over, dropping the
+    /// result of the scan that just ended, or marks the task done.
+    fn takeChained(self: *CatalogRefreshTask) bool {
+        const io = io_mod.getIo();
+        self.chain_mutex.lockUncancelable(io);
+        defer self.chain_mutex.unlock(io);
+        // Read under the lock: `chain` may move `generation` on.
+        const outcome = if (self.cancel_requested.load(.acquire))
+            "cancelled"
+        else if (self.failure != null)
+            "failed"
+        else
+            "ok";
+        debug_trace.logf("skills", "refresh scan ended generation={d} outcome={s} scan={s} ms={d}", .{
+            self.generation,
+            outcome,
+            @tagName(self.scan),
+            io_mod.awakeMilliTimestamp() - self.scan_started_ms,
+        });
+        var next = self.chained orelse {
+            self.done.store(true, .release);
+            if (comptime builtin.is_test) self.done_event.set(io);
+            return false;
+        };
+        self.chained = null;
+        if (self.cancel_requested.load(.acquire)) {
+            traceRefreshDrop(.cancelled, next.generation, null);
+            next.deinit(self.alloc);
+            self.done.store(true, .release);
+            if (comptime builtin.is_test) self.done_event.set(io);
+            return false;
+        }
+        traceRefreshDrop(.rebound, self.generation, next.generation);
+        if (self.catalog) |*catalog| catalog.deinit(self.alloc);
+        self.catalog = null;
+        self.unchanged = false;
+        self.failure = null;
+        mem_utils.free(self.alloc, self.workspace_root);
+        mem_utils.free(self.alloc, self.home);
+        self.workspace_root = next.workspace_root;
+        self.home = next.home;
+        self.generation = next.generation;
+        return true;
+    }
+
+    /// Builds the catalog this refresh produces.
+    /// Returns only `Allocator.Error`: broken optional roots are skipped with
+    /// diagnostics rather than failing the refresh.
+    fn refresh(self: *CatalogRefreshTask) Allocator.Error!void {
+        if (self.cancel_requested.load(.acquire)) return;
+        switch (try refreshKnownCatalog(
             self.alloc,
             self.workspace_root,
             self.home,
             self.skills_dir,
             self.root_policy,
             self.base_catalog,
-        ) catch |err| {
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
-        switch (known_refresh) {
+        )) {
             .unchanged => {
+                self.scan = .unchanged;
                 self.unchanged = true;
-                self.done.store(true, .release);
-                return;
             },
             .catalog => |catalog| {
+                self.scan = .changed_skills;
                 self.catalog = catalog;
-                self.done.store(true, .release);
-                return;
             },
-            .full_discovery => {},
+            .full_discovery => {
+                self.scan = .full;
+                try self.discover();
+            },
         }
-        const discovery = loadVisibleSkills(
+    }
+
+    fn discover(self: *CatalogRefreshTask) Allocator.Error!void {
+        var discovery = try loadVisibleSkills(
             self.alloc,
             self.workspace_root,
             self.home,
             self.skills_dir,
             self.root_policy,
-        ) catch |err| {
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
-        const roots = collectRootFingerprints(
+        );
+        errdefer discovery.deinit(self.alloc);
+        const roots = try collectRootFingerprints(
             self.alloc,
             self.workspace_root,
             self.home,
             self.skills_dir,
             self.root_policy,
-        ) catch |err| {
-            var owned = discovery;
-            owned.deinit(self.alloc);
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
-        const dir = self.alloc.dupe(u8, self.skills_dir) catch |err| {
-            freeRootFingerprints(self.alloc, roots);
-            var owned = discovery;
-            owned.deinit(self.alloc);
-            self.failure = err;
-            self.done.store(true, .release);
-            return;
-        };
+        );
+        errdefer freeRootFingerprints(self.alloc, roots);
+        const dir = try self.alloc.dupe(u8, self.skills_dir);
+        errdefer mem_utils.free(self.alloc, dir);
         var catalog = LoadedCatalog{
             .dir = dir,
             .skills = discovery.skills,
@@ -2076,22 +2368,26 @@ const CatalogRefreshTask = struct {
         } else {
             self.catalog = catalog;
         }
-        self.done.store(true, .release);
     }
 
-    fn takeCatalog(self: *CatalogRefreshTask) ?LoadedCatalog {
-        const catalog = self.catalog orelse return null;
-        self.catalog = null;
-        return catalog;
+    /// Asks the worker to stop and waits for it to end. After this the task's
+    /// fields, such as `generation`, no longer move.
+    fn stop(self: *CatalogRefreshTask) void {
+        self.cancel_requested.store(true, .release);
+        if (comptime @import("builtin").is_test) {
+            if (test_slow_discovery) |slow| if (slow.release_on_cancel) slow.release();
+        }
+        if (self.future) |*future| future.await(io_mod.getIo());
+        self.future = null;
     }
 
     fn deinit(self: *CatalogRefreshTask) void {
-        self.cancel_requested.store(true, .release);
-        if (self.thread) |thread| thread.join();
+        self.stop();
+        if (self.chained) |*next| next.deinit(self.alloc);
         if (self.catalog) |*catalog| catalog.deinit(self.alloc);
-        self.alloc.free(self.workspace_root);
-        self.alloc.free(self.home);
-        self.alloc.free(self.skills_dir);
+        mem_utils.free(self.alloc, self.workspace_root);
+        mem_utils.free(self.alloc, self.home);
+        mem_utils.free(self.alloc, self.skills_dir);
         self.base_catalog.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -2111,6 +2407,7 @@ fn catalogMatches(runtime: *const Runtime, catalog: LoadedCatalog) bool {
             !std.mem.eql(u8, active.path, refreshed.path) or
             active.source != refreshed.source or
             !optionalStringEqual(active.read_authority, refreshed.read_authority) or
+            !optionalStringEqual(active.root_read_authority, refreshed.root_read_authority) or
             !skillFingerprintEqual(active, refreshed))
         {
             return false;
@@ -2120,7 +2417,8 @@ fn catalogMatches(runtime: *const Runtime, catalog: LoadedCatalog) bool {
         if (!std.mem.eql(u8, active.path, refreshed.path) or
             active.source != refreshed.source or
             active.scope != refreshed.scope or
-            !std.meta.eql(active.cause, refreshed.cause))
+            !std.meta.eql(active.cause, refreshed.cause) or
+            !optionalStringEqual(active.reason, refreshed.reason))
         {
             return false;
         }
@@ -2146,7 +2444,7 @@ fn rootFingerprintsEqual(
     if (left.len != right.len) return false;
     for (left, right) |a, b| {
         if (!std.mem.eql(u8, a.path, b.path) or
-            a.exists != b.exists or
+            a.state != b.state or
             a.inode != b.inode or
             !std.meta.eql(a.mtime, b.mtime) or
             !std.mem.eql(u8, &a.candidate_digest, &b.candidate_digest)) return false;
@@ -2157,6 +2455,24 @@ fn rootFingerprintsEqual(
 fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
     if (left == null or right == null) return left == null and right == null;
     return std.mem.eql(u8, left.?, right.?);
+}
+
+/// Whether the skills menu offers `filter`: `All` always, any other source
+/// only when it has at least one skill.
+fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
+    if (filter == .all) return true;
+    for (items) |skill| {
+        if (skillMenuFilterForSource(skill.source) == filter) return true;
+    }
+    return false;
+}
+
+/// Whether Tab can move the skills menu to another source.
+pub fn skillMenuHasOtherSource(items: []const Skill, current: SkillMenuSourceFilter) bool {
+    for (skill_menu_source_filters) |filter| {
+        if (filter != current and skillMenuSourceFilterAvailable(items, filter)) return true;
+    }
+    return false;
 }
 
 fn skillMenuSourceFilterIndex(filter: SkillMenuSourceFilter) usize {
@@ -2175,27 +2491,46 @@ pub const Runtime = struct {
     menu_index_ready: bool = false,
     catalog_mutex: std.Io.Mutex = .init,
     active_catalog: ?*CatalogGeneration = null,
-    retired_catalog: ?*CatalogGeneration = null,
-    pending_catalog: ?PendingCatalog = null,
+    /// Replaced generations that something still leased when they were
+    /// replaced: a running turn, or the refresh task that built their
+    /// replacement. `reapRetiredCatalogs` frees the ones no lease holds any
+    /// more on each poll and each adoption, so between reaps the list holds
+    /// no more generations than there were leases.
+    retired_catalogs: std.ArrayList(*CatalogGeneration) = .empty,
     next_refresh_generation: u64 = 0,
     fresh_through_generation: u64 = 0,
-    failed_refresh_generation: ?u64 = null,
+    /// The newest generation whose scan failed since the last adopted
+    /// catalog. Scans end in the order they were asked for, so it answers
+    /// every older generation that no later scan made current too.
+    newest_failed_generation: ?u64 = null,
     pending_refresh_action: ?PendingRefreshAction = null,
     refresh_task: ?*CatalogRefreshTask = null,
     refresh_pending: ?PendingRefresh = null,
+    /// The refresh that began while the person wrote the prompt in the
+    /// composer, after every turn that could change a skill had ended and
+    /// after every refresh anyone else asked for (`requestRefresh` forgets it).
+    /// The prompt waits on it when it is sent, in place of a scan of its own,
+    /// which would hold the send for a whole scan of the skill folders.
+    draft_refresh_generation: ?u64 = null,
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
-        if (self.refresh_task) |task| task.deinit();
+        if (self.refresh_task) |task| {
+            task.stop();
+            // After the join, so the generation no longer moves.
+            traceRefreshDrop(.cancelled, task.generation, null);
+            task.deinit();
+        }
         self.refresh_task = null;
-        if (self.pending_catalog) |*pending| pending.deinit(alloc);
-        self.pending_catalog = null;
         if (self.pending_refresh_action) |*action| action.deinit(alloc);
         self.pending_refresh_action = null;
-        if (self.refresh_pending) |*pending| pending.deinit();
+        if (self.refresh_pending) |*pending| {
+            traceRefreshDrop(.cancelled, pending.generation, null);
+            pending.deinit();
+        }
         self.refresh_pending = null;
         self.freeLoaded(alloc);
-        if (self.retired_catalog) |catalog| catalog.release();
-        self.retired_catalog = null;
+        for (self.retired_catalogs.items) |catalog| catalog.release();
+        self.retired_catalogs.deinit(alloc);
         self.menu.close();
         self.menu_index.deinit(alloc);
     }
@@ -2207,6 +2542,9 @@ pub const Runtime = struct {
         home: ?[]const u8,
         root_policy: skill_contract.RootPolicy,
     ) !u64 {
+        // First, before any step can fail: whoever asks for a refresh knows
+        // the skills may have changed since the draft refresh read them.
+        self.forgetDraftRefresh();
         const configured_home = home orelse {
             const generation = self.nextGeneration();
             self.fresh_through_generation = @max(
@@ -2215,7 +2553,7 @@ pub const Runtime = struct {
             );
             return generation;
         };
-        if (self.refresh_task != null or self.pending_catalog != null) {
+        if (self.refresh_task != null) {
             if (self.refresh_pending) |pending| return pending.generation;
             const owned_home = try alloc.dupe(u8, configured_home);
             const generation = self.nextGeneration();
@@ -2234,6 +2572,38 @@ pub const Runtime = struct {
             root_policy,
             generation,
         );
+        return generation;
+    }
+
+    /// ACP's load of `workspace_root`'s skills, where the newest folder wins.
+    /// A scan still running scans this folder next on its own thread, and a
+    /// finished scan nobody took is dropped; otherwise this load starts at
+    /// once. The result is still taken on the caller's thread, by
+    /// `pollRefresh` or `awaitRefresh`. The terminal app keeps
+    /// `requestRefresh`, whose result for each request it takes in turn.
+    pub fn requestWorkspaceRefresh(
+        self: *Runtime,
+        alloc: Allocator,
+        workspace_root: []const u8,
+        home: ?[]const u8,
+        root_policy: skill_contract.RootPolicy,
+    ) !u64 {
+        self.forgetDraftRefresh();
+        const configured_home = home orelse return self.requestRefresh(alloc, workspace_root, null, root_policy);
+        const generation = self.nextGeneration();
+        if (self.refresh_task) |task| {
+            if (try task.chain(generation, workspace_root, configured_home)) return generation;
+            // Done, so its generation no longer moves.
+            traceRefreshDrop(.rebound, task.generation, generation);
+            self.refresh_task = null;
+            task.deinit();
+        }
+        if (self.refresh_pending) |*pending| {
+            traceRefreshDrop(.rebound, pending.generation, generation);
+            pending.deinit();
+            self.refresh_pending = null;
+        }
+        try self.startRefresh(alloc, workspace_root, configured_home, root_policy, generation);
         return generation;
     }
 
@@ -2274,77 +2644,78 @@ pub const Runtime = struct {
         workspace_root: []const u8,
         root_policy: skill_contract.RootPolicy,
     ) !RefreshCompletion {
-        self.reapRetiredCatalog();
-        var completion: RefreshCompletion = .none;
-        if (self.pending_catalog) |*pending| {
-            if (try self.adoptCatalog(alloc, pending.generation, &pending.catalog)) {
-                pending.catalog = .{};
-                self.pending_catalog = null;
-                completion = .adopted;
-            }
-        }
+        self.reapRetiredCatalogs();
         const task = self.refresh_task orelse {
             try self.startPendingRefresh(
                 alloc,
                 workspace_root,
                 root_policy,
             );
-            return completion;
+            return .none;
         };
         if (!task.done.load(.acquire)) return .none;
-        if (task.thread) |thread| {
-            thread.join();
-            task.thread = null;
+        if (task.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+            future.await(io_mod.getIo());
+            finished_wait.end();
+            task.future = null;
         }
+        // The task stays until its result is taken, so an adoption that fails
+        // loses nothing: the next poll takes the same result again.
+        const completion = try self.takeRefreshResult(alloc, task);
         self.refresh_task = null;
-        defer task.deinit();
-        completion = .failed;
-        if (task.failure == null) {
-            if (task.unchanged) {
-                self.fresh_through_generation = @max(
-                    self.fresh_through_generation,
-                    task.generation,
-                );
-                completion = .unchanged;
-            } else if (task.takeCatalog()) |catalog_value| {
-                var catalog = catalog_value;
-                defer catalog.deinit(alloc);
-                if (catalogMatches(self, catalog)) {
-                    self.fresh_through_generation = @max(
-                        self.fresh_through_generation,
-                        task.generation,
-                    );
-                    completion = .unchanged;
-                } else {
-                    if (try self.adoptCatalog(alloc, task.generation, &catalog)) {
-                        completion = .adopted;
-                    } else {
-                        self.pending_catalog = .{
-                            .generation = task.generation,
-                            .catalog = catalog,
-                        };
-                        catalog = .{};
-                        completion = .none;
-                    }
-                }
-            }
-        } else {
-            self.failed_refresh_generation = task.generation;
-        }
+        task.deinit();
         try self.startPendingRefresh(alloc, workspace_root, root_policy);
         return completion;
     }
 
+    /// The outcome of the finished `task`, adopting its catalog when it
+    /// differs. On failure the task and the active catalog are unchanged.
+    fn takeRefreshResult(self: *Runtime, alloc: Allocator, task: *CatalogRefreshTask) Allocator.Error!RefreshCompletion {
+        if (task.failure != null) {
+            self.newest_failed_generation = @max(self.newest_failed_generation orelse 0, task.generation);
+            return .failed;
+        }
+        if (!task.unchanged) {
+            // A discovery cancelled at shutdown leaves no catalog.
+            const catalog = if (task.catalog) |*value| value else return .failed;
+            if (!catalogMatches(self, catalog.*)) {
+                try self.adoptCatalog(alloc, task.generation, catalog);
+                return .adopted;
+            }
+        }
+        self.fresh_through_generation = @max(self.fresh_through_generation, task.generation);
+        return .unchanged;
+    }
+
+    /// Waits for the running refresh, or starts the one queued first, then
+    /// takes its result as `pollRefresh` does. Returns `.none` when no
+    /// refresh runs or waits.
+    pub fn awaitRefresh(
+        self: *Runtime,
+        alloc: Allocator,
+        workspace_root: []const u8,
+        root_policy: skill_contract.RootPolicy,
+    ) !RefreshCompletion {
+        if (self.refresh_task == null) try self.startPendingRefresh(alloc, workspace_root, root_policy);
+        const task = self.refresh_task orelse return .none;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
+        }
+        return self.pollRefresh(alloc, workspace_root, root_policy);
+    }
+
+    /// Starts the queued refresh. It stays queued until it starts, so a start
+    /// that fails is tried again by the next poll or wait.
     fn startPendingRefresh(
         self: *Runtime,
         alloc: Allocator,
         workspace_root: []const u8,
         root_policy: skill_contract.RootPolicy,
     ) !void {
-        if (self.refresh_task != null or self.pending_catalog != null) return;
-        var pending = self.refresh_pending orelse return;
-        self.refresh_pending = null;
-        defer pending.deinit();
+        if (self.refresh_task != null) return;
+        const pending = self.refresh_pending orelse return;
         try self.startRefresh(
             alloc,
             workspace_root,
@@ -2352,9 +2723,29 @@ pub const Runtime = struct {
             root_policy,
             pending.generation,
         );
+        self.refresh_pending.?.deinit();
+        self.refresh_pending = null;
     }
 
-    pub const GenerationStatus = enum {
+    /// Tests only: waits for the running refresh's task, leaving its result
+    /// for the next poll.
+    pub fn joinRefreshForTest(self: *Runtime) void {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const task = self.refresh_task orelse return;
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
+        }
+    }
+
+    /// Tests only: the folder the running or finished refresh scans.
+    pub fn refreshRootForTest(self: *const Runtime) ?[]const u8 {
+        comptime std.debug.assert(@import("builtin").is_test);
+        const task = self.refresh_task orelse return null;
+        return task.workspace_root;
+    }
+
+    const GenerationStatus = enum {
         pending,
         current,
         failed,
@@ -2362,14 +2753,54 @@ pub const Runtime = struct {
 
     pub fn generationStatus(self: *const Runtime, generation: u64) GenerationStatus {
         if (self.fresh_through_generation >= generation) return .current;
-        if (self.failed_refresh_generation) |failed| {
-            if (failed == generation) return .failed;
+        if (self.newest_failed_generation) |failed| {
+            if (failed >= generation) return .failed;
         }
         return .pending;
     }
 
+    /// Whether the app starts the draft refresh now: the composer holds a
+    /// prompt being written, no agent works, and none began since the
+    /// composer was last empty or a turn last ended. An empty composer
+    /// forgets the one it had, so the next prompt starts its own.
+    pub fn draftRefreshWanted(self: *Runtime, drafting: bool, agents_working: bool) bool {
+        if (!drafting) {
+            self.draft_refresh_generation = null;
+            return false;
+        }
+        return !agents_working and self.draft_refresh_generation == null;
+    }
+
+    pub fn noteDraftRefresh(self: *Runtime, generation: u64) void {
+        self.draft_refresh_generation = generation;
+    }
+
+    /// A turn ended, or a refresh was asked for: a skill may have changed
+    /// after the draft refresh read it.
+    pub fn forgetDraftRefresh(self: *Runtime) void {
+        self.draft_refresh_generation = null;
+    }
+
+    /// The draft refresh a prompt sent now waits on, or null when the prompt
+    /// needs a refresh of its own: none began, an agent works, which may
+    /// change a skill after the refresh read it, or the refresh failed, which
+    /// a new one may not.
+    pub fn takeDraftRefresh(self: *Runtime, agents_working: bool) ?u64 {
+        const generation = self.draft_refresh_generation orelse return null;
+        self.draft_refresh_generation = null;
+        if (agents_working) return null;
+        if (self.generationStatus(generation) == .failed) return null;
+        return generation;
+    }
+
+    /// Whether a refresh runs, or waits to start.
     pub fn refreshActive(self: *const Runtime) bool {
-        return self.refresh_task != null or self.pending_catalog != null;
+        return self.refresh_task != null or self.refresh_pending != null;
+    }
+
+    /// Whether a refresh action (such as startup notice or `/skills`) is queued.
+    pub fn hasPendingRefreshAction(self: *const Runtime) bool {
+        return self.pending_refresh_action != null;
     }
 
     pub fn queueRefreshAction(
@@ -2439,11 +2870,20 @@ pub const Runtime = struct {
         };
     }
 
-    fn reapRetiredCatalog(self: *Runtime) void {
-        const retired = self.retired_catalog orelse return;
-        if (retired.referenceCount() != 1) return;
-        self.retired_catalog = null;
-        retired.release();
+    /// Frees each replaced generation that no turn leases any more. A
+    /// replaced generation gains no lease, since `acquireCatalog` leases only
+    /// the active one, so a count of 1, the runtime's own, stays 1.
+    fn reapRetiredCatalogs(self: *Runtime) void {
+        var index: usize = 0;
+        while (index < self.retired_catalogs.items.len) {
+            const retired = self.retired_catalogs.items[index];
+            if (retired.referenceCount() != 1) {
+                index += 1;
+                continue;
+            }
+            _ = self.retired_catalogs.swapRemove(index);
+            retired.release();
+        }
     }
 
     fn freeLoaded(self: *Runtime, alloc: Allocator) void {
@@ -2451,7 +2891,7 @@ pub const Runtime = struct {
             self.active_catalog = null;
             catalog.release();
         } else {
-            if (self.dir.len > 0) alloc.free(self.dir);
+            if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
             freeSkills(alloc, self.items);
             freeSkillDiagnostics(alloc, self.diagnostics);
         }
@@ -2477,38 +2917,39 @@ pub const Runtime = struct {
             .skills = skills,
             .diagnostics = diagnostics,
         };
-        const adopted = try self.adoptCatalog(alloc, generation, &catalog);
-        std.debug.assert(adopted);
+        try self.adoptCatalog(alloc, generation, &catalog);
     }
 
+    /// Makes `catalog` the active generation and takes it, leaving `catalog`
+    /// empty. It never waits for turns that lease older generations: a
+    /// prompt waits for its refresh, and a turn can run for hours. On
+    /// failure `catalog` and the active generation are unchanged.
     fn adoptCatalog(
         self: *Runtime,
         alloc: Allocator,
         generation: u64,
         catalog: *LoadedCatalog,
-    ) Allocator.Error!bool {
+    ) Allocator.Error!void {
         try self.menu_index.actual_indices.ensureTotalCapacity(
             alloc,
             catalog.skills.len,
         );
-        self.reapRetiredCatalog();
+        self.reapRetiredCatalogs();
+        try self.retired_catalogs.ensureUnusedCapacity(alloc, 1);
+        var stale: ?*CatalogGeneration = null;
+        defer if (stale) |gone| gone.release();
         self.catalog_mutex.lockUncancelable(io_mod.getIo());
         defer self.catalog_mutex.unlock(io_mod.getIo());
-        if (self.active_catalog) |active| {
-            if (active.referenceCount() > 1 and self.retired_catalog != null) {
-                return false;
-            }
-        }
         const next = try CatalogGeneration.create(alloc, generation, catalog.*);
         catalog.* = .{};
         if (self.active_catalog) |active| {
             if (active.referenceCount() > 1) {
-                self.retired_catalog = active;
+                self.retired_catalogs.appendAssumeCapacity(active);
             } else {
-                active.release();
+                stale = active;
             }
         } else {
-            if (self.dir.len > 0) alloc.free(self.dir);
+            if (self.dir.len > 0) mem_utils.free(alloc, self.dir);
             freeSkills(alloc, self.items);
             freeSkillDiagnostics(alloc, self.diagnostics);
         }
@@ -2520,28 +2961,15 @@ pub const Runtime = struct {
             self.fresh_through_generation,
             generation,
         );
-        self.failed_refresh_generation = null;
-        self.menu_index.rebuildAssumeCapacity(
-            self.items,
-            self.menu.source_filter,
-            self.menu.query(),
-        );
-        self.menu_index_ready = true;
-        self.menu.clampCount(self.menu_index.count());
-        return true;
+        self.newest_failed_generation = null;
+        // The index lists the rows for the composer text, which this runtime
+        // never sees; until the next `menuTextChanged` the readers filter
+        // the new catalog themselves.
+        self.menu_index.actual_indices.clearRetainingCapacity();
+        self.menu_index_ready = false;
     }
 
-    pub fn prepareMenuIndex(self: *Runtime, alloc: Allocator) Allocator.Error!void {
-        try self.menu_index.rebuild(
-            alloc,
-            self.items,
-            self.menu.source_filter,
-            self.menu.query(),
-        );
-        self.menu_index_ready = true;
-    }
-
-    fn rebuildPreparedMenuIndex(self: *Runtime) void {
+    fn rebuildPreparedMenuIndex(self: *Runtime, text: []const u8) void {
         if (self.menu_index.actual_indices.capacity < self.items.len) {
             self.menu_index.actual_indices.clearRetainingCapacity();
             self.menu_index_ready = false;
@@ -2550,29 +2978,27 @@ pub const Runtime = struct {
         self.menu_index.rebuildAssumeCapacity(
             self.items,
             self.menu.source_filter,
-            self.menu.query(),
+            self.menu.query(text),
         );
         self.menu_index_ready = true;
     }
 
-    pub fn menuItemCount(self: *const Runtime) usize {
+    pub fn menuItemCount(self: *const Runtime, text: []const u8) usize {
         if (self.menu_index_ready) return self.menu_index.count();
-        return self.menu.filteredItemCount(self.items);
+        return self.menu.filteredItemCount(self.items, text);
     }
 
-    pub fn openMenu(self: *Runtime) void {
-        self.menu.beginOpen(.command, null, "");
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+    pub fn openMenu(self: *Runtime, text: []const u8) void {
+        self.openMenuAt(.command, null, text);
     }
 
-    pub fn openMenuWithQuery(self: *Runtime, origin: SkillMenuOrigin, target: ?SkillMenuTarget, query: []const u8) void {
-        self.menu.beginOpen(origin, target, query);
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+    pub fn openMenuAt(self: *Runtime, origin: SkillMenuOrigin, target: ?SkillMenuTarget, text: []const u8) void {
+        self.menu.beginOpen(origin, target);
+        self.rebuildPreparedMenuIndex(text);
+        self.menu.clampCount(self.menuItemCount(text));
     }
 
-    pub fn openMenuFocusedByName(self: *Runtime, name: []const u8) bool {
+    pub fn openMenuFocusedByName(self: *Runtime, name: []const u8, text: []const u8) bool {
         var matched_index: ?usize = null;
         for (self.items, 0..) |skill, actual_index| {
             if (!std.mem.eql(u8, skill.name, name)) continue;
@@ -2583,7 +3009,7 @@ pub const Runtime = struct {
         const skill = self.items[actual_index];
         const filter = skillMenuFilterForSource(skill.source);
         self.menu.beginOpenFocused(filter, 0);
-        self.rebuildPreparedMenuIndex();
+        self.rebuildPreparedMenuIndex(text);
         const display_index = if (self.menu_index_ready)
             std.mem.findScalar(
                 u32,
@@ -2593,7 +3019,7 @@ pub const Runtime = struct {
         else
             skillMenuDisplayIndexForActual(self.items, filter, actual_index);
         self.menu.selected_index = display_index orelse return false;
-        self.menu.clampCount(self.menuItemCount());
+        self.menu.clampCount(self.menuItemCount(text));
         return true;
     }
 
@@ -2601,33 +3027,51 @@ pub const Runtime = struct {
         self.menu.close();
     }
 
-    pub fn moveMenuSelection(self: *Runtime, delta: i32) bool {
-        return self.menu.moveVisibleRowsCount(
-            self.menuItemCount(),
-            delta,
-            skill_menu_max_visible_rows,
-        );
+    /// Makes a `$` mention's menu follow the mention in `text` and the
+    /// `cursor`, the composer after an edit or a cursor move: the menu
+    /// searches with the name there now, or closes when no `$` starts the
+    /// mention any more. A menu that `/skills` opened is left alone.
+    ///
+    /// A `cursor` in the name ends the query and the text a pick replaces
+    /// there, as the `@` query ends at the cursor, so a `$` typed right
+    /// before a word keeps that word. A typed `$` list closes once the
+    /// cursor leaves the name, as the `@` list does. A pasted one keeps the
+    /// whole name as its query with the cursor elsewhere, as the paste
+    /// leaves it (`SkillMenu.query`).
+    pub fn syncMentionMenu(self: *Runtime, text: []const u8, cursor: usize) void {
+        if (!self.menu.active or !self.menu.origin.isMention()) return;
+        const target = self.menu.target orelse return;
+        if (target.start >= text.len or text[target.start] != '$') {
+            self.closeMenu();
+            return;
+        }
+        const name_start = target.start + 1;
+        const name_end = skillTokenEnd(text, name_start);
+        const cursor_in_name = cursor >= name_start and cursor <= name_end;
+        if (!cursor_in_name and self.menu.origin == .dollar) {
+            self.closeMenu();
+            return;
+        }
+        self.menu.target = .{ .start = target.start, .end = if (cursor_in_name) cursor else name_end };
+        self.menuTextChanged(text);
     }
 
-    pub fn moveMenuSelectionVisibleRows(self: *Runtime, delta: i32, visible_rows: u16) bool {
-        return self.menu.moveVisibleRowsCount(self.menuItemCount(), delta, visible_rows);
+    pub fn moveMenuSelectionVisibleRows(self: *Runtime, text: []const u8, delta: i32, visible_rows: u16) bool {
+        return self.menu.moveVisibleRowsCount(self.menuItemCount(text), delta, visible_rows);
     }
 
-    pub fn moveMenuSourceFilter(self: *Runtime, delta: i32) bool {
-        if (!self.menu.advanceSourceFilter(delta)) return false;
-        self.rebuildPreparedMenuIndex();
-        self.menu.clampCount(self.menuItemCount());
+    pub fn moveMenuSourceFilter(self: *Runtime, text: []const u8, delta: i32) bool {
+        if (!self.menu.advanceSourceFilter(self.items, delta)) return false;
+        self.rebuildPreparedMenuIndex(text);
+        self.menu.clampCount(self.menuItemCount(text));
         return true;
     }
 
-    pub fn setMenuQuery(
-        self: *Runtime,
-        _: Allocator,
-        query: []const u8,
-    ) void {
-        self.menu.setQuery(query);
-        self.rebuildPreparedMenuIndex();
-        const item_count = self.menuItemCount();
+    /// The composer text changed, or the catalog did: the menu lists its
+    /// rows for `text` and keeps the highlight in them.
+    pub fn menuTextChanged(self: *Runtime, text: []const u8) void {
+        self.rebuildPreparedMenuIndex(text);
+        const item_count = self.menuItemCount(text);
         if (item_count == 0) {
             self.menu.selected_index = 0;
             self.menu.window_start = 0;
@@ -2644,9 +3088,44 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn selectedMenuSkill(self: *const Runtime) ?Skill {
+    /// Highlights the row of the skill at `path` among the open menu's rows
+    /// for `text`, the composer text, with the list's first row at
+    /// `window_start` while that row still shows. When no row lists that
+    /// skill, the menu highlights its first row: never the skill that took
+    /// the row of the one that left.
+    pub fn highlightMenuSkill(self: *Runtime, text: []const u8, path: []const u8, window_start: usize) void {
+        if (!self.menu.active) return;
+        const display_index = self.menuDisplayIndexOfPath(text, path) orelse {
+            self.menu.selected_index = 0;
+            self.menu.window_start = 0;
+            return;
+        };
+        self.menu.selected_index = display_index;
+        self.menu.window_start = list_window.updateEdgeStart(
+            window_start,
+            self.menuItemCount(text),
+            display_index,
+            skill_menu_max_visible_rows,
+        );
+    }
+
+    fn menuDisplayIndexOfPath(self: *const Runtime, text: []const u8, path: []const u8) ?usize {
+        if (self.menu_index_ready) {
+            for (self.menu_index.actual_indices.items, 0..) |actual_index, display_index| {
+                if (actual_index < self.items.len and std.mem.eql(u8, self.items[actual_index].path, path)) return display_index;
+            }
+            return null;
+        }
+        var view = SkillMenuView.init(self.items, self.menu.source_filter, self.menu.query(text));
+        while (view.next()) |entry| {
+            if (std.mem.eql(u8, self.items[entry.actual_index].path, path)) return entry.display_index;
+        }
+        return null;
+    }
+
+    pub fn selectedMenuSkill(self: *const Runtime, text: []const u8) ?Skill {
         if (!self.menu.active) return null;
-        const item_count = self.menuItemCount();
+        const item_count = self.menuItemCount(text);
         if (item_count == 0) return null;
         if (self.menu_index_ready) {
             const skill = self.menu_index.skillAt(
@@ -2655,13 +3134,13 @@ pub const Runtime = struct {
             ) orelse return null;
             return skill.*;
         }
-        return skillMenuSkillAtQuery(self.items, self.menu.source_filter, self.menu.query(), self.menu.selected_index % item_count);
+        return skillMenuSkillAtQuery(self.items, self.menu.source_filter, self.menu.query(text), self.menu.selected_index % item_count);
     }
 
-    pub fn menuVisible(self: *const Runtime) bool {
+    pub fn menuVisible(self: *const Runtime, text: []const u8) bool {
         if (!self.menu.active) return false;
         if (!self.menu.origin.isMention()) return true;
-        return mentionMenuOpen(self.items, self.menu.query());
+        return mentionMenuOpen(self.items, self.menu.query(text));
     }
 };
 
@@ -2690,34 +3169,22 @@ fn attachCatalogDiagnostics(
     var result = section;
     errdefer result.deinit(alloc);
     const marker = (try discoveryWarningMarker(alloc, diagnostics)) orelse return result;
-    defer alloc.free(marker);
+    defer mem_utils.free(alloc, marker);
     const marked_text = try std.mem.concat(alloc, u8, &.{ marker, result.text });
-    alloc.free(result.text);
+    mem_utils.free(alloc, result.text);
     result.text = marked_text;
 
     var diagnostic_notice: std.Io.Writer.Allocating = .init(alloc);
-    defer diagnostic_notice.deinit();
+    defer mem_utils.deinit_writer_allocating(&diagnostic_notice);
     try writeDiagnosticSummary(alloc, &diagnostic_notice.writer, diagnostics);
     result.diagnostic_notice = try diagnostic_notice.toOwnedSlice();
     return result;
 }
 
-pub const ExplicitSelection = union(enum) {
+const ExplicitSelection = union(enum) {
     skill: usize,
     ambiguous: []const u8,
 };
-
-pub fn matchExplicitSkillIndices(alloc: Allocator, prompt: []const u8, skills: []const Skill) ![]usize {
-    const selections = try collectExplicitSkillSelections(alloc, prompt, skills);
-    defer alloc.free(selections);
-    var indices: std.ArrayList(usize) = .empty;
-    defer indices.deinit(alloc);
-    for (selections) |selection| switch (selection) {
-        .skill => |index| try indices.append(alloc, index),
-        .ambiguous => {},
-    };
-    return indices.toOwnedSlice(alloc);
-}
 
 /// Returned names borrow the catalog; the caller owns only the selection slice.
 pub fn collectExplicitSkillSelections(alloc: Allocator, prompt: []const u8, skills: []const Skill) ![]ExplicitSelection {
@@ -2866,7 +3333,7 @@ const NaturalLanguageSkillReference = struct {
     name_start_count: usize,
 
     fn deinit(self: *NaturalLanguageSkillReference, alloc: Allocator) void {
-        alloc.free(self.normalized_prompt);
+        mem_utils.free(alloc, self.normalized_prompt);
         self.* = undefined;
     }
 
@@ -2893,7 +3360,7 @@ fn parseNaturalLanguageSkillReference(alloc: Allocator, prompt: []const u8) !?Na
     const reference_start = naturalLanguageReferenceStart(prompt) orelse return null;
     const normalized_prompt = try normalizeReferenceText(alloc, reference_start);
     const name_start = naturalLanguageSkillNameStart(normalized_prompt) orelse {
-        alloc.free(normalized_prompt);
+        mem_utils.free(alloc, normalized_prompt);
         return null;
     };
 
@@ -2988,56 +3455,6 @@ fn normalizeReferenceText(alloc: Allocator, text: []const u8) ![]u8 {
     return try out.toOwnedSlice(alloc);
 }
 
-pub fn listSkillsSummary(alloc: Allocator, skills: []const Skill) ![]u8 {
-    return listSkillsSummaryStyled(alloc, skills, .{});
-}
-
-pub fn listSkillsSummaryStyled(alloc: Allocator, skills: []const Skill, styles: SkillSummaryStyles) ![]u8 {
-    if (skills.len == 0) {
-        return alloc.dupe(u8, "No skills available.\n");
-    }
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    const group_order = [_][]const u8{
-        "Managed installs",
-        "Workspace skills",
-        "Compatibility roots",
-    };
-
-    try out.writer.print("Visible skills ({d}):\n", .{skills.len});
-    for (group_order) |group| {
-        var count: usize = 0;
-        for (skills) |skill| {
-            if (std.mem.eql(u8, skillGroupLabel(skill.source), group)) count += 1;
-        }
-        if (count == 0) continue;
-
-        try out.writer.print("\n{s} ({d}):\n", .{ group, count });
-        for (skills) |skill| {
-            if (!std.mem.eql(u8, skillGroupLabel(skill.source), group)) continue;
-            if (skill.description.len > 0) {
-                try out.writer.print("  - {s}: {s} ", .{ skill.name, skill.description });
-            } else {
-                try out.writer.print("  - {s} ", .{skill.name});
-            }
-            try writeStyledSourceLabel(&out.writer, styles, skillSourceLabel(skill.source));
-            try out.writer.writeByte('\n');
-        }
-    }
-
-    return try out.toOwnedSlice();
-}
-
-fn writeStyledSourceLabel(writer: *std.Io.Writer, styles: SkillSummaryStyles, label: []const u8) !void {
-    if (styles.source_label_style.len == 0) {
-        try writer.print("[{s}]", .{label});
-        return;
-    }
-    try writer.print("{s}[{s}]{s}", .{ styles.source_label_style, label, styles.reset_style });
-}
-
 /// Whether `listed` holds a copy of `skill`: one with its name and
 /// description. A list for the model shows such a copy once, the first in
 /// discovery order, since it gives the model nothing to choose between.
@@ -3046,14 +3463,6 @@ pub fn listsSameSkill(listed: []const Skill, skill: Skill) bool {
         if (std.mem.eql(u8, other.name, skill.name) and std.mem.eql(u8, other.description, skill.description)) return true;
     }
     return false;
-}
-
-fn buildSkillsSystemPromptSectionWithLimits(
-    alloc: Allocator,
-    all_skills: []const Skill,
-    limits: context_limits.Values,
-) !BoundedPromptSection {
-    return buildSkillPrompt(alloc, all_skills, &.{}, limits, null, null);
 }
 
 /// Borrows skill paths until the returned section is released. With a
@@ -3071,7 +3480,7 @@ pub fn buildSkillPrompt(
     var visible: std.ArrayList(Skill) = .empty;
     defer visible.deinit(alloc);
     var identity_scratch = std.heap.ArenaAllocator.init(alloc);
-    defer identity_scratch.deinit();
+    defer mem_utils.deinit_arena_ref(&identity_scratch);
     var withheld: usize = 0;
     for (skills) |skill| {
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch.allocator(), skill.name) or
@@ -3102,10 +3511,13 @@ pub fn buildSkillPrompt(
     {
         errdefer section.deinit(alloc);
         if (withheld > 0) {
-            const notice = try alloc.print("{s}[context] {d} skill identities withheld because they cannot be safely represented to the model.\n", .{
-                section.notice orelse "", withheld,
+            const notice = try alloc.print("{s}{d} skill{s} left out because {s} can't be shown to the model safely\n", .{
+                section.notice orelse "",
+                withheld,
+                if (withheld == 1) " was" else "s were",
+                if (withheld == 1) "its name or path" else "their names or paths",
             });
-            if (section.notice) |previous| alloc.free(previous);
+            if (section.notice) |previous| mem_utils.free(alloc, previous);
             section.notice = notice;
         }
     }
@@ -3153,10 +3565,10 @@ const SkillPromptEntry = struct {
     description_end: usize = 0,
     description_limited: bool,
 
-    fn deinit(self: SkillPromptEntry, alloc: Allocator) void {
-        alloc.free(self.prefix);
-        alloc.free(self.description);
-        alloc.free(self.suffix);
+    noinline fn deinit(self: SkillPromptEntry, alloc: Allocator) void {
+        mem_utils.free(alloc, self.prefix);
+        mem_utils.free(alloc, self.description);
+        mem_utils.free(alloc, self.suffix);
     }
 };
 
@@ -3194,7 +3606,7 @@ fn renderSkillPrompt(
     if (skills.len == 0) return .{ .text = try alloc.dupe(u8, "") };
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
     const header =
-        "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.\n" ++
+        "Skills provide task instructions. Use named skills and skills that clearly match the task before you start.\n" ++
         "Read selected skills completely, including required references. Descriptions may be shortened; metadata is not loaded instructions.\n" ++
         "<available_skills>\n";
     const footer = "</available_skills>\n";
@@ -3203,7 +3615,7 @@ fn renderSkillPrompt(
     defer roots.deinit(alloc);
     var root_lines: std.ArrayList([]u8) = .empty;
     defer {
-        for (root_lines.items) |line| alloc.free(line);
+        for (root_lines.items) |line| mem_utils.free(alloc, line);
         root_lines.deinit(alloc);
     }
     var entries: std.ArrayList(SkillPromptEntry) = .empty;
@@ -3219,28 +3631,28 @@ fn renderSkillPrompt(
             }
             const index = roots.items.len;
             var line: std.Io.Writer.Allocating = .init(alloc);
-            defer line.deinit();
+            defer mem_utils.deinit_writer_allocating(&line);
             try line.writer.print("Root {d}: ", .{index});
             try model_context_encoding.writeScalar(&line.writer, shownPath(workspace_root, root));
             try line.writer.writeByte('\n');
             const owned = try line.toOwnedSlice();
-            errdefer alloc.free(owned);
+            errdefer mem_utils.free(alloc, owned);
             try roots.append(alloc, root);
             try root_lines.append(alloc, owned);
             break :index index;
         };
         var prefix: std.Io.Writer.Allocating = .init(alloc);
-        defer prefix.deinit();
+        defer mem_utils.deinit_writer_allocating(&prefix);
         try prefix.writer.writeAll("- ");
         try model_context_encoding.writeScalar(&prefix.writer, skill.name);
         try prefix.writer.writeAll(": ");
         const owned_prefix = try prefix.toOwnedSlice();
-        errdefer alloc.free(owned_prefix);
+        errdefer mem_utils.free(alloc, owned_prefix);
 
         var description: std.Io.Writer.Allocating = .init(alloc);
-        defer description.deinit();
+        defer mem_utils.deinit_writer_allocating(&description);
         const safe_description = try tool_result_limits.prepareSanitizedOutput(alloc, skill.description);
-        defer alloc.free(safe_description);
+        defer mem_utils.free(alloc, safe_description);
         var description_limited = false;
         if (limits.skill_description_bytes.source == .compiled_default) {
             const cut = catalogDescriptionCut(safe_description, context_limits.catalog_skill_description_characters);
@@ -3257,15 +3669,15 @@ fn renderSkillPrompt(
             description_limited = observed > description.written().len;
         }
         const owned_description = try description.toOwnedSlice();
-        errdefer alloc.free(owned_description);
+        errdefer mem_utils.free(alloc, owned_description);
 
         var suffix: std.Io.Writer.Allocating = .init(alloc);
-        defer suffix.deinit();
+        defer mem_utils.deinit_writer_allocating(&suffix);
         try suffix.writer.print(" (location: skill:{x:0>16}:{d}/", .{ namespace, root_index });
         try (std.Uri.Component{ .raw = std.Io.Dir.path.basename(skill.path) }).formatEscaped(&suffix.writer);
         try suffix.writer.writeAll(")\n");
         const owned_suffix = try suffix.toOwnedSlice();
-        errdefer alloc.free(owned_suffix);
+        errdefer mem_utils.free(alloc, owned_suffix);
         try entries.append(alloc, .{
             .prefix = owned_prefix,
             .description = owned_description,
@@ -3338,7 +3750,7 @@ fn renderSkillPrompt(
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     if (minimum_cost <= budget.limit and output_bytes <= context_limits.emergency_ceiling_bytes) {
         try out.writer.writeAll(header);
         for (root_lines.items[0..retained_roots]) |line| try out.writer.writeAll(line);
@@ -3360,34 +3772,41 @@ fn renderSkillPrompt(
         if (entry.description_end < entry.description.len) catalog_shortened += 1;
     }
     const text = try out.toOwnedSlice();
-    errdefer alloc.free(text);
+    errdefer mem_utils.free(alloc, text);
     const owned_roots = try alloc.dupe([]const u8, roots.items[0..retained_roots]);
-    errdefer alloc.free(owned_roots);
+    errdefer mem_utils.free(alloc, owned_roots);
     var notices: std.Io.Writer.Allocating = .init(alloc);
-    defer notices.deinit();
+    defer mem_utils.deinit_writer_allocating(&notices);
     if (description_shortened > 0) try writeDescriptionsShortened(&notices.writer, description_shortened, limits);
+    const description_notice_bytes = notices.written().len;
+    const budget_unit = if (budget.characters) "characters" else "bytes";
     if (catalog_shortened > 0) {
-        try notices.writer.print("[context] skill catalog shortened {d} descriptions: effective={d} {s} source={s}\n", .{
-            catalog_shortened, budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
+        try notices.writer.print("{d} skill description{s} shortened to fit ", .{
+            catalog_shortened, if (catalog_shortened == 1) " was" else "s were",
         });
+        try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
+        try notices.writer.writeByte('\n');
     }
     if (retained < skills.len) {
         const omitted = skills[retained..];
         const shown = @min(omitted.len, catalog_notice_name_count);
-        try notices.writer.print("[context] skill catalog omitted {d} entries (", .{omitted.len});
+        try notices.writer.print("{d} skill{s} left out of the list for the model (", .{
+            omitted.len, if (omitted.len == 1) " was" else "s were",
+        });
         for (omitted[0..shown], 0..) |skill, index| {
             if (index > 0) try notices.writer.writeAll(", ");
             try writeBoundedSkillName(alloc, &notices.writer, skill.name);
         }
         if (shown < omitted.len) try notices.writer.print(", +{d} more", .{omitted.len - shown});
-        try notices.writer.print("): effective={d} {s} source={s}\n", .{
-            budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
-        });
+        try notices.writer.writeAll(") to fit ");
+        try context_limits.writeLimit(&notices.writer, .skill_catalog_bytes, budget.limit, budget_unit, limits.skill_catalog_bytes.source);
+        try notices.writer.writeByte('\n');
     }
     const notice = if (notices.written().len > 0) try notices.toOwnedSlice() else null;
     return .{
         .text = text,
         .notice = notice,
+        .description_notice_bytes = description_notice_bytes,
         .locations = .{ .namespace = namespace, .roots = owned_roots, .skills = skills },
     };
 }
@@ -3396,18 +3815,20 @@ fn renderSkillPrompt(
 /// fit `skill_catalog_bytes`, as the skill catalog reports its own.
 pub fn writeListShortened(w: *std.Io.Writer, limits: context_limits.Values, context_window: ?u32) std.Io.Writer.Error!void {
     const budget = SkillPromptBudget.resolve(limits.skill_catalog_bytes, context_window);
-    try w.print("[context] toolbox menu shortened to fit skill_catalog_bytes: effective={d} {s} source={s}\n", .{
-        budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source.label(),
-    });
+    try w.writeAll("The list of skills and tools for the model was cut to fit ");
+    try context_limits.writeLimit(w, .skill_catalog_bytes, budget.limit, if (budget.characters) "characters" else "bytes", limits.skill_catalog_bytes.source);
+    try w.writeByte('\n');
 }
 
 /// The notice that `count` skill descriptions were cut to
 /// `skill_description_bytes`, for the skill catalog and the toolbox menu.
 pub fn writeDescriptionsShortened(w: *std.Io.Writer, count: usize, limits: context_limits.Values) std.Io.Writer.Error!void {
-    try w.print("[context] skill descriptions shortened: {d}; source={s}\n", .{ count, limits.skill_description_bytes.source.label() });
+    try w.print("{d} skill description{s} cut to the skill_description_bytes limit {s}\n", .{
+        count, if (count == 1) " was" else "s were", limits.skill_description_bytes.source.phrase(),
+    });
 }
 
-pub const LimitedDescription = struct {
+const LimitedDescription = struct {
     /// Owned by the caller.
     text: []u8,
     /// True when the limit cut the description.
@@ -3421,14 +3842,14 @@ pub const LimitedDescription = struct {
 /// encoded bytes, so its encoding is the catalog's.
 pub fn limitedSkillDescription(alloc: Allocator, description: []const u8, limits: context_limits.Values) !LimitedDescription {
     const safe = try tool_result_limits.prepareSanitizedOutput(alloc, description);
-    defer alloc.free(safe);
+    defer mem_utils.free(alloc, safe);
     if (limits.skill_description_bytes.source == .compiled_default) {
         const cut = catalogDescriptionCut(safe, context_limits.catalog_skill_description_characters);
         if (!cut.shortened) return .{ .text = try alloc.dupe(u8, safe), .limited = false };
         return .{ .text = try std.mem.concat(alloc, u8, &.{ safe[0..cut.end], description_cut_marker }), .limited = true };
     }
     var encoded: std.Io.Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
+    defer mem_utils.deinit_writer_allocating(&encoded);
     const observed = try writeBoundedEncodedScalar(alloc, &encoded.writer, safe, limits.skill_description_bytes.effectiveBytes());
     return .{
         .text = try model_context_encoding.decodeScalarAlloc(alloc, encoded.written()),
@@ -3492,6 +3913,17 @@ test "a menu description ends at a whole word and marks the cut, as the catalog'
     try std.testing.expect(std.mem.find(u8, catalog.text, cut.text) != null);
 }
 
+test "the catalog's cut ends a word at a line break as at a space" {
+    // The last whole word before the cut ends at a line break.
+    const before_break = catalogDescriptionCut("alpha beta\ngamma delta epsilon", 18);
+    try std.testing.expect(before_break.shortened);
+    try std.testing.expectEqual(@as(usize, 10), before_break.end);
+    // The cut falls right on a line break, so the word before it is whole.
+    const on_break = catalogDescriptionCut("alpha beta gamma\ndelta", 19);
+    try std.testing.expect(on_break.shortened);
+    try std.testing.expectEqual(@as(usize, 16), on_break.end);
+}
+
 /// Ends a description the catalog shortened, as `writeBoundedSkillName` ends
 /// a shortened name.
 const description_cut_marker = "...";
@@ -3513,12 +3945,13 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
     if (whole == text.len) return .{ .end = whole, .shortened = false };
     const room = skillDescriptionPrefix(text, max_characters - description_cut_marker.len);
     var end = room;
-    if (text[room] != ' ') {
-        if (std.mem.findScalarLast(u8, text[0..room], ' ')) |space| {
+    // A line break in a block description ends a word as a space does.
+    if (!std.ascii.isWhitespace(text[room])) {
+        if (std.mem.findLastAny(u8, text[0..room], &std.ascii.whitespace)) |space| {
             if (space >= room / 2) end = space;
         }
     }
-    return .{ .end = std.mem.trimEnd(u8, text[0..end], " ,;:").len, .shortened = true };
+    return .{ .end = std.mem.trimEnd(u8, text[0..end], ",;:" ++ std.ascii.whitespace).len, .shortened = true };
 }
 
 fn skillDescriptionPrefix(text: []const u8, max_characters: usize) usize {
@@ -3545,7 +3978,7 @@ fn writeBoundedSkillName(alloc: Allocator, writer: *std.Io.Writer, name: []const
 
 fn writeBoundedEncodedScalar(alloc: Allocator, writer: *std.Io.Writer, value: []const u8, max_bytes: usize) !usize {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
+    defer mem_utils.deinit_writer_allocating(&encoded);
     try model_context_encoding.writeScalar(&encoded.writer, value);
     const observed = encoded.written().len;
     var prefix_len = context_limits.utf8PrefixLength(encoded.written(), max_bytes);
@@ -3559,22 +3992,23 @@ fn writeBoundedEncodedScalar(alloc: Allocator, writer: *std.Io.Writer, value: []
 }
 
 pub fn freeSkill(alloc: Allocator, skill: Skill) void {
-    alloc.free(skill.name);
-    alloc.free(skill.description);
-    alloc.free(skill.path);
-    if (skill.read_authority) |read_authority| alloc.free(read_authority);
+    mem_utils.free(alloc, skill.name);
+    mem_utils.free(alloc, skill.description);
+    mem_utils.free(alloc, skill.path);
+    if (skill.read_authority) |read_authority| mem_utils.free(alloc, read_authority);
+    if (skill.root_read_authority) |root_read_authority| mem_utils.free(alloc, root_read_authority);
 }
 
 pub fn freeSkills(alloc: Allocator, skills: []Skill) void {
     for (skills) |skill| freeSkill(alloc, skill);
     if (skills.len == 0) return;
-    alloc.free(skills);
+    mem_utils.free(alloc, skills);
 }
 
 pub fn freeSkillDiagnostics(alloc: Allocator, diagnostics: []SkillDiagnostic) void {
-    for (diagnostics) |diagnostic| alloc.free(diagnostic.path);
+    for (diagnostics) |diagnostic| mem_utils.free(alloc, diagnostic.path);
     if (diagnostics.len == 0) return;
-    alloc.free(diagnostics);
+    mem_utils.free(alloc, diagnostics);
 }
 
 fn staticSkill(name: []const u8, description: []const u8, source: SkillSource) Skill {
@@ -3589,7 +4023,7 @@ fn staticSkill(name: []const u8, description: []const u8, source: SkillSource) S
 test "skill name completion returns the first canonical prefix suffix" {
     const skills = [_]Skill{
         staticSkill("managed-menu", "", .global_fx),
-        staticSkill("manual-review", "", .workspace_shared),
+        staticSkill("manual-review", "", .workspace_fx),
     };
 
     const completion = firstSkillNameCompletion(&skills, "MAN").?;
@@ -3611,13 +4045,11 @@ test "skill name completion ignores empty exact and metadata-only matches" {
 }
 
 const test_workspace_roots = [_]skill_contract.RootSpec{
-    .{ .source = .workspace_shared, .path = "skills" },
-    .{ .source = .workspace_codex, .path = ".codex/skills" },
+    .{ .source = .workspace_fx, .path = ".fx/skills" },
     .{ .source = .workspace_agents, .path = ".agents/skills" },
 };
 
 const test_global_roots = [_]skill_contract.RootSpec{
-    .{ .source = .global_codex, .path = ".codex/skills" },
     .{ .source = .global_agents, .path = ".agents/skills" },
 };
 
@@ -3663,44 +4095,36 @@ test "skill discovery bounds near-emergency valid metadata" {
     try std.testing.expectEqual(SkillDiagnosticCause.oversized, discovery.diagnostics[0].cause);
 }
 
-test "skill group labels distinguish managed workspace and compatibility roots" {
-    try std.testing.expectEqualStrings("Managed installs", skillGroupLabel(.global_fx));
-    try std.testing.expectEqualStrings("Workspace skills", skillGroupLabel(.workspace_shared));
-    try std.testing.expectEqualStrings("Compatibility roots", skillGroupLabel(.workspace_agents));
-    try std.testing.expectEqualStrings("Compatibility roots", skillGroupLabel(.global_claude));
-    try std.testing.expectEqualStrings("Compatibility roots", skillGroupLabel(.global_codex));
-}
-
 test "skill display source is present only for ambiguous names" {
     const skills = [_]Skill{
         staticSkill("review", "managed skill", .global_fx),
-        staticSkill("review", "workspace skill", .workspace_shared),
-        staticSkill("deploy", "workspace skill", .workspace_shared),
+        staticSkill("review", "workspace skill", .workspace_fx),
+        staticSkill("deploy", "workspace skill", .workspace_fx),
     };
 
     try std.testing.expectEqual(SkillSource.global_fx, skillDisplaySource(&skills, skills[0]).?);
-    try std.testing.expectEqual(SkillSource.workspace_shared, skillDisplaySource(&skills, skills[1]).?);
+    try std.testing.expectEqual(SkillSource.workspace_fx, skillDisplaySource(&skills, skills[1]).?);
     try std.testing.expectEqual(@as(?SkillSource, null), skillDisplaySource(&skills, skills[2]));
 }
 
 test "skill menu display order groups by source without copying inventory" {
     const skills = [_]Skill{
         staticSkill("compat", "compatibility skill", .global_agents),
-        staticSkill("workspace", "workspace skill", .workspace_shared),
+        staticSkill("workspace", "workspace skill", .workspace_fx),
         staticSkill("managed", "managed skill", .global_fx),
     };
 
-    try std.testing.expectEqualStrings("managed", skillMenuSkillAt(&skills, .all, 0).?.name);
-    try std.testing.expectEqualStrings("workspace", skillMenuSkillAt(&skills, .all, 1).?.name);
-    try std.testing.expectEqualStrings("compat", skillMenuSkillAt(&skills, .all, 2).?.name);
-    try std.testing.expectEqualStrings("compat", skillMenuSkillAt(&skills, .agents, 0).?.name);
-    try std.testing.expect(skillMenuSkillAt(&skills, .codex, 0) == null);
+    try std.testing.expectEqualStrings("managed", skillMenuSkillAtQuery(&skills, .all, "", 0).?.name);
+    try std.testing.expectEqualStrings("workspace", skillMenuSkillAtQuery(&skills, .all, "", 1).?.name);
+    try std.testing.expectEqualStrings("compat", skillMenuSkillAtQuery(&skills, .all, "", 2).?.name);
+    try std.testing.expectEqualStrings("compat", skillMenuSkillAtQuery(&skills, .agents, "", 0).?.name);
+    try std.testing.expect(skillMenuSkillAtQuery(&skills, .agents, "", 1) == null);
 }
 
 test "skill menu query view preserves grouped display and actual indexes" {
     const skills = [_]Skill{
         staticSkill("review", "compatibility skill", .global_agents),
-        staticSkill("review", "workspace skill", .workspace_shared),
+        staticSkill("review", "workspace skill", .workspace_fx),
         staticSkill("review", "managed skill", .global_fx),
         staticSkill("deploy", "managed skill", .global_fx),
     };
@@ -3719,7 +4143,7 @@ test "skill menu query ranks name matches before metadata matches" {
         staticSkill("metadata-first", "zig workflow", .global_fx),
         staticSkill("contains-zig-name", "compatibility skill", .global_agents),
         staticSkill("zig-best-practices", "compatibility skill", .global_agents),
-        staticSkill("workspace-zig-name", "workspace skill", .workspace_shared),
+        staticSkill("workspace-zig-name", "workspace skill", .workspace_fx),
     };
 
     try std.testing.expectEqual(@as(usize, 4), skillMenuFilterQueryCount(&skills, .all, "zig"));
@@ -3735,21 +4159,23 @@ test "skill menu index materializes and reuses one stable query snapshot" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
         .{ .name = "zig-best-practices", .description = "Zig guidance", .path = "/skills/zig", .source = .global_fx },
-        .{ .name = "pure-core", .description = "Functional core", .path = "/skills/pure", .source = .global_codex },
+        .{ .name = "pure-core", .description = "Functional core", .path = "/skills/pure", .source = .global_agents },
         .{ .name = "zig-review", .description = "Review Zig", .path = "/skills/review", .source = .workspace_agents },
     };
 
     var index: SkillMenuIndex = .{};
     defer index.deinit(alloc);
 
-    try index.rebuild(alloc, &skills, .all, "zig");
+    try index.actual_indices.ensureTotalCapacity(alloc, skills.len);
+    index.rebuildAssumeCapacity(&skills, .all, "zig");
     try std.testing.expectEqual(@as(usize, 2), index.count());
     try std.testing.expectEqualStrings("zig-best-practices", index.skillAt(&skills, 0).?.name);
     try std.testing.expectEqualStrings("zig-review", index.skillAt(&skills, 1).?.name);
     const retained_ptr = index.actual_indices.items.ptr;
     const retained_capacity = index.actual_indices.capacity;
 
-    try index.rebuild(alloc, &skills, .all, "core");
+    try index.actual_indices.ensureTotalCapacity(alloc, skills.len);
+    index.rebuildAssumeCapacity(&skills, .all, "core");
     try std.testing.expectEqual(@as(usize, 1), index.count());
     try std.testing.expectEqualStrings("pure-core", index.skillAt(&skills, 0).?.name);
     try std.testing.expectEqual(retained_ptr, index.actual_indices.items.ptr);
@@ -3760,7 +4186,7 @@ test "skill runtime keeps menu count selection and query on one index" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
         .{ .name = "zig-best-practices", .description = "Zig guidance", .path = "/skills/zig", .source = .global_fx },
-        .{ .name = "pure-core", .description = "Functional core", .path = "/skills/pure", .source = .global_codex },
+        .{ .name = "pure-core", .description = "Functional core", .path = "/skills/pure", .source = .global_agents },
         .{ .name = "zig-review", .description = "Review Zig", .path = "/skills/review", .source = .workspace_agents },
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
@@ -3769,14 +4195,15 @@ test "skill runtime keeps menu count selection and query on one index" {
         runtime.deinit(alloc);
     }
 
-    try runtime.prepareMenuIndex(alloc);
-    runtime.openMenu();
-    try std.testing.expectEqual(@as(usize, 3), runtime.menuItemCount());
-    try std.testing.expectEqualStrings("zig-best-practices", runtime.selectedMenuSkill().?.name);
+    try runtime.menu_index.actual_indices.ensureTotalCapacity(alloc, runtime.items.len);
+    runtime.rebuildPreparedMenuIndex("");
+    runtime.openMenu("");
+    try std.testing.expectEqual(@as(usize, 3), runtime.menuItemCount(""));
+    try std.testing.expectEqualStrings("zig-best-practices", runtime.selectedMenuSkill("").?.name);
 
-    runtime.setMenuQuery(alloc, "core");
-    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount());
-    try std.testing.expectEqualStrings("pure-core", runtime.selectedMenuSkill().?.name);
+    runtime.menuTextChanged("core");
+    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount("core"));
+    try std.testing.expectEqualStrings("pure-core", runtime.selectedMenuSkill("core").?.name);
     try std.testing.expectEqualSlices(u32, &.{1}, runtime.menu_index.actual_indices.items);
 }
 
@@ -3784,7 +4211,7 @@ test "skill menu query navigation and close stay allocation free for ten thousan
     const alloc = testing_allocator.no_resize;
     const skills = [_]Skill{
         .{ .name = "alpha", .description = "first", .path = "/skills/alpha", .source = .global_fx },
-        .{ .name = "beta", .description = "second", .path = "/skills/beta", .source = .global_codex },
+        .{ .name = "beta", .description = "second", .path = "/skills/beta", .source = .global_agents },
         .{ .name = "gamma", .description = "third", .path = "/skills/gamma", .source = .workspace_agents },
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
@@ -3792,17 +4219,15 @@ test "skill menu query navigation and close stay allocation free for ten thousan
         runtime.items = &.{};
         runtime.deinit(alloc);
     }
-    try runtime.prepareMenuIndex(alloc);
-    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try runtime.menu_index.actual_indices.ensureTotalCapacity(alloc, runtime.items.len);
+    runtime.rebuildPreparedMenuIndex("");
 
     for (0..10_000) |cycle| {
-        runtime.openMenu();
-        runtime.setMenuQuery(
-            failing.allocator(),
-            if (cycle & 1 == 0) "a" else "",
-        );
-        _ = runtime.moveMenuSelection(1);
-        _ = runtime.moveMenuSourceFilter(1);
+        const text = if (cycle & 1 == 0) "a" else "";
+        runtime.openMenu("");
+        runtime.menuTextChanged(text);
+        _ = runtime.moveMenuSelectionVisibleRows(text, 1, skill_menu_max_visible_rows);
+        _ = runtime.moveMenuSourceFilter(text, 1);
         runtime.closeMenu();
     }
 }
@@ -3825,7 +4250,8 @@ test "skill runtime replacement preserves the active catalog when index allocati
         runtime.dir = &.{};
         runtime.deinit(alloc);
     }
-    try runtime.prepareMenuIndex(alloc);
+    try runtime.menu_index.actual_indices.ensureTotalCapacity(alloc, runtime.items.len);
+    runtime.rebuildPreparedMenuIndex("");
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
@@ -3880,11 +4306,51 @@ test "skill catalog lease keeps one retired generation alive until release" {
 
     try std.testing.expectEqualStrings("first", lease.items[0].name);
     try std.testing.expectEqualStrings("second", runtime.items[0].name);
-    try std.testing.expect(runtime.retired_catalog != null);
+    try std.testing.expectEqual(@as(usize, 1), runtime.retired_catalogs.items.len);
     lease.deinit();
     lease_owned = false;
-    runtime.reapRetiredCatalog();
-    try std.testing.expect(runtime.retired_catalog == null);
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+}
+
+test "replaced skill catalogs go one at a time as the turns that lease them end" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime{};
+    defer runtime.deinit(alloc);
+    try replaceWithOneSkillForTest(&runtime, alloc, "first");
+    var first_turn = runtime.acquireCatalog();
+    var first_turn_owned = true;
+    defer if (first_turn_owned) first_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "second");
+    var second_turn = runtime.acquireCatalog();
+    var second_turn_owned = true;
+    defer if (second_turn_owned) second_turn.deinit();
+    try replaceWithOneSkillForTest(&runtime, alloc, "third");
+    try std.testing.expectEqual(@as(usize, 2), runtime.retired_catalogs.items.len);
+
+    first_turn.deinit();
+    first_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 1), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("second", runtime.retired_catalogs.items[0].catalog.skills[0].name);
+    try std.testing.expectEqualStrings("second", second_turn.items[0].name);
+
+    second_turn.deinit();
+    second_turn_owned = false;
+    runtime.reapRetiredCatalogs();
+    try std.testing.expectEqual(@as(usize, 0), runtime.retired_catalogs.items.len);
+    try std.testing.expectEqualStrings("third", runtime.items[0].name);
+}
+
+fn replaceWithOneSkillForTest(runtime: *Runtime, alloc: Allocator, name: []const u8) !void {
+    const skills = try alloc.alloc(Skill, 1);
+    skills[0] = .{
+        .name = try alloc.dupe(u8, name),
+        .description = try alloc.dupe(u8, name),
+        .path = try alloc.dupe(u8, "/skills/one"),
+        .source = .global_fx,
+    };
+    try runtime.replaceLoaded(alloc, try alloc.dupe(u8, "/skills"), skills, &.{});
 }
 
 test "skill refresh publishes one generation and coalesces one latest request" {
@@ -3937,6 +4403,612 @@ test "skill refresh publishes one generation and coalesces one latest request" {
     _ = try runtime.requestRefresh(alloc, home, home, policy);
     try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
     try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+test "skill refresh reports links added to a clean managed root without following them, and forgets them once removed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/.fx/skills/real-one/SKILL.md", "---\nname: real-one\ndescription: real\n---\nbody\n");
+    try writeTempFile(&tmp, "home/src/orc-worker/SKILL.md", "---\nname: orc-worker\ndescription: linked\n---\nbody\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+
+    // The folder's old mtime goes back after the links land, as on a file
+    // system with coarse timestamps, so only the candidate digest sees them.
+    const before = try tmp.dir.statFile(io_mod.getIo(), "home/.fx/skills", .{});
+    try createTempSymlinkOrSkip(&tmp, "../../src/orc-worker", "home/.fx/skills/orc-worker");
+    try createTempSymlinkOrSkip(&tmp, "../../src/missing", "home/.fx/skills/dangling");
+    try tmp.dir.setTimestamps(io_mod.getIo(), "home/.fx/skills", .{ .modify_timestamp = .{ .new = before.mtime } });
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("real-one", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 2), runtime.diagnostics.len);
+    const dangling_path = try std.Io.Dir.path.join(alloc, &.{ managed, "dangling" });
+    defer alloc.free(dangling_path);
+    const linked_path = try std.Io.Dir.path.join(alloc, &.{ managed, "orc-worker" });
+    defer alloc.free(linked_path);
+    try std.testing.expectEqualStrings(dangling_path, runtime.diagnostics[0].path);
+    try std.testing.expectEqualStrings(linked_path, runtime.diagnostics[1].path);
+    for (runtime.diagnostics) |diagnostic| {
+        try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, diagnostic.cause);
+    }
+
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/orc-worker");
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/skills/dangling");
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+}
+
+test "a prompt being written starts one draft refresh while no agent works, and an empty composer forgets it" {
+    var runtime = Runtime{};
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+    runtime.noteDraftRefresh(7);
+    try std.testing.expect(!runtime.draftRefreshWanted(true, false));
+    try std.testing.expect(!runtime.draftRefreshWanted(true, true));
+    try std.testing.expectEqual(@as(?u64, 7), runtime.draft_refresh_generation);
+
+    try std.testing.expect(!runtime.draftRefreshWanted(false, false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a turn's end forgets the draft refresh, so the next one reads what the turn changed" {
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(3);
+    runtime.forgetDraftRefresh();
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+    try std.testing.expect(runtime.draftRefreshWanted(true, false));
+}
+
+test "a sent prompt takes the draft refresh once, unless an agent works or the refresh failed" {
+    var runtime = Runtime{};
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(4);
+    try std.testing.expectEqual(@as(?u64, 4), runtime.takeDraftRefresh(false));
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // An agent that works may change a skill after the refresh read it.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(true));
+    try std.testing.expectEqual(@as(?u64, null), runtime.draft_refresh_generation);
+
+    runtime.noteDraftRefresh(6);
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    // One still running is the prompt's to wait on.
+    runtime.noteDraftRefresh(8);
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(8));
+    try std.testing.expectEqual(@as(?u64, 8), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for after the draft refresh began makes the sent prompt ask for its own" {
+    const alloc = std.testing.allocator;
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+    var runtime = Runtime{};
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    // Such as the refresh that `/skills create` asks for once it changed a skill.
+    _ = try runtime.requestRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    runtime.noteDraftRefresh(try runtime.requestRefresh(alloc, "/tmp", null, policy));
+    _ = try runtime.requestWorkspaceRefresh(alloc, "/tmp", null, policy);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+test "a refresh asked for whose scan cannot start still forgets the draft refresh" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    defer resetRefreshStartFailureForTest();
+
+    runtime.noteDraftRefresh(3);
+    failNextRefreshStartForTest();
+    try std.testing.expectError(error.SystemResources, runtime.requestRefresh(alloc, home, home, test_root_policy));
+    try std.testing.expect(!runtime.refreshActive());
+    // The prompt sent next asks for a refresh of its own, not the one from before the request.
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+/// How the scan that `finishedRefreshForTest` hands over ended.
+const FinishedScanForTest = enum { failed, unchanged };
+
+/// Tests only: hands `runtime` a refresh of `generation` whose scan already
+/// ended as `outcome` says, for `pollRefresh` to take as a real scan's result.
+/// The poll frees it.
+fn finishedRefreshForTest(runtime: *Runtime, alloc: Allocator, home: []const u8, generation: u64, outcome: FinishedScanForTest) !void {
+    std.debug.assert(runtime.refresh_task == null);
+    var base_catalog = runtime.acquireCatalog();
+    errdefer base_catalog.deinit();
+    const task = try CatalogRefreshTask.create(alloc, home, home, runtime.dir, test_root_policy, generation, base_catalog);
+    switch (outcome) {
+        .failed => task.failure = error.AccessDenied,
+        .unchanged => task.unchanged = true,
+    }
+    task.done.store(true, .release);
+    task.done_event.set(io_mod.getIo());
+    runtime.refresh_task = task;
+}
+
+test "two scans that fail in a row answer both prompts at once, and a later scan makes every generation current" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const first = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, first, .failed);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    const second = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, second, .failed);
+    try std.testing.expectEqual(RefreshCompletion.failed, try runtime.pollRefresh(alloc, home, test_root_policy));
+    // A prompt that waited on the first scan reads it failed, also after the second one failed.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(first));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(second));
+    runtime.noteDraftRefresh(first);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+
+    const third = runtime.nextGeneration();
+    try finishedRefreshForTest(&runtime, alloc, home, third, .unchanged);
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try runtime.pollRefresh(alloc, home, test_root_policy));
+    for ([_]u64{ first, second, third }) |generation| {
+        try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(generation));
+    }
+    // A generation no scan read yet still waits for one.
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(runtime.nextGeneration()));
+}
+
+test "a generation reads failed once any scan as new as it failed, also when a newer one failed after it" {
+    var runtime = Runtime{ .next_refresh_generation = 6, .fresh_through_generation = 4 };
+    runtime.newest_failed_generation = 6;
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(4));
+    // Its own scan failed, and a newer one failed before anyone read it.
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(5));
+    try std.testing.expectEqual(Runtime.GenerationStatus.failed, runtime.generationStatus(6));
+    try std.testing.expectEqual(Runtime.GenerationStatus.pending, runtime.generationStatus(7));
+
+    // So the sent prompt asks for a refresh of its own, and never waits out the limit on one that ended.
+    runtime.noteDraftRefresh(5);
+    try std.testing.expectEqual(@as(?u64, null), runtime.takeDraftRefresh(false));
+}
+
+/// Tests only: whether the active catalog holds a skill named `name`.
+fn hasSkillForTest(runtime: *const Runtime, name: []const u8) bool {
+    for (runtime.items) |skill| {
+        if (std.mem.eql(u8, skill.name, name)) return true;
+    }
+    return false;
+}
+
+/// Tests only: writes one workspace skill named `<folder>-skill` under
+/// `<folder>/skills` and returns the folder's real path. Caller owns it.
+fn writeWorkspaceSkillForTest(alloc: Allocator, tmp: *std.testing.TmpDir, folder: []const u8) ![]u8 {
+    var path_buf: [96]u8 = undefined;
+    var data_buf: [128]u8 = undefined;
+    try writeTempFile(
+        tmp,
+        try std.mem.print(&path_buf, "{s}/.fx/skills/{s}-skill/SKILL.md", .{ folder, folder }),
+        try std.mem.print(&data_buf, "---\nname: {s}-skill\ndescription: A workspace skill.\n---\nbody\n", .{folder}),
+    );
+    return io_mod.dirRealpathAlloc(alloc, tmp.dir, folder);
+}
+
+test "a refresh whose adoption fails keeps its result, and the next poll adopts it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try writeWorkspaceSkillForTest(alloc, &tmp, "kept");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    runtime.joinRefreshForTest();
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runtime.pollRefresh(failing.allocator(), workspace, test_root_policy));
+    try std.testing.expect(runtime.refreshActive());
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, workspace, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "kept-skill"));
+}
+
+test "a queued refresh whose thread cannot start stays queued, and the next wait loads its folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const rebound = try writeWorkspaceSkillForTest(alloc, &tmp, "rebound");
+    defer alloc.free(rebound);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    defer resetRefreshStartFailureForTest();
+
+    _ = try runtime.requestRefresh(alloc, launch, home, test_root_policy);
+    // The rebound folder's load waits behind the launch folder's.
+    _ = try runtime.requestRefresh(alloc, rebound, home, test_root_policy);
+    runtime.joinRefreshForTest();
+    failNextRefreshStartForTest();
+    try std.testing.expectError(error.SystemResources, runtime.pollRefresh(alloc, rebound, test_root_policy));
+    try std.testing.expect(runtime.refreshActive());
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.awaitRefresh(alloc, rebound, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "rebound-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "launch-skill"));
+}
+
+test "a workspace refresh asked for while a scan runs is scanned next on that scan's thread, newest folder first" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const first = try writeWorkspaceSkillForTest(alloc, &tmp, "first");
+    defer alloc.free(first);
+    const second = try writeWorkspaceSkillForTest(alloc, &tmp, "second");
+    defer alloc.free(second);
+    const third = try writeWorkspaceSkillForTest(alloc, &tmp, "third");
+    defer alloc.free(third);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, first, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, second, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, third, home, test_root_policy);
+    slow.release();
+    // No poll runs while the scans do: the scan's own thread moves on.
+    runtime.joinRefreshForTest();
+    try std.testing.expectEqualStrings(third, runtime.refreshRootForTest().?);
+    try std.testing.expectEqual(@as(usize, 0), runtime.items.len);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, third, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "third-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "first-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "second-skill"));
+
+    // A finished scan that nobody took gives way to a newer folder's at once.
+    _ = try runtime.requestWorkspaceRefresh(alloc, first, home, test_root_policy);
+    runtime.joinRefreshForTest();
+    _ = try runtime.requestWorkspaceRefresh(alloc, second, home, test_root_policy);
+    runtime.joinRefreshForTest();
+    try std.testing.expectEqualStrings(second, runtime.refreshRootForTest().?);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, second, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "second-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "first-skill"));
+}
+
+test "a rebind back to the folder a scan still reads keeps that scan, and reads the folder once" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    try std.testing.expectEqual(@as(u32, 1), slow.holds.load(.acquire));
+    try std.testing.expectEqualStrings(launch, runtime.refreshRootForTest().?);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try runtime.pollRefresh(alloc, launch, test_root_policy));
+    try std.testing.expect(hasSkillForTest(&runtime, "launch-skill"));
+    try std.testing.expect(!hasSkillForTest(&runtime, "other-skill"));
+}
+
+test "a rebind back to the folder a scan reads traces the queued folder it drops" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "skills-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    const dropped = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    const kept = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    const trace = try tmp.dir.readFileAlloc(io, "home/skills-trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const want = try alloc.print("refresh dropped reason=returned_to_active_folder dropped_generation={d} kept_generation={d}", .{ dropped, kept });
+    defer alloc.free(want);
+    try std.testing.expect(std.mem.find(u8, trace, want) != null);
+}
+
+test "deinit while a folder waits behind a held scan stops the scan and frees both" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+    defer alloc.free(launch);
+    const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+    defer alloc.free(other);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    // The directory answers only once `deinit` has asked the scan to stop,
+    // so the other folder still waits behind it when `deinit` begins.
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    _ = try runtime.requestWorkspaceRefresh(alloc, launch, home, test_root_policy);
+    _ = try runtime.requestWorkspaceRefresh(alloc, other, home, test_root_policy);
+    // The launch folder's scan is held in its discovery before `deinit`
+    // begins; a scan that has not started yet would end at once instead. A
+    // scan that ends without the hold ends the wait too, and fails below.
+    const task = runtime.refresh_task.?;
+    while (slow.holds.load(.acquire) == 0 and !task.done.load(.acquire)) std.atomic.spinLoopHint();
+    runtime.deinit(alloc);
+    freed = true;
+    try std.testing.expect(!slow.timed_out.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), slow.holds.load(.acquire));
+}
+
+/// Tests only: a home with a managed skills folder, three project folders,
+/// and the `skills` trace, all in one tmp dir, for the refresh drop tests.
+const RefreshTraceFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    managed: []u8,
+    launch: []u8,
+    other: []u8,
+    third: []u8,
+
+    fn init(alloc: Allocator) !RefreshTraceFixture {
+        const io = io_mod.getIo();
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "home/.fx/skills");
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        errdefer alloc.free(home);
+        const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+        errdefer alloc.free(managed);
+        const launch = try writeWorkspaceSkillForTest(alloc, &tmp, "launch");
+        errdefer alloc.free(launch);
+        const other = try writeWorkspaceSkillForTest(alloc, &tmp, "other");
+        errdefer alloc.free(other);
+        const third = try writeWorkspaceSkillForTest(alloc, &tmp, "third");
+        errdefer alloc.free(third);
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "skills-trace.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "skills");
+        return .{ .tmp = tmp, .home = home, .managed = managed, .launch = launch, .other = other, .third = third };
+    }
+
+    fn deinit(self: *RefreshTraceFixture, alloc: Allocator) void {
+        debug_trace.resetForTest();
+        for ([_][]u8{ self.home, self.managed, self.launch, self.other, self.third }) |path| alloc.free(path);
+        self.tmp.cleanup();
+    }
+
+    /// Fails unless the trace has the line that `fmt` and `args` give.
+    fn expectLine(self: *RefreshTraceFixture, alloc: Allocator, comptime fmt: []const u8, args: anytype) !void {
+        const trace = try self.tmp.dir.readFileAlloc(io_mod.getIo(), "home/skills-trace.log", alloc, .limited(1 << 20));
+        defer alloc.free(trace);
+        const want = try alloc.print(fmt, args);
+        defer alloc.free(want);
+        try std.testing.expect(std.mem.find(u8, trace, want) != null);
+    }
+};
+
+test "a newer folder queued behind a held scan traces the queued folder and the scan it replaces" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    defer runtime.deinit(alloc);
+    // Runs before `runtime.deinit`, which ends a scan the directory still holds.
+    defer slow.release();
+
+    const scanned = try runtime.requestWorkspaceRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestWorkspaceRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    const newest = try runtime.requestWorkspaceRefresh(alloc, fixture.third, fixture.home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ queued, newest });
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ scanned, newest });
+}
+
+test "a rebound folder traces the finished scan and the queued load that it replaces" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{};
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    defer runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    // A load asked for while a scan runs waits as `refresh_pending`.
+    const queued = try runtime.requestRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    slow.release();
+    runtime.joinRefreshForTest();
+    const newest = try runtime.requestWorkspaceRefresh(alloc, fixture.third, fixture.home, test_root_policy);
+    runtime.joinRefreshForTest();
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ scanned, newest });
+    try fixture.expectLine(alloc, "refresh dropped reason=rebound dropped_generation={d} kept_generation={d}", .{ queued, newest });
+}
+
+test "deinit traces the scan it stops and the folder queued behind it" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestWorkspaceRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestWorkspaceRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    const task = runtime.refresh_task.?;
+    while (slow.holds.load(.acquire) == 0 and !task.done.load(.acquire)) std.atomic.spinLoopHint();
+    runtime.deinit(alloc);
+    freed = true;
+    try fixture.expectLine(alloc, "refresh scan ended generation={d} outcome=cancelled", .{scanned});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{queued});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{scanned});
+}
+
+test "deinit traces a refresh that waits behind a running scan" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try RefreshTraceFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var slow: SlowDiscovery = .{ .release_on_cancel = true };
+    slow.install();
+    defer SlowDiscovery.uninstall();
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, fixture.managed) };
+    var freed = false;
+    defer if (!freed) runtime.deinit(alloc);
+    defer slow.release();
+
+    const scanned = try runtime.requestRefresh(alloc, fixture.launch, fixture.home, test_root_policy);
+    const queued = try runtime.requestRefresh(alloc, fixture.other, fixture.home, test_root_policy);
+    runtime.deinit(alloc);
+    freed = true;
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{queued});
+    try fixture.expectLine(alloc, "refresh dropped reason=cancelled dropped_generation={d} kept_generation=null", .{scanned});
+}
+
+test "a skill refresh takes over while turns still hold two older catalogs" {
+    // Each turn leases the catalog it started with until it ends, and long
+    // subagent turns can hold two older generations at once. A prompt waits
+    // for its refresh, so the refresh must not wait for those turns.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "home/.fx/skills/one/SKILL.md", "---\nname: one\ndescription: first\n---\nbody\n");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+    const policy: skill_contract.RootPolicy = .{ .managed_root_source = .global_fx };
+
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expect(try waitForAdoptedRefreshForTest(&runtime, alloc, home, policy));
+    var first_turn = runtime.acquireCatalog();
+    defer first_turn.deinit();
+
+    try writeTempFile(&tmp, "home/.fx/skills/two/SKILL.md", "---\nname: two\ndescription: second\n---\nbody\n");
+    _ = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    var second_turn = runtime.acquireCatalog();
+    defer second_turn.deinit();
+
+    try writeTempFile(&tmp, "home/.fx/skills/three/SKILL.md", "---\nname: three\ndescription: third\n---\nbody\n");
+    const prompt_generation = try runtime.requestRefresh(alloc, home, home, policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, home, policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(prompt_generation));
+    try std.testing.expectEqual(@as(usize, 3), runtime.items.len);
+
+    // Each turn still reads the catalog it started with.
+    try std.testing.expectEqual(@as(usize, 1), first_turn.items.len);
+    try std.testing.expectEqual(@as(usize, 2), second_turn.items.len);
 }
 
 test "an empty launch catalog fills from a refresh before its startup notice is due" {
@@ -3995,7 +5067,7 @@ test "skill menu fills a bounded query range in display order" {
         staticSkill("metadata-first", "zig workflow", .global_fx),
         staticSkill("contains-zig-name", "compatibility skill", .global_agents),
         staticSkill("zig-best-practices", "compatibility skill", .global_agents),
-        staticSkill("workspace-zig-name", "workspace skill", .workspace_shared),
+        staticSkill("workspace-zig-name", "workspace skill", .workspace_fx),
     };
 
     var range: [3]*const Skill = undefined;
@@ -4028,7 +5100,7 @@ test "skill menu fills a bounded query range in display order" {
 test "skill menu empty query and source filters preserve source grouping" {
     const skills = [_]Skill{
         staticSkill("compat", "zig compatibility", .global_agents),
-        staticSkill("workspace", "zig workspace", .workspace_shared),
+        staticSkill("workspace", "zig workspace", .workspace_fx),
         staticSkill("managed", "zig managed", .global_fx),
     };
 
@@ -4039,103 +5111,226 @@ test "skill menu empty query and source filters preserve source grouping" {
     try std.testing.expectEqual(@as(usize, 1), skillMenuFilterQueryCount(&skills, .agents, "zig"));
 }
 
+test "a skill menu move starts from the rows a short terminal draws" {
+    var menu: SkillMenu = .{ .active = true };
+    // Opened on the fifth of ten skills with six rows, the window starts at
+    // 0; three rows draw it from the third. Up stays inside the drawn rows.
+    menu.selected_index = 4;
+    try std.testing.expect(menu.moveVisibleRowsCount(10, -1, 3));
+    try std.testing.expectEqual(@as(usize, 3), menu.selected_index);
+    try std.testing.expectEqual(@as(usize, 2), menu.window_start);
+}
+
+test "skill menu source tabs skip empty sources and stay put when none other has skills" {
+    const skills = [_]Skill{
+        staticSkill("managed", "managed skill", .global_fx),
+        staticSkill("compat", "compatibility skill", .global_agents),
+    };
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    runtime.openMenu("");
+    var seen: [skill_menu_source_filters.len]SkillMenuSourceFilter = undefined;
+    for (&seen) |*filter| {
+        try std.testing.expect(runtime.moveMenuSourceFilter("", 1));
+        filter.* = runtime.menu.source_filter;
+        try std.testing.expect(skillMenuSourceFilterAvailable(&skills, filter.*));
+    }
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, seen[0]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, seen[1]);
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, seen[2]);
+    try std.testing.expect(skillMenuHasOtherSource(&skills, .all));
+
+    const only_fx = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    runtime.items = @constCast(&only_fx);
+    runtime.openMenu("");
+    try std.testing.expect(runtime.moveMenuSourceFilter("", 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, runtime.menu.source_filter);
+    try std.testing.expect(runtime.moveMenuSourceFilter("", 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, runtime.menu.source_filter);
+
+    const none = [_]Skill{};
+    runtime.items = @constCast(&none);
+    runtime.openMenu("");
+    try std.testing.expect(!runtime.moveMenuSourceFilter("", 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.all, runtime.menu.source_filter);
+    try std.testing.expect(!skillMenuHasOtherSource(&none, .all));
+}
+
 test "skill menu opens focuses moves and clamps loaded items" {
     const skills = [_]Skill{
         staticSkill("managed", "managed skill", .global_fx),
-        staticSkill("workspace", "workspace skill", .workspace_shared),
+        staticSkill("workspace", "workspace skill", .workspace_fx),
         staticSkill("compat", "compatibility skill", .global_agents),
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    runtime.openMenu();
+    runtime.openMenu("");
     try std.testing.expect(runtime.menu.active);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     // Up from the top clamps instead of wrapping to the last item.
-    try std.testing.expect(runtime.moveMenuSelection(-1));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", -1, skill_menu_max_visible_rows));
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     // Down past the last item clamps on the last skill.
-    try std.testing.expect(runtime.moveMenuSelection(1));
-    try std.testing.expect(runtime.moveMenuSelection(1));
-    try std.testing.expect(runtime.moveMenuSelection(1));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, skill_menu_max_visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, skill_menu_max_visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, skill_menu_max_visible_rows));
     try std.testing.expectEqual(@as(usize, 2), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill("").?.name);
 
-    try std.testing.expect(runtime.openMenuFocusedByName("workspace"));
-    try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
-    try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
+    try std.testing.expect(runtime.openMenuFocusedByName("workspace", ""));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, runtime.menu.source_filter);
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.selected_index);
+    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill("").?.name);
 
-    try std.testing.expect(runtime.moveMenuSourceFilter(1));
-    try std.testing.expectEqual(SkillMenuSourceFilter.claude, runtime.menu.source_filter);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
-    try std.testing.expect(runtime.moveMenuSourceFilter(-1));
-    try std.testing.expectEqual(SkillMenuSourceFilter.workspace, runtime.menu.source_filter);
-    try std.testing.expectEqualStrings("workspace", runtime.selectedMenuSkill().?.name);
+    try std.testing.expect(runtime.moveMenuSourceFilter("", 1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.agents, runtime.menu.source_filter);
+    try std.testing.expectEqualStrings("compat", runtime.selectedMenuSkill("").?.name);
+    try std.testing.expect(runtime.moveMenuSourceFilter("", -1));
+    try std.testing.expectEqual(SkillMenuSourceFilter.fx, runtime.menu.source_filter);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     runtime.items = runtime.items[0..1];
     runtime.menu.source_filter = .all;
-    runtime.menu.clamp(runtime.items);
+    runtime.menu.clampCount(runtime.menu.filteredItemCount(runtime.items, ""));
     try std.testing.expect(runtime.menu.active);
     try std.testing.expectEqual(@as(usize, 0), runtime.menu.selected_index);
-    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill().?.name);
+    try std.testing.expectEqualStrings("managed", runtime.selectedMenuSkill("").?.name);
 
     runtime.closeMenu();
     try std.testing.expect(!runtime.menu.active);
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
+    try std.testing.expect(runtime.selectedMenuSkill("") == null);
+}
+
+test "a skills menu searches with the whole composer text, past 256 bytes" {
+    const skills = [_]Skill{
+        staticSkill("long-notes", text_utils.repeat("a", 300), .global_fx),
+        staticSkill("short", "short notes", .global_fx),
+    };
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const prefix = text_utils.repeat("a", 256);
+
+    runtime.openMenu(prefix);
+    try std.testing.expectEqual(@as(usize, 1), runtime.menuItemCount(prefix));
+    runtime.menuTextChanged(prefix ++ "zz");
+    try std.testing.expectEqual(@as(usize, 0), runtime.menuItemCount(prefix ++ "zz"));
+    try std.testing.expect(runtime.selectedMenuSkill(prefix ++ "zz") == null);
+
+    // A `$` mention searches with the word after its `$` only.
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $sho rest");
+    runtime.syncMentionMenu("use $sho rest", "use $sho".len);
+    try std.testing.expectEqualStrings("sho", runtime.menu.query("use $sho rest"));
+    try std.testing.expectEqualStrings("short", runtime.selectedMenuSkill("use $sho rest").?.name);
+}
+
+/// Whether the mention menu shows once the composer reads `text` with the
+/// cursor at its end, as `syncMentionMenu` leaves it after an edit.
+fn mentionVisibleAtEnd(runtime: *Runtime, text: []const u8) bool {
+    runtime.syncMentionMenu(text, text.len);
+    return runtime.menuVisible(text);
 }
 
 test "skill menu visibility hides only zero-result mention queries" {
     const skills = [_]Skill{
         staticSkill("managed", "managed skill", .global_fx),
-        staticSkill("workspace", "workspace skill", .workspace_shared),
+        staticSkill("workspace", "workspace skill", .workspace_fx),
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(!runtime.menuVisible(""));
 
-    runtime.openMenuWithQuery(.command, null, "missing");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.command, null, "missing");
+    try std.testing.expect(runtime.menuVisible("missing"));
 
-    runtime.openMenuWithQuery(.dollar, .{ .start = 4, .end = 5 }, "");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
+    try std.testing.expect(runtime.menuVisible("use $"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $missing"));
 
-    runtime.menu.setQuery("missing");
-    try std.testing.expect(!runtime.menuVisible());
-
-    runtime.menu.setQuery("managed");
-    runtime.menu.source_filter = .claude;
-    try std.testing.expect(runtime.selectedMenuSkill() == null);
-    try std.testing.expect(runtime.menuVisible());
+    runtime.menu.source_filter = .agents;
+    runtime.syncMentionMenu("use $managed", "use $managed".len);
+    try std.testing.expect(runtime.selectedMenuSkill("use $managed") == null);
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $managed"));
 
     runtime.closeMenu();
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $managed"));
+}
+
+test "a mention menu's name ends at a cursor inside it, and is the whole name with the cursor at or past its end" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $mantail now";
+    const Case = struct { cursor: usize, query: []const u8 };
+    const cases = [_]Case{
+        .{ .cursor = "use $man".len, .query = "man" },
+        .{ .cursor = "use $".len, .query = "" },
+        .{ .cursor = "use $mantail".len, .query = "mantail" },
+        .{ .cursor = text.len, .query = "mantail" },
+        .{ .cursor = 0, .query = "mantail" },
+    };
+    for (cases) |case| {
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $".len }, text);
+        runtime.syncMentionMenu(text, case.cursor);
+        try std.testing.expectEqualStrings(case.query, runtime.menu.query(text));
+        try std.testing.expectEqual("use $".len + case.query.len, runtime.menu.target.?.end);
+    }
+}
+
+test "a typed $ list closes once the cursor leaves its name, and a pasted one keeps its whole name there" {
+    const skills = [_]Skill{staticSkill("managed", "managed skill", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "use $man now";
+    for ([_]usize{ 0, "use ".len, "use $man ".len, text.len }) |cursor| {
+        runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expect(!runtime.menu.active);
+
+        runtime.openMenuAt(.paste, .{ .start = "use ".len, .end = "use $man".len }, text);
+        runtime.syncMentionMenu(text, cursor);
+        try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+        try std.testing.expect(runtime.menuVisible(text));
+    }
+    runtime.openMenuAt(.dollar, .{ .start = "use ".len, .end = "use $".len }, text);
+    runtime.syncMentionMenu(text, "use $ma".len);
+    try std.testing.expectEqualStrings("ma", runtime.menu.query(text));
+    runtime.syncMentionMenu(text, "use $man".len);
+    try std.testing.expectEqualStrings("man", runtime.menu.query(text));
+}
+
+test "a $ name holds UTF-8 bytes, and whitespace or an ASCII stop byte still ends it" {
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café tail", 1));
+    try std.testing.expectEqual(@as(usize, "$数".len), skillTokenEnd("$数", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café\ttail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café, tail", 1));
+    try std.testing.expectEqual(@as(usize, "$café".len), skillTokenEnd("$café!", 1));
+
+    const skills = [_]Skill{staticSkill("café-tools", "", .global_fx)};
+    var runtime = Runtime{ .items = @constCast(&skills) };
+    const text = "$café tail";
+    runtime.openMenuAt(.dollar, .{ .start = 0, .end = 1 }, text);
+    runtime.syncMentionMenu(text, "$café".len);
+    try std.testing.expect(runtime.menuVisible(text));
+    try std.testing.expectEqualStrings("café", runtime.menu.query(text));
+    try std.testing.expectEqual(@as(usize, "$café".len), runtime.menu.target.?.end);
+    try std.testing.expectEqualStrings("café-tools", runtime.selectedMenuSkill(text).?.name);
 }
 
 test "a mention menu closes once its query holds a byte that ends the mention" {
     const skills = [_]Skill{
-        staticSkill("status-second", "Status fixture", .workspace_shared),
+        staticSkill("status-second", "Status fixture", .workspace_fx),
         staticSkill("my.skill", "Dotted name", .global_fx),
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
-    runtime.openMenuWithQuery(.dollar, .{ .start = 4, .end = 5 }, "");
+    runtime.openMenuAt(.dollar, .{ .start = 4, .end = 5 }, "use $");
 
-    runtime.menu.setQuery("statsec");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("status-second");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("status-second.");
-    try std.testing.expect(!runtime.menuVisible());
-    runtime.menu.setQuery("my.sk");
-    try std.testing.expect(runtime.menuVisible());
-    runtime.menu.setQuery("my.skill,");
-    try std.testing.expect(!runtime.menuVisible());
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $statsec"));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $status-second"));
+    try std.testing.expect(!mentionVisibleAtEnd(&runtime, "use $status-second."));
+    try std.testing.expect(mentionVisibleAtEnd(&runtime, "use $my.sk"));
 
-    runtime.openMenuWithQuery(.command, null, "status-second.");
-    try std.testing.expect(runtime.menuVisible());
+    runtime.openMenuAt(.command, null, "status-second.");
+    try std.testing.expect(runtime.menuVisible("status-second."));
 }
 
 test "skill menu movement uses rendered visible rows before scrolling" {
@@ -4153,21 +5348,21 @@ test "skill menu movement uses rendered visible rows before scrolling" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    runtime.openMenu();
+    runtime.openMenu("");
     const visible_rows: u16 = 8;
 
     var move_count: usize = 0;
     while (move_count < visible_rows - 1) : (move_count += 1) {
-        try std.testing.expect(runtime.moveMenuSelectionVisibleRows(1, visible_rows));
+        try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, visible_rows));
         try std.testing.expectEqual(move_count + 1, runtime.menu.selected_index);
         try std.testing.expectEqual(@as(usize, 0), runtime.menu.window_start);
     }
 
-    try std.testing.expect(runtime.moveMenuSelectionVisibleRows(1, visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", 1, visible_rows));
     try std.testing.expectEqual(@as(usize, 8), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 
-    try std.testing.expect(runtime.moveMenuSelectionVisibleRows(-1, visible_rows));
+    try std.testing.expect(runtime.moveMenuSelectionVisibleRows("", -1, visible_rows));
     try std.testing.expectEqual(@as(usize, 7), runtime.menu.selected_index);
     try std.testing.expectEqual(@as(usize, 1), runtime.menu.window_start);
 }
@@ -4179,7 +5374,7 @@ test "skill menu focus refuses an ambiguous duplicate name" {
     };
     var runtime = Runtime{ .items = @constCast(&skills) };
 
-    try std.testing.expect(!runtime.openMenuFocusedByName("review"));
+    try std.testing.expect(!runtime.openMenuFocusedByName("review", ""));
     try std.testing.expect(!runtime.menu.active);
 }
 
@@ -4188,7 +5383,14 @@ test "skill menu focus refuses an ambiguous duplicate name" {
 /// not a count of polls; a refresh that lands returns at once.
 const test_refresh_wait_ms: i64 = 10_000;
 
-/// Polls until the requested refresh finishes and returns how it ended, or
+/// Waits for `task.done_event` until `deadline_ms`.
+fn waitForRefreshTaskDoneForTest(task: *CatalogRefreshTask, deadline_ms: i64) bool {
+    const remaining_ms = deadline_ms - io_mod.milliTimestamp();
+    if (remaining_ms <= 0) return task.done.load(.acquire);
+    return testing_event.setWithin(&task.done_event, @intCast(@min(remaining_ms, std.math.maxInt(u32))));
+}
+
+/// Waits until the requested refresh finishes and returns how it ended, or
 /// `.none` if it does not finish within `test_refresh_wait_ms`.
 fn waitForRefreshForTest(
     runtime: *Runtime,
@@ -4199,12 +5401,13 @@ fn waitForRefreshForTest(
     const deadline_ms = io_mod.milliTimestamp() + test_refresh_wait_ms;
     while (true) {
         const completion = try runtime.pollRefresh(alloc, home, policy);
-        if (completion != .none or io_mod.milliTimestamp() >= deadline_ms) return completion;
-        io_mod.sleep(std.time.ns_per_ms);
+        if (completion != .none) return completion;
+        const task = runtime.refresh_task orelse return .none;
+        if (!waitForRefreshTaskDoneForTest(task, deadline_ms)) return .none;
     }
 }
 
-/// Polls until some refresh has been adopted and none is still running, or
+/// Waits until some refresh has been adopted and none is still running, or
 /// `test_refresh_wait_ms` passes. Returns whether a refresh was adopted.
 fn waitForAdoptedRefreshForTest(
     runtime: *Runtime,
@@ -4216,10 +5419,64 @@ fn waitForAdoptedRefreshForTest(
     var adopted = false;
     while (true) {
         if (try runtime.pollRefresh(alloc, home, policy) == .adopted) adopted = true;
-        if (adopted and runtime.refresh_task == null) return true;
-        if (io_mod.milliTimestamp() >= deadline_ms) return adopted;
-        io_mod.sleep(std.time.ns_per_ms);
+        const task = runtime.refresh_task orelse return adopted;
+        if (!waitForRefreshTaskDoneForTest(task, deadline_ms)) return adopted;
     }
+}
+
+test "a FIFO skill resource fails at once, and regular resources still open" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "skill/SKILL.md", "---\nname: skill\ndescription: fifo\n---\n\nbody\n");
+    try writeTempFile(&tmp, "skill/plain.md", "plain\n");
+    try writeTempFile(&tmp, "skill/sub/notes.md", "notes\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skill");
+    defer alloc.free(root);
+    const fifo_resources = [_][]const u8{ "pipe.md", "sub/pipe.md" };
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+    }
+
+    var candidate = switch (try openValidatedSkillCandidate(alloc, .{
+        .name = "skill",
+        .description = "fifo",
+        .path = root,
+        .source = .workspace_fx,
+    })) {
+        .current => |current| current,
+        .missing, .name_mismatch, .skipped => return error.TestExpectedCurrentSkill,
+    };
+    defer candidate.deinit();
+
+    for (fifo_resources) |resource| {
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, resource });
+        defer alloc.free(fifo);
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const opened = candidate.openResource(resource);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (opened) |file| {
+            var opened_file = file;
+            opened_file.close(io_mod.getIo());
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidSkillResource, err);
+    }
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "skill/folder");
+    try std.testing.expectError(error.IsDir, candidate.openResource("folder"));
+    try createTempSymlinkOrSkip(&tmp, "plain.md", "skill/link.md");
+    try std.testing.expectError(error.SymLinkLoop, candidate.openResource("link.md"));
+
+    var plain = try candidate.openResource("plain.md");
+    plain.close(io_mod.getIo());
+    var notes = try candidate.openResource("sub/notes.md");
+    notes.close(io_mod.getIo());
 }
 
 fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) !void {
@@ -4232,7 +5489,6 @@ fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []cons
 }
 
 fn createTempSymlinkOrSkip(tmp: *std.testing.TmpDir, target_path: []const u8, link_path: []const u8) !void {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     if (std.Io.Dir.path.dirname(link_path)) |parent| {
         try tmp.dir.createDirPath(io_mod.getIo(), parent);
     }
@@ -4261,12 +5517,10 @@ fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     var random_bytes: [12]u8 = undefined;
     io_mod.getIo().random(&random_bytes);
     var sub_path: @FieldType(std.testing.TmpDir, "sub_path") = undefined;
-    _ = std.base64.url_safe.Encoder.encode(&sub_path, &random_bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, '=').encode(&sub_path, &random_bytes);
     const dir = try parent_dir.createDirPathOpen(io_mod.getIo(), &sub_path, .{});
     return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
-
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8) !void {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) {
@@ -4281,7 +5535,7 @@ fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []
     defer alloc.free(path);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = try std.mem.printSentinel(&path_buf, "{s}", .{path}, 0);
-    if (mkfifo(path_z, 0o600) != 0) return error.SkipZigTest;
+    testing_fifo.makeFifo(path_z) catch return error.SkipZigTest;
 }
 
 fn openFileDescriptorCount() !usize {
@@ -4334,7 +5588,7 @@ test "skill runtime replaces and frees owned discovery diagnostics" {
 test "explicit skill matching excludes at path regions in dollar and natural references" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "review", .workspace_shared),
+        staticSkill("review", "review", .workspace_fx),
         staticSkill("release", "release", .global_fx),
     };
     for ([_][]const u8{
@@ -4352,21 +5606,27 @@ test "explicit skill matching excludes at path regions in dollar and natural ref
         try std.testing.expectEqual(@as(usize, 0), selected.len);
     }
     for ([_][]const u8{ "$release @./$review.txt", "Use release skill @\"./$review.txt\"", "@./$review.txt use $release" }) |prompt| {
-        const selected = try matchExplicitSkillIndices(alloc, prompt, &skills);
+        const selected = try collectExplicitSkillSelections(alloc, prompt, &skills);
         defer alloc.free(selected);
-        try std.testing.expectEqualSlices(usize, &.{1}, selected);
+        try std.testing.expectEqual(@as(usize, 1), selected.len);
+        try std.testing.expect(selected[0] == .skill);
+        try std.testing.expectEqual(@as(usize, 1), selected[0].skill);
     }
 }
 
 test "explicit skill matching finds multiple mentions in request order" {
     const skills = [_]Skill{
-        staticSkill("review", "review help", .workspace_shared),
+        staticSkill("review", "review help", .workspace_fx),
         staticSkill("release", "release help", .global_fx),
     };
     const alloc = std.testing.allocator;
-    const indices = try matchExplicitSkillIndices(alloc, "Please work with $release, then $review and $release again.", &skills);
-    defer alloc.free(indices);
-    try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, indices);
+    const selections = try collectExplicitSkillSelections(alloc, "Please work with $release, then $review and $release again.", &skills);
+    defer alloc.free(selections);
+    try std.testing.expectEqual(@as(usize, 2), selections.len);
+    try std.testing.expect(selections[0] == .skill);
+    try std.testing.expectEqual(@as(usize, 1), selections[0].skill);
+    try std.testing.expect(selections[1] == .skill);
+    try std.testing.expectEqual(@as(usize, 0), selections[1].skill);
 }
 
 test "explicit dollar references do not select a composite natural language name" {
@@ -4376,15 +5636,19 @@ test "explicit dollar references do not select a composite natural language name
         staticSkill("release and review", "unrelated composite name", .global_fx),
     };
     const alloc = std.testing.allocator;
-    const indices = try matchExplicitSkillIndices(alloc, "Use $release and $review skill", &skills);
-    defer alloc.free(indices);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, indices);
+    const selections = try collectExplicitSkillSelections(alloc, "Use $release and $review skill", &skills);
+    defer alloc.free(selections);
+    try std.testing.expectEqual(@as(usize, 2), selections.len);
+    try std.testing.expect(selections[0] == .skill);
+    try std.testing.expectEqual(@as(usize, 0), selections[0].skill);
+    try std.testing.expect(selections[1] == .skill);
+    try std.testing.expectEqual(@as(usize, 1), selections[1].skill);
 }
 
 test "explicit skill matching accepts sigils and verbs without fuzzy activation" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "review help", .workspace_shared),
+        staticSkill("review", "review help", .workspace_fx),
         staticSkill("release-notes", "release help", .global_fx),
     };
     const cases = [_]struct {
@@ -4400,13 +5664,14 @@ test "explicit skill matching accepts sigils and verbs without fuzzy activation"
         .{ .prompt = "/review inspect this patch", .expected = 0 },
     };
     for (cases) |case| {
-        const indices = try matchExplicitSkillIndices(alloc, case.prompt, &skills);
-        defer alloc.free(indices);
-        try std.testing.expectEqual(@as(usize, 1), indices.len);
-        try std.testing.expectEqual(case.expected, indices[0]);
+        const selections = try collectExplicitSkillSelections(alloc, case.prompt, &skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 1), selections.len);
+        try std.testing.expect(selections[0] == .skill);
+        try std.testing.expectEqual(case.expected, selections[0].skill);
     }
 
-    const fuzzy = try matchExplicitSkillIndices(alloc, "review this patch and write release notes", &skills);
+    const fuzzy = try collectExplicitSkillSelections(alloc, "review this patch and write release notes", &skills);
     defer alloc.free(fuzzy);
     try std.testing.expectEqual(@as(usize, 0), fuzzy.len);
 }
@@ -4421,18 +5686,20 @@ test "explicit skill matching parses natural language once for a large catalog" 
             "release-notes"
         else
             try std.mem.print(&name_storage[index], "catalog-skill-{d}", .{index});
-        skill.* = staticSkill(name, "", .workspace_shared);
+        skill.* = staticSkill(name, "", .workspace_fx);
     }
 
     var counting = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const allocation_count = count: {
-        const matches = try matchExplicitSkillIndices(
+        const selections = try collectExplicitSkillSelections(
             counting.allocator(),
             "Please invoke the release_notes skill for this patch.",
             &skills,
         );
-        defer counting.allocator().free(matches);
-        try std.testing.expectEqualSlices(usize, &.{target_index}, matches);
+        defer counting.allocator().free(selections);
+        try std.testing.expectEqual(@as(usize, 1), selections.len);
+        try std.testing.expect(selections[0] == .skill);
+        try std.testing.expectEqual(@as(usize, target_index), selections[0].skill);
         break :count counting.alloc_index;
     };
 
@@ -4443,7 +5710,7 @@ test "explicit skill matching parses natural language once for a large catalog" 
 test "explicit skill matching ignores negated quoted and pasted references" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "review help", .workspace_shared),
+        staticSkill("review", "review help", .workspace_fx),
     };
     const prompts = [_][]const u8{
         "Do not use the review skill.",
@@ -4462,16 +5729,16 @@ test "explicit skill matching ignores negated quoted and pasted references" {
     };
 
     for (prompts) |prompt| {
-        const indices = try matchExplicitSkillIndices(alloc, prompt, &skills);
-        defer alloc.free(indices);
-        try std.testing.expectEqual(@as(usize, 0), indices.len);
+        const selections = try collectExplicitSkillSelections(alloc, prompt, &skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 0), selections.len);
     }
 }
 
 test "explicit skill matching preserves never negation across invocation forms" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("acceptance-workflow", "workflow help", .workspace_shared),
+        staticSkill("acceptance-workflow", "workflow help", .workspace_fx),
     };
     const prompts = [_][]const u8{
         "Never use $acceptance-workflow. Calculate 17 times 19 and do not modify files.",
@@ -4484,19 +5751,21 @@ test "explicit skill matching preserves never negation across invocation forms" 
         "NEVER USE $acceptance-workflow.",
     };
     for (prompts) |prompt| {
-        const indices = try matchExplicitSkillIndices(alloc, prompt, &skills);
-        defer alloc.free(indices);
-        try std.testing.expectEqual(@as(usize, 0), indices.len);
+        const selections = try collectExplicitSkillSelections(alloc, prompt, &skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 0), selections.len);
     }
-    const positive = try matchExplicitSkillIndices(alloc, "Never modify files; use $acceptance-workflow to review them.", &skills);
+    const positive = try collectExplicitSkillSelections(alloc, "Never modify files; use $acceptance-workflow to review them.", &skills);
     defer alloc.free(positive);
-    try std.testing.expectEqualSlices(usize, &.{0}, positive);
+    try std.testing.expectEqual(@as(usize, 1), positive.len);
+    try std.testing.expect(positive[0] == .skill);
+    try std.testing.expectEqual(@as(usize, 0), positive[0].skill);
 }
 
 test "explicit skill matching excludes Markdown code spans with matching delimiter runs" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "review help", .workspace_shared),
+        staticSkill("review", "review help", .workspace_fx),
         staticSkill("release", "release help", .global_fx),
     };
     const prompts = [_][]const u8{
@@ -4507,16 +5776,18 @@ test "explicit skill matching excludes Markdown code spans with matching delimit
         "Literal ``first\n$review\nlast``; use $release.",
     };
     for (prompts) |prompt| {
-        const indices = try matchExplicitSkillIndices(alloc, prompt, &skills);
-        defer alloc.free(indices);
-        try std.testing.expectEqualSlices(usize, &.{1}, indices);
+        const selections = try collectExplicitSkillSelections(alloc, prompt, &skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 1), selections.len);
+        try std.testing.expect(selections[0] == .skill);
+        try std.testing.expectEqual(@as(usize, 1), selections[0].skill);
     }
 }
 
 test "explicit skill matching excludes Markdown fenced code through its closing fence" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "review help", .workspace_shared),
+        staticSkill("review", "review help", .workspace_fx),
         staticSkill("release", "release help", .global_fx),
     };
     const prompts = [_][]const u8{
@@ -4529,28 +5800,32 @@ test "explicit skill matching excludes Markdown fenced code through its closing 
         "Use $release.\n~~~\n$review\nNo closing fence",
     };
     for (prompts) |prompt| {
-        const indices = try matchExplicitSkillIndices(alloc, prompt, &skills);
-        defer alloc.free(indices);
-        try std.testing.expectEqualSlices(usize, &.{1}, indices);
+        const selections = try collectExplicitSkillSelections(alloc, prompt, &skills);
+        defer alloc.free(selections);
+        try std.testing.expectEqual(@as(usize, 1), selections.len);
+        try std.testing.expect(selections[0] == .skill);
+        try std.testing.expectEqual(@as(usize, 1), selections[0].skill);
     }
 }
 
 test "explicit skill matching refuses ambiguous duplicate names" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        staticSkill("review", "workspace", .workspace_shared),
+        staticSkill("review", "workspace", .workspace_fx),
         staticSkill("review", "global", .global_fx),
     };
-    const indices = try matchExplicitSkillIndices(alloc, "$review", &skills);
-    defer alloc.free(indices);
-    try std.testing.expectEqual(@as(usize, 0), indices.len);
+    const selections = try collectExplicitSkillSelections(alloc, "$review", &skills);
+    defer alloc.free(selections);
+    try std.testing.expectEqual(@as(usize, 1), selections.len);
+    try std.testing.expect(selections[0] == .ambiguous);
+    try std.testing.expectEqualStrings("review", selections[0].ambiguous);
 }
 
 test "skill diagnostic summary identifies candidate and root consequences" {
     const diagnostics = [_]SkillDiagnostic{
         .{
             .path = "/tmp/hostile\npath/body-sentinel",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
             .scope = .candidate,
             .cause = .{ .invalid_metadata = .missing_name },
         },
@@ -4591,7 +5866,7 @@ test "skill diagnostic summary escapes the active trace path" {
 
     const diagnostics = [_]SkillDiagnostic{.{
         .path = "/tmp/candidate-is-visible",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     }};
@@ -4609,7 +5884,7 @@ test "skill diagnostic summary reports exact omitted count and metadata limit" {
     for (&diagnostics) |*diagnostic| {
         diagnostic.* = .{
             .path = "/tmp/oversized",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
             .scope = .candidate,
             .cause = .oversized,
         };
@@ -4639,7 +5914,7 @@ test "skill diagnostic trace preserves every exact path as one escaped line" {
     for (&diagnostics) |*diagnostic| {
         diagnostic.* = .{
             .path = "/tmp/plain",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
             .scope = .candidate,
             .cause = .{ .invalid_metadata = .missing_name },
         };
@@ -4662,56 +5937,9 @@ test "skill diagnostic trace preserves every exact path as one escaped line" {
     try std.testing.expect(std.mem.find(u8, trace, "omitted=") == null);
 }
 
-test "listSkillsSummary empty" {
-    const alloc = std.testing.allocator;
-    const result = try listSkillsSummary(alloc, &.{});
-    defer alloc.free(result);
-    try std.testing.expectEqualStrings("No skills available.\n", result);
-}
-
-test "listSkillsSummary with skills" {
-    const alloc = std.testing.allocator;
-    const skills = [_]Skill{
-        staticSkill("managed", "installed", .global_fx),
-        staticSkill("local", "", .workspace_shared),
-        staticSkill("compat", "external", .global_agents),
-    };
-    const result = try listSkillsSummary(alloc, &skills);
-    defer alloc.free(result);
-    try std.testing.expectEqualStrings(
-        \\Visible skills (3):
-        \\
-        \\Managed installs (1):
-        \\  - managed: installed [global ~/.fx/skills]
-        \\
-        \\Workspace skills (1):
-        \\  - local [workspace skills/]
-        \\
-        \\Compatibility roots (1):
-        \\  - compat: external [global ~/.agents/skills]
-        \\
-    , result);
-}
-
-test "listSkillsSummaryStyled dims only source labels" {
-    const alloc = std.testing.allocator;
-    const skills = [_]Skill{
-        staticSkill("managed", "installed", .global_fx),
-    };
-    const result = try listSkillsSummaryStyled(alloc, &skills, .{
-        .source_label_style = "\x1b[38;5;245m",
-        .reset_style = "\x1b[0m",
-    });
-    defer alloc.free(result);
-
-    try std.testing.expect(std.mem.find(u8, result, "  - managed: installed \x1b[38;5;245m[global ~/.fx/skills]\x1b[0m\n") != null);
-    try std.testing.expect(std.mem.find(u8, result, "\x1b[38;5;245mmanaged") == null);
-    try std.testing.expect(std.mem.find(u8, result, "\x1b[38;5;245minstalled") == null);
-}
-
 test "buildSkillsSystemPromptSection with no skills" {
     const alloc = std.testing.allocator;
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &.{}, .{});
+    var result = try buildSkillPrompt(alloc, &.{}, &.{}, .{}, null, null);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("", result.text);
 }
@@ -4719,16 +5947,28 @@ test "buildSkillsSystemPromptSection with no skills" {
 test "buildSkillsSystemPromptSection includes all visible skills without active indices" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        .{ .name = "deploy", .description = "deployment help", .path = "/tmp/deploy", .source = .workspace_shared },
+        .{ .name = "deploy", .description = "deployment help", .path = "/tmp/deploy", .source = .workspace_fx },
         .{ .name = "review", .description = "review help", .path = "/tmp/review", .source = .global_fx },
     };
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, .{});
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
     defer result.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, result.text, "<available_skills>") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- deploy: deployment help") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- review: review help") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "Explicitly referenced skills") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "Run deploy steps") == null);
+}
+
+test "skill catalog header tells the model to use matching skills, not only named ones" {
+    const alloc = std.testing.allocator;
+    const skills = [_]Skill{
+        .{ .name = "changelog", .description = "changelog entry format", .path = "/tmp/changelog", .source = .workspace_fx },
+    };
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.startsWith(u8, result.text, "Skills provide task instructions."));
+    try std.testing.expect(std.mem.find(u8, result.text, "Use named skills and skills that clearly match the task before you start.\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.text, "Read selected skills completely, including required references.") != null);
 }
 
 test "skill catalog uses model capacity and preserves explicit byte overrides" {
@@ -4792,6 +6032,21 @@ test "catalog descriptions end at a whole word and mark the cut" {
     try std.testing.expect(std.mem.endsWith(u8, accented[0..accented_cut.end], "café"));
 }
 
+test "catalog descriptions drop a line break and the punctuation before it at a cut" {
+    const limit = context_limits.catalog_skill_description_characters;
+    const room = limit - description_cut_marker.len;
+    // A block description keeps its line breaks. Each cut below lands right
+    // after the break, so the break and the punctuation before it go too.
+    const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
+    const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_comma, limit));
+    const after_semicolon = text_utils.repeat("s", room - 2) ++ ";\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_semicolon, limit));
+    const after_colon = text_utils.repeat("o", room - 2) ++ ":\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_colon, limit));
+}
+
 test "skill catalog marks a description it shortened" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
@@ -4803,6 +6058,41 @@ test "skill catalog marks a description it shortened" {
     // Four repetitions are 188 characters; the cut ends after the next whole word.
     try std.testing.expect(std.mem.find(u8, result.text, "pull requests. Draft... (location:") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- review: Review a change. (location:") != null);
+}
+
+test "skill limit notices say what was cut in words, with no tag or key=value" {
+    const alloc = std.testing.allocator;
+    var limits = context_limits.Values{};
+    limits.skill_catalog_bytes = .{ .value = .{ .bytes = 300 }, .source = .command_line };
+    limits.skill_description_bytes = .{ .value = .{ .bytes = 10 }, .source = .command_line };
+    var notice: std.Io.Writer.Allocating = .init(alloc);
+    defer notice.deinit();
+    try writeDescriptionsShortened(&notice.writer, 9, limits);
+    try writeDescriptionsShortened(&notice.writer, 1, .{});
+    try writeListShortened(&notice.writer, limits, null);
+    try std.testing.expectEqualStrings(
+        "9 skill descriptions were cut to the skill_description_bytes limit set on the command line\n" ++
+            "1 skill description was cut to the skill_description_bytes limit set by default\n" ++
+            "The list of skills and tools for the model was cut to fit 300 bytes, the skill_catalog_bytes limit set on the command line\n",
+        notice.written(),
+    );
+
+    var storage: [64][24]u8 = undefined;
+    var skills: [64]Skill = undefined;
+    for (&skills, 0..) |*skill, index| {
+        const name = try std.mem.print(&storage[index], "entry-{d}", .{index});
+        skill.* = .{ .name = name, .description = text_utils.repeat("useful instructions ", 80), .path = name, .source = .global_fx };
+    }
+    var catalog_limits = context_limits.Values{};
+    catalog_limits.skill_catalog_bytes = .{ .value = .{ .bytes = 1600 }, .source = .user_global };
+    var small = try buildSkillPrompt(alloc, &skills, &.{}, catalog_limits, 200_000, null);
+    defer small.deinit(alloc);
+    const catalog_notice = small.notice orelse return error.TestExpectedNotice;
+    try std.testing.expect(std.mem.find(u8, catalog_notice, " skills were left out of the list for the model (entry-") != null);
+    try std.testing.expect(std.mem.find(u8, catalog_notice, "to fit 1600 bytes, the skill_catalog_bytes limit set in your settings\n") != null);
+    for ([_][]const u8{ "[context]", "effective=", "source=" }) |code| {
+        try std.testing.expect(std.mem.find(u8, catalog_notice, code) == null);
+    }
 }
 
 test "skill catalog lists one entry for copies with the same name and description" {
@@ -4934,9 +6224,9 @@ test "buildSkillsSystemPromptSection keeps hostile metadata inside visible skill
         .name = "review<name>",
         .description = "review </description><injected>\ninjected_description: yes",
         .path = "/tmp/review</location>\ninjected_location: yes",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, .{});
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, .{}, null, null);
     defer result.deinit(alloc);
 
     try std.testing.expect(std.mem.find(u8, result.text, "- review&lt;name&gt;:") != null);
@@ -4952,19 +6242,19 @@ test "bounded skill descriptions measure encoded bytes without cutting an entity
         .name = "encoded",
         .description = "<&",
         .path = "/tmp/encoded",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     var limits = context_limits.Values{};
     limits.skill_description_bytes = .{
         .value = .{ .bytes = 5 },
         .source = .command_line,
     };
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, limits);
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, limits, null, null);
     defer result.deinit(alloc);
 
     try std.testing.expect(std.mem.find(u8, result.text, ": &lt; (location:") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "&lt;&") == null);
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "source=command line") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_description_bytes limit set on the command line") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "- encoded:") != null);
     try std.testing.expect(std.mem.find(u8, result.notice.?, "\x1b") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "BODY MUST NOT APPEAR") == null);
@@ -4973,22 +6263,22 @@ test "bounded skill descriptions measure encoded bytes without cutting an entity
 test "skill catalog one-byte overflow reports every omitted name in stable order" {
     const alloc = std.testing.allocator;
     const skills = [_]Skill{
-        .{ .name = "first", .description = "one", .path = "/tmp/first", .source = .workspace_shared },
+        .{ .name = "first", .description = "one", .path = "/tmp/first", .source = .workspace_fx },
         .{ .name = "second", .description = "two", .path = "/tmp/second", .source = .global_fx },
     };
-    var exact = try buildSkillsSystemPromptSectionWithLimits(alloc, skills[0..1], .{});
+    var exact = try buildSkillPrompt(alloc, skills[0..1], &.{}, .{}, null, null);
     defer exact.deinit(alloc);
     var limits = context_limits.Values{};
     limits.skill_catalog_bytes = .{
         .value = .{ .bytes = exact.text.len - 1 },
         .source = .user_workspace,
     };
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, limits);
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, limits, null, null);
     defer result.deinit(alloc);
 
     try std.testing.expect(result.notice != null);
     try std.testing.expect(std.mem.find(u8, result.notice.?, "first, second") != null);
-    try std.testing.expect(std.mem.find(u8, result.notice.?, "source=workspace settings") != null);
+    try std.testing.expect(std.mem.find(u8, result.notice.?, "the skill_catalog_bytes limit set in this workspace's settings") != null);
     try std.testing.expect(std.mem.find(u8, result.text, "FIRST BODY") == null);
     try std.testing.expect(std.mem.find(u8, result.text, "SECOND BODY") == null);
     try std.testing.expect(result.text.len <= limits.skill_catalog_bytes.effectiveBytes());
@@ -5002,7 +6292,7 @@ test "skill catalog one-byte overflow reports every omitted name in stable order
     }
 
     limits.skill_catalog_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
-    var zero = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, limits);
+    var zero = try buildSkillPrompt(alloc, &skills, &.{}, limits, null, null);
     defer zero.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), zero.text.len);
     try std.testing.expect(std.mem.find(u8, zero.notice.?, "first, second") != null);
@@ -5014,11 +6304,11 @@ test "skill catalog omission notices bound hostile names and list length" {
     var descriptions: [20][8]u8 = undefined;
     var skills: [20]Skill = undefined;
     // Distinct descriptions keep the same-name copies from being listed once.
-    for (&skills, 0..) |*skill, index| skill.* = staticSkill(huge_name, try std.mem.print(&descriptions[index], "copy {d}", .{index}), .workspace_shared);
+    for (&skills, 0..) |*skill, index| skill.* = staticSkill(huge_name, try std.mem.print(&descriptions[index], "copy {d}", .{index}), .workspace_fx);
     var limits = context_limits.Values{};
     limits.skill_catalog_bytes = .{ .value = .{ .bytes = 0 }, .source = .command_line };
 
-    var result = try buildSkillsSystemPromptSectionWithLimits(alloc, &skills, limits);
+    var result = try buildSkillPrompt(alloc, &skills, &.{}, limits, null, null);
     defer result.deinit(alloc);
 
     const notice = result.notice orelse return error.TestExpectedEqual;
@@ -5066,19 +6356,19 @@ test "skill discovery decodes supported descriptions and isolates malformed neig
     try std.testing.expectEqual(@as(usize, 4), discovery.skills.len);
     try std.testing.expectEqualStrings(
         "React composition patterns that scale. Use when building components.",
-        findSkillByName(discovery.skills, "plain").?.description,
+        resolveSkill(discovery.skills, "plain", null).found.description,
     );
     try std.testing.expectEqualStrings(
         "keeps  internal   spaces",
-        findSkillByName(discovery.skills, "inline").?.description,
+        resolveSkill(discovery.skills, "inline", null).found.description,
     );
     try std.testing.expectEqualStrings(
         "first line second line\n\nnext paragraph\n",
-        findSkillByName(discovery.skills, "folded").?.description,
+        resolveSkill(discovery.skills, "folded", null).found.description,
     );
     try std.testing.expectEqualStrings(
         "first line\nsecond line\n",
-        findSkillByName(discovery.skills, "literal").?.description,
+        resolveSkill(discovery.skills, "literal", null).found.description,
     );
     try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
     try std.testing.expectEqual(
@@ -5104,7 +6394,7 @@ test "loadVisibleSkills scans only roots supplied by policy" {
     defer alloc.free(managed_root);
 
     const workspace_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_claw, .path = "custom-skills" },
+        .{ .source = .workspace_agents, .path = "custom-skills" },
     };
     const root_policy: skill_contract.RootPolicy = .{
         .workspace_roots = &workspace_roots,
@@ -5116,9 +6406,9 @@ test "loadVisibleSkills scans only roots supplied by policy" {
 
     try std.testing.expectEqual(@as(usize, 1), discovery.skills.len);
     try std.testing.expectEqualStrings("injected", discovery.skills[0].name);
-    try std.testing.expectEqual(SkillSource.workspace_claw, discovery.skills[0].source);
-    try std.testing.expect(findSkillByName(discovery.skills, "ignored") == null);
-    try std.testing.expect(findSkillByName(discovery.skills, "ignored-managed") == null);
+    try std.testing.expectEqual(SkillSource.workspace_agents, discovery.skills[0].source);
+    try std.testing.expect(resolveSkill(discovery.skills, "ignored", null) == .not_found);
+    try std.testing.expect(resolveSkill(discovery.skills, "ignored-managed", null) == .not_found);
 }
 
 test "loadVisibleSkills outside HOME stops the ancestor walk at the repository root" {
@@ -5144,9 +6434,9 @@ test "loadVisibleSkills outside HOME stops the ancestor walk at the repository r
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
     defer discovery.deinit(alloc);
 
-    try std.testing.expect(findSkillByName(discovery.skills, "local") != null);
-    try std.testing.expect(findSkillByName(discovery.skills, "shared") != null);
-    try std.testing.expect(findSkillByName(discovery.skills, "unrelated") == null);
+    try std.testing.expect(resolveSkill(discovery.skills, "local", null) == .found);
+    try std.testing.expect(resolveSkill(discovery.skills, "shared", null) == .found);
+    try std.testing.expect(resolveSkill(discovery.skills, "unrelated", null) == .not_found);
 }
 
 test "loadVisibleSkills outside HOME and any repository scans only the workspace" {
@@ -5169,8 +6459,8 @@ test "loadVisibleSkills outside HOME and any repository scans only the workspace
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
     defer discovery.deinit(alloc);
 
-    try std.testing.expect(findSkillByName(discovery.skills, "local") != null);
-    try std.testing.expect(findSkillByName(discovery.skills, "unrelated") == null);
+    try std.testing.expect(resolveSkill(discovery.skills, "local", null) == .found);
+    try std.testing.expect(resolveSkill(discovery.skills, "unrelated", null) == .not_found);
 }
 
 test "loadVisibleSkills inside HOME keeps loading ancestors above the repository" {
@@ -5192,18 +6482,18 @@ test "loadVisibleSkills inside HOME keeps loading ancestors above the repository
 
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
     defer discovery.deinit(alloc);
-    try std.testing.expect(findSkillByName(discovery.skills, "team") != null);
+    try std.testing.expect(resolveSkill(discovery.skills, "team", null) == .found);
 
     // HOME at the file system root is above every workspace.
     var from_root_home = try loadVisibleSkills(alloc, workspace_root, "/", managed_root, test_root_policy);
     defer from_root_home.deinit(alloc);
-    try std.testing.expect(findSkillByName(from_root_home.skills, "team") != null);
+    try std.testing.expect(resolveSkill(from_root_home.skills, "team", null) == .found);
 
     // A workspace at HOME scans no workspace roots, so HOME's skills stay global.
     var at_home = try loadVisibleSkills(alloc, home_root, home_root, managed_root, test_root_policy);
     defer at_home.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), at_home.skills.len);
-    try std.testing.expectEqual(SkillSource.global_agents, findSkillByName(at_home.skills, "review").?.source);
+    try std.testing.expectEqual(SkillSource.global_agents, resolveSkill(at_home.skills, "review", null).found.source);
 }
 
 test "loadVisibleSkills preserves root-distinct duplicate skill names" {
@@ -5263,27 +6553,27 @@ test "loadVisibleSkills deduplicates symlinked workspace and global roots while 
     try createTempSymlinkOrSkip(
         &tmp,
         "../.agents/skills",
-        "home/workspace/.claude/skills",
+        "home/workspace/.fx/skills",
     );
     try createTempSymlinkOrSkip(
         &tmp,
         "../.agents/skills",
-        "home/.claude/skills",
+        "home/.fx/skills",
     );
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
     defer alloc.free(workspace_root);
     const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home_root);
-    const unused_managed_root = try std.Io.Dir.path.join(alloc, &.{ home_root, ".fx/skills" });
+    const unused_managed_root = try std.Io.Dir.path.join(alloc, &.{ home_root, "unused-managed" });
     defer alloc.free(unused_managed_root);
 
     const workspace_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_claude, .path = ".claude/skills" },
+        .{ .source = .workspace_fx, .path = ".fx/skills" },
         .{ .source = .workspace_agents, .path = ".agents/skills" },
     };
     const global_roots = [_]skill_contract.RootSpec{
-        .{ .source = .global_claude, .path = ".claude/skills" },
+        .{ .source = .global_fx, .path = ".fx/skills" },
         .{ .source = .global_agents, .path = ".agents/skills" },
     };
     const root_policy: skill_contract.RootPolicy = .{
@@ -5298,19 +6588,19 @@ test "loadVisibleSkills deduplicates symlinked workspace and global roots while 
     try std.testing.expectEqual(@as(usize, 3), discovery.skills.len);
     try std.testing.expectEqualStrings("review", discovery.skills[0].name);
     try std.testing.expectEqualStrings("alpha workflow", discovery.skills[0].description);
-    try std.testing.expectEqual(SkillSource.workspace_claude, discovery.skills[0].source);
+    try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[0].source);
     try std.testing.expectEqualStrings("review", discovery.skills[1].name);
     try std.testing.expectEqualStrings("beta workflow", discovery.skills[1].description);
-    try std.testing.expectEqual(SkillSource.workspace_claude, discovery.skills[1].source);
+    try std.testing.expectEqual(SkillSource.workspace_fx, discovery.skills[1].source);
     try std.testing.expectEqualStrings("review", discovery.skills[2].name);
     try std.testing.expectEqualStrings("global workflow", discovery.skills[2].description);
-    try std.testing.expectEqual(SkillSource.global_claude, discovery.skills[2].source);
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.skills[2].source);
 
-    const alpha_alias = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".claude/skills/alpha" });
+    const alpha_alias = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".fx/skills/alpha" });
     defer alloc.free(alpha_alias);
-    const beta_alias = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".claude/skills/beta" });
+    const beta_alias = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".fx/skills/beta" });
     defer alloc.free(beta_alias);
-    const global_alias = try std.Io.Dir.path.join(alloc, &.{ home_root, ".claude/skills/global" });
+    const global_alias = try std.Io.Dir.path.join(alloc, &.{ home_root, ".fx/skills/global" });
     defer alloc.free(global_alias);
     try std.testing.expectEqualStrings(alpha_alias, discovery.skills[0].path);
     try std.testing.expectEqualStrings(beta_alias, discovery.skills[1].path);
@@ -5349,13 +6639,13 @@ test "loadVisibleSkills stops ancestor walking before home and keeps home agents
     try std.testing.expectEqual(SkillSource.global_agents, skills[0].source);
 }
 
-test "loadVisibleSkills discovers workspace and global codex roots" {
+test "loadVisibleSkills discovers workspace and global .agents roots" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try writeTempFile(&tmp, "home/workspace/app/.codex/skills/local-codex/SKILL.md", "---\nname: local-codex\ndescription: workspace codex\n---\n\nbody\n");
-    try writeTempFile(&tmp, "home/.codex/skills/global-codex/SKILL.md", "---\nname: global-codex\ndescription: global codex\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/workspace/app/.agents/skills/local-agents/SKILL.md", "---\nname: local-agents\ndescription: workspace agents\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/.agents/skills/global-agents/SKILL.md", "---\nname: global-agents\ndescription: global agents\n---\n\nbody\n");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace/app");
@@ -5370,8 +6660,8 @@ test "loadVisibleSkills discovers workspace and global codex roots" {
     const skills = discovery.skills;
 
     try std.testing.expectEqual(@as(usize, 2), skills.len);
-    try std.testing.expectEqual(SkillSource.workspace_codex, findSkillByName(skills, "local-codex").?.source);
-    try std.testing.expectEqual(SkillSource.global_codex, findSkillByName(skills, "global-codex").?.source);
+    try std.testing.expectEqual(SkillSource.workspace_agents, resolveSkill(skills, "local-agents", null).found.source);
+    try std.testing.expectEqual(SkillSource.global_agents, resolveSkill(skills, "global-agents", null).found.source);
 }
 
 test "loadVisibleSkills discovers and reopens contained linked metadata" {
@@ -5387,7 +6677,7 @@ test "loadVisibleSkills discovers and reopens contained linked metadata" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../skill-source/linked-leaf/SKILL.md",
-        "home/workspace/.codex/skills/linked-leaf/SKILL.md",
+        "home/workspace/.agents/skills/linked-leaf/SKILL.md",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5397,7 +6687,7 @@ test "loadVisibleSkills discovers and reopens contained linked metadata" {
     defer alloc.free(home_root);
     const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(managed_root);
-    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/linked-leaf" });
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-leaf" });
     defer alloc.free(logical_path);
 
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
@@ -5425,14 +6715,14 @@ test "linked metadata reauthorizes a target changed after preflight" {
 
         fn run(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.dir.deleteFile(io_mod.getIo(), "home/workspace/.codex/skills/linked-leaf/SKILL.md") catch {
+            self.dir.deleteFile(io_mod.getIo(), "home/workspace/.agents/skills/linked-leaf/SKILL.md") catch {
                 self.failed = true;
                 return;
             };
             self.dir.symLink(
                 io_mod.getIo(),
                 "../../../../outside/SKILL.md",
-                "home/workspace/.codex/skills/linked-leaf/SKILL.md",
+                "home/workspace/.agents/skills/linked-leaf/SKILL.md",
                 .{ .is_directory = false },
             ) catch {
                 self.failed = true;
@@ -5448,12 +6738,12 @@ test "linked metadata reauthorizes a target changed after preflight" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../source/SKILL.md",
-        "home/workspace/.codex/skills/linked-leaf/SKILL.md",
+        "home/workspace/.agents/skills/linked-leaf/SKILL.md",
     );
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
     defer alloc.free(workspace_root);
-    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/linked-leaf" });
+    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-leaf" });
     defer alloc.free(candidate_path);
     var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
@@ -5477,27 +6767,27 @@ test "linked metadata and resources stay on the opened candidate after rebinding
         fn run(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.dir.rename(
-                "home/workspace/.codex/skills/linked",
+                "home/workspace/.agents/skills/linked",
                 self.dir,
-                "home/workspace/.codex/skills/original-linked",
+                "home/workspace/.agents/skills/original-linked",
                 io_mod.getIo(),
             ) catch {
                 self.failed = true;
                 return;
             };
-            self.dir.createDirPath(io_mod.getIo(), "home/workspace/.codex/skills/linked") catch {
+            self.dir.createDirPath(io_mod.getIo(), "home/workspace/.agents/skills/linked") catch {
                 self.failed = true;
                 return;
             };
             self.dir.writeFile(io_mod.getIo(), .{
-                .sub_path = "home/workspace/.codex/skills/linked/metadata.md",
+                .sub_path = "home/workspace/.agents/skills/linked/metadata.md",
                 .data = "replacement metadata",
             }) catch {
                 self.failed = true;
                 return;
             };
             self.dir.writeFile(io_mod.getIo(), .{
-                .sub_path = "home/workspace/.codex/skills/linked/asset.txt",
+                .sub_path = "home/workspace/.agents/skills/linked/asset.txt",
                 .data = "replacement resource",
             }) catch {
                 self.failed = true;
@@ -5506,7 +6796,7 @@ test "linked metadata and resources stay on the opened candidate after rebinding
             self.dir.symLink(
                 io_mod.getIo(),
                 "metadata.md",
-                "home/workspace/.codex/skills/linked/SKILL.md",
+                "home/workspace/.agents/skills/linked/SKILL.md",
                 .{ .is_directory = false },
             ) catch {
                 self.failed = true;
@@ -5517,17 +6807,17 @@ test "linked metadata and resources stay on the opened candidate after rebinding
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeTempFile(&tmp, "home/workspace/.codex/skills/linked/metadata.md", "original metadata");
-    try writeTempFile(&tmp, "home/workspace/.codex/skills/linked/asset.txt", "original resource");
+    try writeTempFile(&tmp, "home/workspace/.agents/skills/linked/metadata.md", "original metadata");
+    try writeTempFile(&tmp, "home/workspace/.agents/skills/linked/asset.txt", "original resource");
     try createTempSymlinkOrSkip(
         &tmp,
         "metadata.md",
-        "home/workspace/.codex/skills/linked/SKILL.md",
+        "home/workspace/.agents/skills/linked/SKILL.md",
     );
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
     defer alloc.free(workspace_root);
-    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/linked" });
+    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked" });
     defer alloc.free(candidate_path);
     var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
@@ -5575,12 +6865,12 @@ test "linked metadata outside authority is rejected before descriptor open" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../../outside/SKILL.md",
-        "home/workspace/.codex/skills/linked-leaf/SKILL.md",
+        "home/workspace/.agents/skills/linked-leaf/SKILL.md",
     );
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
     defer alloc.free(workspace_root);
-    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/linked-leaf" });
+    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-leaf" });
     defer alloc.free(candidate_path);
     var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
@@ -5633,7 +6923,7 @@ test "linked metadata FIFO is rejected before descriptor open" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../metadata.fifo",
-        "home/workspace/.codex/skills/fifo/SKILL.md",
+        "home/workspace/.agents/skills/fifo/SKILL.md",
     );
 
     const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
@@ -5642,7 +6932,7 @@ test "linked metadata FIFO is rejected before descriptor open" {
     defer alloc.free(fifo_path);
     var fifo_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const fifo_path_z = try std.mem.printSentinel(&fifo_path_buf, "{s}", .{fifo_path}, 0);
-    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/fifo" });
+    const candidate_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/fifo" });
     defer alloc.free(candidate_path);
     var candidate_dir = try io_mod.openDirAbsoluteNoFollow(candidate_path, .{});
     defer candidate_dir.close(io_mod.getIo());
@@ -5695,7 +6985,7 @@ test "loadVisibleSkills discovers and reopens a contained linked workspace candi
     try createTempSymlinkOrSkip(
         &tmp,
         "../../skill-source/linked-skill",
-        "home/workspace/.codex/skills/linked-skill",
+        "home/workspace/.agents/skills/linked-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5705,7 +6995,7 @@ test "loadVisibleSkills discovers and reopens a contained linked workspace candi
     defer alloc.free(home_root);
     const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(managed_root);
-    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/linked-skill" });
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/linked-skill" });
     defer alloc.free(logical_path);
 
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
@@ -5714,7 +7004,7 @@ test "loadVisibleSkills discovers and reopens a contained linked workspace candi
     try std.testing.expectEqual(@as(usize, 1), discovery.skills.len);
     try std.testing.expectEqualStrings("linked-skill", discovery.skills[0].name);
     try std.testing.expectEqualStrings(logical_path, discovery.skills[0].path);
-    try std.testing.expectEqual(SkillSource.workspace_codex, discovery.skills[0].source);
+    try std.testing.expectEqual(SkillSource.workspace_agents, discovery.skills[0].source);
     try std.testing.expectEqual(@as(usize, 0), discovery.diagnostics.len);
 
     var candidate = switch (try openValidatedSkillCandidate(alloc, discovery.skills[0])) {
@@ -5728,11 +7018,11 @@ test "loadVisibleSkills discovers and reopens a contained linked workspace candi
         "home/outside-skill/SKILL.md",
         "---\nname: linked-skill\ndescription: outside\n---\n\nOUTSIDE_BODY_MUST_NOT_LOAD\n",
     );
-    try tmp.dir.deleteFile(io_mod.getIo(), "home/workspace/.codex/skills/linked-skill");
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/workspace/.agents/skills/linked-skill");
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../outside-skill",
-        "home/workspace/.codex/skills/linked-skill",
+        "home/workspace/.agents/skills/linked-skill",
     );
     switch (try openValidatedSkillCandidate(alloc, discovery.skills[0])) {
         .skipped => |cause| try std.testing.expectEqual(SkillDiagnosticCause.unreadable, cause),
@@ -5753,7 +7043,7 @@ test "loadVisibleSkills diagnoses an unavailable linked workspace candidate" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../skill-source/missing-skill",
-        "home/workspace/.codex/skills/missing-skill",
+        "home/workspace/.agents/skills/missing-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5763,7 +7053,7 @@ test "loadVisibleSkills diagnoses an unavailable linked workspace candidate" {
     defer alloc.free(home_root);
     const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(managed_root);
-    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/missing-skill" });
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/missing-skill" });
     defer alloc.free(logical_path);
 
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
@@ -5772,7 +7062,7 @@ test "loadVisibleSkills diagnoses an unavailable linked workspace candidate" {
     try std.testing.expectEqual(@as(usize, 0), discovery.skills.len);
     try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
     try std.testing.expectEqualStrings(logical_path, discovery.diagnostics[0].path);
-    try std.testing.expectEqual(SkillSource.workspace_codex, discovery.diagnostics[0].source);
+    try std.testing.expectEqual(SkillSource.workspace_agents, discovery.diagnostics[0].source);
     try std.testing.expectEqual(SkillDiagnosticScope.candidate, discovery.diagnostics[0].scope);
     try std.testing.expectEqual(SkillDiagnosticCause.linked_candidate_unavailable, discovery.diagnostics[0].cause);
 
@@ -5781,6 +7071,43 @@ test "loadVisibleSkills diagnoses an unavailable linked workspace candidate" {
     try writeDiagnosticSummary(alloc, &summary.writer, discovery.diagnostics);
     try std.testing.expect(std.mem.find(u8, summary.written(), "linked skill directory could not be resolved to an authorized readable directory") != null);
     try std.testing.expect(std.mem.find(u8, summary.written(), "repair or remove the link") != null);
+}
+
+test "loadVisibleSkills names a linked folder in the managed root that it does not follow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(&tmp, "home/src/orc-worker/SKILL.md", "---\nname: orc-worker\ndescription: linked\n---\n\nbody\n");
+    try writeTempFile(&tmp, "home/.fx/skills/real-one/SKILL.md", "---\nname: real-one\ndescription: real\n---\n\nbody\n");
+    try createTempSymlinkOrSkip(&tmp, "../../src/orc-worker", "home/.fx/skills/orc-worker");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace");
+
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace_root);
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
+    defer alloc.free(managed_root);
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ managed_root, "orc-worker" });
+    defer alloc.free(logical_path);
+
+    var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
+    defer discovery.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), discovery.skills.len);
+    try std.testing.expectEqualStrings("real-one", discovery.skills[0].name);
+    try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
+    try std.testing.expectEqualStrings(logical_path, discovery.diagnostics[0].path);
+    try std.testing.expectEqual(SkillSource.global_fx, discovery.diagnostics[0].source);
+    try std.testing.expectEqual(SkillDiagnosticScope.candidate, discovery.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, discovery.diagnostics[0].cause);
+
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, discovery.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), logical_path) != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "fx follows no links in this folder") != null);
 }
 
 test "loadVisibleSkills discovers a contained linked workspace root" {
@@ -5796,7 +7123,7 @@ test "loadVisibleSkills discovers a contained linked workspace root" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../skill-root",
-        "home/workspace/.codex/skills",
+        "home/workspace/.agents/skills",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5810,8 +7137,11 @@ test "loadVisibleSkills discovers a contained linked workspace root" {
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
     defer discovery.deinit(alloc);
 
-    const skill = findSkillByName(discovery.skills, "root-linked") orelse return error.TestExpectedSkill;
-    try std.testing.expectEqual(SkillSource.workspace_codex, skill.source);
+    const skill = switch (resolveSkill(discovery.skills, "root-linked", null)) {
+        .found => |s| s,
+        else => return error.TestExpectedSkill,
+    };
+    try std.testing.expectEqual(SkillSource.workspace_agents, skill.source);
     try std.testing.expectEqualStrings(workspace_root, skill.read_authority.?);
     try std.testing.expectEqual(@as(usize, 0), discovery.diagnostics.len);
 }
@@ -5829,7 +7159,7 @@ test "loadVisibleSkills diagnoses an escaping linked workspace candidate" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../outside-skill",
-        "home/workspace/.codex/skills/escaping-skill",
+        "home/workspace/.agents/skills/escaping-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5839,7 +7169,7 @@ test "loadVisibleSkills diagnoses an escaping linked workspace candidate" {
     defer alloc.free(home_root);
     const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(managed_root);
-    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/escaping-skill" });
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/escaping-skill" });
     defer alloc.free(logical_path);
 
     var discovery = try loadVisibleSkills(alloc, workspace_root, home_root, managed_root, test_root_policy);
@@ -5877,7 +7207,7 @@ test "loadVisibleSkills cleans contained-link authority allocation failures" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../skill-source/linked-skill",
-        "home/workspace/.codex/skills/linked-skill",
+        "home/workspace/.agents/skills/linked-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -5963,7 +7293,6 @@ test "skill discovery rejects a symlinked selected root" {
     defer tmp.cleanup();
 
     try writeTempFile(&tmp, "real-root/external/SKILL.md", "---\nname: external\ndescription: must not load\n---\nbody\n");
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "real-root", "linked-root", .{ .is_directory = true }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -5985,7 +7314,6 @@ test "skill discovery reports a broken symlinked selected root" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "missing-root", "broken-root", .{ .is_directory = true }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -6011,7 +7339,6 @@ test "skill discovery rejects symlinked ancestors inside an automatic root" {
     try writeTempFile(&tmp, "outside/skills/external/SKILL.md", "---\nname: external\ndescription: must not load\n---\nbody\n");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "../../outside", "home/workspace/.agents", .{ .is_directory = true }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -6040,7 +7367,6 @@ test "skill discovery reports a symlinked automatic root whose target lacks the 
     try tmp.dir.createDirPath(io_mod.getIo(), "outside");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "../../outside", "home/workspace/.agents", .{ .is_directory = true }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -6224,7 +7550,7 @@ test "linked metadata cleans every partial allocation failure" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../source/SKILL.md",
-        "home/workspace/.codex/skills/linked/SKILL.md",
+        "home/workspace/.agents/skills/linked/SKILL.md",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -6315,7 +7641,7 @@ test "loadVisibleSkills discovers linked metadata through external authority" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../../../external-store/linked-leaf/SKILL.md",
-        "home/workspace/.codex/skills/linked-leaf/SKILL.md",
+        "home/workspace/.agents/skills/linked-leaf/SKILL.md",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -6360,7 +7686,7 @@ test "loadVisibleSkills discovers a linked candidate resolved via external symli
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../../external-store/linked-skill",
-        "home/workspace/.codex/skills/linked-skill",
+        "home/workspace/.agents/skills/linked-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -6404,7 +7730,7 @@ test "loadVisibleSkills discovers a linked candidate through configured symlink 
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../../external-store/configured-skill",
-        "home/workspace/.codex/skills/configured-skill",
+        "home/workspace/.agents/skills/configured-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -6469,7 +7795,7 @@ test "loadVisibleSkills still rejects external symlinks without an authority" {
     try createTempSymlinkOrSkip(
         &tmp,
         "../../../../external-store/escaping-skill",
-        "home/workspace/.codex/skills/escaping-skill",
+        "home/workspace/.agents/skills/escaping-skill",
     );
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/skills");
 
@@ -6479,7 +7805,7 @@ test "loadVisibleSkills still rejects external symlinks without an authority" {
     defer alloc.free(home_root);
     const managed_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/skills");
     defer alloc.free(managed_root);
-    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/escaping-skill" });
+    const logical_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/escaping-skill" });
     defer alloc.free(logical_path);
 
     const env = try TestEnviron.install(alloc);
@@ -6493,4 +7819,345 @@ test "loadVisibleSkills still rejects external symlinks without an authority" {
     try std.testing.expectEqualStrings(logical_path, discovery.diagnostics[0].path);
     try std.testing.expectEqual(SkillDiagnosticScope.candidate, discovery.diagnostics[0].scope);
     try std.testing.expectEqual(SkillDiagnosticCause.linked_candidate_unavailable, discovery.diagnostics[0].cause);
+}
+
+test "skill catalog refresh skips an unreadable root, loads other roots, and stays current" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/managed-skill/SKILL.md",
+        "---\nname: managed-skill\ndescription: from managed root\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/workspace/.agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: from project root\n---\nbody\n",
+    );
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var managed_dir = try tmp.dir.openDir(io, "home/.fx/skills", .{ .iterate = true });
+    defer managed_dir.close(io);
+    try managed_dir.setPermissions(io, .fromMode(0o000));
+    defer managed_dir.setPermissions(io, .fromMode(0o700)) catch {};
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    // Startup refresh: unreadable managed root is skipped, project skill still loads, and refresh succeeds.
+    const gen1 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen1));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("project-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.unreadable, runtime.diagnostics[0].cause);
+    try std.testing.expectEqualStrings(managed, runtime.diagnostics[0].path);
+    try std.testing.expectEqualStrings("permission denied", runtime.diagnostics[0].reason.?);
+    try std.testing.expect(hasUnreadableDiagnostic(runtime.diagnostics));
+
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, runtime.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), managed) != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "permission denied") != null);
+
+    // Submit refresh while root remains unreadable: stays current and unchanged (never fails).
+    const gen2 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen2));
+
+    // Restoring permissions reloads the previously unreadable root and clears the diagnostic.
+    try managed_dir.setPermissions(io, .fromMode(0o700));
+    const gen3 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen3));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+
+    // Making the root unreadable mid-session clears that root's skills without failing the refresh.
+    try managed_dir.setPermissions(io, .fromMode(0o000));
+    const gen4 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen4));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("project-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+}
+
+test "skill catalog refresh skips a root whose parent directory is unreadable" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/managed-skill/SKILL.md",
+        "---\nname: managed-skill\ndescription: from managed root\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/workspace/.agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: from project root\n---\nbody\n",
+    );
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const project_skills = try std.Io.Dir.path.join(alloc, &.{ workspace, ".agents", "skills" });
+    defer alloc.free(project_skills);
+
+    var agents_dir = try tmp.dir.openDir(io, "home/workspace/.agents", .{ .iterate = true });
+    defer agents_dir.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    try agents_dir.setPermissions(io, .fromMode(0o000));
+    defer agents_dir.setPermissions(io, .fromMode(0o700)) catch {};
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const gen = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("managed-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+    try std.testing.expectEqualStrings(project_skills, runtime.diagnostics[0].path);
+}
+
+test "skill catalog refresh skips broken roots (file, ENOTDIR ancestor, broken symlink, unreadable skill dir) and deleted root" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/good-skill/SKILL.md",
+        "---\nname: good-skill\ndescription: readable\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/locked-skill/SKILL.md",
+        "---\nname: locked-skill\ndescription: unreadable dir\n---\nbody\n",
+    );
+    // File where workspace .fx/skills directory is expected, and file at .agents (ENOTDIR for .agents/skills).
+    try writeTempFile(&tmp, "home/workspace/.fx/skills", "not a directory\n");
+    try writeTempFile(&tmp, "home/workspace/.agents", "not a directory\n");
+    // Broken symlink at ~/.agents/skills.
+    try tmp.dir.createDirPath(io, "home/.agents");
+    try createTempSymlinkOrSkip(&tmp, "does-not-exist", "home/.agents/skills");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const locked = try std.Io.Dir.path.join(alloc, &.{ managed, "locked-skill" });
+    defer alloc.free(locked);
+
+    var locked_dir = try tmp.dir.openDir(io, "home/.fx/skills/locked-skill", .{ .iterate = true });
+    defer locked_dir.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
+    try locked_dir.setPermissions(io, .fromMode(0o000));
+    defer locked_dir.setPermissions(io, .fromMode(0o700)) catch {};
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const gen1 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen1));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("good-skill", runtime.items[0].name);
+    // 3 broken roots (.fx/skills file, .agents file ENOTDIR, ~/.agents/skills broken symlink) + 1 locked candidate.
+    try std.testing.expectEqual(@as(usize, 4), runtime.diagnostics.len);
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, runtime.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "not a directory") != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "broken symlink") != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "permission denied") != null);
+
+    // Deleting the managed root during the session removes its skills without failing refresh.
+    try locked_dir.setPermissions(io, .fromMode(0o700));
+    try tmp.dir.deleteTree(io, "home/.fx/skills");
+    const gen2 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen2));
+    try std.testing.expectEqual(@as(usize, 0), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 3), runtime.diagnostics.len);
+}
+
+test "symlinked skills root: follows authorized home managed root, refreshes changes, keeps candidate links rejected" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/dotfiles/skills/dot-one/SKILL.md",
+        "---\nname: dot-one\ndescription: from symlinked managed root\n---\n\nDOT_ONE_BODY\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/other-skill/SKILL.md",
+        "---\nname: other-skill\ndescription: candidate symlink must stay rejected\n---\n\nOTHER_BODY\n",
+    );
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "home/workspace");
+    try createTempSymlinkOrSkip(&tmp, "../dotfiles/skills", "home/.fx/skills");
+    try createTempSymlinkOrSkip(&tmp, "../../other-skill", "home/dotfiles/skills/linked-cand");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    // Initial discovery loads dot-one, invokes it cleanly via openValidatedSkillCandidate,
+    // and still rejects the symlinked subfolder inside the managed root with link_not_followed.
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("dot-one", runtime.items[0].name);
+    try std.testing.expectEqual(SkillSource.global_fx, runtime.items[0].source);
+    try std.testing.expectEqual(@as(?[]const u8, null), runtime.items[0].read_authority);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.candidate, runtime.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, runtime.diagnostics[0].cause);
+
+    var opened = switch (try openValidatedSkillCandidate(alloc, runtime.items[0])) {
+        .current => |candidate| candidate,
+        else => return error.TestUnexpectedResult,
+    };
+    opened.deinit();
+
+    // Adding a second skill inside the symlink target must be picked up by collectRootFingerprints.
+    try writeTempFile(
+        &tmp,
+        "home/dotfiles/skills/dot-two/SKILL.md",
+        "---\nname: dot-two\ndescription: added later\n---\n\nDOT_TWO_BODY\n",
+    );
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+test "symlinked skills root: dangling, loop, file target, and unauthorized outside target report accurate reasons" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    const Case = struct {
+        name: []const u8,
+        target: []const u8,
+        setup_file: bool = false,
+        setup_outside: bool = false,
+        expected_reason: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .name = "dangling", .target = "does-not-exist", .expected_reason = "broken symlink" },
+        .{ .name = "loop", .target = "skills", .expected_reason = "symlink loop" },
+        .{ .name = "regular-file", .target = "../plain-file", .setup_file = true, .expected_reason = "not a directory" },
+        .{ .name = "outside-home", .target = "../../outside-skills", .setup_outside = true, .expected_reason = "symlink outside authorized folder" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed symlinked root case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        try tmp.dir.createDirPath(io, "home/.fx");
+        try tmp.dir.createDirPath(io, "home/workspace");
+        if (case.setup_file) try writeTempFile(&tmp, "home/plain-file", "hello\n");
+        if (case.setup_outside) {
+            try writeTempFile(
+                &tmp,
+                "outside-skills/escape/SKILL.md",
+                "---\nname: escape\ndescription: must not load\n---\nbody\n",
+            );
+        }
+        try createTempSymlinkOrSkip(&tmp, case.target, "home/.fx/skills");
+
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+        defer alloc.free(workspace);
+        const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+        defer alloc.free(managed);
+
+        var discovery = try loadVisibleSkills(alloc, workspace, home, managed, test_root_policy);
+        defer discovery.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), discovery.skills.len);
+        try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
+        try std.testing.expectEqual(SkillDiagnosticScope.root, discovery.diagnostics[0].scope);
+        try std.testing.expectEqual(SkillDiagnosticCause.unreadable, discovery.diagnostics[0].cause);
+        try std.testing.expectEqualStrings(case.expected_reason, discovery.diagnostics[0].reason orelse "");
+    }
+}
+
+test "symlinked skills root: refresh detects new skill added inside symlinked workspace .agents/skills" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/workspace/shared-skills/first/SKILL.md",
+        "---\nname: first\ndescription: initial\n---\nbody\n",
+    );
+    try tmp.dir.createDirPath(io, "home/workspace/.agents");
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    try createTempSymlinkOrSkip(&tmp, "../shared-skills", "home/workspace/.agents/skills");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+
+    // Add a second skill inside the symlink target; fingerprint must detect it.
+    try writeTempFile(
+        &tmp,
+        "home/workspace/shared-skills/second/SKILL.md",
+        "---\nname: second\ndescription: added\n---\nbody\n",
+    );
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
 }

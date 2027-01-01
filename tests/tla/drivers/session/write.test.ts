@@ -18,15 +18,17 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifacts, binary, repetitions, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, repetitions, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { runTlc, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const helpers = await targetHelpers();
+const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 const MODEL = "openai/gpt-5";
 const SPEC_DIR = join(TLA_ROOT, "session");
 const SPECS = ["SessionWrite.tla", "SessionWriteTrace.tla"];
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
 const NOTES_AFTER_CONVERSATION = "Write the compaction notes for the turns of the conversation above";
+const REASONING_FILLER = Array.from({ length: 10_000 }, (_, i) => `${i.toString(36).padStart(7, "w")} `).join("");
 const TIMEOUT = 180_000;
 
 type Writer = "main" | "child" | "any";
@@ -112,7 +114,7 @@ function isSummaryRequest(raw: string): boolean {
 /// The batches in main's log that list records, in log order: how many
 /// records each lists, and whose line follows them.
 function recordBatches(log: string): Array<{ writer: Writer; count: number }> {
-  const lines = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = parseCompleteJsonlLines(log);
   const batches: Array<{ writer: Writer; count: number }> = [];
   let count = 0;
   let open = false;
@@ -145,8 +147,8 @@ function mainLog(home: string): string {
     const path = join(root, id, "log.jsonl");
     if (!existsSync(path)) continue;
     const text = readFileSync(path, "utf8");
-    const first = text.split("\n", 1)[0];
-    if (first && JSON.parse(first).role !== "child") return text;
+    const first = firstCompleteJsonlLine(text);
+    if (first && first.role !== "child") return text;
   }
   return "";
 }
@@ -197,7 +199,8 @@ async function runWalk(walk: Walk, dir: string) {
     if (summaries > 0 || mainSteps > 14) return helpers.fakeGatewayFinalText("WRITE_MAIN_DONE");
     return helpers.fakeGatewaySse([
       { type: "reasoning-start", id: `write-reasoning-${mainSteps}` },
-      { type: "reasoning-end", id: `write-reasoning-${mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `WRITE_REASONING_${mainSteps}` + "a".repeat(80_000) } } },
+      { type: "reasoning-delta", id: `write-reasoning-${mainSteps}`, delta: REASONING_FILLER },
+      { type: "reasoning-end", id: `write-reasoning-${mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `WRITE_REASONING_${mainSteps}` } } },
       ...(mainSteps === 1
         ? Array.from({ length: walk.children }, (_, i) => ({
             type: "tool-call", toolCallId: `write-child-${i + 1}`, toolName: "subagent",

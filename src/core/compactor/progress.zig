@@ -12,8 +12,6 @@
 const std = @import("std");
 const ledger = @import("ledger.zig");
 
-const Allocator = std.mem.Allocator;
-
 /// Receives every chunk of a reply as it arrives.
 pub const TextSink = struct {
     context: *anyopaque,

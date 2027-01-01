@@ -5,6 +5,8 @@
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
+const served_model = @import("../../config/served_model.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 
 /// Takes each settled request's record from a caller that makes model
 /// requests outside the turn loop, such as compaction. The record borrows
@@ -14,11 +16,37 @@ pub const Sink = struct {
     record_fn: *const fn (context: *anyopaque, record: types.ModelCallRecord) void,
     /// Who the requests go to, as the record names it.
     provider: []const u8,
+    /// Whether the requests go to a custom connection, the only kind whose
+    /// reply's model name fx compares with the requested one.
+    custom_connection: bool = false,
 
     pub fn record(self: Sink, value: types.ModelCallRecord) void {
         self.record_fn(self.context, value);
     }
 };
+
+/// Keeps a reply's model name on the record only for a custom connection.
+/// AI Gateway and the built-in providers name their own models, which fx
+/// does not compare.
+pub fn gateServedModel(record: *types.ModelCallRecord, custom_connection: bool) void {
+    if (!custom_connection) record.served_model = null;
+}
+
+/// `ofResult` for a request a sink makes, with its served model gated by the
+/// sink's connection kind.
+pub fn ofSinkResult(
+    sink: Sink,
+    model: []const u8,
+    purpose: types.ModelCallPurpose,
+    started_ms: i64,
+    settled_ms: i64,
+    result: *const agent_stream_provider.Result,
+    stop_requested: bool,
+) types.ModelCallRecord {
+    var record = ofResult(sink.provider, model, purpose, started_ms, settled_ms, result, stop_requested);
+    gateServedModel(&record, sink.custom_connection);
+    return record;
+}
 
 /// The record of a request that settled with a result, borrowing its
 /// strings. Provider text that `types.validModelCallText` refuses is left
@@ -46,7 +74,10 @@ pub fn ofResult(
             const completion = completed.completion;
             record.generation_id = checked(completion.generation_id);
             record.served_by = checked(completion.resolved_provider);
+            record.served_model = servedAnswer(model, completion.served_model);
+            record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
+            record.initial_input_tokens = types.continuedInitialInputTokens(completion.initial_input_tokens, completion.usage.input_tokens);
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
             if (stop_requested) record.outcome = .cancelled;
@@ -82,6 +113,40 @@ pub fn ofError(
     };
 }
 
+/// The provider's words on a failed call as its record keeps them
+/// (`types.ModelCallRecord.failure_detail`): line breaks and tabs become
+/// spaces, other control characters are left out, and the cut to
+/// `types.model_call_text_max_bytes` keeps no part of a secret it splits.
+/// `words` comes masked (`gateway_step.providerFailureWords`). Null when no
+/// text is left. The result is in `arena`.
+pub fn failureDetail(arena: std.mem.Allocator, words: []const u8) !?[]const u8 {
+    const spaced = try arena.dupe(u8, words);
+    for (spaced) |*byte| switch (byte.*) {
+        '\n', '\r', '\t' => byte.* = ' ',
+        else => {},
+    };
+    const visible = std.mem.trim(u8, try text_utils.dupeWithoutControls(arena, spaced), " ");
+    const kept = visible[0..text_utils.secretSafePrefixLen(visible, types.model_call_text_max_bytes)];
+    return checked(text_utils.utf8PrefixByBytes(kept, types.model_call_text_max_bytes));
+}
+
+test "a failed call's words are kept as one line a record may hold" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "cyber_policy: flagged. Try again.",
+        (try failureDetail(arena, " cyber_policy: flagged.\nTry\tagain.\x1b ")).?,
+    );
+    const cut = (try failureDetail(arena, text_utils.repeat("word ", 80))).?;
+    try std.testing.expect(cut.len <= types.model_call_text_max_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, cut, "word word"));
+    // A token too long to tell from a key is not cut in two.
+    const long_token: [400]u8 = @splat('w');
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, &long_token));
+    try std.testing.expectEqual(@as(?[]const u8, null), try failureDetail(arena, "\n\x1b\t"));
+}
+
 /// A clock that steps back never makes a negative duration.
 fn elapsed(started_ms: i64, settled_ms: i64) u64 {
     return @intCast(@max(settled_ms - started_ms, 0));
@@ -90,6 +155,13 @@ fn elapsed(started_ms: i64, settled_ms: i64) u64 {
 fn checked(text: ?[]const u8) ?[]const u8 {
     const value = text orelse return null;
     return if (types.validModelCallText(value)) value else null;
+}
+
+/// The reply's model when it differs from the requested one, else null. The
+/// record keeps only a different answer, as the notice and `fx ask --json` do.
+fn servedAnswer(requested: []const u8, reply: ?[]const u8) ?[]const u8 {
+    const served = checked(reply) orelse return null;
+    return if (served_model.differs(requested, served)) served else null;
 }
 
 test "a settled request's record keeps its outcome, cost and checked provider ids" {
@@ -134,6 +206,45 @@ test "a settled request's record leaves out provider text that could forge a lin
     try std.testing.expect(record.finish == null);
 }
 
+test "a served model is kept only for a custom connection" {
+    var other: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama3" } } };
+    var gateway_record = ofResult("gateway", "gpt-4o", .turn, 0, 0, &other, false);
+    gateServedModel(&gateway_record, false);
+    try std.testing.expect(gateway_record.served_model == null);
+
+    var custom_record = ofResult("host1", "gpt-4o", .turn, 0, 0, &other, false);
+    gateServedModel(&custom_record, true);
+    try std.testing.expectEqualStrings("llama3", custom_record.served_model.?);
+}
+
+test "a gateway reply's routed model stays on the record, and no served model notice comes of it" {
+    var routed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "anthropic/claude-sonnet-4.5" } } };
+    var record = ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &routed, false);
+    gateServedModel(&record, false);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.5", record.routed_model.?);
+    try std.testing.expect(record.served_model == null);
+
+    var unsafe: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "openai/gpt-5\x1b[2J" } } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &unsafe, false).routed_model == null);
+
+    var failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &failed, false).routed_model == null);
+}
+
+test "a record keeps the served model only when the reply named a different model" {
+    var other: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama3" } } };
+    try std.testing.expectEqualStrings("llama3", ofResult("gateway", "gpt-4o", .turn, 0, 0, &other, false).served_model.?);
+
+    var snapshot: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "gpt-4o-2024-08-06" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &snapshot, false).served_model == null);
+
+    var same: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "GPT-4O" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &same, false).served_model == null);
+
+    var unsafe: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .served_model = "llama\x1b[2J" } } };
+    try std.testing.expect(ofResult("gateway", "gpt-4o", .turn, 0, 0, &unsafe, false).served_model == null);
+}
+
 test "a request that ends in an error is recorded as cancelled or failed" {
     const stopped = ofError("gateway", "m", .turn, 10, 25, true, error.Canceled);
     try std.testing.expectEqual(types.ModelCallOutcome.cancelled, stopped.outcome);
@@ -143,4 +254,37 @@ test "a request that ends in an error is recorded as cancelled or failed" {
     try std.testing.expectEqual(types.ModelCallOutcome.failed, broken.outcome);
     try std.testing.expectEqualStrings("ConnectionResetByPeer", broken.failure.?);
     try std.testing.expectEqual(types.ModelCallPurpose.compaction, broken.purpose);
+}
+
+test "ofResult stores initial_input_tokens only when strictly between zero and input_tokens" {
+    const Case = struct { initial: ?u64, total: ?u64, expected: ?u64 };
+    const cases = [_]Case{
+        .{ .initial = 13_600, .total = 91_394, .expected = 13_600 },
+        .{ .initial = 1, .total = 2, .expected = 1 },
+        .{ .initial = 0, .total = 91_394, .expected = null },
+        .{ .initial = 91_394, .total = 91_394, .expected = null },
+        .{ .initial = 200_000, .total = 91_394, .expected = null },
+        .{ .initial = 13_600, .total = 0, .expected = null },
+        .{ .initial = 13_600, .total = null, .expected = null },
+        .{ .initial = null, .total = 91_394, .expected = null },
+    };
+    for (cases) |case| {
+        var result: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+            .finish_reason = .stop,
+            .usage = .{ .input_tokens = case.total },
+            .initial_input_tokens = case.initial,
+        } } };
+        const record = ofResult("gateway", "google/gemini-4-neon", .turn, 0, 10, &result, false);
+        try std.testing.expectEqual(case.expected, record.initial_input_tokens);
+        try std.testing.expectEqual(case.total, record.input_tokens);
+    }
+
+    var cancelled: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .stop,
+        .usage = .{ .input_tokens = 91_394 },
+        .initial_input_tokens = 200_000,
+    } } };
+    const cancelled_record = ofResult("gateway", "google/gemini-4-neon", .turn, 0, 10, &cancelled, true);
+    try std.testing.expectEqual(types.ModelCallOutcome.cancelled, cancelled_record.outcome);
+    try std.testing.expectEqual(@as(?u64, null), cancelled_record.initial_input_tokens);
 }

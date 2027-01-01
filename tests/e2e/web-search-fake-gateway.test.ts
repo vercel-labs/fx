@@ -1,19 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  fxChildEnv,
+  runFx,
+} from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import {
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -23,12 +28,18 @@ import {
   serializedToolNames,
   toolByName,
   toolShapesWithoutDescriptions,
-  VERIFY_SERIALIZED_TOOL_NAMES,
   WEB_SEARCH_GUIDANCE,
   contentText,
 } from "./conditional-guidance-oracle";
-import { expectPermissionModeContext } from "./permission-mode-context";
-import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import {
+  fakeGatewayTitleDefault,
+  startDynamicFakeGateway,
+  TITLE_GENERATION_MARKER,
+  tmuxAvailable,
+  TmuxSession,
+} from "./tmux-helpers";
+import { logLines, onlySessionId, savedText, sessionDir } from "./saved-sessions";
+import { bunSpawnFx, spawnFx } from "./fx-spawn";
 
 const TIMEOUT = 15_000;
 const SOURCE_URL = "https://ziglang.org/download/";
@@ -83,29 +94,6 @@ function outerToolCalls(calls: Array<{ id: string; name: string; input: object }
       toolName: call.name,
       input: call.input,
     })),
-    {
-      type: "finish",
-      finishReason: { unified: "tool-calls", raw: "tool-calls" },
-    },
-  ]);
-}
-
-function outerSerializedToolCall(
-  id: string,
-  name: string,
-  input: string,
-  assistantText?: string,
-) {
-  return sse([
-    ...(assistantText
-      ? [{ type: "text-delta", id: "answer_1", delta: assistantText }]
-      : []),
-    {
-      type: "tool-call",
-      toolCallId: id,
-      toolName: name,
-      input,
-    },
     {
       type: "finish",
       finishReason: { unified: "tool-calls", raw: "tool-calls" },
@@ -386,7 +374,7 @@ class AcpClient {
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv,
       stdio: ["pipe", "pipe", "pipe"],
@@ -482,6 +470,25 @@ async function readAcpResponse(client: AcpClient, id: number) {
 }
 
 describe("web_search Gateway fixture", () => {
+  test("a bearer token file authorizes search and its follow-up on the same Gateway", async () => {
+    const gateway = startFakeGateway();
+    const root = createIsolatedRoot(null, {
+      gateway_endpoint: { base_url: gateway.baseUrl, auth: { type: "bearer", file: "search.key" } },
+    });
+    try {
+      writeFileSync(join(root.home, ".fx", "search.key"), "search-file-token", { mode: 0o600 });
+      const result = await runFx(["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."], {
+        cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT,
+      });
+      expect(parseFxJson(result).output).toContain(SOURCE_URL);
+      expect(gateway.requests[0].body).toContain("gateway.exa_search");
+      expect(gateway.requests.map(r => r.headers.get("authorization"))).toEqual(["Bearer search-file-token", "Bearer search-file-token"]);
+      expect(result.stdout + result.stderr).not.toContain("search-file-token");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
   test(
     "unadvertised native web_search cannot start a worker",
     async () => {
@@ -548,6 +555,73 @@ describe("web_search Gateway fixture", () => {
   );
 
   test(
+    "fx ask names a web_search call with a wide query on whole characters with an ellipsis",
+    async () => {
+      // The label clips the query into 160 bytes, which hold fewer than its
+      // 117 columns of wide characters; a cut inside a character would show
+      // as `\xe7`, with no "...".
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        outerSearchCall({ query: "\u754c".repeat(61) }),
+        outerText("The native search call was rejected."),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "Search the web for the latest Zig release."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code).toBe(0);
+        expect(result.stderr).toContain(`Searching ${"\u754c".repeat(52)}...\n`);
+        expect(result.stderr).not.toContain("\\x");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A web search is the gateway's search tool inside the agent's own model
+  // request, so provider_strict sends that request only to the listed
+  // providers. The search backend itself is a search engine, not a model
+  // provider, so the list does not name it.
+  test(
+    "under provider_strict a web search's model request sends the provider list as only",
+    async () => {
+      const root = createIsolatedRoot(null, { provider_order: ["azure", "anthropic"], provider_strict: true });
+      const gateway = startFakeGateway();
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Search the web for the latest Zig release."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code).toBe(0);
+        expect(parseFxJson(result).output).toContain(SOURCE_URL);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[0].body).toContain("gateway.exa_search");
+        for (const request of gateway.requests) {
+          const options = JSON.parse(request.body).providerOptions?.gateway ?? {};
+          expect({ order: options.order, only: options.only }).toEqual({ order: undefined, only: ["azure", "anthropic"] });
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "no-rule default uses direct Exa search and returns a linked source",
     async () => {
       const root = createIsolatedRoot(null);
@@ -592,7 +666,7 @@ describe("web_search Gateway fixture", () => {
         for (const request of [initial, continuing]) {
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
           expect(customProviderGuidanceState(request)).toEqual({
-            providerToolIndices: [9],
+            providerToolIndices: [7],
             guidanceMessageIndices: [1],
           });
           expect(
@@ -614,6 +688,217 @@ describe("web_search Gateway fixture", () => {
     },
     TIMEOUT,
   );
+
+  for (const variant of ["plain text", "reasoning", "direct call"]) {
+    const reasoning = variant === "reasoning";
+    const direct = variant === "direct call";
+    test(
+      `parallel search results precede the next assistant message live and on resume (${variant})`,
+      async () => {
+        const model = "meta/muse-ember-1.1";
+        const root = createIsolatedRoot(null);
+        const searches = ["first", "second"];
+        const gateway = startFakeGateway([
+          sse([
+            { type: "text-start", id: "1" },
+            { type: "text-delta", id: "1", delta: "Checking sources. " },
+            { type: "text-end", id: "1" },
+            ...searches.map((id) => ({
+              type: "tool-call", toolCallId: id, toolName: "exa_search", input: { query: id }, providerExecuted: true,
+            })),
+            ...[...searches].reverse().map((id) => ({
+              type: "tool-result", toolCallId: id, result: { results: [{ title: id, url: `${SOURCE_URL}${id}` }] },
+            })),
+            ...(reasoning ? [
+              { type: "reasoning-start", id: "r" },
+              { type: "reasoning-end", id: "r", providerMetadata: { openai: { itemId: "rs_after" } } },
+            ] : []),
+            ...(direct ? [] : [
+              { type: "text-start", id: "1" },
+              { type: "text-delta", id: "1", delta: "Comparing with local notes." },
+              { type: "text-end", id: "1" },
+            ]),
+            { type: "tool-call", toolCallId: "local", toolName: "read_file", input: { path: "notes.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]),
+          outerText("Compared."),
+          outerText("Still available."),
+        ], model);
+        const options = { cwd: root.workspace, env: fakeGatewayEnv(root, gateway, { FX_MODEL: model }), timeoutMs: TIMEOUT };
+        try {
+          writeFileSync(join(root.workspace, "notes.txt"), "original notes");
+          const first = await runFx(["ask", "--auto", "--json", "Compare the sources with my notes."], options);
+          expect(first.code).toBe(0);
+          const saved = JSON.parse(first.stdout);
+          expect(saved.final_output).toContain("Compared.");
+          writeFileSync(join(root.workspace, "notes.txt"), "changed notes");
+          const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "Summarize."], options);
+          expect(resumed.code).toBe(0);
+          expect(JSON.parse(resumed.stdout).final_output).toBe("Still available.");
+          expect(gateway.requests).toHaveLength(3);
+          for (const { body } of gateway.requests.slice(1)) {
+            const prompt = JSON.parse(body).prompt as Array<{ role: string; content: Array<Record<string, any>> }>;
+            const start = prompt.findIndex((message) => message.role === "assistant");
+            const steps = prompt.slice(start, start + 4);
+            expect(steps.map((message) => message.role)).toEqual(["assistant", "tool", "assistant", "tool"]);
+            const [lookup, results, next, local] = steps.map((message) => message.content);
+            expect(lookup.map((part) => part.text ?? part.toolCallId)).toEqual(["Checking sources. ", ...searches]);
+            expect(results.map((part) => part.toolCallId)).toEqual(searches);
+            expect(next.map((part) => part.text || part.toolCallId || part.providerOptions.openai.itemId)).toEqual([
+              ...(reasoning ? ["rs_after"] : []), ...(direct ? [] : ["Comparing with local notes."]), "local",
+            ]);
+            expect(local.map((part) => part.toolCallId)).toEqual(["local"]);
+            for (const id of searches) expect(toolResultText(body, id)).toContain(`${SOURCE_URL}${id}`);
+            expect(toolResultText(body, "local")).toContain("original notes");
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 2,
+    );
+  }
+
+  for (const answer of ["Compared.", ""]) test(`a final search keeps the opening text before the results on resume (answer: ${answer || "none"})`, async () => {
+    const root = createIsolatedRoot(null);
+    const gateway = startFakeGateway([
+      sse([
+        { type: "text-delta", id: "before", delta: "Checking. " },
+        { type: "tool-call", toolCallId: "s", toolName: "exa_search", input: { query: "release" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "s", result: { results: [{ url: SOURCE_URL }] } },
+        ...(answer ? [{ type: "text-delta", id: "after", delta: answer }] : []),
+        { type: "finish", finishReason: { unified: "stop" } },
+      ]),
+      outerText("Done."),
+    ]);
+    const options = { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT };
+    try {
+      const first = await runFx(["ask", "--auto", "--json", "Check the release."], options);
+      expect(first.code).toBe(0);
+      const saved = JSON.parse(first.stdout);
+      expect(saved.final_output.trimEnd()).toBe(`Checking. ${answer}`.trimEnd());
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", saved.session_id, "Recall."], options);
+      expect(resumed.code).toBe(0);
+      const { prompt } = JSON.parse(gateway.requests[1].body);
+      const steps = prompt.slice(prompt.findIndex((m: any) => m.role === "assistant"));
+      expect(steps.map((m: any) => m.role)).toEqual(["assistant", "tool", ...(answer ? ["assistant"] : []), "user"]);
+      expect(steps[0].content.map((p: any) => p.text ?? p.toolCallId)).toEqual(["Checking. ", "s"]);
+      if (answer) expect(steps[2].content.map((p: any) => p.text)).toEqual([answer]);
+      expect(toolResultText(gateway.requests[1].body, "s")).toContain(SOURCE_URL);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("an interrupted search stream restores only completed results once", async () => {
+    const root = createIsolatedRoot(null);
+    const restored = createIsolatedRoot(null);
+    const stream = new TransformStream<Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const gateway = startFakeGateway([
+      new Response(stream.readable, { headers: { "content-type": "text/event-stream" } }),
+      outerText("Continued."),
+    ]);
+    const first = runFx(["ask", "--auto", "--json", "Search three times."], {
+      cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT * 2,
+    });
+    const send = (events: object[]) => writer.write(new TextEncoder().encode(
+      events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    ));
+    try {
+      await waitFor(() => gateway.requests.length === 1);
+      await send([
+        { type: "text-delta", id: "start", delta: "Opening. " },
+        { type: "tool-call", toolCallId: "done", toolName: "exa_search", input: { query: "one" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "done", result: { results: [{ url: SOURCE_URL }] } },
+        { type: "text-delta", id: "next", delta: "Following. " },
+        { type: "tool-call", toolCallId: "second", toolName: "exa_search", input: { query: "two" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "second", result: { results: [{ url: `${SOURCE_URL}two` }] } },
+        { type: "tool-call", toolCallId: "pending", toolName: "exa_search", input: { query: "three" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "pending", preliminary: true, result: { results: [{ url: "https://example.org/preview" }] } },
+      ]);
+      const id = onlySessionId(root.home);
+      // Copy the open log at the crash boundary. The original process can finish normally.
+      await waitFor(() => logLines(root.home, id).filter((line) => line.type === "tool_running").length === 2 &&
+        savedText(root.home, id).includes(`${SOURCE_URL}two`));
+      cpSync(sessionDir(root.home, id), sessionDir(restored.home, id), { recursive: true });
+      await send([
+        { type: "tool-result", toolCallId: "pending", result: { results: [] } },
+        { type: "text-delta", id: "t", delta: "Done." },
+        { type: "finish", finishReason: { unified: "stop" } },
+      ]);
+      await writer.close();
+      expect((await first).code).toBe(0);
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", id, "Continue."], {
+        cwd: root.workspace, env: fakeGatewayEnv(restored, gateway), timeoutMs: TIMEOUT,
+      });
+      expect(resumed.code).toBe(0);
+      const { body } = gateway.requests[1];
+      const { prompt } = JSON.parse(body);
+      const start = prompt.findIndex((m: any) => m.role === "assistant");
+      expect(prompt.slice(start, start + 4).map((m: any) => [m.role, ...m.content.map((p: any) => p.toolCallId ?? p.text)])).toEqual([
+        ["assistant", "Opening. ", "done"], ["tool", "done"],
+        ["assistant", "Following. ", "second"], ["tool", "second"],
+      ]);
+      const parts = prompt.flatMap((m: any) => m.content);
+      expect(parts.filter((p: any) => p.toolCallId).map((p: any) => [p.type, p.toolCallId])).toEqual([
+        ["tool-call", "done"], ["tool-result", "done"],
+        ["tool-call", "second"], ["tool-result", "second"],
+      ]);
+      expect(toolResultText(body, "done")).toContain(SOURCE_URL);
+      expect(toolResultText(body, "second")).toContain(`${SOURCE_URL}two`);
+      expect(body).not.toContain("https://example.org/preview");
+    } finally {
+      if (writer.desiredSize !== null) await writer.close().catch(() => {});
+      gateway.stop();
+      await first;
+      rmSync(root.root, { recursive: true, force: true });
+      rmSync(restored.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("SIGINT preserves a completed search before the interrupted answer", async () => {
+    const root = createIsolatedRoot(null);
+    const stream = new TransformStream<Uint8Array>();
+    const writer = stream.writable.getWriter();
+    const gateway = startFakeGateway([
+      new Response(stream.readable, { headers: { "content-type": "text/event-stream" } }),
+      outerText("Continued."),
+    ]);
+    const env = fakeGatewayEnv(root, gateway);
+    const proc = bunSpawnFx(["ask", "--auto", "--json", "Search."], {
+      cwd: root.workspace, env, stdout: "pipe", stderr: "pipe",
+    });
+    try {
+      await waitFor(() => gateway.requests.length === 1);
+      const events = [
+        { type: "text-delta", id: "before", delta: "Checking. " },
+        { type: "tool-call", toolCallId: "one", toolName: "exa_search", providerExecuted: true, input: { query: "one" } },
+        { type: "tool-result", toolCallId: "one", result: { results: [{ url: SOURCE_URL }] } },
+      ];
+      await writer.write(new TextEncoder().encode(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")));
+      const id = onlySessionId(root.home);
+      await waitFor(() => logLines(root.home, id).some((line) => line.type === "tool_running"));
+      proc.kill("SIGINT");
+      expect(await proc.exited).toBe(130);
+      const resumed = await runFx(["ask", "--auto", "--json", "--resume", id, "Continue."], {
+        cwd: root.workspace, env, timeoutMs: TIMEOUT,
+      });
+      expect(resumed.code).toBe(0);
+      const { body } = gateway.requests[1];
+      expect(toolResultText(body, "one")).toContain(SOURCE_URL);
+      const parts = JSON.parse(body).prompt.flatMap((m: any) => m.content);
+      expect(parts.filter((p: any) => p.toolCallId === "one").map((p: any) => p.type)).toEqual(["tool-call", "tool-result"]);
+      expect(parts.filter((p: any) => p.text?.includes("Checking.")).map((p: any) => p.text)).toEqual(["Checking. "]);
+    } finally {
+      gateway.stop();
+      await writer.close().catch(() => {});
+      await proc.exited;
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
 
   test(
     "saved search replays restarted segments with their own metadata",
@@ -673,6 +958,9 @@ describe("web_search Gateway fixture", () => {
           "before-search",
           "after-search",
         ]);
+        expect(parts.filter((p) => ["reasoning", "text", "tool-call", "tool-result"].includes(p.type) &&
+          (p.type !== "text" || ["Checking sources. ", "Found the release information."].includes(p.text))).map((p) => p.type))
+          .toEqual(["reasoning", "text", "tool-call", "tool-result", "reasoning", "text"]);
         const calls = parts.filter((part) => part.type === "tool-call");
         expect(calls.map((part) => [part.toolCallId, part.toolName])).toEqual([
           ["search-1", "exa_search"],
@@ -834,7 +1122,7 @@ describe("web_search Gateway fixture", () => {
         );
         expect(findUnavailableCapabilityReferences(request)).toEqual([]);
         expect(customProviderGuidanceState(request)).toEqual({
-          providerToolIndices: [9],
+          providerToolIndices: [7],
           guidanceMessageIndices: [1],
         });
       } finally {
@@ -1048,6 +1336,48 @@ describe("web_search Gateway fixture", () => {
   );
 
   test(
+    "FX_WEB_SEARCH_BACKEND=none omits direct provider search in full-access mode",
+    async () => {
+      for (const value of ["none", " none "] as const) {
+        const root = createIsolatedRoot();
+        const gateway = startFakeGateway([outerText("answered without search")]);
+        try {
+          const result = await runFx(
+            ["ask", "--full-access", "--json", "--no-save", "Answer from local knowledge only."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, {
+                FX_WEB_SEARCH_BACKEND: value,
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+
+          const json = parseFxJson(result);
+          expect(json.output).toContain("answered without search");
+          expect(json.tool_calls).toHaveLength(0);
+          expect(gateway.requests).toHaveLength(1);
+          const body = gateway.requests[0]!.body;
+          expect(body).not.toContain("gateway.exa_search");
+          expect(body).not.toContain("gateway.perplexity_search");
+          expect(body).not.toContain("gateway.parallel_search");
+          expect(body).not.toContain('"name":"web_search"');
+          const request = parseGatewayRequest(body);
+          expect(serializedToolNames(request)).not.toContain("exa_search");
+          expect(customProviderGuidanceState(request)).toEqual({
+            providerToolIndices: [],
+            guidanceMessageIndices: [],
+          });
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "direct provider may return zero results without a worker retry",
     async () => {
       const root = createIsolatedRoot();
@@ -1246,6 +1576,635 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+});
+
+describe("TUI web search progress terminal safety", () => {
+  const TUI_TIMEOUT = 20_000;
+  const PANE_WIDTH = 140;
+  const PANE_HEIGHT = 36;
+  const MAX_ESCAPED_ROW_BYTES = 2048;
+
+  type HeldTurn = {
+    started: boolean;
+    release: () => void;
+    close: () => void;
+  };
+
+  function openHeldSearchStream(
+    initialEvents: Record<string, unknown>[],
+    releaseEvents: Record<string, unknown>[],
+  ): { response: Response; turn: HeldTurn } {
+    const encoder = new TextEncoder();
+    let closed = false;
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const turn: HeldTurn = {
+      started: false,
+      release() {
+        if (closed) return;
+        closed = true;
+        try {
+          for (const event of releaseEvents) {
+            ctrl.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          }
+          ctrl.enqueue(encoder.encode("data: [DONE]\n\n"));
+          ctrl.close();
+        } catch {
+          // Stream already closed by client.
+        }
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        try {
+          ctrl.close();
+        } catch {
+          // Stream already closed by client.
+        }
+      },
+    };
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          ctrl = controller;
+          turn.started = true;
+          for (const event of initialEvents) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+          }
+        },
+        cancel() {
+          closed = true;
+        },
+      }),
+      { headers: { "content-type": "text/event-stream; charset=utf-8" } },
+    );
+    return { response, turn };
+  }
+
+  function providerSearchStartEvents(
+    toolName: "web_search" | "exa_search",
+    callId: string,
+    query: string,
+  ): Record<string, unknown>[] {
+    return [
+      { type: "tool-input-start", id: callId, toolName, providerExecuted: true },
+      { type: "tool-input-delta", id: callId, delta: JSON.stringify({ query }) },
+      { type: "tool-input-end", id: callId },
+      { type: "tool-call", toolCallId: callId, toolName, input: { query }, providerExecuted: true },
+    ];
+  }
+
+  function providerSearchFinishEvents(
+    toolName: "web_search" | "exa_search",
+    callId: string,
+    doneMarker: string,
+  ): Record<string, unknown>[] {
+    return [
+      {
+        type: "tool-result",
+        toolCallId: callId,
+        toolName,
+        providerExecuted: true,
+        result: { results: [{ title: "Example", url: SOURCE_URL }] },
+      },
+      { type: "text-delta", id: `${callId}_reply`, delta: doneMarker },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ];
+  }
+
+  function xorshift32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state ^= (state << 13) >>> 0;
+      state ^= state >>> 17;
+      state ^= (state << 5) >>> 0;
+      return state >>> 0;
+    };
+  }
+
+  function matchingEscapeRows(escapes: string, needle: string): string[] {
+    return escapes
+      .split("\n")
+      .filter((line) => line.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").includes(needle));
+  }
+
+  function readTraceHint(stderrPath: string, tracePath: string): string {
+    const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+    return `stderr=${JSON.stringify(stderr)} trace=${tracePath}`;
+  }
+
+  function countTraceToolCalls(tracePath: string): number {
+    if (!existsSync(tracePath)) return 0;
+    return readFileSync(tracePath, "utf8").split("event type=tool-call").length - 1;
+  }
+
+  async function withTuiSearchSession(
+    cases: Array<{
+      toolName: "web_search" | "exa_search";
+      callId: string;
+      query: string;
+      doneMarker: string;
+    }>,
+    body: (ctx: {
+      tui: TmuxSession;
+      turns: HeldTurn[];
+      tracePath: string;
+      stderrPath: string;
+      rawOutPath: string;
+      requestCount: () => number;
+    }) => Promise<void>,
+  ): Promise<void> {
+    const home = realpathSync(createIsolatedTestHome("fx-tui-web-search-safe-"));
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const stderrPath = join(home, "stderr.log");
+    const tracePath = join(home, "trace.log");
+    const rawOutPath = join(home, "pane-raw.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+
+    let index = 0;
+    const turns: HeldTurn[] = [];
+    const gateway = startDynamicFakeGateway(
+      () => {
+        const entry = cases[index];
+        index += 1;
+        if (!entry) return outerText("UNEXPECTED_TURN");
+        const { response, turn } = openHeldSearchStream(
+          providerSearchStartEvents(entry.toolName, entry.callId, entry.query),
+          providerSearchFinishEvents(entry.toolName, entry.callId, entry.doneMarker),
+        );
+        turns.push(turn);
+        return response;
+      },
+      { models: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({
+        cwd: workspace,
+        width: PANE_WIDTH,
+        height: PANE_HEIGHT,
+        isolated: true,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fake-e2e-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_PERMISSION_MODE: "yolo",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+          FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+          FX_MODEL: OUTER_MODEL,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "agent,gateway,sse,stream,tool,worker,frame_surface,ui_activity",
+        },
+      });
+      await tui.waitForStableComposer(TUI_TIMEOUT);
+      tui.startPaneOutputCapture(rawOutPath);
+      await body({
+        tui,
+        turns,
+        tracePath,
+        stderrPath,
+        rawOutPath,
+        requestCount: () => gateway.requests.length,
+      });
+    } finally {
+      for (const turn of turns) turn.close();
+      if (tui) await tui.kill();
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "encodes control sequences, OSC title, C1, BiDi, and bounds zero-width runs without styling leakage",
+    async () => {
+      const cases = [
+        {
+          toolName: "web_search" as const,
+          callId: "ws_sgr",
+          query: "alpha \x1b[31mRED_PROBE\x1b[0m end",
+          marker: "alpha",
+          doneMarker: "WEB_SAFE_DONE_SGR",
+        },
+        {
+          toolName: "exa_search" as const,
+          callId: "ws_osc",
+          query: "topic \x1b]0;WEB_TITLE_MARKER\x07 tail",
+          marker: "topic",
+          doneMarker: "WEB_SAFE_DONE_OSC",
+        },
+        {
+          toolName: "web_search" as const,
+          callId: "ws_c1_bidi",
+          query: "c1 \u009b31mC1_PROBE \u202eREV_PROBE",
+          marker: "c1",
+          doneMarker: "WEB_SAFE_DONE_C1_BIDI",
+        },
+        {
+          toolName: "exa_search" as const,
+          callId: "ws_zw",
+          query: `zw${"\u200b".repeat(4096)}END`,
+          marker: "zw",
+          doneMarker: "WEB_SAFE_DONE_ZW",
+        },
+      ];
+
+      await withTuiSearchSession(cases, async ({ tui, turns, tracePath, stderrPath, rawOutPath, requestCount }) => {
+        for (let i = 0; i < cases.length; i += 1) {
+          const entry = cases[i]!;
+          const rawOffset = existsSync(rawOutPath) ? readFileSync(rawOutPath).length : 0;
+          await tui.sendText(`run search case ${i}`);
+          await waitFor(() => requestCount() >= i + 1 && turns.length >= i + 1, TUI_TIMEOUT);
+          await waitFor(() => countTraceToolCalls(tracePath) >= i + 1, TUI_TIMEOUT);
+          await tui.waitForPane((pane) => pane.includes("Searching"), TUI_TIMEOUT);
+
+          const pane = await tui.capturePane();
+          const escapes = await tui.capturePaneEscapes();
+          const grid = await tui.capturePaneGrid();
+          const title = await tui.paneTitle();
+          const rawDelta = existsSync(rawOutPath)
+            ? readFileSync(rawOutPath).subarray(rawOffset).toString("utf8")
+            : "";
+          const hint = readTraceHint(stderrPath, tracePath);
+
+          expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+          expect(grid.length, hint).toBeLessThanOrEqual(PANE_HEIGHT);
+
+          const rows = matchingEscapeRows(escapes, "Searching");
+          for (const row of rows) {
+            expect(Buffer.byteLength(row, "utf8"), hint).toBeLessThanOrEqual(MAX_ESCAPED_ROW_BYTES);
+            expect(row, hint).not.toMatch(/\x1b\[[0-9;]*31m/);
+            expect(row, hint).not.toContain("\u009b");
+            expect(row, hint).not.toContain("\u202e");
+          }
+
+          if (entry.callId === "ws_sgr") {
+            expect(escapes, hint).not.toContain("\x1b[31mRED_PROBE");
+            expect(pane, hint).toContain("\\x1b[31m");
+          }
+          if (entry.callId === "ws_osc") {
+            expect(title, hint).not.toContain("WEB_TITLE_MARKER");
+            expect(escapes, hint).not.toContain("\x1b]0;WEB_TITLE_MARKER");
+            expect(rawDelta, hint).not.toContain("\x1b]0;WEB_TITLE_MARKER");
+          }
+          if (entry.callId === "ws_c1_bidi") {
+            expect(pane, hint).not.toContain("\u009b");
+            expect(pane, hint).not.toContain("\u202e");
+            expect(rawDelta, hint).not.toContain("\u009b");
+            expect(rawDelta, hint).not.toContain("\u202e");
+          }
+          if (entry.callId === "ws_zw") {
+            expect(pane, hint).not.toContain("\u200b".repeat(16));
+            expect(rawDelta, hint).not.toContain("\u200b".repeat(64));
+          }
+
+          turns[i]!.release();
+          await tui.waitForReplyAndTurnEnd(entry.doneMarker, TUI_TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+        }
+      });
+    },
+    TUI_TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "survives over-parameterized CSI sequence in web_search query without crashing",
+    async () => {
+      const overParamCsi = `\x1b[${"1;".repeat(24)}1mCSI_PROBE`;
+      const cases = [
+        {
+          toolName: "web_search" as const,
+          callId: "ws_over_csi",
+          query: `prefix ${overParamCsi} suffix`,
+          doneMarker: "CSI_SURVIVED_OK",
+        },
+      ];
+
+      await withTuiSearchSession(cases, async ({ tui, turns, tracePath, stderrPath }) => {
+        await tui.sendText("run over-parameterized csi search");
+        await waitFor(() => turns.length >= 1, TUI_TIMEOUT);
+        await waitFor(() => countTraceToolCalls(tracePath) >= 1, TUI_TIMEOUT);
+        try {
+          await tui.waitForPane((pane) => pane.includes("Searching"), TUI_TIMEOUT);
+          const escapes = await tui.capturePaneEscapes();
+          expect(escapes).not.toContain("\x1b[1;1;");
+          turns[0]!.release();
+          await tui.waitForReplyAndTurnEnd("CSI_SURVIVED_OK", TUI_TIMEOUT);
+        } finally {
+          const hint = readTraceHint(stderrPath, tracePath);
+          const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+          expect(stderr, hint).toBe("");
+        }
+      });
+    },
+    TUI_TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "seeded fuzz keeps randomized control-byte web search queries safe and bounded",
+    async () => {
+      const next = xorshift32(0x5a7e9c31);
+      const alphabet = [
+        "term",
+        " ",
+        "\x1b[31m",
+        "\x1b[32m",
+        "\x1b[2J",
+        "\x1b]0;FUZZ_TITLE\x07",
+        `\x1b[${"1;".repeat(20)}1m`,
+        "\r",
+        "\n",
+        "\x07",
+        "\u009b31m",
+        "\u202e",
+        "\u200b",
+        "\u0301",
+      ];
+      const cases = Array.from({ length: 8 }, (_, i) => {
+        const count = 4 + (next() % 10);
+        let body = `FZ${i} `;
+        for (let j = 0; j < count; j += 1) {
+          body += alphabet[next() % alphabet.length]!;
+        }
+        return {
+          toolName: (i % 2 === 0 ? "web_search" : "exa_search") as "web_search" | "exa_search",
+          callId: `ws_fuzz_${i}`,
+          query: body,
+          doneMarker: `FUZZ_WEB_DONE_${i}`,
+        };
+      });
+
+      await withTuiSearchSession(cases, async ({ tui, turns, tracePath, stderrPath, rawOutPath, requestCount }) => {
+        for (let i = 0; i < cases.length; i += 1) {
+          const entry = cases[i]!;
+          const rawOffset = existsSync(rawOutPath) ? readFileSync(rawOutPath).length : 0;
+          await tui.sendText(`fuzz search ${i}`);
+          await waitFor(() => requestCount() >= i + 1 && turns.length >= i + 1, TUI_TIMEOUT);
+          await waitFor(() => countTraceToolCalls(tracePath) >= i + 1, TUI_TIMEOUT);
+          await tui.waitForPane((pane) => pane.includes("Searching"), TUI_TIMEOUT);
+
+          const escapes = await tui.capturePaneEscapes();
+          const title = await tui.paneTitle();
+          const rawDelta = existsSync(rawOutPath)
+            ? readFileSync(rawOutPath).subarray(rawOffset).toString("utf8")
+            : "";
+          const hint = `case=${i} query=${JSON.stringify(entry.query)} ${readTraceHint(stderrPath, tracePath)}`;
+
+          expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+          expect(title, hint).not.toContain("FUZZ_TITLE");
+          expect(rawDelta, hint).not.toContain("\x1b]0;FUZZ_TITLE");
+          expect(rawDelta, hint).not.toContain("\u009b");
+          expect(rawDelta, hint).not.toContain("\u202e");
+
+          for (const row of matchingEscapeRows(escapes, "Searching")) {
+            expect(Buffer.byteLength(row, "utf8"), hint).toBeLessThanOrEqual(MAX_ESCAPED_ROW_BYTES);
+            expect(row, hint).not.toMatch(/\x1b\[[0-9;]*(?:31|32)m/);
+            expect(row, hint).not.toContain("\x1b[2J");
+            expect(row, hint).not.toContain("\x1b[1;1;");
+          }
+
+          turns[i]!.release();
+          await tui.waitForReplyAndTurnEnd(entry.doneMarker, TUI_TIMEOUT);
+          expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+        }
+      });
+    },
+    TUI_TIMEOUT * 6,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "encodes escape sequences visibly in local web_search action rows",
+    async () => {
+      const home = realpathSync(createIsolatedTestHome("fx-tui-web-search-local-"));
+      const fxHome = join(home, ".fx");
+      const workspace = join(home, "workspace");
+      const stderrPath = join(home, "stderr.log");
+      const tracePath = join(home, "trace.log");
+      const rawOutPath = join(home, "pane-raw.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+
+      let step = 0;
+      const gateway = startDynamicFakeGateway(
+        () => {
+          step += 1;
+          if (step === 1) {
+            return outerSearchCall({ query: "alpha \x1b[31mRED_PROBE\x1b[0m end" });
+          }
+          return outerText("LOCAL_WEB_DONE");
+        },
+        { models: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cwd: workspace,
+          width: PANE_WIDTH,
+          height: PANE_HEIGHT,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_HOME: fxHome,
+            AI_GATEWAY_API_KEY: "fake-e2e-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+            FX_MODEL: OUTER_MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,gateway,sse,tool,worker,frame_surface,ui_activity",
+          },
+        });
+        await tui.waitForStableComposer(TUI_TIMEOUT);
+        tui.startPaneOutputCapture(rawOutPath);
+        await tui.sendText("run local web search");
+        await tui.waitForReplyAndTurnEnd("LOCAL_WEB_DONE", TUI_TIMEOUT);
+
+        const pane = await tui.capturePane();
+        const escapes = await tui.capturePaneEscapes();
+        const rawOut = existsSync(rawOutPath) ? readFileSync(rawOutPath, "utf8") : "";
+        const hint = readTraceHint(stderrPath, tracePath);
+
+        expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+        expect(rawOut, hint).not.toContain("\x1b[31m");
+        expect(escapes, hint).not.toContain("\x1b[31mRED_PROBE");
+        const statusRow = pane.split("\n").find((line) => line.includes("RED_PROBE")) ?? "";
+        expect(statusRow, hint).toContain("\\x1b[31m");
+      } finally {
+        if (tui) await tui.kill();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TUI_TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "seeded fuzz keeps randomized local web_search queries and allowed_domains safe and bounded",
+    async () => {
+      const next = xorshift32(0x31c49a77);
+      const alphabet = [
+        "q",
+        " ",
+        "\x1b[31m",
+        "\x1b[2J",
+        "\x1b]0;LOCAL_TITLE\x07",
+        `\x1b[${"1;".repeat(20)}1m`,
+        "\r",
+        "\n",
+        "\x07",
+        "\u009b31m",
+        "\u202e",
+        "\u200b",
+        "\u0301",
+      ];
+      const domainFragments = [
+        "ex",
+        "\x1b[31m",
+        "\u009b31m",
+        "\u202e",
+        "\u200b",
+        "\u0301",
+        "\r\n",
+      ];
+      const cases = Array.from({ length: 8 }, (_, i) => {
+        const qCount = 3 + (next() % 6);
+        let query = `LFZ${i} \x1b[31m`;
+        for (let j = 0; j < qCount; j += 1) {
+          query += alphabet[next() % alphabet.length]!;
+        }
+        const dCount = 2 + (next() % 4);
+        let domain = `d${i}.`;
+        for (let j = 0; j < dCount; j += 1) {
+          domain += domainFragments[next() % domainFragments.length]!;
+        }
+        domain += ".example";
+        return {
+          callId: `ws_local_fuzz_${i}`,
+          query,
+          allowed_domains: [domain],
+          doneMarker: `LOCAL_FUZZ_DONE_${i}`,
+        };
+      });
+
+      const home = realpathSync(createIsolatedTestHome("fx-tui-web-local-fuzz-"));
+      const fxHome = join(home, ".fx");
+      const workspace = join(home, "workspace");
+      const stderrPath = join(home, "stderr.log");
+      const tracePath = join(home, "trace.log");
+      const rawOutPath = join(home, "pane-raw.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+
+      let reqIndex = 0;
+      const gateway = startDynamicFakeGateway(
+        () => {
+          const turnIdx = Math.floor(reqIndex / 2);
+          const isToolStep = reqIndex % 2 === 0;
+          reqIndex += 1;
+          const entry = cases[turnIdx]!;
+          if (isToolStep) {
+            return outerToolCalls([
+              {
+                id: entry.callId,
+                name: "web_search",
+                input: { query: entry.query, allowed_domains: entry.allowed_domains },
+              },
+            ]);
+          }
+          return outerText(entry.doneMarker);
+        },
+        { models: [{ id: OUTER_MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cwd: workspace,
+          width: PANE_WIDTH,
+          height: PANE_HEIGHT,
+          isolated: true,
+          stderrPath,
+          env: {
+            HOME: home,
+            FX_HOME: fxHome,
+            AI_GATEWAY_API_KEY: "fake-e2e-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_PERMISSION_MODE: "yolo",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+            FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+            FX_MODEL: OUTER_MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,gateway,sse,tool,worker,frame_surface,ui_activity",
+          },
+        });
+        await tui.waitForStableComposer(TUI_TIMEOUT);
+        tui.startPaneOutputCapture(rawOutPath);
+
+        for (let i = 0; i < cases.length; i += 1) {
+          const entry = cases[i]!;
+          const rawOffset = existsSync(rawOutPath) ? readFileSync(rawOutPath).length : 0;
+          await tui.sendText(`local fuzz ${i}`);
+          await tui.waitForReplyAndTurnEnd(entry.doneMarker, TUI_TIMEOUT);
+
+          const pane = await tui.capturePane();
+          const escapes = await tui.capturePaneEscapes();
+          const title = await tui.paneTitle();
+          const rawDelta = existsSync(rawOutPath)
+            ? readFileSync(rawOutPath).subarray(rawOffset).toString("utf8")
+            : "";
+          const hint = `case=${i} query=${JSON.stringify(entry.query)} ${readTraceHint(stderrPath, tracePath)}`;
+
+          expect(readFileSync(stderrPath, "utf8"), hint).toBe("");
+          expect(title, hint).not.toContain("LOCAL_TITLE");
+          expect(rawDelta, hint).not.toContain("\x1b]0;LOCAL_TITLE");
+          expect(rawDelta, hint).not.toContain("\u009b");
+          expect(rawDelta, hint).not.toContain("\u202e");
+          const row = pane.split("\n").find((line) => line.includes(`LFZ${i} `)) ?? "";
+          expect(row, hint).toContain("\\x1b[31m");
+          for (const escRow of matchingEscapeRows(escapes, `LFZ${i} `)) {
+            expect(Buffer.byteLength(escRow, "utf8"), hint).toBeLessThanOrEqual(MAX_ESCAPED_ROW_BYTES);
+            expect(escRow, hint).not.toContain("\x1b[2J");
+            expect(escRow, hint).not.toContain("\x1b[1;1;");
+          }
+        }
+      } finally {
+        if (tui) await tui.kill();
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TUI_TIMEOUT * 6,
+  );
 });
 
 describe("the ACP test client's reader", () => {

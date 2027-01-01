@@ -67,11 +67,11 @@ and usage policy when adapting the examples.
 
 ## Tests
 
-From the repository root:
+Run `npm install` in each example directory, then run the tests from the
+repository root:
 
 ```sh
-node --test examples/shared/*.test.mjs
-node --experimental-vm-modules --test examples/browser-agent/main.test.mjs
+node --experimental-vm-modules --test examples/*/*.test.mjs
 ```
 
 Build the browser, Next.js, and Nuxt examples with `npm run build` in their

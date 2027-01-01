@@ -16,7 +16,7 @@ pub const approval_spacious_min_terminal_rows: u16 = 34;
 pub const approval_once_label = "1. Yes";
 pub const approval_deny_label = "3. No";
 pub const approval_hint = "1–3 choose now    ↑↓ or tab options    enter confirm    esc cancel";
-pub const approval_amendment_hint = "1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel";
+const approval_amendment_hint = "1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel";
 pub const approval_hint_compact = "1–3 choose now    enter confirm    esc cancel";
 pub const approval_hint_minimal = "enter confirm    esc cancel";
 // Ordered widest-first; every variant keeps the enter/esc controls so narrow
@@ -24,20 +24,35 @@ pub const approval_hint_minimal = "enter confirm    esc cancel";
 pub const approval_hint_variants = [_][]const u8{ approval_hint, approval_hint_compact, approval_hint_minimal };
 pub const approval_amendment_hint_variants = [_][]const u8{ approval_amendment_hint, approval_hint_compact, approval_hint_minimal };
 
+/// What a committed frame showed of an approval. A yes needs one that showed
+/// the request's identity and the whole label of the selected choice
+/// (`approval_readiness.screenCommitSupportsAffirmative`).
 pub const ApprovalScreenCommit = struct {
     request_id: u64,
     rows: u16,
     cols: u16,
-    file_identity_visible: bool,
+    /// The file's path, or the first row of the command itself.
+    identity_visible: bool,
     all_decision_controls_visible: bool,
     changed_or_notice_visible: bool,
     document_scrollable: bool,
+    /// The choice the frame showed as selected.
+    choice_index: u8,
+    /// Each choice whose whole label the frame showed.
+    choice_labels_whole: [3]bool,
 };
 
 pub const ApprovalScreenState = struct {
     document_scroll_rows: usize = 0,
     screen_commit: ?ApprovalScreenCommit = null,
+    /// The request the facts seen earlier belong to; a commit for another
+    /// request starts them again.
+    observed_request_id: ?u64 = null,
     changed_or_notice_observed: bool = false,
+    /// The size at which a frame showed this request's identity: a long
+    /// command scrolled past its first row at that size still shows the
+    /// person what they grant. A new size must show it again.
+    identity_observed_at: ?[2]u16 = null,
     file_document_hydrated: bool = false,
 
     pub fn clear(self: *ApprovalScreenState) void {
@@ -71,9 +86,19 @@ pub const ApprovalScreenState = struct {
         commit: ApprovalScreenCommit,
     ) void {
         if (request_id != commit.request_id) return;
+        if (self.observed_request_id != commit.request_id) {
+            self.observed_request_id = commit.request_id;
+            self.changed_or_notice_observed = false;
+            self.identity_observed_at = null;
+        }
         self.screen_commit = commit;
         self.changed_or_notice_observed = self.changed_or_notice_observed or
             commit.changed_or_notice_visible;
+        if (commit.identity_visible) {
+            self.identity_observed_at = .{ commit.rows, commit.cols };
+        } else if (self.identity_observed_at) |size| {
+            if (size[0] != commit.rows or size[1] != commit.cols) self.identity_observed_at = null;
+        }
     }
 };
 
@@ -111,10 +136,12 @@ test "command approval retains its committed screen state across review sync" {
         .request_id = request.id,
         .rows = 14,
         .cols = 80,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = false,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
 
     try std.testing.expect(!prompt.adoptReview(alloc, null, null, null));
@@ -130,7 +157,7 @@ test "approval prompt enters amendment with tab and submits selected decision" {
 
     try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{ .label = "shell.run npm run dev" }));
     try std.testing.expect(prompt.isActive());
-    try std.testing.expect(prompt.can_amend_selected_choice());
+    try std.testing.expect(prompt.projection().?.can_amend_selected_choice());
 
     try std.testing.expectEqual(
         approval_decision.Event.redraw,
@@ -149,7 +176,7 @@ test "approval prompt enters amendment with tab and submits selected decision" {
     const event = try applyApprovalByteForTest(
         &prompt,
         std.testing.allocator,
-        '\n',
+        '\r',
         null,
     );
     switch (event) {
@@ -179,7 +206,7 @@ test "approval amendment bounded typing rejects without changing its draft" {
         try prompt.decision.insertAmendmentSlice(std.testing.allocator, "é", 2),
     );
     try std.testing.expectEqualStrings("a", prompt.decision.selectedDraft());
-    try std.testing.expectEqual(@as(usize, 1), prompt.draftCursorForChoice(0));
+    try std.testing.expectEqual(@as(usize, 1), prompt.decision.draftCursorForChoice(0));
     try std.testing.expectEqual(@as(u8, 0), prompt.decision.choice_index);
 }
 
@@ -200,8 +227,8 @@ test "approval prompt preserves amendment drafts while moving choices" {
         null,
     );
     try std.testing.expect(!prompt.isAmending());
-    try std.testing.expect(!prompt.can_amend_selected_choice());
-    try std.testing.expectEqualStrings("yes", prompt.draftForChoice(0));
+    try std.testing.expect(!prompt.projection().?.can_amend_selected_choice());
+    try std.testing.expectEqualStrings("yes", prompt.decision.draftForChoice(0));
 
     _ = try prompt.decision.apply(
         std.testing.allocator,
@@ -210,7 +237,7 @@ test "approval prompt preserves amendment drafts while moving choices" {
         null,
     );
     try std.testing.expectEqual(@as(u8, 2), prompt.decision.choice_index);
-    try std.testing.expect(prompt.can_amend_selected_choice());
+    try std.testing.expect(prompt.projection().?.can_amend_selected_choice());
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, '\t', null);
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, 'n', null);
     _ = try applyApprovalByteForTest(&prompt, std.testing.allocator, 'o', null);
@@ -235,7 +262,7 @@ test "non-amendable approval keeps tab choice navigation" {
         .amendment_allowed = false,
     }));
     for ([_]u8{ 1, 2, 0 }) |expected_choice| {
-        try std.testing.expect(!prompt.can_amend_selected_choice());
+        try std.testing.expect(!prompt.projection().?.can_amend_selected_choice());
         try std.testing.expectEqual(
             approval_decision.Event.redraw,
             try applyApprovalByteForTest(&prompt, std.testing.allocator, '\t', null),
@@ -326,20 +353,19 @@ test "approval prompt treats Ctrl+C as deny without exiting" {
 }
 
 test "kitty-protocol Ctrl+C decodes to byte 3" {
-    const input_runtime = @import("../input/runtime.zig");
-    var stage: u8 = 1;
-    var param: u16 = 0;
-    var param2: u16 = 0;
+    var runtime: ui_input.Runtime = .{};
+    const context: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
 
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '['));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '9'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '9'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, ';'));
-    try std.testing.expectEqual(@as(?input_action.Action, null), input_runtime.consumeInputEscapeByte(&stage, &param, &param2, '5'));
+    for ("\x1b[99;5") |byte| {
+        try std.testing.expect(runtime.decodeTerminalByte(byte, context).event == null);
+    }
 
-    const action = input_runtime.consumeInputEscapeByte(&stage, &param, &param2, 'u');
-    switch (action.?) {
-        .remapped_byte => |b| try std.testing.expectEqual(@as(u8, 3), b),
+    const event = runtime.decodeTerminalByte('u', context).event.?;
+    switch (event) {
+        .action => |decoded| switch (decoded.action) {
+            .remapped_byte => |b| try std.testing.expectEqual(@as(u8, 3), b),
+            else => return error.TestExpectedRemappedByte,
+        },
         else => return error.TestExpectedRemappedByte,
     }
 }

@@ -493,7 +493,7 @@ export const AGENT_QUALITY_BASELINE_MATRIX: readonly AgentQualityMatrixRow[] = [
       type: "tool-call recorder test",
       status: "planned",
       notes:
-        "Concrete public PR fixture chosen; a recorded JSON fixture can assert gh routing for vercel-labs/fx#57.",
+        "Concrete public PR fixture chosen; a recorded JSON fixture can assert gh routing for vercel-labs/fx pull request 57.",
     },
     modelBackedEval: {
       required: true,

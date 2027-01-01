@@ -6,8 +6,11 @@
 //! billed, so its usage is tokens, shares of usage and limit windows.
 
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -39,7 +42,7 @@ pub const Limit = struct {
     secondary: ?Window = null,
 };
 
-pub const Credits = struct {
+const Credits = struct {
     has_credits: bool,
     unlimited: bool,
     /// The balance as ChatGPT reports it, when it reports one.
@@ -47,7 +50,7 @@ pub const Credits = struct {
 };
 
 /// Tokens on one UTC day.
-pub const Day = struct {
+const Day = struct {
     /// Days since the Unix epoch.
     day: i64,
     tokens: u64,
@@ -103,19 +106,19 @@ pub const Profile = struct {
 };
 
 /// One model at one speed (`standard`, `fast`) on one day.
-pub const ModelValue = struct {
+const ModelValue = struct {
     model: []const u8,
     speed: []const u8,
     value: f64,
 };
 
 /// Usage from one surface (the CLI, the desktop app, ...) on one day.
-pub const SurfaceValue = struct {
+const SurfaceValue = struct {
     surface: []const u8,
     value: f64,
 };
 
-pub const BreakdownDay = struct {
+const BreakdownDay = struct {
     /// Days since the Unix epoch.
     day: i64,
     models: []const ModelValue = &.{},
@@ -163,7 +166,10 @@ pub const Breakdown = struct {
         const days = try alloc.alloc(BreakdownDay, self.days.len);
         for (days, self.days) |*to, from| {
             const models = try alloc.alloc(ModelValue, from.models.len);
-            for (models, from.models) |*m, f| m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            for (models, from.models) |*m, f| {
+                // check_alloc_literals: every caller passes an arena, directly or through `Usage.clone`.
+                m.* = .{ .model = try alloc.dupe(u8, f.model), .speed = try alloc.dupe(u8, f.speed), .value = f.value };
+            }
             const surfaces = try alloc.alloc(SurfaceValue, from.surfaces.len);
             for (surfaces, from.surfaces) |*s, f| s.* = .{ .surface = try alloc.dupe(u8, f.surface), .value = f.value };
             to.* = .{ .day = from.day, .models = models, .surfaces = surfaces };
@@ -237,7 +243,7 @@ pub fn formatShare(buf: *[8]u8, percent: f64) []const u8 {
 
 /// A readable name for one of ChatGPT's surface keys; work and personal
 /// variants share one name, so their usage adds up.
-pub fn surfaceLabel(key: []const u8) []const u8 {
+fn surfaceLabel(key: []const u8) []const u8 {
     const names = [_]struct { []const u8, []const u8 }{
         .{ "desktop_app", "desktop app" },
         .{ "work_desktop", "desktop app" },
@@ -253,11 +259,12 @@ pub fn surfaceLabel(key: []const u8) []const u8 {
 }
 
 /// `<breakdown_path>?start_date=YYYY-MM-DD`: `first_day` through today.
-pub fn breakdownPath(buf: []u8, first_day: i64) error{NoSpaceLeft}![]const u8 {
+pub fn breakdownPath(buf: []u8, first_day: i64) error{ NoSpaceLeft, YearOutOfRange }![]const u8 {
+    if (first_day > report.last_formattable_day) return error.YearOutOfRange;
     const epoch: std.time.epoch.EpochDay = .{ .day = @intCast(@max(first_day, 0)) };
     const year_day = epoch.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
-    return std.mem.print(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
+    return fmt_rt.bufPrint(buf, "{s}?start_date={d}-{d:0>2}-{d:0>2}", .{
         breakdown_path,
         year_day.year,
         month_day.month.numeric(),
@@ -289,6 +296,7 @@ pub const Usage = struct {
             to.* = from;
             to.name = try alloc.dupe(u8, from.name);
         }
+        // check_alloc_literals: every caller passes an arena.
         return .{
             .plan = try alloc.dupe(u8, self.plan),
             .limits = limits,
@@ -336,9 +344,20 @@ pub const ParseError = error{ InvalidResponse, OutOfMemory };
 /// every string, so `body` may be freed right after.
 pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (body.len > max_body_bytes) return error.InvalidResponse;
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const usage = try usageIn(scratch.allocator(), body, now_ms);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const kept = try usage.clone(arena.allocator());
+    return .{ .arena = arena, .usage = kept };
+}
+
+/// The usage in a `wham/usage` body. Every string points into `alloc`, a
+/// scratch arena that gives its blocks back wiped: the answer can quote the
+/// bearer the request sent, and the parse copies every string.
+fn usageIn(alloc: Allocator, body: []const u8, now_ms: i64) ParseError!Usage {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -346,7 +365,7 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
     if (root != .object) return error.InvalidResponse;
     const plan = try text(root.object.get("plan_type") orelse return error.InvalidResponse);
 
-    var limits: std.ArrayList(Limit) = .empty;
+    var limits: collections.List(Limit) = .empty;
     if (try limitOf(root.object.get("rate_limit"), "codex", now_ms)) |limit| try limits.append(alloc, limit);
     if (try limitOf(root.object.get("code_review_rate_limit"), "code review", now_ms)) |limit| try limits.append(alloc, limit);
     if (root.object.get("additional_rate_limits")) |extra| switch (extra) {
@@ -390,7 +409,7 @@ pub fn parse(gpa: Allocator, body: []const u8, now_ms: i64) ParseError!Owned {
         .spend_limit_reached = spend_limit_reached,
     };
     if (!usage.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .usage = usage };
+    return usage;
 }
 
 /// A `RateLimitStatusDetails` object, or null when absent.
@@ -434,13 +453,33 @@ pub const ProfileOwned = struct {
     }
 };
 
+fn parseOwned(
+    comptime T: type,
+    comptime parseIn: fn (Allocator, []const u8) ParseError!T,
+    gpa: Allocator,
+    body: []const u8,
+) ParseError!struct { arena: std.heap.ArenaAllocator, value: T } {
+    if (body.len > max_profile_bytes) return error.InvalidResponse;
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const parsed = try parseIn(scratch.allocator(), body);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const kept = try parsed.clone(arena.allocator());
+    return .{ .arena = arena, .value = kept };
+}
+
 /// Parses a `wham/profiles/me` body. Caller owns the result, which copies
 /// every string, so `body` may be freed right after.
 pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
-    if (body.len > max_profile_bytes) return error.InvalidResponse;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const owned = try parseOwned(Profile, profileIn, gpa, body);
+    return .{ .arena = owned.arena, .profile = owned.value };
+}
+
+/// The profile in a `wham/profiles/me` body, with its strings in `alloc`, a
+/// scratch arena that gives its blocks back wiped, as for `usageIn`.
+fn profileIn(alloc: Allocator, body: []const u8) ParseError!Profile {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -473,7 +512,7 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     if (stats.get("daily_usage_buckets")) |buckets| switch (buckets) {
         .null => {},
         .array => |items| {
-            var days: std.ArrayList(Day) = .empty;
+            var days: collections.List(Day) = .empty;
             for (items.items) |item| {
                 if (item != .object) return error.InvalidResponse;
                 const date = item.object.get("start_date") orelse return error.InvalidResponse;
@@ -493,7 +532,7 @@ pub fn parseProfile(gpa: Allocator, body: []const u8) ParseError!ProfileOwned {
     };
 
     if (!profile.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .profile = profile };
+    return profile;
 }
 
 /// A breakdown and the arena that owns its strings.
@@ -509,10 +548,13 @@ pub const BreakdownOwned = struct {
 /// Parses a `daily-token-usage-breakdown` body, keeping the newest days.
 /// Caller owns the result, which copies every string.
 pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwned {
-    if (body.len > max_profile_bytes) return error.InvalidResponse;
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const owned = try parseOwned(Breakdown, breakdownIn, gpa, body);
+    return .{ .arena = owned.arena, .breakdown = owned.value };
+}
+
+/// The breakdown in a `daily-token-usage-breakdown` body, with its strings in
+/// `alloc`, a scratch arena that gives its blocks back wiped, as for `usageIn`.
+fn breakdownIn(alloc: Allocator, body: []const u8) ParseError!Breakdown {
     const root = std.json.parseFromSliceLeaky(std.json.Value, alloc, body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,
@@ -521,7 +563,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     const data = root.object.get("data") orelse return error.InvalidResponse;
     if (data != .array) return error.InvalidResponse;
 
-    var days: std.ArrayList(BreakdownDay) = .empty;
+    var days: collections.List(BreakdownDay) = .empty;
     for (data.array.items) |item| {
         if (item != .object) return error.InvalidResponse;
         const o = item.object;
@@ -532,7 +574,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("models")) |list| switch (list) {
             .null => {},
             .array => |entries| {
-                var models: std.ArrayList(ModelValue) = .empty;
+                var models: collections.List(ModelValue) = .empty;
                 for (entries.items) |entry| {
                     if (entry != .object) return error.InvalidResponse;
                     const model = try optionalText(entry.object.get("model")) orelse continue;
@@ -549,7 +591,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
         if (o.get("product_surface_usage_values")) |values| switch (values) {
             .null => {},
             .object => |map| {
-                var surfaces: std.ArrayList(SurfaceValue) = .empty;
+                var surfaces: collections.List(SurfaceValue) = .empty;
                 var it = map.iterator();
                 while (it.next()) |entry| {
                     const value = try number(entry.value_ptr.*);
@@ -569,7 +611,7 @@ pub fn parseBreakdown(gpa: Allocator, body: []const u8) ParseError!BreakdownOwne
     }.lessThan);
     const breakdown: Breakdown = .{ .days = days.items[days.items.len -| max_days..] };
     if (!breakdown.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .breakdown = breakdown };
+    return breakdown;
 }
 
 /// The profile grows with daily buckets; a year is about 20 KB.
@@ -835,6 +877,17 @@ test "the breakdown gives each model's and surface's share of a period" {
     defer arena.deinit();
     const copy = try b.clone(arena.allocator());
     try testing.expectEqualStrings("gpt-6-luna", copy.days[1].models[2].model);
+}
+
+test "breakdownPath formats 9999-12-31 and refuses the day after instead of panicking" {
+    var buf: [160]u8 = undefined;
+    const last_day = 2_932_896; // 9999-12-31
+    try testing.expectEqualStrings(
+        "/backend-api/wham/usage/daily-token-usage-breakdown?start_date=9999-12-31",
+        try breakdownPath(&buf, last_day),
+    );
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, last_day + 1));
+    try testing.expectError(error.YearOutOfRange, breakdownPath(&buf, std.math.maxInt(i64)));
 }
 
 test "a malformed breakdown is rejected" {

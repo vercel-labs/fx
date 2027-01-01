@@ -10,9 +10,10 @@
 # what holds the PTY meanwhile, and a start whose caller has not indexed the
 # terminal yet, which the other calls of its process must not see.
 # CI runs only the design config TerminalLifecycle.cfg, which has one terminal
-# (about 8,000 states, a few seconds). TerminalLifecycle-full.cfg has two
-# (about 486,000 states, a few minutes) and runs here, with the planted
-# mutants, which keep two terminals and are rejected with one as well.
+# (about 14,000 states, a few seconds). TerminalLifecycle-full.cfg has two
+# (about 1.6 million states, about 10 minutes on 8 CPUs) and runs here, with
+# the planted mutants, which keep two terminals and are rejected with one as
+# well.
 #
 # Each design config must pass every invariant and liveness property with
 # deadlock checking on. Each <Model>-<mutation>.cfg enables one broken rule,
@@ -21,8 +22,8 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'EOF'
@@ -42,6 +43,8 @@ ShellSnapshot ShellSnapshot-shared_command_epoch AdmissionUsesCurrentEpoch -dead
 ShellSnapshot ShellSnapshot-notice_repeat NoticeOncePerEpisode -deadlock
 ShellSnapshot ShellSnapshot-clear_dirty_late FreshWhenClean -deadlock
 ShellSnapshot ShellSnapshot-keep_broken NoReuseOfBroken -deadlock
+ShellSnapshot ShellSnapshot-auto_without_names AutoRunsOnCheckedNames -deadlock
+ShellSnapshot ShellSnapshot-auto_no_recheck AutoRunsOnCheckedNames -deadlock
 ShellSnapshot ShellSnapshot-one_session-reload_per_command DotfilesPaidOnce -deadlock
 ShellSnapshot ShellSnapshot-one_session-no_single_flight SingleFlight -deadlock
 ShellSnapshot ShellSnapshot-one_session-free_while_leased NoUseAfterFree -deadlock
@@ -60,6 +63,9 @@ TerminalLifecycle TerminalLifecycle-reattach NoBadInteract -deadlock
 TerminalLifecycle TerminalLifecycle-list_in_flight NoIndexBeforeStartReturns -deadlock
 TerminalLifecycle TerminalLifecycle-end_at_return NoIndexBeforeStartReturns -deadlock
 TerminalLifecycle TerminalLifecycle-record_once NoHolderAfterCleanExit -deadlock
+TerminalLifecycle TerminalLifecycle-no_relist NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-launcher_wait NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-early_reap NoHolderAfterCleanExit -deadlock
+TerminalLifecycle TerminalLifecycle-reap_in_sweep NoStrangerSwept -deadlock
+TerminalLifecycle TerminalLifecycle-skip_ended NoHolderAfterCleanExit -deadlock
 EOF

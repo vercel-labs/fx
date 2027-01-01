@@ -1,6 +1,5 @@
 const std = @import("std");
 const types = @import("../../core/shared/types.zig");
-const activity_overlay = @import("activity_overlay.zig");
 const footer_layout = @import("footer_layout.zig");
 const viewport_selection = @import("viewport_selection.zig");
 
@@ -33,16 +32,29 @@ pub const FrameBand = struct {
     }
 };
 
-pub fn activityBand(activity: activity_overlay.ActivityPlacement) FrameBand {
-    return switch (activity) {
-        .transient_row => |transient| .{
-            .top = transient.tool_row orelse transient.row,
-            .bottom = transient.row +| transient.row_count -| 1,
+pub const LiveBand = struct {
+    row: u16 = 0,
+    row_count: u16 = 1,
+    gap_above: u16 = 0,
+    gap_below: u16 = 0,
+
+    pub fn topRow(self: LiveBand) u16 {
+        if (self.row <= self.gap_above) return 1;
+        return self.row - self.gap_above;
+    }
+
+    pub fn toBand(self: LiveBand) FrameBand {
+        return .{
+            .top = self.row,
+            .bottom = self.row +| self.row_count -| 1,
             .owner = .activity,
-        },
-        .none, .overlay_entry => FrameBand.empty(.activity),
-    };
-}
+        };
+    }
+
+    fn reservedRows(self: LiveBand) u16 {
+        return self.gap_above +| self.row_count +| self.gap_below;
+    }
+};
 
 pub fn paintedContentBand(plan: PaintPlan) FrameBand {
     var top: u16 = 0;
@@ -67,24 +79,26 @@ pub const FrameInvalidationReason = enum {
     viewport_reanchor,
     terminal_scroll,
     external_clear,
-    toggle_command_output,
     partial_write,
     shadow_feed_failure,
-    diagnostic_wipe,
     reserved_gap_clear,
+    /// The screen shows another theme's colors, as when the `/theme` list
+    /// previews one: every row is drawn again, never kept, and a diff writes
+    /// only the cells whose colors changed.
+    screen_recolor,
 };
 
-pub fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
+fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
-        .reserved_gap_clear => 0,
-        .external_clear, .toggle_command_output => 1,
+        // Keep scroll below every full-repaint reason so collapsing invalidations
+        // cannot mask an external clear, viewport reanchor, or resize.
+        .reserved_gap_clear, .terminal_scroll => 0,
+        .external_clear, .screen_recolor => 1,
         .owned_band_change => 2,
         .viewport_reanchor => 2,
-        .terminal_scroll => 3,
         .resize => 4,
         .partial_write => 5,
         .shadow_feed_failure => 6,
-        .diagnostic_wipe => 7,
     };
 }
 
@@ -101,7 +115,7 @@ pub const FrameInvalidationRange = struct {
     bottom: u16,
 };
 
-pub const FrameInvalidationError = error{
+const FrameInvalidationError = error{
     TooManyFrameInvalidations,
 };
 
@@ -154,26 +168,9 @@ pub const FrameInvalidationSet = struct {
     pub fn isEmpty(self: FrameInvalidationSet) bool {
         return self.len == 0;
     }
-
-    pub fn requiresFullBand(self: FrameInvalidationSet, band: FrameBand) bool {
-        if (band.isEmpty()) return false;
-        for (self.ranges()) |range| {
-            if (range.bottom >= band.top and range.top <= band.bottom) return true;
-        }
-        return false;
-    }
-
-    pub fn dominantReason(self: FrameInvalidationSet) ?FrameInvalidationReason {
-        if (self.len == 0) return null;
-        var reason = self.items[0].reason;
-        for (self.ranges()[1..]) |range| {
-            reason = moreSevereFrameInvalidation(reason, range.reason);
-        }
-        return reason;
-    }
 };
 
-pub const FrameRepaintWindowOptions = struct {
+const FrameRepaintWindowOptions = struct {
     include_transcript: bool = true,
     retained_transcript_band: FrameBand = FrameBand.empty(.transcript),
 };
@@ -272,6 +269,13 @@ pub const FrameRepaintWindow = struct {
             removeRangeAt(&self.set, i);
         }
         _ = self.set.appendOrCollapse(merged);
+        // The ranges go down the screen: the frame paints them in this
+        // order, and callers read the first as its top row and the last as
+        // its bottom (`terminal_diff.lastRepaintRow`).
+        var at: usize = self.set.len -| 1;
+        while (at > 0 and self.set.items[at].top < self.set.items[at - 1].top) : (at -= 1) {
+            std.mem.swap(FrameInvalidationRange, &self.set.items[at], &self.set.items[at - 1]);
+        }
     }
 
     fn appendInvalidationRange(
@@ -303,30 +307,13 @@ pub const FrameCursorTarget = struct {
     visible: bool,
 };
 
-pub const TranscriptPaintResult = struct {
-    painted_rows: u16,
-    first_row: u16,
-    last_row: u16,
-    replaceable_start_row: u16,
-};
-
 pub const ActivityPaintResult = struct {
     painted: bool,
-    row: u16,
-    overlay: bool,
 };
 
-pub const FooterPaintResult = struct {
-    painted_rows: u16,
-    top_row: u16,
-    cursor_row: u16,
-    cursor_col: u16,
-};
-
-pub const PaintPlanError = error{
+const PaintPlanError = error{
     InvalidPaintPlan,
     InvalidTerminalDimensions,
-    TerminalTooSmall,
     InvalidBand,
     BandOverlap,
     InvalidActivityPlacement,
@@ -338,7 +325,7 @@ pub const PaintPlan = struct {
     layout: Layout,
     viewport: viewport_selection.ViewportSelection,
     footer: footer_layout.FooterRows,
-    activity: activity_overlay.ActivityPlacement,
+    activity: ?LiveBand,
     preserved_band: FrameBand,
     transcript_band: FrameBand,
     blank_band: FrameBand = .{ .top = 0, .bottom = 0, .owner = .gap },
@@ -349,8 +336,6 @@ pub const PaintPlan = struct {
     footer_clean_allowed: bool,
     synchronized_update: bool,
     cursor_target: ?FrameCursorTarget,
-    bottom_reserved_rows: u16,
-    preserve_scrollback: bool,
     reset_terminal: bool = false,
 
     pub fn validate(self: PaintPlan) PaintPlanError!void {
@@ -385,35 +370,23 @@ pub const PaintPlan = struct {
         try rejectBandOverlap(self.footer_band, self.activity_band);
         try rejectBandOverlap(self.footer_gap_band, self.footer_band);
 
-        try self.validateActivityPlacement();
+        try self.validateLiveBand();
         try validateInvalidationRanges(self);
         if (self.cursor_target) |cursor| try validateCursor(self.layout, cursor);
     }
 
-    fn validateActivityPlacement(self: PaintPlan) PaintPlanError!void {
-        switch (self.activity) {
-            .none => {
-                if (!self.activity_band.isEmpty()) return error.InvalidActivityPlacement;
-            },
-            .transient_row => |activity| {
-                if (activity.row == 0 or activity.row > self.layout.rows) return error.InvalidActivityPlacement;
-                if (!self.activity_band.containsRow(activity.row)) return error.InvalidActivityPlacement;
-                if (activity.tool_row) |tool_row| {
-                    if (tool_row == 0 or tool_row +| 2 != activity.row) return error.InvalidActivityPlacement;
-                    if (!self.activity_band.containsRow(tool_row)) return error.InvalidActivityPlacement;
-                }
-                if (self.activity.transcriptReservationRows() == 0) return error.InvalidActivityPlacement;
-            },
-            .overlay_entry => |row| {
-                if (row == 0 or row > self.layout.rows) return error.InvalidActivityPlacement;
-                if (!self.transcript_band.containsRow(row)) return error.InvalidActivityPlacement;
-                if (!self.activity_band.isEmpty()) return error.InvalidActivityPlacement;
-            },
-        }
+    fn validateLiveBand(self: PaintPlan) PaintPlanError!void {
+        const band = self.activity orelse {
+            if (!self.activity_band.isEmpty()) return error.InvalidActivityPlacement;
+            return;
+        };
+        if (band.row == 0 or band.row > self.layout.rows) return error.InvalidActivityPlacement;
+        if (!self.activity_band.containsRow(band.row)) return error.InvalidActivityPlacement;
+        if (band.reservedRows() == 0) return error.InvalidActivityPlacement;
     }
 };
 
-pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
+fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: CellOwner, allow_empty: bool) PaintPlanError!void {
     if (band.owner != expected_owner) return error.InvalidBand;
     if (band.isEmpty()) {
         if (allow_empty) return;
@@ -423,7 +396,7 @@ pub fn validateBandInLayout(layout: Layout, band: FrameBand, expected_owner: Cel
     if (band.bottom > layout.rows) return error.InvalidBand;
 }
 
-pub fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
+fn bandsOverlap(a: FrameBand, b: FrameBand) bool {
     if (a.isEmpty() or b.isEmpty()) return false;
     return a.bottom >= b.top and b.bottom >= a.top;
 }
@@ -432,7 +405,7 @@ fn rejectBandOverlap(a: FrameBand, b: FrameBand) PaintPlanError!void {
     if (bandsOverlap(a, b)) return error.BandOverlap;
 }
 
-pub fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
+fn validateFooterBand(layout: Layout, footer: footer_layout.FooterRows, band: FrameBand) PaintPlanError!void {
     if (band.isEmpty()) {
         if (footer.total_rows != 0) return error.InvalidBand;
         return;
@@ -445,8 +418,8 @@ pub fn validateInvalidationRange(plan: PaintPlan, range: FrameInvalidationRange)
     if (range.top == 0 or range.bottom == 0 or range.bottom < range.top) return error.InvalidInvalidationRange;
     if (range.bottom > plan.layout.rows) return error.InvalidInvalidationRange;
     switch (range.reason) {
-        .diagnostic_wipe, .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
-        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure => {},
+        .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
+        .resize, .owned_band_change, .external_clear, .partial_write, .shadow_feed_failure, .screen_recolor => {},
     }
     if (invalidationIntersectsOwnedBand(plan, range)) return;
     return error.InvalidInvalidationRange;
@@ -544,61 +517,49 @@ fn includeBand(top: *u16, bottom: *u16, band: FrameBand) void {
     if (band.bottom > bottom.*) bottom.* = band.bottom;
 }
 
-pub fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
+fn validateCursor(layout: Layout, cursor: FrameCursorTarget) PaintPlanError!void {
     if (!cursor.visible) return;
     if (cursor.row == 0 or cursor.row > layout.rows) return error.CursorOutOfBounds;
     if (cursor.col == 0 or cursor.col > layout.cols) return error.CursorOutOfBounds;
 }
 
-pub fn transcriptBottomLimit(
-    footer_top: u16,
-    activity: activity_overlay.ActivityPlacement,
-    bottom_reserved_rows: u16,
-) u16 {
-    if (footer_top <= 1) return 0;
-    var bottom = footer_top - 1;
-    if (activity.reservedTopRow()) |reserved_top| {
-        if (reserved_top <= 1) return 0;
-        bottom = @min(bottom, reserved_top - 1);
-    } else if (bottom_reserved_rows > 0) {
-        if (bottom_reserved_rows >= bottom) return 0;
-        bottom -= bottom_reserved_rows;
-    }
-    return bottom;
+test "live band maps to activity band and top row" {
+    const band = LiveBand{ .row = 8, .row_count = 2, .gap_above = 1 };
+    try std.testing.expectEqual(FrameBand{ .top = 8, .bottom = 9, .owner = .activity }, band.toBand());
+    try std.testing.expectEqual(@as(u16, 7), band.topRow());
+    try std.testing.expectEqual(@as(u16, 1), (LiveBand{ .row = 1, .gap_above = 3 }).topRow());
+    try std.testing.expectEqual(@as(u16, 1), (LiveBand{ .row = 0, .gap_above = 0 }).topRow());
 }
 
-test "transcript bottom limit excludes reserved activity and idle gap rows" {
-    try std.testing.expectEqual(
-        @as(u16, 39),
-        transcriptBottomLimit(42, .{ .transient_row = .{ .row = 41, .gap_above_rows = 1 } }, 2),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 40),
-        transcriptBottomLimit(42, .none, 1),
-    );
-    try std.testing.expectEqual(
-        @as(u16, 41),
-        transcriptBottomLimit(42, .none, 0),
-    );
-}
+test "paint plan rejects inconsistent live band state" {
+    var unexpected_band = validPlan();
+    unexpected_band.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    unexpected_band.transcript_band = .{ .top = 2, .bottom = 9, .owner = .transcript };
+    try std.testing.expectError(error.InvalidActivityPlacement, unexpected_band.validate());
 
-test "activity band maps transient rows and overlay ownership" {
-    try std.testing.expectEqual(
-        FrameBand{ .top = 8, .bottom = 9, .owner = .activity },
-        activityBand(.{ .transient_row = .{ .row = 8, .row_count = 2, .gap_above_rows = 1 } }),
-    );
-    try std.testing.expectEqual(
-        FrameBand{ .top = 6, .bottom = 9, .owner = .activity },
-        activityBand(.{ .transient_row = .{ .row = 8, .row_count = 2, .gap_above_rows = 1, .tool_row = 6 } }),
-    );
-    try std.testing.expect(activityBand(.{ .overlay_entry = 7 }).isEmpty());
-    try std.testing.expect(activityBand(.none).isEmpty());
+    var zero_row = validPlan();
+    zero_row.activity = .{ .row = 0 };
+    zero_row.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    zero_row.transcript_band = .{ .top = 2, .bottom = 9, .owner = .transcript };
+    try std.testing.expectError(error.InvalidActivityPlacement, zero_row.validate());
+
+    var outside_band = validPlan();
+    outside_band.activity = .{ .row = 11 };
+    outside_band.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    outside_band.transcript_band = .{ .top = 2, .bottom = 9, .owner = .transcript };
+    try std.testing.expectError(error.InvalidActivityPlacement, outside_band.validate());
+
+    var zero_reserved = validPlan();
+    zero_reserved.activity = .{ .row = 10, .row_count = 0, .gap_above = 0, .gap_below = 0 };
+    zero_reserved.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    zero_reserved.transcript_band = .{ .top = 2, .bottom = 9, .owner = .transcript };
+    try std.testing.expectError(error.InvalidActivityPlacement, zero_reserved.validate());
 }
 
 test "painted band spans painted rows and band changes" {
     var plan = validPlan();
     plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
-    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity = .{ .row = 10, .gap_above = 1 };
     plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
     plan.footer.top = 12;
     plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
@@ -618,7 +579,7 @@ test "painted band spans painted rows and band changes" {
 test "active repaint window can exclude retained transcript rows" {
     var plan = validPlan();
     plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
-    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity = .{ .row = 10, .gap_above = 1 };
     plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
     plan.footer.top = 12;
     plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
@@ -643,6 +604,26 @@ test "active repaint window can exclude retained transcript rows" {
     try active.validate(plan);
 }
 
+test "repaint window ranges go down the screen when an invalidation merges into an earlier band" {
+    // The transcript band's invalidation merges into its range after the
+    // lower bands were added; the frame paints its ranges in this order, so
+    // they must go down the screen.
+    var plan = validPlan();
+    plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
+    plan.activity = .{ .row = 10, .gap_above = 1 };
+    plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
+    plan.footer.top = 12;
+    plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
+    try plan.invalidation.append(.{ .reason = .external_clear, .top = 4, .bottom = 8 });
+
+    const window = FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true });
+    try std.testing.expectEqual(@as(u8, 3), window.set.len);
+    try std.testing.expectEqual(@as(u16, 4), window.ranges()[0].top);
+    try std.testing.expectEqual(@as(u16, 10), window.ranges()[1].top);
+    try std.testing.expectEqual(@as(u16, 12), window.ranges()[2].top);
+    try window.validate(plan);
+}
+
 test "active repaint window clips broad invalidation below preserved rows" {
     var plan = validPlan();
     plan.preserved_band = .{ .top = 1, .bottom = 7, .owner = .preserved_shell };
@@ -662,7 +643,7 @@ test "active repaint window clips broad invalidation below preserved rows" {
 test "active repaint window clips broad invalidation around retained transcript rows" {
     var plan = validPlan();
     plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
-    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity = .{ .row = 10, .gap_above = 1 };
     plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
     plan.footer.top = 12;
     plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
@@ -679,7 +660,7 @@ test "active repaint window clips broad invalidation around retained transcript 
 test "active repaint window keeps transcript rows outside retained source" {
     var plan = validPlan();
     plan.transcript_band = .{ .top = 4, .bottom = 8, .owner = .transcript };
-    plan.activity = .{ .transient_row = .{ .row = 10, .gap_above_rows = 1 } };
+    plan.activity = .{ .row = 10, .gap_above = 1 };
     plan.activity_band = .{ .top = 10, .bottom = 10, .owner = .activity };
     plan.footer.top = 12;
     plan.footer_band = .{ .top = 12, .bottom = 16, .owner = .footer };
@@ -717,8 +698,6 @@ fn validPlan() PaintPlan {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .viewport = .{
             .top_row = 2,
@@ -741,7 +720,7 @@ fn validPlan() PaintPlan {
             .hint = 24,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 20, .owner = .transcript },
         .activity_band = FrameBand.empty(.activity),
@@ -750,8 +729,6 @@ fn validPlan() PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 22, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -787,14 +764,14 @@ test "paint plan rejects zero terminal dimensions" {
 
 test "paint plan allows empty activity band when activity is none" {
     var plan = validPlan();
-    plan.activity = .none;
+    plan.activity = null;
     plan.activity_band = FrameBand.empty(.activity);
     try plan.validate();
 }
 
 test "paint plan rejects footer and activity overlap" {
     var plan = validPlan();
-    plan.activity = .{ .transient_row = .{ .row = 21, .gap_above_rows = 0 } };
+    plan.activity = .{ .row = 21, .gap_above = 0 };
     plan.activity_band = .{ .top = 21, .bottom = 21, .owner = .activity };
     try std.testing.expectError(error.BandOverlap, plan.validate());
 }
@@ -826,7 +803,7 @@ test "paint plan rejects cursor outside layout" {
 
 test "invalid activity row past terminal rows" {
     var plan = validPlan();
-    plan.activity = .{ .transient_row = .{ .row = 25, .gap_above_rows = 0 } };
+    plan.activity = .{ .row = 25, .gap_above = 0 };
     plan.activity_band = .{ .top = 25, .bottom = 25, .owner = .activity };
     try std.testing.expectError(error.InvalidBand, plan.validate());
 }

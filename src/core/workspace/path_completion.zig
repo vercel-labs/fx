@@ -6,7 +6,7 @@ const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-pub const QueryMode = enum {
+const QueryMode = enum {
     workspace_index,
     explicit_path,
 };
@@ -14,6 +14,9 @@ pub const QueryMode = enum {
 pub const Error = error{
     NoSpaceLeft,
     PathUnavailable,
+    /// A relative query names no folder, so it is a search of the whole
+    /// workspace (`@core/workspace/file`), which the file index answers.
+    FolderMissing,
 };
 
 const ParsedQuery = struct {
@@ -24,19 +27,6 @@ const ParsedQuery = struct {
 
 pub fn queryMode(query: []const u8) QueryMode {
     return if (parseExplicitQuery(query) != null) .explicit_path else .workspace_index;
-}
-
-pub fn complete(
-    workspace_root: []const u8,
-    query: []const u8,
-    out: []file_index.SearchResult,
-    match_spans: []file_index.MatchSpan,
-    path_storage: []u8,
-) Error!usize {
-    return completeCancellable(workspace_root, io_mod.homeDir(), query, null, out, match_spans, path_storage) catch |err| switch (err) {
-        error.Cancelled => unreachable,
-        else => |failure| return failure,
-    };
 }
 
 /// Blocking directory operation. Inputs and output storage belong to the caller;
@@ -68,12 +58,16 @@ pub fn completeCancellable(
         home_dir,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.NoSpaceLeft,
+        error.FileNotFound, error.NotDir, error.NameTooLong => return missingFolderError(query),
         else => return error.PathUnavailable,
     };
 
     const io = io_mod.getIo();
     try checkCancellation(cancel);
-    var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch return error.PathUnavailable;
+    var dir = std.Io.Dir.openDirAbsolute(io, resolved, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.NameTooLong => return missingFolderError(query),
+        else => return error.PathUnavailable,
+    };
     defer dir.close(io);
 
     // Listing a folder's contents: the folder itself is the first row, so it
@@ -166,6 +160,19 @@ pub fn isCurrentCandidateKind(
         .{ .follow_symlinks = true },
     ) catch return false;
     return kindMatchesStat(expected_kind, stat.kind);
+}
+
+/// A query from `/`, home, or the current or parent folder names its folder
+/// exactly; any other relative query may be a search of the workspace.
+fn isAnchored(query: []const u8) bool {
+    for ([_][]const u8{ "/", "~", "./", "../" }) |anchor| {
+        if (std.mem.startsWith(u8, query, anchor)) return true;
+    }
+    return std.mem.eql(u8, query, ".") or std.mem.eql(u8, query, "..");
+}
+
+fn missingFolderError(query: []const u8) Error {
+    return if (isAnchored(query)) error.PathUnavailable else error.FolderMissing;
 }
 
 fn parseExplicitQuery(query: []const u8) ?ParsedQuery {
@@ -316,14 +323,14 @@ test "path completion browses bare current and parent directories" {
     var spans: [4]file_index.MatchSpan = undefined;
     var paths: [4 * file_index.max_path_len]u8 = undefined;
 
-    try std.testing.expectEqual(@as(usize, 2), try complete(root, ".", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 2), try completeCancellable(root, io_mod.homeDir(), ".", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings(".", results[0].path);
     try std.testing.expectEqual(file_index.CandidateKind.directory, results[0].kind);
     try std.testing.expectEqualStrings("./local.txt", results[1].path);
     try std.testing.expectEqual(@as(usize, 0), results[1].matched_spans.len);
     try std.testing.expect(isCurrentCandidateKind(root, results[1].path, .file));
 
-    try std.testing.expectEqual(@as(usize, 3), try complete(root, "..", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 3), try completeCancellable(root, io_mod.homeDir(), "..", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("..", results[0].path);
     try std.testing.expectEqualStrings("../parent.txt", results[1].path);
     try std.testing.expectEqualStrings("../workspace", results[2].path);
@@ -348,14 +355,14 @@ test "path completion enumerates immediate entries with deterministic bounded or
     var spans: [4]file_index.MatchSpan = undefined;
     var paths: [4 * file_index.max_path_len]u8 = undefined;
 
-    const count = try complete(root, "./src/", &results, &spans, &paths);
+    const count = try completeCancellable(root, io_mod.homeDir(), "./src/", null, &results, &spans, &paths);
     try std.testing.expectEqual(@as(usize, 4), count);
     try std.testing.expectEqualStrings("./src", results[0].path);
     try std.testing.expectEqualStrings("./src/.hidden.txt", results[1].path);
     try std.testing.expectEqualStrings("./src/Alpha.txt", results[2].path);
     try std.testing.expectEqualStrings("./src/beta.txt", results[3].path);
 
-    const filtered_count = try complete(root, "src/al", &results, &spans, &paths);
+    const filtered_count = try completeCancellable(root, io_mod.homeDir(), "src/al", null, &results, &spans, &paths);
     try std.testing.expectEqual(@as(usize, 2), filtered_count);
     try std.testing.expectEqualStrings("src/Alpha.txt", results[0].path);
     try std.testing.expectEqualStrings("src/space \" file.txt", results[1].path);
@@ -363,7 +370,7 @@ test "path completion enumerates immediate entries with deterministic bounded or
     try std.testing.expectEqual(@as(usize, 1), results[0].matched_spans.len);
     try std.testing.expectEqual(@as(u16, "src/".len), results[0].matched_spans[0].byte_start);
     try std.testing.expectEqual(@as(u16, "src/al".len), results[0].matched_spans[0].byte_end);
-    try std.testing.expectEqual(@as(usize, 1), try complete(root, "src/space", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 1), try completeCancellable(root, io_mod.homeDir(), "src/space", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("src/space \" file.txt", results[0].path);
 }
 
@@ -382,7 +389,7 @@ test "path completion resolves parent and absolute forms without recursive trave
     var results: [8]file_index.SearchResult = undefined;
     var spans: [8]file_index.MatchSpan = undefined;
     var paths: [8 * file_index.max_path_len]u8 = undefined;
-    const parent_count = try complete(root, "../outside/", &results, &spans, &paths);
+    const parent_count = try completeCancellable(root, io_mod.homeDir(), "../outside/", null, &results, &spans, &paths);
     try std.testing.expectEqual(@as(usize, 3), parent_count);
     try std.testing.expectEqualStrings("../outside", results[0].path);
     try std.testing.expectEqualStrings("../outside/empty", results[1].path);
@@ -391,7 +398,7 @@ test "path completion resolves parent and absolute forms without recursive trave
 
     var absolute_query_storage: [file_index.max_path_len]u8 = undefined;
     const absolute_query = try std.mem.print(&absolute_query_storage, "{s}/ex", .{outside});
-    const absolute_count = try complete(root, absolute_query, &results, &spans, &paths);
+    const absolute_count = try completeCancellable(root, io_mod.homeDir(), absolute_query, null, &results, &spans, &paths);
     try std.testing.expectEqual(@as(usize, 1), absolute_count);
     var expected_storage: [file_index.max_path_len]u8 = undefined;
     const expected = try std.mem.print(&expected_storage, "{s}/external.txt", .{outside});
@@ -412,7 +419,7 @@ test "path completion lists a folder first so it can be selected" {
     var spans: [4]file_index.MatchSpan = undefined;
     var paths: [4 * file_index.max_path_len]u8 = undefined;
 
-    try std.testing.expectEqual(@as(usize, 2), try complete(root, "src/", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 2), try completeCancellable(root, io_mod.homeDir(), "src/", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("src", results[0].path);
     try std.testing.expectEqual(file_index.CandidateKind.directory, results[0].kind);
     try std.testing.expectEqual(@as(usize, 0), results[0].matched_spans.len);
@@ -420,7 +427,7 @@ test "path completion lists a folder first so it can be selected" {
     try std.testing.expect(isCurrentCandidateKind(root, results[0].path, .directory));
 
     // A partial name lists matching entries only.
-    try std.testing.expectEqual(@as(usize, 1), try complete(root, "src/ma", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 1), try completeCancellable(root, io_mod.homeDir(), "src/ma", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("src/main.zig", results[0].path);
 
     var cancel: std.atomic.Value(bool) = .init(false);
@@ -429,7 +436,7 @@ test "path completion lists a folder first so it can be selected" {
     try std.testing.expectEqualStrings("~/notes.txt", results[1].path);
 
     // With room for one row, the folder itself is kept.
-    try std.testing.expectEqual(@as(usize, 1), try complete(root, "src/", results[0..1], &spans, paths[0..file_index.max_path_len]));
+    try std.testing.expectEqual(@as(usize, 1), try completeCancellable(root, io_mod.homeDir(), "src/", null, results[0..1], &spans, paths[0..file_index.max_path_len]));
     try std.testing.expectEqualStrings("src", results[0].path);
 }
 
@@ -450,22 +457,52 @@ test "path completion follows listed symlinks and filters unsafe names" {
     var results: [4]file_index.SearchResult = undefined;
     var spans: [4]file_index.MatchSpan = undefined;
     var paths: [4 * file_index.max_path_len]u8 = undefined;
-    const count = try complete(root, "./linked", &results, &spans, &paths);
+    const count = try completeCancellable(root, io_mod.homeDir(), "./linked", null, &results, &spans, &paths);
     try std.testing.expectEqual(@as(usize, 2), count);
     try std.testing.expectEqual(file_index.CandidateKind.directory, results[0].kind);
     try std.testing.expectEqual(file_index.CandidateKind.file, results[1].kind);
-    try std.testing.expectEqual(@as(usize, 0), try complete(root, "./unsafe", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 0), try completeCancellable(root, io_mod.homeDir(), "./unsafe", null, &results, &spans, &paths));
 }
 
 test "path completion reports bounded storage and unavailable parents" {
     var results: [1]file_index.SearchResult = undefined;
     var spans: [1]file_index.MatchSpan = undefined;
     var too_small: [file_index.max_path_len - 1]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, complete("/", "./", &results, &spans, &too_small));
+    try std.testing.expectError(error.NoSpaceLeft, completeCancellable("/", io_mod.homeDir(), "./", null, &results, &spans, &too_small));
 
     var paths: [file_index.max_path_len]u8 = undefined;
-    try std.testing.expectError(error.PathUnavailable, complete("/", "/definitely/missing/fx-path/", &results, &spans, &paths));
+    try std.testing.expectError(error.PathUnavailable, completeCancellable("/", io_mod.homeDir(), "/definitely/missing/fx-path/", null, &results, &spans, &paths));
 }
+
+test "path completion reports a missing relative folder apart from an anchored one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestFile(tmp.dir, "README.md");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var results: [1]file_index.SearchResult = undefined;
+    var spans: [1]file_index.MatchSpan = undefined;
+    var paths: [file_index.max_path_len]u8 = undefined;
+
+    for ([_][]const u8{ "core/workspace/fi", "core/", "README.md/x" }) |query| {
+        try std.testing.expectError(error.FolderMissing, completeCancellable(root, io_mod.homeDir(), query, null, &results, &spans, &paths));
+    }
+    for ([_][]const u8{ "./core/fi", "../fx-missing-folder/fi", "~/fx-missing-folder/fi", "/fx-missing-folder/fi", "./README.md/x" }) |query| {
+        try std.testing.expectError(error.PathUnavailable, completeCancellable(root, io_mod.homeDir(), query, null, &results, &spans, &paths));
+    }
+
+    // A folder name longer than the file system allows cannot exist either.
+    var long_query: [2 + max_name_test_bytes + 2]u8 = undefined;
+    @memcpy(long_query[0..2], "./");
+    @memset(long_query[2 .. 2 + max_name_test_bytes], 'q');
+    @memcpy(long_query[2 + max_name_test_bytes ..], "/x");
+    try std.testing.expectError(error.FolderMissing, completeCancellable(root, io_mod.homeDir(), long_query[2..], null, &results, &spans, &paths));
+    try std.testing.expectError(error.PathUnavailable, completeCancellable(root, io_mod.homeDir(), &long_query, null, &results, &spans, &paths));
+}
+
+/// One byte past the longest file name Linux and macOS allow.
+const max_name_test_bytes = 256;
 
 test "path completion fuzzy names stay within the exact parent and highlight suffixes" {
     const alloc = std.testing.allocator;
@@ -506,10 +543,10 @@ test "path completion fuzzy ranking retains the best bounded result and checks s
     var results: [1]file_index.SearchResult = undefined;
     var spans: [4]file_index.MatchSpan = undefined;
     var paths: [file_index.max_path_len]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try complete(root, "./ktop", &results, &spans, &paths));
+    try std.testing.expectEqual(@as(usize, 1), try completeCancellable(root, io_mod.homeDir(), "./ktop", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("./ktop", results[0].path);
-    try std.testing.expectError(error.NoSpaceLeft, complete(root, "./dsktp", &results, spans[0..1], &paths));
-    try std.testing.expectEqual(@as(usize, 1), try complete(root, "./dsktp", &results, &spans, &paths));
+    try std.testing.expectError(error.NoSpaceLeft, completeCancellable(root, io_mod.homeDir(), "./dsktp", null, &results, spans[0..1], &paths));
+    try std.testing.expectEqual(@as(usize, 1), try completeCancellable(root, io_mod.homeDir(), "./dsktp", null, &results, &spans, &paths));
     try std.testing.expectEqualStrings("./Desktop", results[0].path);
 }
 

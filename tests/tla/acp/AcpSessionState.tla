@@ -112,13 +112,23 @@ Open(c, s) ==
 \* session/close: the session closes on this connection only. Its response
 \* comes after every message fx wrote for the session before it, so the
 \* client acts on the close once it has read them.
+\* The last connection with s open, closing it during a turn, stops the turn and
+\* saves it (sh-fx.md, "Following a session").
+StopsOnLastClose(c, s) == st[s] # "idle" /\ ~(\E d \in Conns \ {c} : s \in open[d])
+
 Close(c, s) ==
     /\ s \in open[c]
     /\ \A i \in 1..Len(chan[c]) : chan[c][i].s # s
     /\ open' = [open EXCEPT ![c] = @ \ {s}]
     /\ view' = [view EXCEPT ![c][s] = "none"]
-    /\ UNCHANGED <<exists, st, owner, saved, deleted, ver, chan, subs, seen, hinted,
-                   refused, badOrder, turns, changes>>
+    /\ IF StopsOnLastClose(c, s)
+       THEN /\ st' = [st EXCEPT ![s] = "idle"]
+            /\ owner' = [owner EXCEPT ![s] = "none"]
+            /\ saved' = [saved EXCEPT ![s] = TRUE]
+            /\ Bump(s)
+            /\ Write(s, "idle", "cancelled", TRUE)
+       ELSE UNCHANGED <<st, owner, saved, ver, chan>>
+    /\ UNCHANGED <<exists, deleted, subs, seen, hinted, refused, badOrder, turns, changes>>
 
 \* session/prompt on an idle session starts a turn. The first prompt also saves
 \* the session, so its folder's list changes when the turn starts.
@@ -278,4 +288,11 @@ StatusTruthful ==
         IF Known(s)
         THEN a.kind = "ok" /\ a.status = StatusOf(s) /\ a.state = StateOf(s)
         ELSE a.kind = "unknown"
+
+\* A running turn is held by a connection that has its session open: a turn
+\* whose last connection closed is stopped.
+NoRunningUnheld == \A s \in Sessions : ~Held(s) => st[s] = "idle"
+
+\* A deleted session has no running turn.
+NoRunningDeleted == \A s \in Sessions : deleted[s] => st[s] = "idle"
 =============================================================================

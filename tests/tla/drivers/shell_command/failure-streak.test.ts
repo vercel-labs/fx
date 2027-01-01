@@ -6,11 +6,13 @@
 // Each step runs `sh a.sh` and `sh b.sh` or not, each made to fail or pass by
 // a result file the driver writes before fx runs the step, and may write a new
 // file, try an edit that cannot apply, or read a file. The calls come in a
-// random order within the step. The named turns cover the edge cases; the rest
-// come from a seeded generator (FX_TLA_SEED, logged).
+// random order within the step, and each step writes its shell calls in one of
+// two spellings: the same fields in another order. The named turns cover the
+// edge cases; the rest come from a seeded generator (FX_TLA_SEED, logged).
 //
-// 1. The binary must conform to the fixed design and not to the design fx had
-//    before (GuardLimit 2, no restart on a file change).
+// 1. The binary must conform to the fixed design and not to the designs fx had
+//    before (GuardLimit 2, no restart on a file change; or a streak for each
+//    spelling's bytes).
 // 2. Controls: a tampered or empty observation must not be accepted.
 import { test } from "bun:test";
 import assert from "node:assert/strict";
@@ -26,15 +28,17 @@ const TIMEOUT = 600_000;
 
 type Outcome = "fail" | "pass" | "skip";
 type Write = "none" | "ok" | "failed";
-type PlannedStep = { a: Outcome; b: Outcome; write: Write; read: boolean; order: number };
-type ObservedStep = { fail: Array<"a" | "b">; write: Write };
+type Spelling = 1 | 2;
+type PlannedStep = { a: Outcome; b: Outcome; write: Write; read: boolean; order: number; spelling: Spelling };
+type ObservedStep = { fail: Array<["a" | "b", Spelling]>; write: Write };
 type ObservedTurn = { name: string; steps: ObservedStep[]; ended: boolean };
 
-const step = (a: Outcome, b: Outcome, write: Write = "none", read = false, order = 0): PlannedStep =>
-  ({ a, b, write, read, order });
+const step = (a: Outcome, b: Outcome, write: Write = "none", read = false, order = 0, spelling: Spelling = 1): PlannedStep =>
+  ({ a, b, write, read, order, spelling });
 
 // The edge cases, by name. order 1 puts the file change after the commands.
 const NAMED: Array<[string, PlannedStep[]]> = [
+  ["key order alternates", ([1, 2, 1, 2] as const).map((spelling) => step("fail", "skip", "none", false, 0, spelling))],
   ["edit then rerun", [step("fail", "skip", "ok"), step("fail", "skip", "ok")]],
   ["unchanged reruns", [step("fail", "skip"), step("fail", "skip"), step("fail", "skip"), step("fail", "skip")]],
   ["failed edit is no change", [step("fail", "skip"), step("fail", "skip", "failed"), step("fail", "skip", "failed")]],
@@ -65,7 +69,7 @@ function randomTurns(seed: number, count: number): Array<[string, PlannedStep[]]
   return Array.from({ length: count }, (_, i) => [
     `random ${seed}#${i}`,
     Array.from({ length: 1 + Math.floor(rand() * 5) }, () => {
-      const planned = step(pick(outcomes), pick(outcomes), pick(writes), rand() < 0.3, rand() < 0.5 ? 0 : 1);
+      const planned = step(pick(outcomes), pick(outcomes), pick(writes), rand() < 0.3, rand() < 0.5 ? 0 : 1, rand() < 0.5 ? 1 : 2);
       // A step needs at least one tool call, or it is a final answer.
       if (planned.a === "skip" && planned.b === "skip" && planned.write === "none") planned.read = true;
       return planned;
@@ -75,10 +79,16 @@ function randomTurns(seed: number, count: number): Array<[string, PlannedStep[]]
 
 type Call = { id: string; name: string; input: object; role: "a" | "b" | "write" | "read" };
 
+// One shell command in either spelling: the same fields, in another order.
+function shellInput(cmd: "a" | "b", spelling: Spelling): object {
+  const command = `sh ${cmd}.sh`;
+  return spelling === 1 ? { action: "run", command, profile: "clean" } : { profile: "clean", command, action: "run" };
+}
+
 function stepCalls(turn: number, index: number, planned: PlannedStep): Call[] {
   const shells: Call[] = (["a", "b"] as const)
     .filter((cmd) => planned[cmd] !== "skip")
-    .map((cmd) => ({ id: `t${turn}s${index}${cmd}`, name: "shell", role: cmd, input: { action: "run", command: `sh ${cmd}.sh`, profile: "clean" } }));
+    .map((cmd) => ({ id: `t${turn}s${index}${cmd}`, name: "shell", role: cmd, input: shellInput(cmd, planned.spelling) }));
   const change: Call[] = planned.write === "ok"
     ? [{ id: `t${turn}s${index}w`, name: "write_file", role: "write", input: { path: `notes-${index}.txt`, content: `step ${index}\n` } }]
     : planned.write === "failed"
@@ -103,8 +113,9 @@ async function runTurn(turn: number, name: string, plan: PlannedStep[]): Promise
     for (const cmd of ["a", "b"] as const) writeFileSync(join(cwd, `${cmd}.result`), `${planned[cmd]}\n`);
     const calls = stepCalls(turn, index, planned);
     sent.push(calls);
+    // As JSON text, so each spelling reaches fx with its own field order.
     return helpers.fakeGatewaySse([
-      ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: call.input })),
+      ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: JSON.stringify(call.input) })),
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
     ]);
   });
@@ -126,22 +137,22 @@ async function runTurn(turn: number, name: string, plan: PlannedStep[]): Promise
     const ran = sent.flat();
     assert.equal(records.length, ran.length, `${name}: fx reported ${records.length} tool calls for ${ran.length} sent (exit ${code})`);
     let next = 0;
-    const steps = sent.map((calls): ObservedStep => {
-      const fail: Array<"a" | "b"> = [];
+    const steps = sent.map((calls, i): ObservedStep => {
+      const fail: ObservedStep["fail"] = [];
       let write: Write = "none";
       for (const call of calls) {
         const record = records[next++]!;
         assert.equal(record.name, call.name, `${name}: call ${call.id} reported as ${record.name}`);
-        if ((call.role === "a" || call.role === "b") && record.status === "error") fail.push(call.role);
+        if ((call.role === "a" || call.role === "b") && record.status === "error") fail.push([call.role, plan[i]!.spelling]);
         if (call.role === "write") write = record.status === "success" ? "ok" : "failed";
       }
-      return { fail: fail.sort(), write };
+      return { fail: fail.sort(([x], [y]) => x.localeCompare(y)), write };
     });
     // The fixture controls every outcome; a mismatch means the fixture broke.
     steps.forEach((observedStep, i) => {
       const planned = plan[i]!;
       const wanted = (["a", "b"] as const).filter((cmd) => planned[cmd] === "fail");
-      assert.deepEqual(observedStep.fail, wanted, `${name}: step ${i + 1} failures`);
+      assert.deepEqual(observedStep.fail.map(([cmd]) => cmd), wanted, `${name}: step ${i + 1} failures`);
       assert.equal(observedStep.write, planned.write, `${name}: step ${i + 1} write`);
     });
     const ended = stderr.includes(STOP_NOTICE);
@@ -152,12 +163,14 @@ async function runTurn(turn: number, name: string, plan: PlannedStep[]): Promise
   }
 }
 
-type Design = { name: string; guardLimit: number; resets: "ok" | "none" };
-const FIXED: Design = { name: "fixed", guardLimit: 3, resets: "ok" };
-const BEFORE: Design = { name: "before", guardLimit: 2, resets: "none" };
+type Design = { name: string; guardLimit: number; resets: "ok" | "none"; identity: "parsed" | "bytes" };
+const FIXED: Design = { name: "fixed", guardLimit: 3, resets: "ok", identity: "parsed" };
+const BEFORE: Design = { name: "before", guardLimit: 2, resets: "none", identity: "bytes" };
+// fx before its streaks read parsed arguments: one streak for each spelling.
+const BYTES: Design = { name: "bytes", guardLimit: 3, resets: "ok", identity: "bytes" };
 
 function tlaTurns(turns: ObservedTurn[]): string {
-  const stepText = (s: ObservedStep) => `[fail |-> {${s.fail.map((c) => `"${c}"`).join(", ")}}, write |-> "${s.write}"]`;
+  const stepText = (s: ObservedStep) => `[fail |-> {${s.fail.map(([cmd, spelling]) => `<<"${cmd}", ${spelling}>>`).join(", ")}}, write |-> "${s.write}"]`;
   return turns.map((t) => `  \\* ${t.name}\n  [steps |-> <<${t.steps.map(stepText).join(", ")}>>, ended |-> ${t.ended ? "TRUE" : "FALSE"}]`).join(",\n");
 }
 
@@ -172,6 +185,8 @@ async function replay(turns: ObservedTurn[], design: Design, label: string): Pro
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
     '  Cmds = {"a", "b"}',
+    "  Spellings = {1, 2}",
+    `  Identity = "${design.identity}"`,
     "  Limit = 3",
     `  GuardLimit = ${design.guardLimit}`,
     `  Resets = "${design.resets}"`,
@@ -203,11 +218,15 @@ test("real fx conforms to the failure-streak design", async () => {
   const turns = await observations();
   const fixed = await replay(turns, FIXED, "observed");
   const before = await replay(turns, BEFORE, "observed");
-  const verdicts = `fixed=${fixed} before=${before}; ${artifacts}`;
+  const bytes = await replay(turns, BYTES, "observed");
+  const verdicts = `fixed=${fixed} before=${before} bytes=${bytes}; ${artifacts}`;
   assert.equal(fixed, "ACCEPTED", `fx does not match the fixed design: ${verdicts}`);
   assert.equal(before, "REJECTED", verdicts);
-  // Coverage: the stop, a continued rerun after an edit, and a failed edit.
+  assert.equal(bytes, "REJECTED", verdicts);
+  // Coverage: the stop, a stop over both spellings, a continued rerun after an
+  // edit, and a failed edit.
   assert.ok(turns.some((t) => t.ended), "no turn ended by the guard");
+  assert.ok(turns.find((t) => t.name === "key order alternates")?.ended, "the guard did not end the key order turn");
   assert.ok(turns.some((t) => !t.ended && t.steps.filter((s) => s.write === "ok" && s.fail.length > 0).length >= 2), "no continued edit loop");
   assert.ok(turns.some((t) => t.steps.some((s) => s.write === "failed")), "no failed edit");
 }, TIMEOUT);

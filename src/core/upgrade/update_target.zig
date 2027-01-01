@@ -1,12 +1,15 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const max_manifest_bytes: usize = 4096;
+/// The most bytes fx reads from a stable `latest.txt`.
+pub const max_latest_version_bytes: usize = 128;
 pub const max_version_bytes: usize = 32;
 pub const max_revision_bytes: usize = 64;
-pub const display_revision_bytes: usize = 7;
+const display_revision_bytes: usize = 7;
 const min_revision_bytes: usize = display_revision_bytes;
 pub const max_version_label_bytes: usize = max_version_bytes + 1 + display_revision_bytes + " (dev)".len;
 
@@ -34,11 +37,11 @@ pub const CurrentBuild = struct {
     build: u32 = 0,
 
     pub fn writeVersionLabel(self: CurrentBuild, out: []u8) ![]const u8 {
-        if (self.channel != .dev) return std.mem.print(out, "{s}", .{self.version});
+        if (self.channel != .dev) return fmt_rt.bufPrint(out, "{s}", .{self.version});
         if (displayRevision(self.revision)) |rev| {
-            return std.mem.print(out, "{s}-{s} (dev)", .{ self.version, rev });
+            return fmt_rt.bufPrint(out, "{s}-{s} (dev)", .{ self.version, rev });
         }
-        return std.mem.print(out, "{s} (dev)", .{self.version});
+        return fmt_rt.bufPrint(out, "{s} (dev)", .{self.version});
     }
 };
 
@@ -99,7 +102,7 @@ pub const Target = union(Channel) {
         errdefer alloc.free(owned_version);
         const owned_revision = try alloc.dupe(u8, manifest_revision);
         errdefer alloc.free(owned_revision);
-        const artifact_ref = try alloc.print("dev/{s}", .{manifest_revision});
+        const artifact_ref = try fmt_rt.allocPrint(alloc, "dev/{s}", .{manifest_revision});
         return .{ .dev = .{
             .build = manifestBuildNumber(parsed.value.object.get("build")),
             .version = owned_version,
@@ -164,17 +167,14 @@ pub const Target = union(Channel) {
         if (self.channel() != current.channel) return true;
         return switch (self) {
             .stable => |stable| compareVersions(stable.version, current.version) == .gt,
-            .dev => |dev| if (dev.build > 0 and current.build > 0)
-                dev.build > current.build
-            else
-                !revisionsEqual(dev.revision, current.revision),
+            .dev => |dev| if (current.build > 0) dev.build > current.build else compareVersions(dev.version, current.version) != .lt and !revisionsEqual(dev.revision, current.revision),
         };
     }
 
     pub fn writeDisplayLabel(self: Target, out: []u8) ![]const u8 {
         return switch (self) {
-            .stable => |stable| std.mem.print(out, "{s}", .{stable.version}),
-            .dev => |dev| std.mem.print(out, "dev {s}", .{shortRevision(dev.revision)}),
+            .stable => |stable| fmt_rt.bufPrint(out, "{s}", .{stable.version}),
+            .dev => |dev| fmt_rt.bufPrint(out, "dev {s}", .{shortRevision(dev.revision)}),
         };
     }
 };
@@ -184,7 +184,7 @@ pub fn normalizeVersion(raw: []const u8) []const u8 {
     return raw;
 }
 
-pub fn compareVersions(a: []const u8, b: []const u8) std.math.Order {
+fn compareVersions(a: []const u8, b: []const u8) std.math.Order {
     const av = parseVersionParts(a);
     const bv = parseVersionParts(b);
     if (av[0] != bv[0]) return std.math.order(av[0], bv[0]);
@@ -376,13 +376,13 @@ test "a dev manifest installs only a higher build number when both builds carry 
     try std.testing.expectEqual(@as(u32, 101), newer.build());
 }
 
-test "a dev manifest without a build number, or a build that has none, keeps the commit rule" {
+test "a dev manifest without a build number cannot downgrade a numbered build, and unnumbered builds reject lower versions" {
     const alloc = std.testing.allocator;
     var unnumbered = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\"}");
     defer unnumbered.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 0), unnumbered.build());
     const numbered_build: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .build = 100 };
-    try std.testing.expect(unnumbered.shouldInstall(numbered_build));
+    try std.testing.expect(!unnumbered.shouldInstall(numbered_build));
 
     var numbered = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":7}");
     defer numbered.deinit(alloc);
@@ -390,6 +390,9 @@ test "a dev manifest without a build number, or a build that has none, keeps the
     try std.testing.expect(numbered.shouldInstall(unnumbered_build));
     const same_commit: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "1111111111111111111111111111111111111111" };
     try std.testing.expect(!numbered.shouldInstall(same_commit));
+    var lower = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.17\",\"commit\":\"2222222222222222222222222222222222222222\",\"build\":7}");
+    defer lower.deinit(alloc);
+    try std.testing.expect(!lower.shouldInstall(unnumbered_build));
 }
 
 test "a dev manifest ignores a build number that is not a positive whole number" {
@@ -414,9 +417,13 @@ test "a dev manifest keeps the largest u32 build number and ignores one past i64
     try std.testing.expectEqual(@as(u32, 0), past_i64.build());
 }
 
+/// The most bytes of an input that `fuzzDevManifest` reads. A saved input past it
+/// reads as empty.
+const dev_manifest_buffer_bytes = max_manifest_bytes + 64;
+
 fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    var buffer: [max_manifest_bytes + 64]u8 = undefined;
+    var buffer: [dev_manifest_buffer_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.parseDevManifest(alloc, bytes) catch |err| switch (err) {
         error.ManifestTooLarge => return std.testing.expect(bytes.len > max_manifest_bytes),
@@ -435,8 +442,7 @@ fn fuzzDevManifest(_: void, smith: *std.testing.Smith) anyerror!void {
 
 fn fuzzStableTarget(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
-    // `latest.txt` is read with a 128-byte bound (`upgrade_helpers.zig`).
-    var buffer: [128]u8 = undefined;
+    var buffer: [max_latest_version_bytes]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
     var target = Target.initStable(alloc, bytes) catch |err| switch (err) {
         error.InvalidVersion => return,
@@ -478,6 +484,10 @@ test "a stable latest.txt parses into a safe target or is refused on fuzzed byte
     });
 }
 
+test "every saved input of the stable_target fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").stable_target, max_latest_version_bytes);
+}
+
 test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzDevManifest, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -490,4 +500,8 @@ test "a dev manifest parses into a safe target or is refused on fuzzed bytes" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").dev_manifest.*),
     });
+}
+
+test "every saved input of the dev_manifest fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").dev_manifest, dev_manifest_buffer_bytes);
 }

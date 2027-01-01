@@ -107,8 +107,7 @@ fn feedValue(hasher: *Sha256, value: anytype) void {
         .@"enum" => feedInt(hasher, @backingInt(value)),
         .@"struct" => {
             const info = @typeInfo(@TypeOf(value)).@"struct";
-            inline for (info.field_names, info.field_types) |name, T| {
-                _ = T;
+            inline for (info.field_names) |name| {
                 feedValue(hasher, @field(value, name));
             }
         },
@@ -254,4 +253,16 @@ test "no environment and an empty environment are different configs and keys" {
     try testing.expect(!std.mem.eql(u8, &of(none), &of(empty)));
     // And two configs with no environment stay one key.
     try testing.expectEqual(of(none), of(none));
+}
+
+test "the share key stays what earlier fx versions compute" {
+    // fx versions that run side by side share an owner only while this stays the same.
+    const argv = [_][]const u8{ "node", "s.js" };
+    const cfg: engine.Config = .{
+        .name = "x",
+        .transport = .{ .stdio = .{ .argv = &argv, .cwd = "/w" } },
+        .auth = .{ .client_id = "c1" },
+        .timeouts = .{ .start_ms = 1_000 },
+    };
+    try testing.expectEqualStrings("4e811370ffeaf2e7d4348a1cd6f4d567", &of(cfg));
 }

@@ -10,25 +10,25 @@ const io_mod = @import("../shared/io.zig");
 const Allocator = std.mem.Allocator;
 
 /// The index is never read beyond this size.
-const max_index_bytes: usize = 128 * 1024 * 1024;
+pub const max_index_bytes: usize = 128 * 1024 * 1024;
 
 const mode_type_mask: u32 = 0o170000;
 const mode_gitlink: u32 = 0o160000;
 
-pub const Entry = struct {
+const Entry = struct {
     /// Relative to the worktree root, as stored in the index.
     path: []const u8,
     gitlink: bool,
 };
 
-pub const Index = struct {
+const Index = struct {
     /// In index order (sorted by path). Unmerged paths appear once.
     entries: []const Entry,
-    /// The file's bytes when `read` loaded them, which entry paths may borrow.
+    /// The file's bytes when `readBounded` loaded them, which entry paths may borrow.
     data: []const u8 = &.{},
 };
 
-pub const Outcome = union(enum) {
+const Outcome = union(enum) {
     /// No index file: a repository with nothing staged yet.
     missing,
     index: Index,
@@ -38,12 +38,14 @@ pub const Outcome = union(enum) {
 
 pub const HashFormat = enum { sha1, sha256 };
 
-/// Reads the index at the absolute `path`. The file's bytes come from
-/// `data_alloc` and are returned as `Index.data`, which the entries may
-/// borrow; the caller frees it once it is done with the entries. Everything
-/// else belongs to `arena`.
-pub fn read(arena: Allocator, data_alloc: Allocator, path: []const u8, hash: HashFormat) Allocator.Error!Outcome {
-    const data = switch (try bounded_read.readAbsolute(data_alloc, path, max_index_bytes)) {
+/// Reads the index at the absolute `path` up to `max_bytes` (capped at
+/// `max_index_bytes`). Reports `.unavailable` when the file is larger. The
+/// file's bytes come from `data_alloc` and are returned as `Index.data`, which
+/// the entries may borrow; the caller frees it once it is done with the
+/// entries. Everything else belongs to `arena`.
+pub fn readBounded(arena: Allocator, data_alloc: Allocator, path: []const u8, hash: HashFormat, max_bytes: usize) Allocator.Error!Outcome {
+    const limit = @min(max_bytes, max_index_bytes);
+    const data = switch (try bounded_read.readAbsolute(data_alloc, path, limit)) {
         .content => |bytes| bytes,
         .missing => return .missing,
         .unavailable => |reason| return .{ .unavailable = reason },
@@ -91,7 +93,7 @@ const Reader = struct {
     }
 };
 
-pub fn parse(arena: Allocator, data: []const u8, hash: HashFormat) Allocator.Error!Outcome {
+fn parse(arena: Allocator, data: []const u8, hash: HashFormat) Allocator.Error!Outcome {
     const hash_len: usize = switch (hash) {
         .sha1 => 20,
         .sha256 => 32,
@@ -146,9 +148,9 @@ pub fn parse(arena: Allocator, data: []const u8, hash: HashFormat) Allocator.Err
         };
         previous = path;
         if (path.len == 0) return .{ .unavailable = "index_empty_path" };
-        // Unmerged paths carry stages 1 to 3 in sequence; keep the first.
-        if (stage != 0 and kept > 0 and std.mem.eql(u8, entries[kept - 1].path, path)) continue;
-        entries[kept] = .{ .path = path, .gitlink = mode & mode_type_mask == mode_gitlink };
+        // Unmerged paths carry stages 1 to 3 in sequence; keep the first, preserving gitlink across stages.
+        if (stage != 0 and kept > 0 and std.mem.eql(u8, entries[kept - 1].path, path)) kept -= 1 else entries[kept] = .{ .path = path, .gitlink = false };
+        entries[kept].gitlink = entries[kept].gitlink or mode & mode_type_mask == mode_gitlink;
         kept += 1;
     }
 
@@ -274,7 +276,7 @@ test "read leaves the index bytes to the caller and frees them when the index is
     const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
 
     // The entries borrow `data`, which stays the caller's to free.
-    const outcome = try read(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "good" }), .sha1);
+    const outcome = try readBounded(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "good" }), .sha1, max_index_bytes);
     const index = switch (outcome) {
         .index => |value| value,
         else => return error.TestExpectedIndex,
@@ -284,7 +286,7 @@ test "read leaves the index bytes to the caller and frees them when the index is
     try std.testing.expectEqual(good.len, index.data.len);
 
     // An unusable index frees its bytes before returning.
-    try std.testing.expect(try read(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "bad" }), .sha1) == .unavailable);
+    try std.testing.expect(try readBounded(arena, alloc, try std.Io.Dir.path.join(arena, &.{ root, "bad" }), .sha1, max_index_bytes) == .unavailable);
 }
 
 test "index reader rejects truncated, hostile and unsupported indexes" {
@@ -323,4 +325,21 @@ test "index reader rejects truncated, hostile and unsupported indexes" {
     const suffix = std.mem.find(u8, bad_prefix, "b/c.txt").?;
     bad_prefix[suffix - 1] = 0x7f;
     try std.testing.expectEqualStrings("index_prefix", (try parse(arena, bad_prefix, .sha1)).unavailable);
+}
+
+test "index reader preserves gitlink when any unmerged stage is mode 160000" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const entries = [_]TestEntry{
+        .{ .path = "f_to_g", .mode = 0o100644, .stage = 1 },
+        .{ .path = "f_to_g", .mode = 0o160000, .stage = 2 },
+        .{ .path = "f_to_g", .mode = 0o100644, .stage = 3 },
+        .{ .path = "g_to_f", .mode = 0o160000, .stage = 1 },
+        .{ .path = "g_to_f", .mode = 0o100644, .stage = 2 },
+        .{ .path = "plain_c", .mode = 0o100644, .stage = 1 },
+        .{ .path = "plain_c", .mode = 0o100755, .stage = 2 },
+    };
+    const data = try buildForTest(arena, 2, .sha1, &entries, "");
+    try expectPaths(try parse(arena, data, .sha1), &.{ "f_to_g", "g_to_f", "plain_c" }, &.{ "f_to_g", "g_to_f" });
 }

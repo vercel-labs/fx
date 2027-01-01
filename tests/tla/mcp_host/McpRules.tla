@@ -3,9 +3,13 @@
 \* (src/core/tooling/tool_runtime.zig: typedDispatchContext, lookupBridge,
 \* authorizeBridgeCall, resolveUnselectedMcpTool, lookupToolboxMcpTool,
 \* refreshChangedMcpTool; src/tools/capabilities/toolbox.zig and
-\* capability_search.zig; and the integrations list of a subagent, built by
-\* the TUI (src/main.zig snapshotMcpToolNames), ACP (src/acp/server.zig) and
-\* fx ask (src/core/cli/cli_ask.zig)).
+\* capability_search.zig; the tool names a conversation's first toolbox menu
+\* lists (src/core/mcp_host/model.zig menuTools), under the rules the TUI
+\* (src/core/app/app_agent_runtime.zig toolboxMenuTools), ACP, fx ask, and a
+\* subagent of either (src/core/subagent/agent_adapter.zig childMenuTools)
+\* give it; and the integrations list of a subagent, built by the TUI
+\* (src/main.zig snapshotMcpToolNames), ACP (src/acp/server.zig) and fx ask
+\* (src/core/cli/cli_ask.zig)).
 \*
 \* A deny rule names tools. Full access skips fx's permission policy, so in
 \* full access no rule hides or blocks an MCP tool on any path. In ask and
@@ -32,7 +36,7 @@ CONSTANTS Tools, OwnRules
 Modes == {"ask", "auto", "full"}
 Agents == {"main", "child"}
 Paths == {"search", "open_small", "open_large", "open_tool", "run",
-          "bridge_list", "bridge_search", "bridge_help", "bridge_call", "refresh"}
+          "bridge_list", "bridge_search", "bridge_help", "bridge_call", "refresh", "menu"}
 Lists == Paths \cup {"integrations"}
 
 ASSUME OwnRules \subseteq Lists

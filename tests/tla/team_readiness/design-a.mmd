@@ -1,0 +1,26 @@
+%% TeamPick.tla, Design = "list_check" (design A): every rule holds.
+stateDiagram-v2
+  [*] --> Checking: you run /login, vercel, oauth
+  Checking: Team list open; SAML teams marked "needs SSO sign-in" at once; other rows "checking", saved team first
+  Checking --> Ready: answers arrive (429 and 5xx retried, then "AI Gateway busy")
+  Ready: Rows marked; default is the saved team, else the first team fx can use, else a team that needs SSO
+  Ready --> Switched: you press Enter on a usable row (no second request)
+  Ready --> SwitchedWarned: you press Enter on a busy row
+  Ready --> Ready: you press Enter on a refused row (reason shown, list stays open)
+  Ready --> SsoWait: you press Enter on a "needs SSO sign-in" row
+  SsoWait: fx opened the Vercel sign-in page (team_id set) and shows the link and code; waiting
+  SsoWait --> Switched: you sign in with SSO and approve; the team works with the new login
+  SsoWait --> Ready: the team is still limited (old login kept, reason shown)
+  SsoWait --> Ready: you give up on the page
+  SsoWait --> Closed: you press Esc (late approval dropped)
+  Checking --> WaitingForRow: you press Enter on a row still checking
+  WaitingForRow --> Switched: AI Gateway lists models
+  WaitingForRow --> Ready: AI Gateway refuses (reason shown)
+  Ready --> NoTeam: no team works, even with a sign-in
+  NoTeam: One notice with each team's reason; source unchanged
+  Checking --> Closed: you press Esc (checks stop, nothing changes)
+  Checking --> SignIn: every team fx may ask answers 401
+  SignIn: "Run /login to sign in again"
+  SwitchedWarned: Switched with "AI Gateway did not answer"
+  Switched --> [*]
+  SwitchedWarned --> [*]

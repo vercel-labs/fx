@@ -19,7 +19,7 @@ pub const TranscriptBodyDisposition = union(enum) {
     retain: RetainedTranscriptBody,
 };
 
-pub const StableRetainCandidate = struct {
+const StableRetainCandidate = struct {
     full_transcript_active: bool = false,
     committed_layout_id: u64,
     committed_flow: []const u8,
@@ -29,7 +29,6 @@ pub const StableRetainCandidate = struct {
     target_layout: frame_layout.CommittedLayoutSnapshot,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     destructive_invalidation: bool = false,
-    activity_overlay_active: bool = false,
 };
 
 pub fn stableRetainedTranscriptBody(candidate: StableRetainCandidate) ?RetainedTranscriptBody {
@@ -51,7 +50,7 @@ fn retainedCandidateBody(candidate: StableRetainCandidate) ?RetainedTranscriptBo
         candidate.target_layout.transcript_area,
         candidate.committed_occupied_last_row,
     ) orelse return null;
-    if (candidate.destructive_invalidation or candidate.activity_overlay_active) return null;
+    if (candidate.destructive_invalidation) return null;
     return retained;
 }
 
@@ -153,8 +152,7 @@ fn planBlocksRetainedTranscript(
     plan: paint_plan.PaintPlan,
     area: frame_layout.FrameRect,
 ) bool {
-    return plan.activity == .overlay_entry or
-        transcriptAreaHasDestructiveInvalidation(area, plan.invalidation);
+    return transcriptAreaHasDestructiveInvalidation(area, plan.invalidation);
 }
 
 fn rectFromBand(band: paint_plan.FrameBand) frame_layout.FrameRect {
@@ -188,8 +186,6 @@ fn testPlan() paint_plan.PaintPlan {
             .content_bottom = 2,
             .divider_top_row = 3,
             .input_row = 3,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
         .viewport = .{
             .top_row = 2,
@@ -211,7 +207,7 @@ fn testPlan() paint_plan.PaintPlan {
             .hint = 4,
             .total_rows = 2,
         },
-        .activity = .{ .transient_row = .{ .row = 1, .gap_above_rows = 0 } },
+        .activity = .{ .row = 1, .gap_above = 0 },
         .preserved_band = paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 2, .bottom = 2, .owner = .transcript },
         .activity_band = .{ .top = 1, .bottom = 1, .owner = .activity },
@@ -220,19 +216,22 @@ fn testPlan() paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = false,
         .cursor_target = .{ .row = 3, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
 fn testMovement(alloc: Allocator, previous: *const vt_emulator.Grid) !terminal_diff.PreparedTerminalMovement {
-    return try terminal_diff.prepareTerminalMovement(
+    return try terminal_diff.prepareTerminalMovementForFrame(
         alloc,
         previous,
         .{},
         0,
+        0,
         previous.cols,
         previous.rows,
+        0,
+        .none,
+        .none,
+        .styled,
     );
 }
 
@@ -271,13 +270,6 @@ test "validate accepts only retained transcript body without conflicting invalid
     });
     try validate(owned_band_changed, true, movement, retained);
 
-    var overlay = testPlan();
-    overlay.activity = .{ .overlay_entry = 2 };
-    try std.testing.expectError(
-        error.InvalidRetainedTranscriptBody,
-        validate(overlay, true, movement, retained),
-    );
-
     var shifted_target = testPlan();
     shifted_target.transcript_band.top = retained.source_area.top + 1;
     try std.testing.expectError(
@@ -311,6 +303,7 @@ test "validate retains the primary transcript after a normal-screen transition" 
         0,
         .{ .restore_normal_screen = .{ .mouse_tracking_active = true } },
         .none,
+        .styled,
     );
     defer movement.deinit(std.testing.allocator);
 
@@ -376,10 +369,6 @@ test "stable retained transcript body accepts only non-destructive same-source f
     var destructive = base_candidate;
     destructive.destructive_invalidation = true;
     try std.testing.expect(stableRetainedTranscriptBody(destructive) == null);
-
-    var activity_overlay = base_candidate;
-    activity_overlay.activity_overlay_active = true;
-    try std.testing.expect(stableRetainedTranscriptBody(activity_overlay) == null);
 
     var full_transcript = base_candidate;
     full_transcript.full_transcript_active = true;

@@ -10,8 +10,9 @@
 // code (Carry "data") it must be ACCEPTED, and the model of the code before the
 // change (Carry "drop") must REJECT it, so the check can tell the two apart.
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { runTeardown } from "../../../evals/eval-helpers";
 import { artifacts, binary, shellQuote, targetHelpers, worktree } from "../lib/context";
 import { fixture, fxEnv, save, waitFor, writeProfile } from "./driver";
 import { checkTrace, type TraceRecord, type Verdict } from "./trace";
@@ -115,44 +116,49 @@ function read(text: string): { form: "none" | "whole" | "cut"; prefix: number; e
 }
 
 async function run(c: Case, index: number): Promise<TraceRecord> {
-  const f = fixture(artifacts, `error-data-${index}`);
-  const wire = join(f.base, "wire.jsonl");
-  const env: Record<string, string> = {
-    FX_MCP_WIRE_LOG: wire,
-    FX_MCP_MODE: "invalid_params",
-    FX_MCP_LEGACY_VERSION: "2025-06-18",
-    FX_MCP_PROTOCOL_ERROR_CODE: String(c.code),
-    FX_MCP_PID_PATH: join(f.base, "mcp.pid"),
-  };
-  if (c.bytes !== undefined) env.FX_MCP_PROTOCOL_ERROR_DATA_BYTES = String(c.bytes);
-  else if (c.raw !== undefined) env.FX_MCP_PROTOCOL_ERROR_DATA_RAW = c.raw;
-  else if (c.data !== null) env.FX_MCP_PROTOCOL_ERROR_DATA = c.data;
-  writeProfile(f, { fixture: { command: process.execPath, args: [SERVER], env } });
-  const { TmuxSession, startFakeGateway, fakeGatewayToolCall, fakeGatewayFinalText } = await targetHelpers();
-  const gateway = startFakeGateway([
-    fakeGatewayToolCall("open", "toolbox", { open: TOOL }),
-    fakeGatewayToolCall("call", "toolbox", { run: TOOL, arguments: { text: "hello" } }),
-    fakeGatewayFinalText(DONE),
-  ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-  const traceLog = join(f.base, "trace.log");
-  const stderr = join(f.base, "stderr.log");
-  const tui = await TmuxSession.create({
-    cmd: `${shellQuote(binary)} ask --no-save ${shellQuote("Call the fixture's echo tool.")}`,
-    cwd: f.workspace,
-    env: fxEnv(f, {
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_MODEL: MODEL,
-      FX_PERMISSION_MODE: "full-access",
-      FX_TRACE_LOG: traceLog,
-      FX_TRACE_SCOPES: "mcp,tools",
-    }),
-    stderrPath: stderr,
-    isolated: true, width: 160, height: 40, remainOnExit: true,
-  });
+  // Keep HOME under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
+  let tui: { kill: () => Promise<void>; waitForText: (text: string, ms: number) => Promise<unknown> } | undefined;
+  let gateway: { baseUrl: string; chatUrl: string; requests: Array<{ body: string }>; stop: () => void } | undefined;
+  let bodyFailed = false;
   try {
+    const f = fixture(artifacts, `error-data-${index}`, { home });
+    const wire = join(f.base, "wire.jsonl");
+    const env: Record<string, string> = {
+      FX_MCP_WIRE_LOG: wire,
+      FX_MCP_MODE: "invalid_params",
+      FX_MCP_LEGACY_VERSION: "2025-06-18",
+      FX_MCP_PROTOCOL_ERROR_CODE: String(c.code),
+      FX_MCP_PID_PATH: join(f.base, "mcp.pid"),
+    };
+    if (c.bytes !== undefined) env.FX_MCP_PROTOCOL_ERROR_DATA_BYTES = String(c.bytes);
+    else if (c.raw !== undefined) env.FX_MCP_PROTOCOL_ERROR_DATA_RAW = c.raw;
+    else if (c.data !== null) env.FX_MCP_PROTOCOL_ERROR_DATA = c.data;
+    writeProfile(f, { fixture: { command: process.execPath, args: [SERVER], env } });
+    const { TmuxSession, startFakeGateway, fakeGatewayToolCall, fakeGatewayFinalText } = await targetHelpers();
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("open", "toolbox", { open: TOOL }),
+      fakeGatewayToolCall("call", "toolbox", { run: TOOL, arguments: { text: "hello" } }),
+      fakeGatewayFinalText(DONE),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const traceLog = join(f.base, "trace.log");
+    const stderr = join(f.base, "stderr.log");
+    tui = await TmuxSession.create({
+      cmd: `${shellQuote(binary)} ask --no-save ${shellQuote("Call the fixture's echo tool.")}`,
+      cwd: f.workspace,
+      env: fxEnv(f, {
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_TRACE_LOG: traceLog,
+        FX_TRACE_SCOPES: "mcp,tools",
+      }),
+      stderrPath: stderr,
+      isolated: true, width: 160, height: 40, remainOnExit: true,
+    });
     await tui.waitForText(DONE, 40_000);
-    await waitFor("the last gateway request", () => gateway.requests.length >= 3, 10_000);
+    await waitFor("the last gateway request", () => gateway!.requests.length >= 3, 10_000);
     const body = gateway.requests.at(-1)!.body;
     writeFileSync(join(f.base, "model-request.json"), body);
     const texts = stringsWith(body, "MCP protocol error");
@@ -173,9 +179,18 @@ async function run(c: Case, index: number): Promise<TraceRecord> {
     };
     save(join(f.base, "record.json"), record);
     return record;
+  } catch (err) {
+    bodyFailed = true;
+    throw err;
   } finally {
-    await tui.kill();
-    gateway.stop();
+    await runTeardown(
+      [
+        ["tui.kill", () => tui?.kill()],
+        ["gateway.stop", () => gateway?.stop()],
+        ["rmSync(home)", () => rmSync(home, { recursive: true, force: true })],
+      ],
+      bodyFailed,
+    );
   }
 }
 

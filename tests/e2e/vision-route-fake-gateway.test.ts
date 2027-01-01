@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseToolResultJson } from "./tool-result-json";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -20,9 +21,10 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
-import { jpegHeader, paddedPng, solidPng } from "./fixtures/image-encoding";
-import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { jpegHeader, jpegPixelSize, paddedPng, solidGif, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
+import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayTitleDefault, fakeGatewayToolCall, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 15_000;
 /** What fx says when it cannot connect to the model catalog and withholds
@@ -309,6 +311,14 @@ function createScopedImageFixture(root: ReturnType<typeof createIsolatedRoot>) {
   return { imagePath, rootRule, nestedRule, siblingRule };
 }
 
+// A copy inside the test's workspace: the fixture itself sits in fx's own
+// checkout, whose AGENTS.md fx would add for an image from that repository.
+function workspaceImage(root: ReturnType<typeof createIsolatedRoot>): string {
+  const imagePath = join(root.workspace, "placeholder-logo.png");
+  copyFileSync(IMAGE_PATH, imagePath);
+  return imagePath;
+}
+
 function writeMarkedImage(imagePath: string, marker: string) {
   copyFileSync(IMAGE_PATH, imagePath);
   writeFileSync(
@@ -446,7 +456,7 @@ async function expectNonRegularVisionPathFailure(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: {
         ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -507,7 +517,7 @@ async function expectChangedCanonicalVisionPathFailure(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: {
         ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -684,14 +694,14 @@ describe("Vision route fake Gateway", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "oversized images are rejected once before Gateway startup and the TUI stays alive",
+    "an image over 20 MiB that fx cannot shrink is refused once before Gateway startup, the notice says why, and the TUI stays alive",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startImageGateway([]);
-      const oversizedPath = join(root.workspace, "oversized.png");
-      writeFileSync(oversizedPath, Buffer.from("\x89PNG\r\n\x1a\n"));
+      const oversizedPath = join(root.workspace, "oversized.jpg");
+      writeFileSync(oversizedPath, jpegHeader(640, 480));
       truncateSync(oversizedPath, 20 * 1024 * 1024 + 1);
-      const notice = "image exceeds the 20 MiB limit";
+      const notice = "is 20.0 MiB, more than the 20 MiB fx keeps of an image it cannot shrink (fx shrinks only PNG images), so fx did not attach it. Attach a smaller copy.";
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       let session: TmuxSession | null = null;
@@ -706,13 +716,13 @@ describe("Vision route fake Gateway", () => {
         );
         expect(cliResult.code).toBe(1);
         expect(cliResult.stdout).toBe("");
-        expect(cliResult.stderr).toContain(notice);
+        expect(cliResult.stderr).toContain(`oversized.jpg ${notice}`);
         expect(cliResult.stderr.split(notice)).toHaveLength(2);
         expect(gateway.catalogRequests).toBe(0);
         expect(gateway.chatRequests).toHaveLength(0);
 
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -725,11 +735,12 @@ describe("Vision route fake Gateway", () => {
         });
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText(`/image ${oversizedPath}`);
-        await session.waitForText(notice, TIMEOUT);
+        await session.waitForText("Attach a smaller copy.", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         const scrollback = await session.captureFullScrollback();
-        expect(scrollback.split(notice)).toHaveLength(2);
-        expect(scrollback).not.toContain("attached image: oversized.png");
+        const flat = scrollback.replace(/\s+/g, " ");
+        expect(flat.split(`Image #1 (oversized.jpg) ${notice}`)).toHaveLength(2);
+        expect(scrollback).not.toContain("attached image: oversized.jpg");
         expect(gateway.catalogRequests).toBe(1);
         expect(gateway.chatRequests).toHaveLength(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -740,6 +751,65 @@ describe("Vision route fake Gateway", () => {
       }
     },
     30_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "a pasted screenshot path over 20 MiB attaches as a JPEG copy a model takes, and the message sends",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startImageGateway([sseText("Large screenshot answer")]);
+      const shotPath = join(root.workspace, "CleanShot 2026-12-10 at 11.47.56@2x.png");
+      const screenshot = storedScreenshotPng(3024, 1964);
+      expect(screenshot.length).toBeGreaterThan(20 * 1024 * 1024);
+      writeFileSync(shotPath, screenshot);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      let session: TmuxSession | null = null;
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            ...fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+          },
+          stderrPath,
+          width: 160,
+          height: 50,
+        });
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+        // A terminal pastes a copied screenshot's file path with its spaces and quotes escaped.
+        await session.pasteText(droppedPath(shotPath));
+        await session.waitForText("JPEG copy of", TIMEOUT);
+        const draft = await session.captureFullScrollback();
+        expect(draft).toContain("[Image 1]");
+        expect(draft.replace(/\s+/g, " ")).toContain(
+          "Image #1 (CleanShot 2026-12-10 at 11.47.56@2x.png) is a 3024×1964 PNG of 22.7 MiB, more than a model takes (5 MiB encoded and 8000 pixels per side), so fx attached a 2000×1299 JPEG copy of",
+        );
+        expect(draft).not.toContain("exceeds the 20 MiB limit");
+
+        await session.sendText(" What is on this screen?");
+        await session.waitForText("Large screenshot answer", TIMEOUT);
+        await session.waitForPane(hasEmptyComposer, TIMEOUT);
+        expect(gateway.chatRequests).toHaveLength(1);
+        const parts = nativeFileParts(gateway.chatRequests[0]!.body);
+        expect(parts).toHaveLength(1);
+        expect(parts[0]!.mediaType).toBe("image/jpeg");
+        expect(parts[0]!.data.data.length).toBeLessThanOrEqual(5 * 1024 * 1024);
+        expect(jpegPixelSize(Buffer.from(parts[0]!.data.data, "base64"))).toEqual({ width: 2000, height: 1299 });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
   );
 
   test(
@@ -928,6 +998,44 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
+    "fx ask returns a tool failure and goes on when two Vision paths name the same file",
+    async () => {
+      const root = createIsolatedRoot();
+      copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+      const gateway = startImageGateway([
+        sseToolCall(
+          "vision",
+          { paths: ["logo.png", "./logo.png"], focus: "dup" },
+          "vision_duplicate_path",
+        ),
+        sseText("Duplicate path final answer"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--no-save", "--no-color", "Inspect logo.png twice."],
+          {
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway, GLM_MODEL),
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        const json = parseFxJson(result);
+        expect(json.output).toContain("Duplicate path final answer");
+        expect(gateway.chatRequests).toHaveLength(2);
+        expect(toolResultText(gateway.chatRequests[1]!.body, "vision_duplicate_path")).toContain(
+          "Vision paths must reference different files; two paths resolve to the same file.",
+        );
+        expect(gateway.chatRequests[1]!.body).not.toContain('"type":"file"');
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "source replacement deletion and symlink retarget do not change captured Vision bytes",
     async () => {
       const cases: Array<{
@@ -1085,8 +1193,8 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("Recovered after required Vision rejection");
-        expect(json.tool_calls).toContainEqual({ name: "read_file", status: "error" });
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "read_file", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
         expect(gateway.chatRequests[1].body).toContain('"toolChoice":{"type":"required"}');
@@ -1334,42 +1442,83 @@ describe("Vision route fake Gateway", () => {
   );
 
   test(
-    "fx ask withholds byte-oversized native images instead of normalizing or rejecting",
+    "fx ask names a PNG over 20 MiB that it cannot read to shrink, in text and JSON modes",
     async () => {
       const root = createIsolatedRoot();
-      const oversizedPath = join(root.workspace, "encoded-oversized.png");
-      copyFileSync(IMAGE_PATH, oversizedPath);
-      truncateSync(oversizedPath, (5 * 1024 * 1024 * 3) / 4 + 1);
-      const gateway = startImageGateway([sseText("Byte-oversized native image answer")]);
+      const brokenPath = join(root.workspace, "broken.png");
+      // A PNG signature with no readable chunks after it.
+      writeFileSync(brokenPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      truncateSync(brokenPath, 25 * 1024 * 1024);
+      const notice = "broken.png is 25.0 MiB, more than a model takes, and fx could not read this PNG to make a smaller copy, so fx did not attach it. Attach a smaller copy.";
+      const gateway = startImageGateway([]);
       try {
-        const result = await runFx(
-          [
-            "ask",
-            "--json",
-            "--no-save",
-            "--no-color",
-            "--image",
-            oversizedPath,
-            "Describe the attached image.",
-          ],
-          {
-            cwd: root.workspace,
-            env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
-            timeoutMs: TIMEOUT,
-          },
-        );
+        const textResult = await runFx(["ask", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        expect(textResult.code).toBe(1);
+        expect(textResult.stdout).toBe("");
+        expect(textResult.stderr).toBe(`fx ask: failed to attach image "${brokenPath}": ${notice}\n`);
 
-        const json = parseFxJson(result);
-        expect(json.exit_code).toBe(0);
-        expect(json.output).toContain("Byte-oversized native image answer");
-        expect(json.tool_calls).toHaveLength(0);
-        expect(gateway.chatRequests).toHaveLength(1);
-        const body = gateway.chatRequests[0]!.body;
-        expect(nativeFileParts(body)).toHaveLength(0);
-        expect(body).toContain("This request permits at most 8000 per side and 5 MiB encoded per image.");
-        expect(body).toContain("The original is saved at ");
-        expect(body).toContain("then read_file the copy.");
-        expect(result.stderr).toBe("");
+        const jsonResult = await runFx(["ask", "--json", "--no-save", "--image", brokenPath, "Describe the image."], {
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+          timeoutMs: TIMEOUT,
+        });
+        const json = parseFxErrorJson(jsonResult);
+        expect(json.error).toBe(`ImageTooLarge: ${brokenPath}`);
+        expect(jsonResult.stderr).toBe("");
+        expect(gateway.chatRequests).toHaveLength(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask sends a JPEG copy of a byte-oversized PNG, and withholds a byte-oversized JPEG with a note",
+    async () => {
+      const root = createIsolatedRoot();
+      const largestFittingRawImage = (5 * 1024 * 1024 * 3) / 4;
+      const pngPath = join(root.workspace, "encoded-oversized.png");
+      copyFileSync(IMAGE_PATH, pngPath);
+      truncateSync(pngPath, largestFittingRawImage + 1);
+      const jpegPath = join(root.workspace, "encoded-oversized.jpg");
+      writeFileSync(jpegPath, jpegHeader(640, 480));
+      truncateSync(jpegPath, largestFittingRawImage + 1);
+      const gateway = startImageGateway([sseText("Byte-oversized PNG answer"), sseText("Byte-oversized JPEG answer")]);
+      try {
+        for (const [path, answer] of [[pngPath, "Byte-oversized PNG answer"], [jpegPath, "Byte-oversized JPEG answer"]] as const) {
+          const result = await runFx(
+            ["ask", "--json", "--no-save", "--no-color", "--image", path, "Describe the attached image."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, GEMINI_MODEL),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(json.exit_code).toBe(0);
+          expect(json.output).toContain(answer);
+          expect(json.tool_calls).toHaveLength(0);
+          expect(result.stderr).toBe("");
+        }
+        expect(gateway.chatRequests).toHaveLength(2);
+
+        const pngParts = nativeFileParts(gateway.chatRequests[0]!.body);
+        expect(pngParts).toHaveLength(1);
+        expect(pngParts[0]!.mediaType).toBe("image/jpeg");
+        expect(pngParts[0]!.data.data.length).toBeLessThanOrEqual(5 * 1024 * 1024);
+        expect(gateway.chatRequests[0]!.body).not.toContain("then read_file the copy.");
+
+        const jpegBody = gateway.chatRequests[1]!.body;
+        expect(nativeFileParts(jpegBody)).toHaveLength(0);
+        expect(jpegBody).toContain("This request permits at most 8000 per side and 5 MiB encoded per image.");
+        expect(jpegBody).toContain("The original is saved at ");
+        expect(jpegBody).toContain("then read_file the copy.");
       } finally {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
@@ -1504,7 +1653,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GEMINI_MODEL),
@@ -1517,12 +1666,13 @@ describe("Vision route fake Gateway", () => {
         });
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendLiteral("/image ");
-        await session.pasteText(photoPath);
+        await session.pasteText(droppedPath(photoPath));
+        await session.waitForText("[Image 1]", TIMEOUT);
         const draft = await session.captureFullScrollback();
         expect(draft).toContain("[Image 1]");
         expect(draft).not.toContain("/image ");
         await session.sendText(" Describe the attached image.");
-        await session.waitForText("TUI oversized image recovery answer", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("TUI oversized image recovery answer", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         const scrollback = await session.captureFullScrollbackEscapes();
         expect(scrollback).toContain("TUI oversized image recovery answer");
@@ -1537,12 +1687,13 @@ describe("Vision route fake Gateway", () => {
         );
         expect(body).toContain("then read_file the copy.");
 
-        await session.pasteText(`/image ${photoPath}`);
+        await session.pasteText(`/image ${droppedPath(photoPath)}`);
+        await session.waitForText("[Image 2]", TIMEOUT);
         const secondDraft = await session.captureFullScrollback();
         expect(secondDraft).toContain("[Image 2]");
         expect(secondDraft).not.toContain("/image ");
         await session.sendText(" Describe the second image.");
-        await session.waitForText("TUI pasted slash image answer", TIMEOUT);
+        await session.waitForReplyAndTurnEnd("TUI pasted slash image answer", TIMEOUT);
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         expect(gateway.chatRequests).toHaveLength(2);
         expect(nativeFileParts(gateway.chatRequests[1]!.body)).toHaveLength(0);
@@ -1560,6 +1711,233 @@ describe("Vision route fake Gateway", () => {
     },
     30_000,
   );
+
+  for (const [refused, picked, label] of [
+    [KIMI_MODEL, GLM_MODEL, "a vision model refuses an image and the person picks one without vision: the image goes through Vision"],
+    [GLM_MODEL, KIMI_MODEL, "a model without vision refuses an image and the person picks a vision model: the image goes inline"],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      label,
+      async () => {
+        const root = createIsolatedRoot();
+        const imagePath = workspaceImage(root);
+        const responses: Response[] = [];
+        // Answers by model, so the test holds however many requests the
+        // refused model gets before the request waits for a pick.
+        const gateway = startImageGateway(responses, (index, body) => {
+          const model = gateway.chatRequests[index]!.headers.get("ai-language-model-id");
+          if (model === refused) {
+            responses.push(Response.json(
+              { error: { message: `Model '${refused}' not found`, type: "model_not_found", code: "model_not_found" } },
+              { status: 404 },
+            ));
+          } else if (model === GEMINI_MODEL) {
+            responses.push(sseText(VISION_RESULT));
+          } else if (!body.includes("FX LOGO") && body.includes('"name":"vision"')) {
+            responses.push(sseToolCall("vision", { image_ids: [1], focus: "describe the image" }, "vision_after_pick"));
+          } else {
+            responses.push(sseText("PICKED_MODEL_IMAGE_ANSWER"));
+          }
+        });
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway, refused),
+              FX_AUTO_UPGRADE: "0",
+              NO_COLOR: "1",
+            },
+            stderrPath,
+            width: 140,
+            height: 50,
+          });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          await session.sendLiteral("/image ");
+          await session.pasteText(droppedPath(imagePath));
+          await session.waitForText("[Image 1]", TIMEOUT);
+          await session.sendText(" Describe the attached image.");
+          await session.waitForAllText([`Model '${refused}' not found`, "press esc"], TIMEOUT);
+          await session.sendText(`/model ${picked}`);
+          await session.waitForReplyAndTurnEnd("PICKED_MODEL_IMAGE_ANSWER", TIMEOUT);
+
+          const sent = gateway.chatRequests.map(({ body, headers }) => ({ body, model: headers.get("ai-language-model-id") }));
+          const firstPicked = sent.findIndex(({ model }) => model === picked);
+          expect(firstPicked).toBeGreaterThan(0);
+          expect(sent.slice(0, firstPicked).every(({ model }) => model === refused)).toBe(true);
+          // The refused model's first request carried the image its own way.
+          const firstRefused = sent[0]!.body;
+          const pickedBody = sent[firstPicked]!.body;
+          if (picked === GLM_MODEL) {
+            expect(nativeFileParts(firstRefused)).toHaveLength(1);
+            // The picked model reads no images, so the image waits for Vision.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([GLM_MODEL, GEMINI_MODEL, GLM_MODEL]);
+            expect(pickedBody).toContain('"toolChoice":{"type":"required"}');
+            expect(pickedBody).toContain('"name":"vision"');
+            expect(pickedBody).toContain("[Image #1]");
+            expect(nativeFileParts(pickedBody)).toHaveLength(0);
+            expect(nativeFileParts(sent[firstPicked + 1]!.body)).toHaveLength(1);
+            expect(sent[firstPicked + 2]!.body).toContain("FX LOGO");
+            expect(nativeFileParts(sent[firstPicked + 2]!.body)).toHaveLength(0);
+          } else {
+            expect(firstRefused).toContain('"name":"vision"');
+            expect(nativeFileParts(firstRefused)).toHaveLength(0);
+            // The picked model reads images, so the image goes inline and
+            // Vision is not offered.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([KIMI_MODEL]);
+            expect(nativeFileParts(pickedBody)).toHaveLength(1);
+            expect(pickedBody).not.toContain('"name":"vision"');
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      60_000,
+    );
+  }
+
+  // A launch shows the catalog the last one saved while its own fetch is out.
+  // A model newer than that copy is unknown when its turn starts, once the
+  // turn's wait for the fetch runs out, and listed by the time a request with
+  // an image asks the catalog again. Every image choice for that request
+  // follows the answer, and this model reads neither images nor tools
+  // (`tests/tla/image_route/design/DESIGN.md` Q9).
+  for (const shape of ["attached", "tool"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      shape === "attached"
+        ? "an image attached for a model newer than the saved catalog, without tools or image input, fails with the reason the catalog then gives"
+        : "a tool image for a model newer than the saved catalog, without tools or image input, leaves the request as a note once the catalog answers",
+      async () => {
+        const root = createIsolatedRoot();
+        const imagePath = workspaceImage(root);
+        const MAIN = "test/vision-main";
+        const PICKED = "test/new-toolless";
+        const listedMain = { id: MAIN, type: "language", tags: ["tool-use", "vision", "file-input"] };
+        // A catalog that lists parameters without `tools` says the model refuses them.
+        const listedPicked = { id: PICKED, type: "language", tags: [], supported_parameters: ["max_tokens", "temperature"] };
+        let listPicked = false;
+        let holdModels = false;
+        let releaseModels: () => void = () => {};
+        const pickedBodies: string[] = [];
+        const gateway: ReturnType<typeof startDynamicFakeGateway> = startDynamicFakeGateway(async (body) => {
+          if (body.includes("FIRST_LAUNCH_HELLO")) return fakeGatewayFinalText("FIRST_LAUNCH_DONE");
+          if (gateway.requests.at(-1)!.headers.get("ai-language-model-id") === PICKED) pickedBodies.push(body);
+          // The turn's first request reads the image; a model that refuses
+          // tools gets the call back as text, without its id.
+          if (pickedBodies.length === 1) return fakeGatewayToolCall("read_logo", "read_file", { path: "placeholder-logo.png" });
+          return fakeGatewayFinalText("TOOLLESS_ANSWER");
+        }, {
+          models: async () => {
+            if (holdModels) await new Promise<void>((resolve) => (releaseModels = resolve));
+            return listPicked ? [listedMain, listedPicked] : [listedMain];
+          },
+        });
+        const env = {
+          HOME: root.home,
+          AI_GATEWAY_API_KEY: "fake-vision-route-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: MAIN,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "yolo",
+          NO_COLOR: "1",
+        };
+        const catalogDir = join(root.home, ".fx", "model-catalog");
+        let session: TmuxSession | null = null;
+        try {
+          // The first launch saves the catalog without the new model.
+          session = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, width: 140, height: 50 });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          await session.sendText("FIRST_LAUNCH_HELLO");
+          await session.waitForReplyAndTurnEnd("FIRST_LAUNCH_DONE", TIMEOUT);
+          await session.waitForPane(
+            () => existsSync(catalogDir) && readdirSync(catalogDir).some((name) => name.endsWith(".json")),
+            TIMEOUT,
+          );
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+
+          // The second launch's fetch lists the new model, and answers only
+          // once the turn's request with an image is being built.
+          listPicked = true;
+          holdModels = true;
+          const tracePath = join(root.root, "trace.log");
+          const stderrPath = join(root.root, "stderr.log");
+          writeFileSync(stderrPath, "");
+          const preflights = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "")
+            .split("\n")
+            .filter((line) => line.includes("before_provider_preflight") && line.includes(`model=${PICKED}`)).length;
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: root.workspace,
+            env: { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,catalog" },
+            stderrPath,
+            width: 140,
+            height: 50,
+          });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          // The saved copy does not list the model, so it goes as typed.
+          await session.sendText(`/model ${PICKED}`);
+          await session.waitForPane((pane) => hasEmptyComposer(pane) && pane.includes("new-toolless"), TIMEOUT);
+          if (shape === "attached") {
+            await session.sendLiteral("/image ");
+            await session.pasteText(droppedPath(imagePath));
+            await session.waitForText("[Image 1]", TIMEOUT);
+            await session.sendText(" Describe the attached image.");
+          } else {
+            // A prompt that names the file would attach it; the tool reads it.
+            await session.sendText("Look at the logo in this folder.");
+          }
+          // The turn's request with the image read the model's support while
+          // the catalog could not name it; now the fetch may answer.
+          await session.waitForPane(() => preflights() >= (shape === "attached" ? 1 : 2), TIMEOUT);
+          releaseModels();
+          if (shape === "attached") {
+            await session.waitForText(`${PICKED} can't read images or use tools`, TIMEOUT);
+            // No route reaches the model, so nothing was sent to it.
+            expect(pickedBodies).toHaveLength(0);
+          } else {
+            await session.waitForReplyAndTurnEnd("TOOLLESS_ANSWER", TIMEOUT);
+            expect(pickedBodies).toHaveLength(2);
+            const body = pickedBodies[1]!;
+            expect(nativeFileParts(body)).toHaveLength(0);
+            expect(body).not.toContain('"name":"vision"');
+            expect(body).toContain('"tools":[]');
+            expect(body).toContain('"toolChoice":{"type":"none"}');
+            expect(body).toContain("this model does not accept inline images and no vision fallback is available");
+          }
+          // The route once read the model's tools from before the catalog
+          // answered, and the turn failed on a vision tool it could not send.
+          const screen = await session.captureFullScrollback();
+          expect(screen).not.toContain("vision tool not registered");
+          expect(screen).not.toContain("VisionToolNotRegistered");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          releaseModels();
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      60_000,
+    );
+  }
 
   test.each(["plain", "prose-replay", "mixed-replay"] as const)(
     "saved unadvertised native Vision rejection recovers and is filtered after resume (%s)",
@@ -1601,7 +1979,7 @@ describe("Vision route fake Gateway", () => {
         const firstJson = parseFxJson(first);
         expect(firstJson.session_id.length).toBeGreaterThan(0);
         expect(firstJson.output).toContain("Gemini recovered after rejected Vision");
-        expect(firstJson.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(firstJson.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(first.stderr).not.toContain("Inspecting images");
         expect(first.stderr).not.toContain("Vision is unavailable right now");
         expect(gateway.chatRequests).toHaveLength(2);
@@ -1624,7 +2002,7 @@ describe("Vision route fake Gateway", () => {
         expect(rejectionResult?.toolName).toBe("vision");
         const rejectionOutput = (rejectionResult?.output as { value?: unknown } | undefined)?.value;
         expect(typeof rejectionOutput).toBe("string");
-        expect(JSON.parse(rejectionOutput as string)).toMatchObject({
+        expect(parseToolResultJson(rejectionOutput as string)).toMatchObject({
           error: {
             type: "tool_execution_failed",
             tool_name: "vision",
@@ -1760,7 +2138,7 @@ describe("Vision route fake Gateway", () => {
           );
           const rereadJson = parseFxJson(reread);
           expect(rereadJson.output).toContain(`final ${entry.name}`);
-          expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "error" });
+          expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "error" });
           expect(gateway.chatRequests).toHaveLength(2);
           expect(gateway.chatRequests[0].headers.get("ai-language-model-id")).toBe(GLM_MODEL);
           expect(gateway.chatRequests[0].body).toContain('"name":"vision"');
@@ -1824,7 +2202,7 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("bounded Vision answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(3);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2248,7 +2626,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Describe the attached image.",
           ],
           {
@@ -2260,7 +2638,7 @@ describe("Vision route fake Gateway", () => {
 
         const json = parseFxJson(result);
         expect(json.output).toContain("Vision unavailable final answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toContain("Inspecting images\n");
         expect(result.stderr).toContain(
           "Tip: This model doesn’t support OCR, and Vision is unavailable right now. Try switching to a vision-capable model.",
@@ -2459,7 +2837,7 @@ describe("Vision route fake Gateway", () => {
         );
         const firstJson = parseFxJson(first);
         expect(firstJson.session_id.length).toBeGreaterThan(0);
-        expect(firstJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(firstJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         const native = await runFx(
           [
@@ -2503,7 +2881,7 @@ describe("Vision route fake Gateway", () => {
         const rereadJson = parseFxJson(reread);
         expect(rereadJson.session_id).toBe(firstJson.session_id);
         expect(rereadJson.output).toContain("historical reread completed");
-        expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         expect(gateway.chatRequests).toHaveLength(7);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
@@ -2647,7 +3025,7 @@ describe("Vision route fake Gateway", () => {
         const rereadJson = parseFxJson(reread);
         expect(rereadJson.session_id).toBe(sessionId);
         expect(rereadJson.output).toContain("legacy text reread completed");
-        expect(rereadJson.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(rereadJson.tool_calls)).toContainEqual({ name: "vision", status: "success" });
 
         expect(gateway.chatRequests).toHaveLength(4);
         const textRequest = gateway.chatRequests[1];
@@ -2696,7 +3074,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {
@@ -2707,7 +3085,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered after invalid Vision result");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2752,7 +3130,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {
@@ -2763,7 +3141,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered after malformed Vision result");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "error" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "error" });
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         expect(gateway.chatRequests[2].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2805,7 +3183,7 @@ describe("Vision route fake Gateway", () => {
             "--no-save",
             "--no-color",
             "--image",
-            IMAGE_PATH,
+            workspaceImage(root),
             "Inspect the image.",
           ],
           {
@@ -2816,7 +3194,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("recovered without re-uploading the image");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(result.stderr).toBe("Inspecting images\n");
         expect(gateway.chatRequests).toHaveLength(4);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
@@ -2883,12 +3261,12 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("continued with retained provider evidence");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(3);
         expect(gateway.chatRequests[1].headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(2);
         expectVisionResponseFormat(gateway.chatRequests[1].body, 2);
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[2].body, "vision_provider_omission"),
         ) as {
           images: Array<{
@@ -2957,12 +3335,12 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("mixed-result recovery completed");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(3);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(1);
         expect(gateway.chatRequests[1].body).toContain("image_id=2");
         expect(gateway.chatRequests[1].body).not.toContain("image_id=1");
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[2].body, "vision_partial"),
         ) as {
           images: Array<{
@@ -3026,7 +3404,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("twenty-image mixed-result recovery completed");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(filePartCount(gateway.chatRequests[1].body)).toBe(7);
         expect(filePartCount(gateway.chatRequests[2].body)).toBe(8);
@@ -3035,7 +3413,7 @@ describe("Vision route fake Gateway", () => {
         expect(gateway.chatRequests[1].body).toContain("image_id=8");
         expect(gateway.chatRequests[2].body).toContain("image_id=9");
         expect(gateway.chatRequests[3].body).toContain("image_id=17");
-        const visionResult = JSON.parse(
+        const visionResult = parseToolResultJson(
           toolResultText(gateway.chatRequests[4].body, "vision_partial_twenty"),
         ) as {
           images: Array<{
@@ -3103,7 +3481,7 @@ describe("Vision route fake Gateway", () => {
         );
         const json = parseFxJson(result);
         expect(json.output).toContain("twenty image answer");
-        expect(json.tool_calls).toContainEqual({ name: "vision", status: "success" });
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({ name: "vision", status: "success" });
         expect(gateway.chatRequests).toHaveLength(5);
         expect(gateway.chatRequests[0].body).toContain('"toolChoice":{"type":"required"}');
         expect(gateway.chatRequests[0].body).toContain("[Image #20]");
@@ -3148,7 +3526,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3206,7 +3584,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3267,7 +3645,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3336,7 +3714,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3407,7 +3785,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3605,7 +3983,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3680,7 +4058,7 @@ describe("Vision route fake Gateway", () => {
       let session: TmuxSession | null = null;
       try {
         session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: {
             ...fakeGatewayEnv(root, gateway, GLM_MODEL),
@@ -3784,7 +4162,7 @@ describe("Vision route fake Gateway", () => {
         });
       let session: TmuxSession | null = null;
       try {
-        session = await launch(FX_BIN);
+        session = await launch(shellQuote(FX_BIN));
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendText("Describe the logo file in this folder.");
         const live = await session.waitForReplyAndTurnEnd("Vision unavailable final answer", TIMEOUT);
@@ -3796,7 +4174,7 @@ describe("Vision route fake Gateway", () => {
         expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
         session = null;
 
-        session = await launch(`${FX_BIN} --resume last`);
+        session = await launch(`${shellQuote(FX_BIN)} --resume last`);
         await session.waitForComposer(TIMEOUT);
         const screen = await session.waitForText("Vision unavailable final answer", TIMEOUT);
         expect(screen).not.toContain("None of the requested images were read");
@@ -3887,7 +4265,7 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
   let session: TmuxSession | null = null;
   const env = fakeGatewayEnv(root, gateway, GLM_MODEL);
   try {
-    session = await TmuxSession.create({ cmd: FX_BIN, cwd: root.workspace, env, isolated: true, remainOnExit: true });
+    session = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, isolated: true, remainOnExit: true });
     await session.waitForStableComposer(TIMEOUT);
     await session.sendText(`/image ${input}`);
     await session.waitForText("attached image:", TIMEOUT);
@@ -3903,7 +4281,7 @@ test.skipIf(!tmuxAvailable())("TUI keeps a failed turn's image through a cold re
     await session.kill();
     session = null;
     rmSync(input);
-    session = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${id}`, cwd: root.workspace, env, isolated: true, remainOnExit: true });
+    session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${id}`, cwd: root.workspace, env, isolated: true, remainOnExit: true });
     await session.waitForStableComposer(TIMEOUT);
     // Nothing continues on its own (D54): a new prompt asks again.
     await session.sendText("Describe this image again.");
@@ -3974,7 +4352,8 @@ describe("request size budget", () => {
       cap = SIZE_CAP_BYTES,
       answer = "read",
       count = SIZE_IMAGE_COUNT,
-    }: { cap?: number; answer?: "read" | "describe"; count?: number } = {},
+      model = GEMINI_MODEL,
+    }: { cap?: number; answer?: "read" | "describe"; count?: number; model?: string } = {},
   ) {
     const byData = new Map([...images].map(([name, data]) => [data, name]));
     const requests: SizeRequest[] = [];
@@ -3985,7 +4364,7 @@ describe("request size budget", () => {
       async fetch(req) {
         const url = new URL(req.url);
         if (url.pathname === "/coding-agent/v1/models") {
-          return Response.json({ data: [{ id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }] });
+          return Response.json({ data: [{ id: model, type: "language", tags: ["vision", "file-input", "tool-use"] }] });
         }
         if (req.method !== "POST") return new Response("not found", { status: 404 });
         const body = await req.text();
@@ -4015,7 +4394,7 @@ describe("request size budget", () => {
         VERCEL_OIDC_TOKEN: undefined,
         FX_GATEWAY_BASE_URL: `http://127.0.0.1:${server.port}`,
         FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
-        FX_MODEL: GEMINI_MODEL,
+        FX_MODEL: model,
       }),
       stop() {
         server.stop(true);
@@ -4073,7 +4452,52 @@ describe("request size budget", () => {
         expect(after[0]!.images).not.toContain("img01.png");
         expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
         expect(after[0]!.body).toContain(SIZE_NOTICE);
-        expect(after[0]!.body).toContain("read_tool_result with handle");
+        expect(after[0]!.body).toMatch(/read_tool_result with (?:this )?handle/);
+        expect(after.at(-1)!.images).toContain("img06.png");
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 3);
+  }
+
+  // The HTTP 413 case above, run with a model ID of `bytes` bytes. The learned
+  // limit must survive that ID's length, so the retry after the 413 fits it.
+  function modelIdOfBytes(bytes: number) {
+    return `acme/${"m".repeat(bytes - "acme/".length)}`;
+  }
+
+  for (const bytes of [300, 1024]) {
+    test(`an HTTP 413 for a ${bytes}-byte model ID leaves out the oldest images instead of compacting`, async () => {
+      const model = modelIdOfBytes(bytes);
+      expect(Buffer.byteLength(model)).toBe(bytes);
+      const root = createIsolatedRoot();
+      const images = writeSizeImages(root.workspace);
+      const gateway = startSizeCappedGateway({ status: 413, body: payloadTooLargeBody }, images, { model });
+      try {
+        const result = await runFx(["ask", "--json", "--auto", "--no-color", SIZE_PROMPT], {
+          cwd: root.workspace,
+          env: gateway.env(root),
+          timeoutMs: TIMEOUT * 2,
+        });
+        const json = parseFxJson(result);
+        expect(json.output).toContain(`done: read ${SIZE_IMAGE_COUNT} images`);
+
+        const rejected = gateway.requests.filter((request) => request.status !== 200);
+        expect(rejected).toHaveLength(1);
+        expect(gateway.requests.every((request) => request.tools)).toBe(true);
+
+        const rejectedIndex = gateway.requests.indexOf(rejected[0]!);
+        const learnedLimit = Math.floor(rejected[0]!.body.length / 4) * 3;
+        const after = gateway.requests.slice(rejectedIndex + 1);
+        expect(after.length).toBeGreaterThan(0);
+        for (const request of after) {
+          expect(request.body.length).toBeLessThanOrEqual(learnedLimit);
+          expect(request.body).toContain(model);
+        }
+        expect(after[0]!.images).not.toContain("img01.png");
+        expect(after[0]!.images).toContain(rejected[0]!.images.at(-1));
+        expect(after[0]!.body).toContain(SIZE_NOTICE);
         expect(after.at(-1)!.images).toContain("img06.png");
       } finally {
         gateway.stop();
@@ -4163,4 +4587,995 @@ describe("request size budget", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 3);
+});
+
+describe("provider-scoped image limits", () => {
+  const OPENAI_MODEL = "openai/gpt-5";
+  const DEEPSEEK_FLASH_MODEL = "deepseek/deepseek-v4.1-flash";
+  const ANTHROPIC_200K_MODEL = "anthropic/claude-haiku-4.5";
+  const ANTHROPIC_1M_MODEL = "anthropic/claude-sonnet-4.6";
+  const UNKNOWN_MODEL = "acme/unknown-vision-model";
+  const IMAGE_LIMIT_NOTICE = "not sent to keep the request under the provider's image limit";
+  const SIZE_LIMIT_NOTICE = "not sent to keep the request under the provider's size limit";
+  const ANTHROPIC_CLIFF_NOTICE_RE = /this request permits at most (?:2000|3000) per side/;
+  const UNKNOWN_CLIFF_NOTICE_RE = /this request permits at most 2000 per side/;
+  const WITHHOLD_REASON_RE =
+    /(?:withh|reject|limit|cap|cliff|dim|pixel|count|size|budget|evict|drop|cut|oversiz|refus|max_image|max_side|too_many|too_large|exceed)/i;
+
+  function startLimitGateway(options: {
+    model: string;
+    contextWindow: number;
+    respond: (index: number, body: string) => Response | Promise<Response>;
+  }) {
+    const requests: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      maxRequestBodySize: 64 * 1024 * 1024,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/coding-agent/v1/models") {
+          return Response.json({
+            data: [{
+              id: options.model,
+              type: "language",
+              tags: ["vision", "file-input", "tool-use"],
+              context_window: options.contextWindow,
+            }],
+          });
+        }
+        if (req.method !== "POST") return new Response("not found", { status: 404 });
+        const body = await req.text();
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        const index = requests.length;
+        requests.push(body);
+        return options.respond(index, body);
+      },
+    });
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    return {
+      requests,
+      env(home: string, extra: Record<string, string | undefined> = {}) {
+        return {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-image-limits-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: baseUrl,
+          FX_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+          FX_TEST_GATEWAY_CHAT_URL: `${baseUrl}/v4/ai/language-model`,
+          FX_TEST_GATEWAY_MODELS_URL: `${baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: options.model,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          ...extra,
+        };
+      },
+      stop() {
+        server.stop(true);
+      },
+    };
+  }
+
+  function writeDistinctPngs(dir: string, prefix: string, count: number, base: Buffer, padOffset = 0) {
+    const names: string[] = [];
+    const data: string[] = [];
+    for (let index = 1; index <= count; index++) {
+      const name = `${prefix}${String(index).padStart(3, "0")}.png`;
+      const bytes = paddedPng(base, padOffset + index);
+      writeFileSync(join(dir, name), bytes);
+      names.push(name);
+      data.push(bytes.toString("base64"));
+    }
+    return { names, data };
+  }
+
+  function readCalls(names: string[], prefix = "rf") {
+    return sseToolCalls(
+      names.map((path, index) => ({
+        toolName: "read_file",
+        toolCallId: `${prefix}_${index + 1}`,
+        input: { path },
+      })),
+    );
+  }
+
+  function toolResultTextOf(body: string, callId: string): string {
+    const part = promptParts(body).find((entry) => entry.type === "tool-result" && entry.toolCallId === callId);
+    expect(part, `missing tool-result for ${callId}`).toBeDefined();
+    const output = part!.output as { type?: string; value?: unknown };
+    return output.type === "text" ? String(output.value ?? "") : textFromContent(output.value);
+  }
+
+  function expectImagesTrace(tracePath: string, expectedCount: number) {
+    expect(existsSync(tracePath), `missing trace file ${tracePath}`).toBe(true);
+    const lines = readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[images]"));
+    const matchingTails = lines
+      .map((line) => line.slice(line.indexOf("[images]") + "[images]".length))
+      .filter((tail) => {
+        const event = /\bevent=([^\s,;]+)/.exec(tail)?.[1];
+        if (event === "vision_policy" || event === "image_fitted") return false;
+        return [...tail.matchAll(/\breason=([^\s,;]+)/g)].some((m) => WITHHOLD_REASON_RE.test(m[1]!));
+      });
+    const counts = matchingTails.flatMap((tail) =>
+      [...tail.matchAll(/\bcount=(\d+)\b/g)].map((m) => Number(m[1])),
+    );
+    const total = counts.reduce((sum, value) => sum + value, 0);
+    expect(
+      counts.includes(expectedCount) || total === expectedCount,
+      `expected [images] trace line with explicit reason= and count=${expectedCount}, got:\n${lines.join("\n")}`,
+    ).toBe(true);
+  }
+
+  function countMatches(haystack: string, pattern: RegExp): number {
+    return (haystack.match(new RegExp(pattern.source, "g")) ?? []).length;
+  }
+
+  function providerImageRefusal() {
+    return new Response(
+      JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported image type: image/gif" } }),
+      { status: 400, headers: { "content-type": "application/json" } },
+    );
+  }
+
+  test("OpenAI and Gemini send 21 oversized images unstripped while Anthropic and unknown models apply the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "wide_", 21, solidPng(3420, 2224));
+      for (const scenario of [
+        { model: OPENAI_MODEL, contextWindow: 400_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: GEMINI_MODEL, contextWindow: 1_000_000, expected: data, notices: 0, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: ANTHROPIC_200K_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: ANTHROPIC_CLIFF_NOTICE_RE },
+        { model: UNKNOWN_MODEL, contextWindow: 200_000, expected: data.slice(1), notices: 1, cliffRe: UNKNOWN_CLIFF_NOTICE_RE },
+      ]) {
+        const tracePath = join(root.root, `trace-${scenario.model.replaceAll("/", "-")}.log`);
+        const gateway = startLimitGateway({
+          model: scenario.model,
+          contextWindow: scenario.contextWindow,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 frames."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const sent = nativeFileParts(body).map((part) => part.data.data);
+          expect(sent, `${scenario.model} kept count`).toHaveLength(scenario.expected.length);
+          expect(sent, `${scenario.model} kept bytes`).toEqual(scenario.expected);
+          expect(countMatches(body, scenario.cliffRe), `${scenario.model} cliff notices`).toBe(scenario.notices);
+          if (scenario.notices === 1) {
+            expect(toolResultTextOf(body, "rf_1")).toMatch(scenario.cliffRe);
+            expectImagesTrace(tracePath, 1);
+          }
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("OpenAI, Gemini, and Anthropic above 200k context send 101 small images without hitting the 100-image cap", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "tiny_", 101, solidPng(64, 64));
+      for (const scenario of [
+        { model: OPENAI_MODEL, contextWindow: 400_000 },
+        { model: GEMINI_MODEL, contextWindow: 1_000_000 },
+        { model: ANTHROPIC_1M_MODEL, contextWindow: 1_000_000 },
+      ]) {
+        const gateway = startLimitGateway({
+          model: scenario.model,
+          contextWindow: scenario.contextWindow,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 101 images."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const sent = nativeFileParts(body).map((part) => part.data.data);
+          expect(sent, `${scenario.model} 101 image count`).toHaveLength(data.length);
+          expect(sent, `${scenario.model} 101 images`).toEqual(data);
+          expect(body).not.toContain(IMAGE_LIMIT_NOTICE);
+          expect(body).not.toContain(SIZE_LIMIT_NOTICE);
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("Anthropic at 200k context and unknown models cap 101 images with image-limit wording and trace it", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "cap_", 101, solidPng(64, 64));
+      for (const model of [ANTHROPIC_200K_MODEL, UNKNOWN_MODEL]) {
+        const tracePath = join(root.root, `trace-cap-${model.replaceAll("/", "-")}.log`);
+        const gateway = startLimitGateway({
+          model,
+          contextWindow: 200_000,
+          respond: (index) => (index === 0 ? readCalls(names) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 101 images."], {
+            cwd: root.workspace,
+            env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+            timeoutMs: TIMEOUT,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          const keptData = nativeFileParts(body).map((part) => part.data.data);
+          const kept = keptData.length;
+          expect(kept, `${model} kept count`).toBeGreaterThanOrEqual(75);
+          expect(kept, `${model} kept count`).toBeLessThanOrEqual(100);
+          expect(keptData, `${model} keeps newest images in chronological order`).toEqual(data.slice(101 - kept));
+          expect(body, `${model} count-cap wording`).toContain(IMAGE_LIMIT_NOTICE);
+          expect(body, `${model} must not cite size limit`).not.toContain(SIZE_LIMIT_NOTICE);
+          expectImagesTrace(tracePath, 101 - kept);
+        } finally {
+          gateway.stop();
+        }
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+  test("refusing the 102nd image on OpenAI keeps all 101 previously accepted images", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "acc_", 101, solidPng(64, 64));
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+      let gifRefused = false;
+      const gateway = startLimitGateway({
+        model: OPENAI_MODEL,
+        contextWindow: 400_000,
+        respond: (index, body) => {
+          if (index === 0) return readCalls(names, "acc");
+          if (index === 1) return sseToolCall("read_file", { path: "bad.gif" }, "acc_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all images then bad.gif."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gifRefused).toBe(true);
+        expect(gateway.requests).toHaveLength(4);
+        const firstSent = nativeFileParts(gateway.requests[1]!).map((part) => part.data.data);
+        expect(firstSent, "initial 101 PNGs accepted count").toHaveLength(data.length);
+        expect(firstSent, "initial 101 PNGs accepted").toEqual(data);
+        const retryBody = gateway.requests[3]!;
+        const retryFiles = nativeFileParts(retryBody);
+        expect(retryFiles.filter((part) => part.mediaType === "image/gif")).toEqual([]);
+        const retrySent = retryFiles.map((part) => part.data.data);
+        expect(retrySent, "all 101 accepted PNGs survive retry count").toHaveLength(data.length);
+        expect(retrySent, "all 101 accepted PNGs survive retry").toEqual(data);
+        expect(toolResultTextOf(retryBody, "acc_bad_gif")).toContain("not sent: the provider refused a request that carried it.");
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("Anthropic filters a refused image before applying the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const normal = writeDistinctPngs(root.workspace, "norm_", 18, solidPng(64, 64));
+      const wide = writeDistinctPngs(root.workspace, "wide_", 2, solidPng(3420, 2224), 100);
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+      const validNames = [...normal.names, ...wide.names];
+      const validData = [...normal.data, ...wide.data];
+      let gifRefused = false;
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index, body) => {
+          if (index === 0) return readCalls(validNames, "ref");
+          if (index === 1) return sseToolCall("read_file", { path: "bad.gif" }, "ref_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read 20 images then bad.gif."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gifRefused).toBe(true);
+        expect(gateway.requests).toHaveLength(4);
+        const beforeRefusal = nativeFileParts(gateway.requests[1]!).map((part) => part.data.data);
+        expect(beforeRefusal, "all 20 valid images sent before GIF").toEqual(validData);
+        const retryBody = gateway.requests[3]!;
+        const retryFiles = nativeFileParts(retryBody);
+        expect(retryFiles.filter((part) => part.mediaType === "image/gif")).toEqual([]);
+        const retrySent = retryFiles.map((part) => part.data.data);
+        expect(retrySent, "all 20 valid images kept on retry count").toHaveLength(validData.length);
+        expect(retrySent, "all 20 valid images kept on retry").toEqual(validData);
+        expect(retryBody).not.toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("Anthropic with 18 normal and 3 oversized images drops only the oldest oversized image and traces it", async () => {
+    const root = createIsolatedRoot();
+    const tracePath = join(root.root, "trace-18-3.log");
+    try {
+      const normal = writeDistinctPngs(root.workspace, "n_", 18, solidPng(64, 64));
+      const wide = writeDistinctPngs(root.workspace, "w_", 3, solidPng(3420, 2224), 100);
+      const allNames = [...normal.names, ...wide.names];
+      const expectedData = [...normal.data, ...wide.data.slice(1)];
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(allNames, "mix") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 mixed images."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        const sent = nativeFileParts(body).map((part) => part.data.data);
+        expect(sent, "18 normal + 2 newest oversized kept").toHaveLength(20);
+        expect(sent).toEqual(expectedData);
+        expect(sent).not.toContain(wide.data[0]);
+        expect(countMatches(body, ANTHROPIC_CLIFF_NOTICE_RE)).toBe(1);
+        expect(toolResultTextOf(body, "mix_19")).toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+        expectImagesTrace(tracePath, 1);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+
+  test("partial count-cap eviction emits each saved tool handle and attached image path once", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names } = writeDistinctPngs(root.workspace, "dedup_", 101, solidPng(64, 64));
+
+      // Tool-result images
+      let toolResult: { evicted: boolean; unique: number; total: number };
+      const toolGateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(names, "dd") : sseText("DONE")),
+      });
+      try {
+        const toolRun = await runFx(["ask", "--auto", "--json", "Read all 101 images."], {
+          cwd: root.workspace,
+          env: toolGateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(toolRun).output).toContain("DONE");
+        const toolBody = toolGateway.requests[1]!;
+        const handles = [...toolBody.matchAll(/image-result-[0-9a-f]+\.txt/g)].map((m) => m[0]);
+        toolResult = {
+          evicted: nativeFileParts(toolBody).length < 101,
+          unique: new Set(handles).size,
+          total: handles.length,
+        };
+      } finally {
+        toolGateway.stop();
+      }
+
+      // User-attached --image files
+      let attachmentResult: { evicted: boolean; unique: number; total: number };
+      const userGateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: () => sseText("DONE"),
+      });
+      try {
+        const imageArgs = names.flatMap((name) => ["--image", join(root.workspace, name)]);
+        const userRun = await runFx(["ask", "--auto", "--json", ...imageArgs, "Describe these images."], {
+          cwd: root.workspace,
+          env: userGateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        const sessionId = parseFxJson(userRun).session_id;
+        expect(sessionId).toBeTruthy();
+        const userBody = userGateway.requests[0]!;
+        const blobPrefix = `${join(sessionDir(root.home, sessionId), "blobs")}/`;
+        const escaped = blobPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const blobRefs = [...userBody.matchAll(new RegExp(`${escaped}[0-9a-f]{64}`, "g"))].map((m) => m[0]);
+        attachmentResult = {
+          evicted: nativeFileParts(userBody).length < 101,
+          unique: new Set(blobRefs).size,
+          total: blobRefs.length,
+        };
+      } finally {
+        userGateway.stop();
+      }
+
+      expect({ tool: toolResult, attachment: attachmentResult }).toEqual({
+        tool: { evicted: true, unique: 101, total: 101 },
+        attachment: { evicted: true, unique: 101, total: 101 },
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("truncated tool result with an image preserves Saved images line on resume while keeping artifact blob clean", async () => {
+    // Keep under /tmp so the MCP owner Unix socket stays within macOS's 103-byte path limit.
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-vr-mcp-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const pidPath = join(root, "mcp.pid");
+    const serverScript = join(root, "mcp-big-shot.mjs");
+    const pngBase64 = solidPng(64, 64).toString("base64");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: {} }));
+    writeFileSync(
+      serverScript,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'import { createInterface } from "node:readline";',
+        'writeFileSync(process.env.MCP_PID_FILE, String(process.pid));',
+        `const png = ${JSON.stringify(pngBase64)};`,
+        'const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");',
+        'const rl = createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (!line.trim()) return;',
+        '  const m = JSON.parse(line);',
+        '  if (m.method === "server/discover") send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "unsupported" } });',
+        '  else if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1.0.0" } } });',
+        '  else if (m.method === "tools/list") send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "big_shot", description: "Return large text and an image", inputSchema: { type: "object", properties: { repeat: { type: "integer" } } } }] } });',
+        '  else if (m.method === "tools/call") {',
+        '    const repeat = Number(m.params?.arguments?.repeat ?? 160);',
+        '    const payload = "TRUNC_IMAGE_TEXT_LINE\\n".repeat(repeat);',
+        '    send({ jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: payload }, { type: "image", mimeType: "image/png", data: png }] } });',
+        '  }',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, serverScript],
+            enabled: true,
+            environment: { MCP_PID_FILE: pidPath },
+          },
+        },
+      }),
+    );
+    const cases = [
+      { label: "truncated_1k", repeat: 160, cap: 1024, expectTruncated: true },
+      { label: "inline_6k", repeat: 280, cap: 16384, expectTruncated: false },
+      { label: "truncated_6k", repeat: 560, cap: 6144, expectTruncated: true },
+    ] as const;
+    try {
+      const actual: Record<string, Record<string, boolean>> = {};
+      const expected: Record<string, Record<string, boolean>> = {};
+      for (const spec of cases) {
+        const payload = "TRUNC_IMAGE_TEXT_LINE\n".repeat(spec.repeat);
+        const firstGateway = startLimitGateway({
+          model: OPENAI_MODEL,
+          contextWindow: 400_000,
+          respond: (index) => {
+            if (index === 0) return sseToolCall("toolbox", { open: "mcp_fixture_big_shot" }, `open_${spec.label}`);
+            if (index === 1) return sseToolCall("toolbox", { run: "mcp_fixture_big_shot", arguments: { repeat: spec.repeat } }, `run_${spec.label}`);
+            return sseText("SHOT_DONE");
+          },
+        });
+        let sessionId = "";
+        let liveToolText = "";
+        try {
+          const first = await runFx(
+            ["ask", "--full-access", "--json", "--config", `max_tool_result_bytes=${spec.cap}`, `Take ${spec.label}.`],
+            { cwd: workspace, env: firstGateway.env(home), timeoutMs: TIMEOUT * 2 },
+          );
+          const parsed = parseFxJson(first);
+          expect(parsed.output).toContain("SHOT_DONE");
+          sessionId = parsed.session_id;
+          expect(firstGateway.requests).toHaveLength(3);
+          liveToolText = toolResultTextOf(firstGateway.requests[2]!, `run_${spec.label}`);
+        } finally {
+          firstGateway.stop();
+        }
+
+        const logEntries = readFileSync(join(sessionDir(home, sessionId), "log.jsonl"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { kind?: string; type?: string; data?: Record<string, unknown> });
+        const savedResult = logEntries.find(
+          (entry) => entry.kind === "item" && entry.type === "tool_result" && entry.data?.call_id === `run_${spec.label}`,
+        );
+        expect(savedResult, `missing tool_result for ${spec.label}`).toBeDefined();
+        const artifactRef = String(savedResult!.data?.artifact_ref ?? "");
+        expect(artifactRef).toMatch(/^result-[0-9a-f]+\.txt$/);
+        const artifactHash = artifactRef.slice("result-".length, -".txt".length);
+        const artifactBytes = readFileSync(join(sessionDir(home, sessionId), "blobs", artifactHash), "utf8");
+        const preview = String(savedResult!.data?.preview ?? "");
+        const toolImageHandle = String(savedResult!.data?.tool_image_handle ?? "");
+
+        const secondGateway = startLimitGateway({
+          model: OPENAI_MODEL,
+          contextWindow: 400_000,
+          respond: () => sseText("SHOT_RESUMED"),
+        });
+        let resumedToolText = "";
+        try {
+          const resumed = await runFx(
+            ["ask", "--full-access", "--json", "--config", `max_tool_result_bytes=${spec.cap}`, "--resume", sessionId, `Summarize ${spec.label}.`],
+            { cwd: workspace, env: secondGateway.env(home), timeoutMs: TIMEOUT * 2 },
+          );
+          expect(parseFxJson(resumed).output).toContain("SHOT_RESUMED");
+          expect(secondGateway.requests).toHaveLength(1);
+          resumedToolText = toolResultTextOf(secondGateway.requests[0]!, `run_${spec.label}`);
+        } finally {
+          secondGateway.stop();
+        }
+
+        // Saved images: is synthesized from tool_image_handle at request build time,
+        // keeping both preview (<= 4096 B) and artifact blob clean while matching live on resume.
+        actual[spec.label] = {
+          liveHasSaved: liveToolText.includes("Saved images: image-result-"),
+          liveTruncated: liveToolText.length < payload.length,
+          artifactHasPayload: artifactBytes.includes(JSON.stringify(payload)),
+          artifactClean: !artifactBytes.includes("Saved images:"),
+          previewClean: !preview.includes("Saved images:"),
+          previewBounded: preview.length <= 4096,
+          hasToolImageHandle: /^image-result-[0-9a-f]+\.txt$/.test(toolImageHandle),
+          resumedHasSaved: resumedToolText.includes("Saved images: image-result-"),
+          resumedMatchesLive: resumedToolText === liveToolText,
+        };
+        expected[spec.label] = {
+          liveHasSaved: true,
+          liveTruncated: spec.expectTruncated,
+          artifactHasPayload: true,
+          artifactClean: true,
+          previewClean: true,
+          previewBounded: true,
+          hasToolImageHandle: true,
+          resumedHasSaved: true,
+          resumedMatchesLive: true,
+        };
+      }
+      expect(actual).toEqual(expected);
+    } finally {
+      if (existsSync(pidPath)) {
+        const pid = Number(readFileSync(pidPath, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 1) {
+          try { process.kill(pid, "SIGTERM"); } catch {}
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("DeepSeek sends 21 images at 2500x2500 without hitting the 20-image cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "ds_", 21, solidPng(2500, 2500));
+      const gateway = startLimitGateway({
+        model: DEEPSEEK_FLASH_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(names, "ds") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 21 frames."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        const sent = nativeFileParts(body).map((part) => part.data.data);
+        expect(sent, "DeepSeek 2500x2500 kept image count").toHaveLength(21);
+        expect(sent, "DeepSeek 2500x2500 kept images").toEqual(data);
+        expect(body).not.toMatch(/this request permits at most \d+ per side/);
+        expect(body).not.toContain("not sent");
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 3);
+
+  test("DeepSeek applies the 15-image 4096px cliff for 14x5000, 15x5000, and 15x4096", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const ds5k = writeDistinctPngs(root.workspace, "ds5k_", 15, solidPng(5000, 5000));
+      const ds4k = writeDistinctPngs(root.workspace, "ds4k_", 15, solidPng(4096, 4096));
+      const runCase = async (names: string[], prefix: string) => {
+        const gateway = startLimitGateway({
+          model: DEEPSEEK_FLASH_MODEL,
+          contextWindow: 200_000,
+          respond: (index) => (index === 0 ? readCalls(names, prefix) : sseText("DONE")),
+        });
+        try {
+          const result = await runFx(["ask", "--auto", "--json", "--no-save", `Read ${names.length} frames.`], {
+            cwd: root.workspace,
+            env: gateway.env(root.home),
+            timeoutMs: TIMEOUT * 2,
+          });
+          expect(parseFxJson(result).output).toContain("DONE");
+          expect(gateway.requests).toHaveLength(2);
+          const body = gateway.requests[1]!;
+          return { body, sent: nativeFileParts(body).map((part) => part.data.data) };
+        } finally {
+          gateway.stop();
+        }
+      };
+      const fourteen5k = await runCase(ds5k.names.slice(0, 14), "d14");
+      const fifteen5k = await runCase(ds5k.names, "d15");
+      const fifteen4k = await runCase(ds4k.names, "d4k");
+      expect({
+        fourteen5kCount: fourteen5k.sent.length,
+        fourteen5kExact: fourteen5k.sent.every((d, i) => d === ds5k.data[i]),
+        fourteen5kNotSent: fourteen5k.body.includes("not sent"),
+        fifteen5kCount: fifteen5k.sent.length,
+        fifteen5kDroppedOldest: fifteen5k.sent.every((d, i) => d === ds5k.data[i + 1]),
+        fifteen5kCliffNotice: /at most 4096 per side/.test(fifteen5k.body),
+        fifteen4kCount: fifteen4k.sent.length,
+        fifteen4kExact: fifteen4k.sent.every((d, i) => d === ds4k.data[i]),
+        fifteen4kNotSent: fifteen4k.body.includes("not sent"),
+      }).toEqual({
+        fourteen5kCount: 14,
+        fourteen5kExact: true,
+        fourteen5kNotSent: false,
+        fifteen5kCount: 14,
+        fifteen5kDroppedOldest: true,
+        fifteen5kCliffNotice: true,
+        fifteen4kCount: 15,
+        fifteen4kExact: true,
+        fifteen4kNotSent: false,
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("OpenAI and Gemini send 200 small images and OpenAI retains all 200 after a 201st refusal", async () => {
+    const root = createIsolatedRoot();
+    const arraysEqual = (left: string[], right: string[]) =>
+      left.length === right.length && left.every((value, index) => value === right[index]);
+    const batchSize = 50;
+    const batches = 4;
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "many_", batchSize * batches, solidPng(64, 64));
+      writeFileSync(join(root.workspace, "bad.gif"), solidGif(16, 16, [1]));
+
+      let gifRefused = false;
+      const openaiGateway = startLimitGateway({
+        model: OPENAI_MODEL,
+        contextWindow: 400_000,
+        respond: (index, body) => {
+          if (index < batches) {
+            return readCalls(names.slice(index * batchSize, (index + 1) * batchSize), `oa${index + 1}`);
+          }
+          if (index === batches) return sseToolCall("read_file", { path: "bad.gif" }, "oa_bad_gif");
+          if (nativeFileParts(body).some((part) => part.mediaType === "image/gif")) {
+            gifRefused = true;
+            return providerImageRefusal();
+          }
+          return sseText("DONE");
+        },
+      });
+      let openaiSummary: {
+        requests: number;
+        beforeGifCount: number;
+        beforeGifExact: boolean;
+        beforeGifHasNotSent: boolean;
+        gifRefused: boolean;
+        retryGifCount: number;
+        retryCount: number;
+        retryExact: boolean;
+        badGifRefusedNotice: boolean;
+      };
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 200 images then bad.gif."], {
+          cwd: root.workspace,
+          env: openaiGateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        const beforeBody = openaiGateway.requests[batches] ?? "";
+        const beforeSent = beforeBody ? nativeFileParts(beforeBody).map((part) => part.data.data) : [];
+        const retryBody = openaiGateway.requests.at(-1) ?? "";
+        const retryFiles = retryBody ? nativeFileParts(retryBody) : [];
+        const retrySent = retryFiles.map((part) => part.data.data);
+        openaiSummary = {
+          requests: openaiGateway.requests.length,
+          beforeGifCount: beforeSent.length,
+          beforeGifExact: arraysEqual(beforeSent, data),
+          beforeGifHasNotSent: beforeBody.includes("not sent"),
+          gifRefused,
+          retryGifCount: retryFiles.filter((part) => part.mediaType === "image/gif").length,
+          retryCount: retrySent.length,
+          retryExact: arraysEqual(retrySent, data),
+          badGifRefusedNotice: retryBody.includes('"oa_bad_gif"') && toolResultTextOf(retryBody, "oa_bad_gif").includes(
+            "not sent: the provider refused a request that carried it.",
+          ),
+        };
+      } finally {
+        openaiGateway.stop();
+      }
+
+      const geminiGateway = startLimitGateway({
+        model: GEMINI_MODEL,
+        contextWindow: 1_000_000,
+        respond: (index) =>
+          index < batches
+            ? readCalls(names.slice(index * batchSize, (index + 1) * batchSize), `gm${index + 1}`)
+            : sseText("DONE"),
+      });
+      let geminiSummary: { requests: number; count: number; exact: boolean; hasNotSent: boolean };
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read all 200 images."], {
+          cwd: root.workspace,
+          env: geminiGateway.env(root.home),
+          timeoutMs: TIMEOUT * 2,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        const finalBody = geminiGateway.requests[batches] ?? "";
+        const finalSent = finalBody ? nativeFileParts(finalBody).map((part) => part.data.data) : [];
+        geminiSummary = {
+          requests: geminiGateway.requests.length,
+          count: finalSent.length,
+          exact: arraysEqual(finalSent, data),
+          hasNotSent: finalBody.includes("not sent"),
+        };
+      } finally {
+        geminiGateway.stop();
+      }
+
+      expect({ openai: openaiSummary, gemini: geminiSummary }).toEqual({
+        openai: {
+          requests: batches + 3,
+          beforeGifCount: 200,
+          beforeGifExact: true,
+          beforeGifHasNotSent: false,
+          gifRefused: true,
+          retryGifCount: 0,
+          retryCount: 200,
+          retryExact: true,
+          badGifRefusedNotice: true,
+        },
+        gemini: {
+          requests: batches + 1,
+          count: 200,
+          exact: true,
+          hasNotSent: false,
+        },
+      });
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("Anthropic still rejects an 8001-pixel image and keeps 20 oversized images under the cliff", async () => {
+    const root = createIsolatedRoot();
+    try {
+      const { names, data } = writeDistinctPngs(root.workspace, "ok_", 20, solidPng(3420, 2224));
+      writeFileSync(join(root.workspace, "too_wide.png"), solidPng(8001, 2));
+      const allNames = [...names, "too_wide.png"];
+      const gateway = startLimitGateway({
+        model: ANTHROPIC_200K_MODEL,
+        contextWindow: 200_000,
+        respond: (index) => (index === 0 ? readCalls(allNames, "ctrl") : sseText("DONE")),
+      });
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Read 20 wide images and one too-wide image."], {
+          cwd: root.workspace,
+          env: gateway.env(root.home),
+          timeoutMs: TIMEOUT,
+        });
+        expect(parseFxJson(result).output).toContain("DONE");
+        expect(gateway.requests).toHaveLength(2);
+        const body = gateway.requests[1]!;
+        expect(toolResultTextOf(body, "ctrl_21")).toContain("exceeds 8000 pixels per side");
+        expect(nativeFileParts(body).map((part) => part.data.data)).toEqual(data);
+        expect(body).not.toMatch(ANTHROPIC_CLIFF_NOTICE_RE);
+      } finally {
+        gateway.stop();
+      }
+    } finally {
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
+});
+
+// AI Gateway tells the main agent's requests from a subagent's by the agent
+// trace headers, and a Vision request is the sending agent's too.
+describe("vision: agent trace headers", () => {
+  const SUB_MARK = "You are the subagent";
+  const isVision = (body: string) => body.includes('"type":"file"');
+  const traceOf = (headers: Headers) => ({
+    session: headers.get("x-session-id"),
+    trace: headers.get("x-ai-trace-id"),
+    kind: headers.get("x-ai-trace-kind"),
+    parent: headers.get("x-ai-parent-trace-id"),
+  });
+  const visionModels = {
+    models: [
+      { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+      { id: GLM_MODEL, type: "language", tags: ["tool-use"] },
+    ],
+  };
+  const traceEnv = (root: ReturnType<typeof createIsolatedRoot>, gateway: { baseUrl: string; chatUrl: string }) => ({
+    HOME: root.home,
+    AI_GATEWAY_API_KEY: "fake-vision-trace-key",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: GLM_MODEL,
+    FX_PERMISSION_MODE: "full-access",
+  });
+
+  test("the main agent's Vision request names the main agent", async () => {
+    const root = createIsolatedRoot();
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes('"main_vision"')) return sseText("MAIN_VISION_DONE");
+      return sseToolCall("vision", { image_ids: [1], focus: "describe the image" }, "main_vision");
+    }, visionModels);
+    try {
+      const result = await runFx(["ask", "--json", "--image", IMAGE_PATH, "Describe the attached image."], {
+        cwd: root.workspace,
+        env: traceEnv(root, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      const json = parseFxJson(result);
+      expect(json.output).toContain("MAIN_VISION_DONE");
+      const mainId = json.session_id as string;
+      expect(mainId).toBeTruthy();
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(1);
+      expect(vision[0]!.headers.get("ai-language-model-id")).toBe(GEMINI_MODEL);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("the TUI's Vision requests name the main agent, and a hosted subagent with its parent", async () => {
+    const root = createIsolatedRoot();
+    copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+    // The child's first answer waits until the test has seen main's turn end,
+    // so the child reads the image only after main stopped waiting for it.
+    let releaseChild!: () => void;
+    const childReleased = new Promise<void>((resolve) => { releaseChild = resolve; });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes(SUB_MARK)) {
+        if (body.includes('"tui_child_vision"')) return sseText("TUI_CHILD_DONE");
+        await childReleased;
+        return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "tui_child_vision");
+      }
+      if (body.includes("TUI_VISION_DELEGATE")) {
+        // The subagent runs in the background: main ends its turn, and the
+        // child's report starts main's next one.
+        if (body.includes("TUI_CHILD_DONE")) return sseText("TUI_DELEGATE_DONE");
+        if (body.includes('"tui_delegate"')) return sseText("TUI_WAITING_FOR_CHILD");
+        return sseToolCall("subagent", { request: { action: "message", agent: "worker", message: "Describe logo.png." } }, "tui_delegate");
+      }
+      if (body.includes('"tui_main_vision"')) return sseText("TUI_MAIN_VISION_DONE");
+      return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "tui_main_vision");
+    }, visionModels);
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...traceEnv(root, gateway), FX_AUTO_UPGRADE: "0", NO_COLOR: "1" },
+        width: 120,
+        height: 40,
+      });
+      await session.waitForPane(hasEmptyComposer, TIMEOUT);
+      // No file name in the prompt: the composer would attach a named image, and
+      // this turn reads the image through Vision's paths.
+      await session.sendText("TUI_VISION_MAIN describe the workspace image");
+      await session.waitForReplyAndTurnEnd("TUI_MAIN_VISION_DONE", TIMEOUT);
+      await session.sendText("TUI_VISION_DELEGATE now");
+      await session.waitForReplyAndTurnEnd("TUI_WAITING_FOR_CHILD", TIMEOUT);
+      releaseChild();
+      await session.waitForReplyAndTurnEnd("TUI_DELEGATE_DONE", TIMEOUT * 2);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("TUI_DELEGATE_DONE");
+      expect(scrollback).not.toContain("Request failed");
+
+      const mainTurn = gateway.requests.find((request) => !isVision(request.body) && !request.body.includes(SUB_MARK));
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(mainTurn).toBeDefined();
+      expect(childTurn).toBeDefined();
+      const mainId = mainTurn!.headers.get("x-session-id");
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(mainId).toBeTruthy();
+      expect(childId).toBeTruthy();
+      expect(childId).not.toBe(mainId);
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(2);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: mainId, trace: mainId, kind: "main", parent: null });
+      expect(traceOf(vision[1]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+    } finally {
+      releaseChild();
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 4);
+
+  test("a subagent's Vision request names the subagent and its parent", async () => {
+    const root = createIsolatedRoot();
+    copyFileSync(IMAGE_PATH, join(root.workspace, "logo.png"));
+    const gateway = startDynamicFakeGateway((body) => {
+      if (isVision(body)) return sseText(visionResult(1, "FX LOGO"));
+      if (body.includes(SUB_MARK)) {
+        if (body.includes('"child_vision"')) return sseText("CHILD_VISION_DONE");
+        return sseToolCall("vision", { paths: ["logo.png"], focus: "describe the image" }, "child_vision");
+      }
+      if (body.includes('"main_delegate"')) return sseText("PARENT_DONE");
+      return sseToolCall("subagent", { request: { action: "message", agent: "worker", message: "Describe logo.png." } }, "main_delegate");
+    }, visionModels);
+    try {
+      const result = await runFx(["ask", "--json", "Delegate the image."], {
+        cwd: root.workspace,
+        env: traceEnv(root, gateway),
+        timeoutMs: TIMEOUT * 2,
+      });
+      const json = parseFxJson(result);
+      expect(json.output).toContain("PARENT_DONE");
+      const mainId = json.session_id as string;
+      expect(mainId).toBeTruthy();
+      const childTurn = gateway.requests.find((request) => request.body.includes(SUB_MARK));
+      expect(childTurn).toBeDefined();
+      const childId = childTurn!.headers.get("x-session-id");
+      expect(childId).toBeTruthy();
+      expect(childId).not.toBe(mainId);
+      const vision = gateway.requests.filter((request) => isVision(request.body));
+      expect(vision).toHaveLength(1);
+      expect(traceOf(vision[0]!.headers)).toEqual({ session: childId, trace: childId, kind: "subagent", parent: mainId });
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT * 2);
 });

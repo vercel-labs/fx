@@ -1,15 +1,9 @@
 const std = @import("std");
-const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_action = @import("../input/input_action.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
-const types = @import("../shared/types.zig");
-const interaction_state = @import("../../ui/footer/interaction_state.zig");
-const approval_prompt = @import("../permissions/approval_prompt.zig");
-const shell_runtime = @import("../../ui/shell_runtime.zig");
-const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -17,11 +11,12 @@ pub fn Runtime(comptime App: type) type {
         const FullTranscriptKey = union(enum) {
             toggle,
             navigate: transcript_presentation.Event,
-            close,
+            close: TransitionTrigger,
             interrupt,
             redraw,
             wheel_scroll: input_action.MouseWheel,
             page_scroll: input_action.MouseWheel,
+            edge_scroll: input_action.MouseWheel,
         };
 
         fn requestActiveSurfaceFrame(app: *App) void {
@@ -58,7 +53,8 @@ pub fn Runtime(comptime App: type) type {
                     try transitionScreen(app, agent, .toggle);
                     return true;
                 },
-                .close => {
+                .close => |trigger| {
+                    if (trigger != .escape) return false;
                     if (comptime @hasDecl(
                         @TypeOf(app.shell),
                         "cancelPendingFullTranscriptOpen",
@@ -113,12 +109,7 @@ pub fn Runtime(comptime App: type) type {
                 requestActiveSurfaceFrame(app);
             } else {
                 std.debug.assert(to == .inline_mode);
-                try app_lifecycle.closeFullTranscript(
-                    app.alloc,
-                    &app.terminal,
-                    &app.shell,
-                    &app.metrics,
-                );
+                try closeFullTranscriptWithNativeClearCheck(app);
             }
             logDepthTransition(
                 from,
@@ -126,6 +117,35 @@ pub fn Runtime(comptime App: type) type {
                 .root,
                 triggerForEvent(event),
             );
+        }
+
+        fn closeFullTranscriptWithNativeClearCheck(app: *App) !void {
+            const has_native_clear = comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "native_clear_probe");
+            var cleared_on_alt = false;
+            if (comptime has_native_clear) {
+                if (app.terminal.fullTranscriptScreenActive()) {
+                    cleared_on_alt = app.terminal_input_runtime.native_clear_probe.takeClearedOnAlt();
+                    if (!cleared_on_alt) {
+                        if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeAltExit")) {
+                            app.maybeProbeNativeClearBeforeAltExit();
+                        }
+                    }
+                }
+            }
+            try app_lifecycle.closeFullTranscript(
+                app.alloc,
+                &app.terminal,
+                &app.shell,
+                &app.metrics,
+            );
+            if (comptime has_native_clear) {
+                if (cleared_on_alt) {
+                    _ = try app_render_runtime.Runtime(App).resetVisualEpoch(app, .native_clear_probe);
+                } else {
+                    app.terminal_input_runtime.native_clear_probe.noteEventOwed();
+                }
+            }
         }
 
         fn closeScreen(app: *App, trigger: TransitionTrigger) !void {
@@ -137,12 +157,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "terminal")) return;
             const from = app.shell.transcriptPresentationDepth();
             if (!from.active()) return;
-            try app_lifecycle.closeFullTranscript(
-                app.alloc,
-                &app.terminal,
-                &app.shell,
-                &app.metrics,
-            );
+            try closeFullTranscriptWithNativeClearCheck(app);
             logDepthTransition(from, .inline_mode, .root, trigger);
         }
 
@@ -150,6 +165,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (byte) {
                 3 => .interrupt,
                 12 => .redraw,
+                'q', 'Q' => .{ .close = .q },
                 24 => null,
                 else => null,
             };
@@ -162,7 +178,9 @@ pub fn Runtime(comptime App: type) type {
                 .cursor_right => .{ .navigate = .right },
                 .cursor_up => .{ .wheel_scroll = .up },
                 .cursor_down => .{ .wheel_scroll = .down },
-                .escape => .close,
+                .home => .{ .edge_scroll = .up },
+                .end => .{ .edge_scroll = .down },
+                .escape => .{ .close = .escape },
                 .mouse_wheel => |direction| .{ .wheel_scroll = direction },
                 .page_up => .{ .page_scroll = .up },
                 .page_down => .{ .page_scroll = .down },
@@ -170,12 +188,7 @@ pub fn Runtime(comptime App: type) type {
                     .redraw => .redraw,
                     else => null,
                 },
-                .remapped_byte => |byte| switch (byte) {
-                    3 => .interrupt,
-                    12 => .redraw,
-                    24 => null,
-                    else => null,
-                },
+                .remapped_byte => |byte| keyForByte(byte),
                 else => null,
             };
         }
@@ -184,7 +197,7 @@ pub fn Runtime(comptime App: type) type {
             switch (key) {
                 .toggle => try transitionScreen(app, agent, .toggle),
                 .navigate => |event| try transitionScreen(app, agent, event),
-                .close => try closeScreen(app, .escape),
+                .close => |trigger| try closeScreen(app, trigger),
                 .interrupt => try closeScreen(app, .ctrl_c),
                 .redraw => {},
                 .wheel_scroll => |direction| {
@@ -195,11 +208,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.scrollFullTranscript(direction, .page);
                     requestActiveSurfaceFrame(app);
                 },
+                .edge_scroll => |direction| {
+                    app.shell.scrollFullTranscript(direction, .edge);
+                    requestActiveSurfaceFrame(app);
+                },
             }
         }
 
         const TransitionRoute = enum { root };
-        const TransitionTrigger = enum { ctrl_o, left, right, escape, ctrl_c };
+        const TransitionTrigger = enum { ctrl_o, left, right, escape, q, ctrl_c };
 
         fn triggerForEvent(
             event: transcript_presentation.Event,

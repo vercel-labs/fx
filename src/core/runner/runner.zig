@@ -13,10 +13,10 @@ pub const runBuiltin = runner_main.runBuiltin;
 /// The exit code of a run that did not start (spec L6).
 pub const exit_did_not_run = runner_main.exit_did_not_run;
 
-pub const LastRemote = policy.LastRemote;
+const LastRemote = policy.LastRemote;
 pub const readLastRemote = policy.readLastRemote;
 
-pub const SetupPromptContext = struct {
+const SetupPromptContext = struct {
     fx_bin: []const u8,
     sandbox_team: ?[]const u8 = null,
     sandbox_project: ?[]const u8 = null,
@@ -30,14 +30,15 @@ pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Al
     defer alloc.free(bin);
     const team_value = text_utils.terminalSafe(ctx.sandbox_team orelse "not set");
     const project_value = text_utils.terminalSafe(ctx.sandbox_project orelse "not set");
-    var last_buf: [512]u8 = undefined;
-    const last_text: []const u8 = if (ctx.last_destination) |dest|
-        std.mem.print(&last_buf, "{f} / {f}", .{
+    const owned_last_text: ?[]u8 = if (ctx.last_destination) |dest|
+        try alloc.print("{f} / {f}", .{
             text_utils.terminalSafe(dest.team_slug),
             text_utils.terminalSafe(dest.project_name),
-        }) catch "none yet"
+        })
     else
-        "none yet";
+        null;
+    defer if (owned_last_text) |owned| alloc.free(owned);
+    const last_text: []const u8 = owned_last_text orelse "none yet";
 
     return alloc.print(
         \\Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.
@@ -49,7 +50,7 @@ pub fn setupPrompt(alloc: std.mem.Allocator, ctx: SetupPromptContext) std.mem.Al
         \\1. Show my current choice from the facts above.
         \\2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.
         \\3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.
-        \\4. Save my answer with `{s} config set {s} <slug>` and `{s} config set {s} <name>`, or go back to the defaults with `{s} config unset {s}` and `{s} config unset {s}`.
+        \\4. Ask me to run `{s} config set {s} <slug>` and `{s} config set {s} <name>` to save my answer, or `{s} config unset {s}` and `{s} config unset {s}` to go back to the defaults.
         \\fx asks me again before it first copies a repository to a team or project I have not used.
     ,
         .{
@@ -80,15 +81,12 @@ pub const load = policy.load;
 pub const loadForProcess = policy.loadForProcess;
 
 pub const Launch = launch.Launch;
-pub const Profile = launch.Profile;
 pub const invocation = launch.invocation;
 pub const duplicateLaunch = launch.duplicate;
 
 const decide_module = @import("decide.zig");
 
-pub const decide = decide_module.decide;
 pub const Request = decide_module.Request;
-pub const Decision = decide_module.Decision;
 pub const Reason = decide_module.Reason;
 pub const reasonLine = decide_module.reasonLine;
 pub const timeoutLine = decide_module.timeoutLine;
@@ -96,12 +94,9 @@ pub const forceStopLine = decide_module.forceStopLine;
 
 const setup_host = @import("setup_host.zig");
 
-pub const RemoteHost = setup_host.Host;
-pub const RemoteCall = setup_host.Call;
-pub const RemoteResult = setup_host.Result;
 pub const SetupIntent = setup_host.SetupIntent;
-pub const team_setting_key = setup_host.team_setting_key;
-pub const project_setting_key = setup_host.project_setting_key;
+const team_setting_key = setup_host.team_setting_key;
+const project_setting_key = setup_host.project_setting_key;
 /// The refusal text for a missing login (E5): the same text remote setup gives,
 /// so placement and setup say the same thing.
 pub const login_missing_text = setup_host.e5_text;
@@ -110,9 +105,6 @@ pub const no_channel_text = setup_host.e7_text;
 pub const declined_text = setup_host.e8_text;
 pub const sub_agent_text = setup_host.e10_text;
 pub const repoKey = policy.repoKey;
-pub const RemoteClock = setup_host.Clock;
-pub const ensureRemoteReady = setup_host.ensureReady;
-pub const remote_trace = setup_host.debug_trace_sink;
 pub const remoteCall = setup_host.callFor;
 pub const settingsErrorText = setup_host.settingsErrorText;
 pub const runningBinaryPath = setup_host.runningBinaryPath;
@@ -165,4 +157,19 @@ test "setupPrompt quotes an fx path that a shell would split" {
     defer alloc.free(prompt);
     try std.testing.expect(std.mem.find(u8, prompt, "`'/Users/example/My Tools/fx' config set sandbox_team <slug>`") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "`'/Users/example/My Tools/fx' config unset sandbox_project`") != null);
+}
+
+test "setupPrompt keeps 256-byte team_slug and 256-byte project_name in last destination" {
+    const alloc = std.testing.allocator;
+    const team_slug = @as([256]u8, @splat('t'));
+    const project_name = @as([256]u8, @splat('p'));
+    const prompt = try setupPrompt(alloc, .{
+        .fx_bin = "/opt/fx/bin/fx",
+        .last_destination = .{ .team_slug = &team_slug, .project_name = &project_name },
+    });
+    defer alloc.free(prompt);
+    const expected = try alloc.print("Last destination used: {s} / {s}", .{ &team_slug, &project_name });
+    defer alloc.free(expected);
+    try std.testing.expect(std.mem.find(u8, prompt, expected) != null);
+    try std.testing.expect(std.mem.find(u8, prompt, "Last destination used: none yet") == null);
 }

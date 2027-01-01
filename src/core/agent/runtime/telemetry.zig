@@ -5,8 +5,16 @@ const token_estimate = @import("../../shared/token_estimate.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const network_metrics = @import("../../workspace/network_metrics.zig");
+const configured_provider = @import("../../config/configured_provider.zig");
+
+comptime {
+    // A custom connection's id is never cut in the trace.
+    std.debug.assert(network_metrics.max_provider_len >= configured_provider.max_id_bytes);
+}
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -34,7 +42,7 @@ const ActiveTokenRequest = struct {
     }
 };
 
-pub const GatewayFailureDiagnostics = struct {
+const GatewayFailureDiagnostics = struct {
     schema: []const u8 = "",
     request_shape: []const u8 = "",
     /// The provider's own reason behind `terminal_stop_reason`.
@@ -50,22 +58,32 @@ pub const GatewayCallFacts = struct {
     generation_id: []const u8 = "",
     served_by: []const u8 = "",
     effort: []const u8 = "",
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    first_output_ms: ?u32 = null,
+    /// How the reply classifies (`types.classifyProviderCompletion`), or null
+    /// for a call that returned no reply.
+    disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error (`NetworkCall.failure_cause`).
+    failure_cause: ?types.ProviderFailureCause = null,
+    host: []const u8 = "",
+    dns_error: []const u8 = "",
+    so_error: []const u8 = "",
+    x_vercel_id: []const u8 = "",
+    request_bytes: u32 = 0,
+    awake_ms: ?u32 = null,
+    delivery: ?diagnostics.NetworkCallDelivery = null,
 };
-
-pub fn recordGatewayCallMetric(model: []const u8, started_at_ms: i64, status: u16, response_bytes: u32, input_tokens: u32, output_tokens: u32, turn_id: u64, step_id: u64, subagent_id: u64, error_name: []const u8, terminal_stop_reason: []const u8) void {
-    recordGatewayCallMetricWithDiagnostics(model, started_at_ms, status, response_bytes, input_tokens, output_tokens, turn_id, step_id, subagent_id, error_name, terminal_stop_reason, .{}, .{});
-}
 
 pub fn recordGatewayCallMetricWithDiagnostics(
     model: []const u8,
+    provider: []const u8,
     started_at_ms: i64,
     status: u16,
     response_bytes: u32,
-    input_tokens: u32,
-    output_tokens: u32,
-    turn_id: u64,
-    step_id: u64,
-    subagent_id: u64,
+    input_tokens: ?u32,
+    output_tokens: ?u32,
+    ctx: TraceContext,
     error_name: []const u8,
     terminal_stop_reason: []const u8,
     failure_diagnostics: GatewayFailureDiagnostics,
@@ -76,15 +94,25 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     var call: diagnostics.NetworkCall = .{
         .started_at_ms = started_at_ms,
         .duration_ms = @intCast(@min(@as(i64, elapsed), std.math.maxInt(u32))),
+        .awake_ms = facts.awake_ms,
         .status = status,
+        .request_bytes = facts.request_bytes,
         .response_bytes = response_bytes,
         .input_tokens = input_tokens,
         .output_tokens = output_tokens,
-        .turn_id = turn_id,
-        .step_id = step_id,
-        .subagent_id = subagent_id,
+        .turn_id = ctx.turn_id,
+        .step_id = ctx.step_id,
+        .subagent_id = ctx.subagent_id,
+        .chat = ctx.chat,
+        .try_number = ctx.try_number,
+        .disposition = facts.disposition,
+        .failure_cause = facts.failure_cause,
+        .delivery = facts.delivery,
+        .backoff_step = ctx.backoff_step,
+        .offline_step = ctx.offline_step,
     };
     call.setModel(model);
+    if (provider.len > 0) call.setProvider(provider);
     if (error_name.len > 0) call.setError(error_name);
     if (terminal_stop_reason.len > 0) call.setTerminalStopReason(terminal_stop_reason);
     if (failure_diagnostics.provider_stop_reason.len > 0) call.setProviderStopReason(failure_diagnostics.provider_stop_reason);
@@ -94,6 +122,13 @@ pub fn recordGatewayCallMetricWithDiagnostics(
     if (facts.generation_id.len > 0) call.setGenerationId(facts.generation_id);
     if (facts.served_by.len > 0) call.setServedBy(facts.served_by);
     if (facts.effort.len > 0) call.setEffort(facts.effort);
+    if (facts.host.len > 0) call.setHost(facts.host);
+    if (facts.dns_error.len > 0) call.setDnsError(facts.dns_error);
+    if (facts.so_error.len > 0) call.setSoError(facts.so_error);
+    if (facts.x_vercel_id.len > 0) call.setXVercelId(facts.x_vercel_id);
+    call.cache_read_tokens = facts.cache_read_tokens;
+    call.cache_write_tokens = facts.cache_write_tokens;
+    call.first_output_ms = facts.first_output_ms;
     diagnostics.recordNetworkCall(call);
 }
 
@@ -210,7 +245,7 @@ pub const TurnSummaryAccumulator = struct {
     }
 };
 
-pub const StepLimitTrace = struct {
+const StepLimitTrace = struct {
     ctx: TraceContext,
     step_index: usize,
     step_limit: usize,
@@ -259,28 +294,44 @@ pub fn traceStepLimitReached(trace: StepLimitTrace) void {
     );
 }
 
-pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) ![]u8 {
-    if (names.len == 0) return alloc.dupe(u8, "none");
+fn formatCommaSeparatedOrNone(
+    alloc: Allocator,
+    comptime T: type,
+    items: []const T,
+    comptime labelFn: fn (T) []const u8,
+) Allocator.Error![]u8 {
+    if (items.len == 0) return alloc.dupe(u8, "none");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (names, 0..) |name, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(name);
-    }
+    writeCommaSeparated(&out.writer, T, items, labelFn) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
 }
 
-pub fn formatHistoryTurnKinds(alloc: Allocator, history: []const HistoryTurn) ![]const u8 {
-    if (history.len == 0) return alloc.dupe(u8, "none");
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    for (history, 0..) |turn, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(historyTurnKindName(turn));
+fn writeCommaSeparated(
+    writer: *std.Io.Writer,
+    comptime T: type,
+    items: []const T,
+    comptime labelFn: fn (T) []const u8,
+) std.Io.Writer.Error!void {
+    for (items, 0..) |item, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll(labelFn(item));
     }
-    return out.toOwnedSlice();
+}
+
+pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
+    return formatCommaSeparatedOrNone(alloc, []u8, names, sliceIdentity);
+}
+
+fn sliceIdentity(text: []u8) []const u8 {
+    return text;
+}
+
+pub fn formatHistoryTurnKinds(alloc: Allocator, history: []const HistoryTurn) Allocator.Error![]const u8 {
+    return formatCommaSeparatedOrNone(alloc, HistoryTurn, history, historyTurnKindName);
 }
 
 fn historyTurnKindName(turn: HistoryTurn) []const u8 {
@@ -291,19 +342,16 @@ fn historyTurnKindName(turn: HistoryTurn) []const u8 {
     };
 }
 
-pub fn formatMessageRoles(alloc: Allocator, messages: []const ChatMessage) ![]const u8 {
-    if (messages.len == 0) return alloc.dupe(u8, "none");
+pub fn formatMessageRoles(alloc: Allocator, messages: []const ChatMessage) Allocator.Error![]const u8 {
+    return formatCommaSeparatedOrNone(alloc, ChatMessage, messages, messageRoleName);
+}
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    for (messages, 0..) |chat_message, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(@tagName(chat_message.role));
-    }
-    return out.toOwnedSlice();
+fn messageRoleName(chat_message: ChatMessage) []const u8 {
+    return @tagName(chat_message.role);
 }
 
 pub fn traceReturnedToolCalls(arena: Allocator, ctx: TraceContext, tool_calls: []const ToolCall) !void {
+    if (!debug_trace.isScopeEnabled("tool")) return;
     for (tool_calls) |call| {
         const preview_text = debug_trace.keylessJsonPreview(arena, call.arguments_json) catch "<preview-error>";
         debug_trace.eventf(
@@ -350,7 +398,6 @@ pub fn traceGatewayProviderOptions(ctx: TraceContext, model: []const u8, fast_mo
 
 pub fn toolExecutionResultKind(result: ToolExecutionResult) []const u8 {
     if (result.status == .failure) return "error";
-    if (result.diff_entry != null) return "diff";
     return "model_output";
 }
 
@@ -358,9 +405,9 @@ test "gateway call metrics retain provider terminal stop reason" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 1, 0, "", "stop");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 2, 0, "", "length");
-    recordGatewayCallMetric("test/model", 0, 200, 12, 3, 4, 1, 3, 0, "", "missing_provider_finish");
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 1 }, "", "stop", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 2 }, "", "length", .{}, .{});
+    recordGatewayCallMetricWithDiagnostics("test/model", "", 0, 200, 12, 3, 4, .{ .turn_id = 1, .step_id = 3 }, "", "missing_provider_finish", .{}, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -368,6 +415,46 @@ test "gateway call metrics retain provider terminal stop reason" {
     try std.testing.expectEqualStrings("stop", calls[0].terminalStopReason());
     try std.testing.expectEqualStrings("length", calls[1].terminalStopReason());
     try std.testing.expectEqualStrings("missing_provider_finish", calls[2].terminalStopReason());
+}
+
+test "gateway call metrics retain attempt evidence and recovery steps" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    recordGatewayCallMetricWithDiagnostics(
+        "test/model",
+        "gateway",
+        0,
+        503,
+        0,
+        null,
+        null,
+        .{ .turn_id = 1, .step_id = 2, .try_number = 3, .backoff_step = 2, .offline_step = 1 },
+        "ConnectionRefused",
+        "",
+        .{},
+        .{
+            .host = "ai-gateway.vercel.sh",
+            .dns_error = "EAI_AGAIN",
+            .so_error = "ECONNREFUSED",
+            .x_vercel_id = "sfo1::abc-123",
+            .request_bytes = 512,
+            .awake_ms = 0,
+            .delivery = .definitely_unsent,
+        },
+    );
+
+    var calls: [1]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqualStrings("ai-gateway.vercel.sh", calls[0].host());
+    try std.testing.expectEqualStrings("EAI_AGAIN", calls[0].dnsError());
+    try std.testing.expectEqualStrings("ECONNREFUSED", calls[0].soError());
+    try std.testing.expectEqualStrings("sfo1::abc-123", calls[0].xVercelId());
+    try std.testing.expectEqual(@as(u32, 512), calls[0].request_bytes);
+    try std.testing.expectEqual(@as(?u32, 0), calls[0].awake_ms);
+    try std.testing.expectEqual(@as(?diagnostics.NetworkCallDelivery, .definitely_unsent), calls[0].delivery);
+    try std.testing.expectEqual(@as(?u8, 2), calls[0].backoff_step);
+    try std.testing.expectEqual(@as(?u8, 1), calls[0].offline_step);
 }
 
 test "turn duration leaves out compaction and keeps the wall-clock start and end" {
@@ -513,4 +600,52 @@ test "turn token progress discards a definitely unsent request" {
         .input_tokens = 2,
         .input_exact = false,
     }, accumulator.tokenProgress());
+}
+
+test "formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
+    const names = [_][]u8{ @constCast("read_file"), @constCast("shell") };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const []u8) !void {
+            const text = formatCompletedToolNamesCompact(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("read_file,shell", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{names[0..]});
+}
+
+test "formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
+    const turns = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("earlier work"), .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .compacted_summary = .{ .summary = @constCast("later work"), .removed_turn_count = 2, .compaction_count = 2 } },
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const HistoryTurn) !void {
+            const text = formatHistoryTurnKinds(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(text));
+            try std.testing.expectEqualStrings("compacted_summary,compacted_summary", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{turns[0..]});
+}
+
+test "formatMessageRoles returns OutOfMemory on allocation failure" {
+    const messages = [_]ChatMessage{ .{ .role = .user }, .{ .role = .assistant } };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const ChatMessage) !void {
+            const text = formatMessageRoles(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(text));
+            try std.testing.expectEqualStrings("user,assistant", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{messages[0..]});
 }

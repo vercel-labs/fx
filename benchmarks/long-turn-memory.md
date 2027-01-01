@@ -24,7 +24,9 @@ zig build -Doptimize=ReleaseSafe
 python3 benchmarks/long_turn_memory.py --output /tmp/fx-memory-proof --steps 1000
 ```
 
-The output directory must not already exist. Each step reads a changing file
+The output directory must not already exist. When it exists or a flag is out
+of range, the benchmark prints the problem and exits with code 2 before it
+starts fx. Each step reads a changing file
 of approximately 1 KiB. The fixture supplies deterministic responses and never
 contacts a paid model. It discards request bodies and samples only fx RSS from
 `/proc/<pid>/status` every 100 ms. The fx process has a 2 GiB address-space limit,

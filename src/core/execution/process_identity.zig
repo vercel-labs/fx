@@ -1,7 +1,7 @@
 const std = @import("std");
 
 /// When a process started, as a macOS token records it.
-pub const MacOSStart = struct { seconds: u64, microseconds: u64 };
+const MacOSStart = struct { seconds: u64, microseconds: u64 };
 
 pub const ProcessInstanceToken = struct {
     bytes: [128]u8 = undefined,
@@ -106,33 +106,6 @@ pub var process_token_capture_for_test: ?*const fn (
     std.mem.Allocator,
     []const u8,
 ) anyerror!ProcessInstanceToken = null;
-
-pub fn captureProcessInstanceToken(
-    alloc: std.mem.Allocator,
-    pid_text: []const u8,
-) !ProcessInstanceToken {
-    if (process_token_capture_for_test) |callback| {
-        return callback(alloc, pid_text);
-    }
-    return error.ProcessIdentityUnsupported;
-}
-
-pub fn matchProcessInstanceToken(
-    alloc: std.mem.Allocator,
-    pid_text: []const u8,
-    expected: ProcessInstanceToken,
-) TokenMatch {
-    if (process_token_match_for_test) |callback| {
-        return callback(pid_text, expected);
-    }
-    const actual = captureProcessInstanceToken(alloc, pid_text) catch |err| {
-        return switch (err) {
-            error.ProcessNotFound => .missing,
-            else => .unavailable,
-        };
-    };
-    return if (actual.eql(expected)) .matched else .mismatched;
-}
 
 test "process instance tokens are canonical and require exact match" {
     const token = try ProcessInstanceToken.parse(

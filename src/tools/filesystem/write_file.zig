@@ -2,12 +2,14 @@ const std = @import("std");
 const file_mutation_contract = @import("../../core/tooling/file_mutation_contract.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const max_content_bytes: usize = 4 * 1024 * 1024;
+const max_content_bytes = file_mutation_contract.max_preparation_bytes;
 
 /// Typed input for the built-in write_file tool.
-pub const Input = struct {
+const Input = struct {
     path: []u8,
     content: []u8,
 
@@ -18,14 +20,20 @@ pub const Input = struct {
     }
 };
 
+/// The fields write_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "content" };
+
 /// Decodes write_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "write_file" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "write_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    // Every wrong field is named at once, so one corrected call can pass.
+    args.checkFields(parsed.value.object, &fields, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const content = args.requiredString(parsed.value.object, "content") catch |err| return .{ .failure = try args.takeFailure(err) };
 
@@ -67,16 +75,10 @@ pub fn validate(
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = tool_input.as(Input);
     if (input.path.len > std.Io.Dir.max_path_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "file mutation preparation failed: path exceeds the preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.path_limit_failure);
     }
     if (input.content.len > max_content_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "write_file failed: content exceeds the 4 MiB preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.write_content_limit_failure);
     }
     return null;
 }
@@ -96,12 +98,21 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-/// Reports that write_file can destroy prior file content.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return true;
-}
-
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
+
+test "write_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"content\":\"hello\\n\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("notes.txt", input.path);
+    try std.testing.expectEqualStrings("hello\n", input.content);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
 
 test "write_file decodes invalid argument shapes as failures" {
     const cases = [_]struct {
@@ -114,6 +125,12 @@ test "write_file decodes invalid argument shapes as failures" {
         .{ .json = "{\"path\":1,\"content\":\"x\"}", .reason = "write_file field \"path\" must be a string" },
         .{ .json = "{\"path\":\"/tmp/x\"}", .reason = "write_file requires string field \"content\"" },
         .{ .json = "{\"path\":\"/tmp/x\",\"content\":1}", .reason = "write_file field \"content\" must be a string" },
+        // Every wrong field at once.
+        .{ .json = "{}", .reason = "write_file requires string fields \"path\", \"content\"" },
+        .{
+            .json = "{\"file_path\":\"/tmp/x\",\"text\":\"x\"}",
+            .reason = "write_file has no fields \"file_path\", \"text\"; requires string fields \"path\", \"content\"; its fields are path, content",
+        },
     };
 
     for (cases) |case| {

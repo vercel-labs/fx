@@ -10,21 +10,25 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
+
+const enabled = debug_trace.local_diagnostics_enabled;
 
 const trace_scope = "context_compaction";
 
 /// Records an informational compaction decision in the always-on ring and
 /// forwards the same event to the opt-in debug-trace log unchanged.
 pub fn info(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, false, fmt, args);
+    record(kind, ctx, false, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
 /// Same as `info` but marks the event as a failure so the trace report can
 /// surface it under Problems.
 pub fn failure(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, true, fmt, args);
+    record(kind, ctx, true, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
@@ -32,14 +36,14 @@ pub fn failure(ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt:
 /// outcome; routine no-op evaluations still reach the debug-trace log but do
 /// not evict rarer events from the bounded ring.
 pub fn infoIf(recorded: bool, ctx: debug_trace.TraceContext, comptime kind: Kind, comptime fmt: []const u8, args: anytype) void {
-    if (recorded) record(kind, ctx.turn_id, ctx.step_id, ctx.subagent_id, false, fmt, args);
+    if (recorded) record(kind, ctx, false, fmt, args);
     debug_trace.eventf(trace_scope, @tagName(kind), ctx, fmt, args);
 }
 
 /// Records a free-form compaction note (no turn context available at the
 /// call site) and forwards it to the debug-trace log unchanged.
 pub fn log(failed: bool, comptime fmt: []const u8, args: anytype) void {
-    record(.log, 0, 0, 0, failed, fmt, args);
+    record(.log, .{}, failed, fmt, args);
     debug_trace.logf(trace_scope, fmt, args);
 }
 
@@ -79,6 +83,8 @@ pub const Event = struct {
     turn_id: u64 = 0,
     step_id: u64 = 0,
     subagent_id: u64 = 0,
+    /// The chat whose compaction it was (`debug_trace.TraceContext.chat`).
+    chat: u64 = 0,
     failed: bool = false,
     kind: Kind = .log,
     detail_len: u16 = 0,
@@ -130,12 +136,6 @@ fn Ring(comptime capacity: usize) type {
             }
             return count;
         }
-
-        fn clear(self: *Self) void {
-            self.head = 0;
-            self.stored = 0;
-            self.total = 0;
-        }
     };
 }
 
@@ -143,42 +143,70 @@ var mutex: std.Io.Mutex = .init;
 // Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring(ring_capacity) = std.mem.zeroes(Ring(ring_capacity));
 var failures: Ring(failure_ring_capacity) = std.mem.zeroes(Ring(failure_ring_capacity));
+const ChatFailures = struct { failures: u64 = 0 };
 
-// Keep format specialization at the caller while sharing ring mutation without
-// adding another Event-sized stack copy.
-inline fn record(kind: Kind, turn_id: u64, step_id: u64, subagent_id: u64, failed: bool, comptime fmt: []const u8, args: anytype) void {
-    var recorded: Event = .{
-        .timestamp_ms = io_mod.milliTimestamp(),
-        .turn_id = turn_id,
-        .step_id = step_id,
-        .subagent_id = subagent_id,
-        .failed = failed,
-        .kind = kind,
-    };
-    var writer: std.Io.Writer = .fixed(&recorded.detail_buf);
-    writer.print(fmt, args) catch {
-        recorded.truncated = true;
-    };
-    recorded.detail_len = @intCast(writer.buffered().len);
-    append_recorded_event(&recorded);
+fn addFailure(counted: *ChatFailures, _: void) void {
+    counted.failures += 1;
+}
+/// The failed events of each open chat, so a chat's trace counts only its own.
+var chat_failures: chat_totals.ChatTotals(ChatFailures) = .{};
+
+/// Formats an optional `u64` as base-10 digits or `"null"` (matching `{any}`).
+pub noinline fn optU64(buf: *[20]u8, value: ?u64) []const u8 {
+    const n = value orelse return "null";
+    return fmt_rt.bufPrint(buf, "{d}", .{n}) catch unreachable;
 }
 
-noinline fn append_recorded_event(event: *Event) void {
+/// Formats an optional `usize` as base-10 digits or `"null"` (matching `{any}`).
+pub inline fn optUsize(buf: *[20]u8, value: ?usize) []const u8 {
+    return optU64(buf, if (value) |n| @as(u64, @intCast(n)) else null);
+}
+
+// Format into a bounded scratch buffer via `fmt_rt.print` (preserving the
+// exact written prefix on overflow) and delegate `Event` assembly and ring
+// mutation to a single `noinline` helper.
+inline fn record(kind: Kind, ctx: debug_trace.TraceContext, failed: bool, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
+    var buf: [max_detail_bytes + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    var truncated = false;
+    fmt_rt.print(&writer, fmt, args) catch {
+        truncated = true;
+    };
+    recordFormatted(kind, &ctx, failed, writer.buffered(), truncated);
+}
+
+noinline fn recordFormatted(kind: Kind, ctx: *const debug_trace.TraceContext, failed: bool, detail: []const u8, truncated: bool) void {
     // The detail may hold the look-ahead byte; cut it back on a UTF-8
     // boundary before it is stored.
-    const kept = text_utils.utf8PrefixByBytes(event.detail(), max_detail_bytes);
-    if (kept.len < event.detail_len) event.truncated = true;
-    event.detail_len = @intCast(kept.len);
+    const kept = text_utils.utf8PrefixByBytes(detail, max_detail_bytes);
+    var recorded: Event = .{
+        .timestamp_ms = io_mod.milliTimestamp(),
+        .turn_id = ctx.turn_id,
+        .step_id = ctx.step_id,
+        .subagent_id = ctx.subagent_id,
+        .chat = ctx.chat,
+        .failed = failed,
+        .kind = kind,
+        .detail_len = @intCast(kept.len),
+        .truncated = truncated or kept.len < detail.len,
+        .detail_buf = undefined,
+    };
+    @memcpy(recorded.detail_buf[0..kept.len], kept);
+    @memset(recorded.detail_buf[kept.len..], 0);
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    const newest = ring.append(event);
+    const newest = ring.append(&recorded);
     // Under the same lock, and with the window's sequence number, so a kept
     // failure and its line in the window carry the same number.
-    if (event.failed) _ = failures.keep(newest);
+    if (!recorded.failed) return;
+    _ = failures.keep(newest);
+    chat_failures.add(recorded.chat, addFailure, {});
 }
 
 pub fn snapshot(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -186,8 +214,9 @@ pub fn snapshot(out: []Event) usize {
 }
 
 /// Copies the newest kept failed events into `out`, oldest first. Later
-/// events never remove them; only newer failures and `reset` do.
+/// events never remove them; only newer failures and `resetForTest` do.
 pub fn snapshotFailures(out: []Event) usize {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -197,18 +226,58 @@ pub fn snapshotFailures(out: []Event) usize {
 /// Failed events recorded this session, including any the failure ring no
 /// longer holds.
 pub fn failureCount() u64 {
+    if (comptime !enabled) return 0;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     return failures.total;
 }
 
-pub fn reset() void {
+/// Starts counting the failed events of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    if (comptime !enabled) return;
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.clear();
-    failures.clear();
+    chat_failures.open(chat);
+}
+
+/// Stops counting the failed events of `chat`.
+pub fn closeChat(chat: u64) void {
+    if (comptime !enabled) return;
+    const io = io_mod.getIo();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    chat_failures.close(chat);
+}
+
+/// Failed events of `chat` since it opened, kept or not, or null when it
+/// keeps no count (`chat_totals.capacity`).
+pub fn chatFailureCount(chat: u64) ?u64 {
+    if (comptime !enabled) return null;
+    const io = io_mod.getIo();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    const counted = chat_failures.get(chat) orelse return null;
+    return counted.failures;
+}
+
+/// Test-only: clears the compaction diagnostic rings and chat failure counts.
+pub fn resetForTest() void {
+    // `std.testing.io` emits `@compileError("not testing")` outside test builds
+    // without importing `builtin`, which `check-compactor-boundary.sh` excludes.
+    _ = std.testing.io;
+    if (comptime !enabled) return;
+    const io = io_mod.getIo();
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    ring.head = 0;
+    ring.stored = 0;
+    ring.total = 0;
+    failures.head = 0;
+    failures.stored = 0;
+    failures.total = 0;
+    chat_failures.chats = @splat(0);
 }
 
 test "compaction diagnostic ring retains the newest events in order" {
@@ -228,11 +297,11 @@ test "compaction diagnostic ring retains the newest events in order" {
 }
 
 test "compaction diagnostics stay bounded and reset without file tracing" {
-    reset();
-    defer reset();
-    record(.decision, 7, 3, 0, false, "automatic_threshold tokens={d}/{d}", .{ 279466, 280000 });
+    resetForTest();
+    defer resetForTest();
+    record(.decision, .{ .turn_id = 7, .step_id = 3, .subagent_id = 0 }, false, "automatic_threshold tokens={d}/{d}", .{ 279466, 280000 });
     const oversized: [max_detail_bytes + 10]u8 = @splat('x');
-    record(.retention_exhausted, 7, 4, 0, true, "{s}", .{oversized});
+    record(.retention_exhausted, .{ .turn_id = 7, .step_id = 4, .subagent_id = 0 }, true, "{s}", .{oversized});
     var events: [2]Event = undefined;
     try std.testing.expectEqual(@as(usize, 2), snapshot(&events));
     try std.testing.expectEqualStrings("decision", events[0].name());
@@ -244,19 +313,19 @@ test "compaction diagnostics stay bounded and reset without file tracing" {
     try std.testing.expect(events[1].failed);
     try std.testing.expect(events[1].truncated);
     try std.testing.expect(events[1].detail_len <= max_detail_bytes);
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&events));
-    record(.installed, 8, 0, 0, false, "kept_users={d}", .{3});
+    record(.installed, .{ .turn_id = 8, .step_id = 0, .subagent_id = 0 }, false, "kept_users={d}", .{3});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
     try std.testing.expectEqual(@as(u64, 1), events[0].sequence);
 }
 
 test "a cut compaction detail ends on a UTF-8 boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     // "é" is two bytes, and the cut falls between them.
     const head: [max_detail_bytes - 1]u8 = @splat('a');
-    record(.summary_transport_failed, 2, 0, 0, true, "{s}\xc3\xa9", .{head});
+    record(.summary_transport_failed, .{ .turn_id = 2, .step_id = 0, .subagent_id = 0 }, true, "{s}\xc3\xa9", .{head});
     var events: [1]Event = undefined;
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
     try std.testing.expect(events[0].truncated);
@@ -265,10 +334,10 @@ test "a cut compaction detail ends on a UTF-8 boundary" {
 }
 
 test "a failed compaction event stays kept after later events move it out of the window" {
-    reset();
-    defer reset();
-    record(.summary_transport_failed, 3, 1, 0, true, "err={s}", .{"ConnectionResetByPeer"});
-    for (0..ring_capacity) |index| record(.decision, 4, index, 0, false, "decision=compact index={d}", .{index});
+    resetForTest();
+    defer resetForTest();
+    record(.summary_transport_failed, .{ .turn_id = 3, .step_id = 1, .subagent_id = 0 }, true, "err={s}", .{"ConnectionResetByPeer"});
+    for (0..ring_capacity) |index| record(.decision, .{ .turn_id = 4, .step_id = index, .subagent_id = 0 }, false, "decision=compact index={d}", .{index});
 
     var window: [ring_capacity]Event = undefined;
     const n = snapshot(&window);
@@ -284,8 +353,8 @@ test "a failed compaction event stays kept after later events move it out of the
 }
 
 test "an event recorded as information is not kept as a failure" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     // A cancelled compaction records transaction_failed through `info`.
     info(.{ .turn_id = 2 }, .transaction_failed, "stage={s} err={s}", .{ "preparation", "Cancelled" });
     log(false, "room after compaction after_tokens={d}", .{10});
@@ -297,9 +366,9 @@ test "an event recorded as information is not kept as a failure" {
 }
 
 test "the compaction failure ring keeps the newest failures in order and a reset clears it" {
-    reset();
-    defer reset();
-    for (0..failure_ring_capacity + 1) |index| record(.retention_exhausted, index, 0, 0, true, "estimated_tokens={d}", .{index});
+    resetForTest();
+    defer resetForTest();
+    for (0..failure_ring_capacity + 1) |index| record(.retention_exhausted, .{ .turn_id = index, .step_id = 0, .subagent_id = 0 }, true, "estimated_tokens={d}", .{index});
     var kept: [failure_ring_capacity]Event = undefined;
     try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
     try std.testing.expectEqual(@as(u64, 1), kept[0].turn_id);
@@ -308,14 +377,14 @@ test "the compaction failure ring keeps the newest failures in order and a reset
     var small: [2]Event = undefined;
     try std.testing.expectEqual(@as(usize, 2), snapshotFailures(&small));
     try std.testing.expectEqual(@as(u64, failure_ring_capacity - 1), small[0].turn_id);
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&kept));
     try std.testing.expectEqual(@as(u64, 0), failureCount());
 }
 
 test "the compaction rings match a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var all: std.ArrayList(u64) = .empty;
     defer all.deinit(std.testing.allocator);
@@ -328,7 +397,7 @@ test "the compaction rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         all.clearRetainingCapacity();
         failed.clearRetainingCapacity();
         const steps = random.uintAtMost(u64, 400);
@@ -336,14 +405,14 @@ test "the compaction rings match a reference list on seeded random sequences" {
         while (step <= steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 all.clearRetainingCapacity();
                 failed.clearRetainingCapacity();
                 continue;
             }
             const is_failure = roll < 30;
             // `step_id` names the event.
-            record(.decision, 1, step, 0, is_failure, "step={d}", .{step});
+            record(.decision, .{ .turn_id = 1, .step_id = step, .subagent_id = 0 }, is_failure, "step={d}", .{step});
             try all.append(std.testing.allocator, step);
             if (is_failure) try failed.append(std.testing.allocator, step);
         }
@@ -361,8 +430,8 @@ test "the compaction rings match a reference list on seeded random sequences" {
 }
 
 test "compaction detail cuts keep their bounds on seeded random text" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     var buffer: [max_detail_bytes * 2]u8 = undefined;
     const pieces = [_][]const u8{ "a", " ", "=", "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x91\x8d" };
     var events: [1]Event = undefined;
@@ -378,7 +447,7 @@ test "compaction detail cuts keep their bounds on seeded random text" {
             len += piece.len;
         }
         const value = buffer[0..len];
-        record(.summary_incomplete, 1, 0, 0, true, "{s}", .{value});
+        record(.summary_incomplete, .{ .turn_id = 1, .step_id = 0, .subagent_id = 0 }, true, "{s}", .{value});
         _ = snapshot(&events);
         const detail = events[0].detail();
         try std.testing.expect(std.mem.startsWith(u8, value, detail));
@@ -390,10 +459,10 @@ test "compaction detail cuts keep their bounds on seeded random text" {
 }
 
 test "a compaction detail of bytes that are not UTF-8 is cut inside its buffer" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     const garbage: [max_detail_bytes + 8]u8 = @splat(0x80);
-    record(.summary_incomplete, 1, 0, 0, true, "ab{s}", .{garbage});
+    record(.summary_incomplete, .{ .turn_id = 1, .step_id = 0, .subagent_id = 0 }, true, "ab{s}", .{garbage});
     var events: [1]Event = undefined;
     _ = snapshot(&events);
     // The cut moves back over every byte that continues a sequence, and

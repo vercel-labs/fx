@@ -10,19 +10,24 @@
 //! repository instead of looking further up.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
-const text_utils = @import("../shared/text_utils.zig");
 
 /// A `.git` file larger than this is not a gitdir file.
 pub const max_metadata_bytes: usize = 4096;
 
-pub const Found = struct {
+const Found = struct {
     /// The worktree root: the start folder or one of its ancestors, as a
     /// slice of the start path.
     root: []const u8,
     /// The repository's git directory: `<root>/.git`, or the folder a
     /// `.git` file names, resolved against `root` when relative. Owned by
-    /// the allocator passed to `find`.
+    /// the allocator passed to `find` or `findState`.
     git_dir: []u8,
+};
+
+const Lookup = union(enum) {
+    found: Found,
+    missing,
+    invalid,
 };
 
 const Resolution = union(enum) {
@@ -33,102 +38,29 @@ const Resolution = union(enum) {
 
 /// The worktree holding `start`, which need not exist yet: a folder a
 /// mutation is about to create counts as its nearest existing ancestor's.
-/// Null outside a repository or at an invalid `.git` entry.
-pub fn find(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!?Found {
+/// Distinguishes no `.git` entry at any ancestor (`.missing`) from an invalid
+/// or unreadable `.git` entry that stopped the walk (`.invalid`).
+pub fn findState(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!Lookup {
     var candidate = start;
     while (true) {
         switch (try resolveAt(alloc, candidate)) {
-            .found => |git_dir| return .{ .root = candidate, .git_dir = git_dir },
-            .invalid => return null,
+            .found => |git_dir| return .{ .found = .{ .root = candidate, .git_dir = git_dir } },
+            .invalid => return .invalid,
             .missing => {},
         }
-        const parent = std.Io.Dir.path.dirname(candidate) orelse return null;
-        if (std.mem.eql(u8, parent, candidate)) return null;
+        const parent = std.Io.Dir.path.dirname(candidate) orelse return .missing;
+        if (std.mem.eql(u8, parent, candidate)) return .missing;
         candidate = parent;
     }
 }
 
-/// The main repository's worktree root when `found` is a linked worktree that
-/// the repository registered, else null. Caller owns the returned path.
-pub fn registeredMainRoot(alloc: std.mem.Allocator, found: Found) error{OutOfMemory}!?[]u8 {
-    const dot_git = try std.Io.Dir.path.join(alloc, &.{ found.root, ".git" });
-    defer alloc.free(dot_git);
-    if (std.mem.eql(u8, found.git_dir, dot_git)) return null;
-
-    const common_dir = try readPathFile(alloc, found.git_dir, "commondir") orelse return null;
-    defer alloc.free(common_dir);
-    if (!std.mem.eql(u8, std.Io.Dir.path.basename(common_dir), ".git")) return null;
-
-    // The worktree folder must sit in the repository's worktree list, and git's back-link in it must name this folder.
-    const in_list = try isInWorktreeList(alloc, found.git_dir, common_dir);
-    if (!in_list) return null;
-
-    const back_link = try readPathFile(alloc, found.git_dir, "gitdir") orelse return null;
-    defer alloc.free(back_link);
-    const registered = try isRegisteredBackLink(alloc, back_link, dot_git);
-    if (!registered) return null;
-
-    return mainRootOf(alloc, common_dir);
-}
-
-fn readPathFile(alloc: std.mem.Allocator, git_dir: []const u8, file_name: []const u8) error{OutOfMemory}!?[]u8 {
-    const file_path = try std.Io.Dir.path.join(alloc, &.{ git_dir, file_name });
-    defer alloc.free(file_path);
-    const content = try readMetadataFile(alloc, file_path) orelse return null;
-    defer alloc.free(content);
-    const text = std.mem.trim(u8, content, " \t\r\n");
-    if (text.len == 0) return null;
-    if (std.Io.Dir.path.isAbsolute(text)) return try alloc.dupe(u8, text);
-    return try std.Io.Dir.path.resolveAlloc(alloc, &.{ git_dir, text });
-}
-
-fn isInWorktreeList(alloc: std.mem.Allocator, git_dir: []const u8, common_dir: []const u8) error{OutOfMemory}!bool {
-    const parent = std.Io.Dir.path.dirname(git_dir) orelse return false;
-    const list_dir = try std.Io.Dir.path.join(alloc, &.{ common_dir, "worktrees" });
-    defer alloc.free(list_dir);
-    const real_parent = (try realpathOrNull(alloc, parent)) orelse return false;
-    defer alloc.free(real_parent);
-    const real_list = (try realpathOrNull(alloc, list_dir)) orelse return false;
-    defer alloc.free(real_list);
-    return std.mem.eql(u8, real_parent, real_list);
-}
-
-fn isRegisteredBackLink(alloc: std.mem.Allocator, back_link: []const u8, dot_git: []const u8) error{OutOfMemory}!bool {
-    const registered = (try realpathOrNull(alloc, back_link)) orelse return false;
-    defer alloc.free(registered);
-    const actual = (try realpathOrNull(alloc, dot_git)) orelse return false;
-    defer alloc.free(actual);
-    return std.mem.eql(u8, registered, actual);
-}
-
-fn mainRootOf(alloc: std.mem.Allocator, common_dir: []const u8) error{OutOfMemory}!?[]u8 {
-    const parent = std.Io.Dir.path.dirname(common_dir) orelse return null;
-    const main_root = (try realpathOrNull(alloc, parent)) orelse return null;
-    errdefer alloc.free(main_root);
-    const has_git_dir = try hasGitDirectory(alloc, main_root);
-    if (!has_git_dir) {
-        alloc.free(main_root);
-        return null;
-    }
-    return main_root;
-}
-
-fn hasGitDirectory(alloc: std.mem.Allocator, root: []const u8) error{OutOfMemory}!bool {
-    const dot_git = try std.Io.Dir.path.join(alloc, &.{ root, ".git" });
-    defer alloc.free(dot_git);
-    const stat = std.Io.Dir.cwd().statFile(
-        io_mod.getIo(),
-        dot_git,
-        .{ .follow_symlinks = false },
-    ) catch return false;
-    return stat.kind == .directory;
-}
-
-/// The real path of `path`, or null when it cannot be resolved. The caller owns the result.
-pub fn realpathOrNull(alloc: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8 {
-    return io_mod.realpathAlloc(alloc, path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+/// The worktree holding `start`, which need not exist yet: a folder a
+/// mutation is about to create counts as its nearest existing ancestor's.
+/// Null outside a repository or at an invalid `.git` entry.
+pub fn find(alloc: std.mem.Allocator, start: []const u8) error{OutOfMemory}!?Found {
+    return switch (try findState(alloc, start)) {
+        .found => |found| found,
+        .missing, .invalid => null,
     };
 }
 
@@ -166,7 +98,7 @@ fn readMetadataFile(alloc: std.mem.Allocator, path: []const u8) error{OutOfMemor
         .no_follow,
     ) catch return null;
     defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_metadata_bytes) catch |err| switch (err) {
+    return io_mod.readFileToEnd(alloc, &file, max_metadata_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -248,160 +180,59 @@ test "a symlinked, malformed, or oversized .git ends the walk with no repository
     try expectRoot(base, "outer", "outer");
 }
 
-fn expectMainRoot(base: []const u8, sub: []const u8, want: ?[]const u8) !void {
+test "a gitdir file of exactly max_metadata_bytes is read, as its size check allows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "repo/.git");
+    try tmp.dir.createDirPath(std.testing.io, "full/src");
+    try tmp.dir.createDirPath(std.testing.io, "over/src");
+    const line = "gitdir: ../repo/.git\n";
+    const text = try std.testing.allocator.alloc(u8, max_metadata_bytes + 1);
+    defer std.testing.allocator.free(text);
+    @memcpy(text[0..line.len], line);
+    @memset(text[line.len..], '\n');
+    try writeTestFile(tmp.dir, "full/.git", text[0..max_metadata_bytes]);
+    try writeTestFile(tmp.dir, "over/.git", text);
+    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(base);
+
+    try expectRoot(base, "full/src", "full");
+    try expectRoot(base, "over/src", null);
+}
+
+test "findState distinguishes missing from invalid and found" {
     const alloc = std.testing.allocator;
-    const start = try std.Io.Dir.path.join(alloc, &.{ base, sub });
-    defer alloc.free(start);
-    const found = (try find(alloc, start)).?;
-    defer alloc.free(found.git_dir);
-    const main_root = try registeredMainRoot(alloc, found);
-    defer if (main_root) |value| alloc.free(value);
-    if (want) |rel| {
-        const expected = try std.Io.Dir.path.join(alloc, &.{ base, rel });
-        defer alloc.free(expected);
-        try std.testing.expectEqualStrings(expected, main_root.?);
-    } else {
-        try std.testing.expect(main_root == null);
-    }
-}
-
-test "a registered linked worktree resolves to its main repository" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTestFile(tmp.dir, "main/.git/HEAD", "ref: refs/heads/main\n");
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/commondir", "../..\n");
-    try tmp.dir.createDirPath(std.testing.io, "wt/src");
-    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(base);
-
-    const back_link = try std.testing.allocator.print("{s}/wt/.git\n", .{base});
-    defer std.testing.allocator.free(back_link);
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/gitdir", back_link);
-    const link = try std.testing.allocator.print("gitdir: {s}/main/.git/worktrees/wt\n", .{base});
-    defer std.testing.allocator.free(link);
-    try writeTestFile(tmp.dir, "wt/.git", link);
-
-    try expectMainRoot(base, "wt/src", "main");
-}
-
-test "a worktree link the repository never registered keeps no main root" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTestFile(tmp.dir, "main/.git/HEAD", "ref: refs/heads/main\n");
-    try writeTestFile(tmp.dir, "other/.git", "gitdir: ../main/.git\n");
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/commondir", "../..\n");
-    try tmp.dir.createDirPath(std.testing.io, "wt/src");
-    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(base);
-
-    const other_link = try std.testing.allocator.print("{s}/other/.git\n", .{base});
-    defer std.testing.allocator.free(other_link);
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/gitdir", other_link);
-    const link = try std.testing.allocator.print("gitdir: {s}/main/.git/worktrees/wt\n", .{base});
-    defer std.testing.allocator.free(link);
-    try writeTestFile(tmp.dir, "wt/.git", link);
-    try expectMainRoot(base, "wt/src", null);
-
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt2/commondir", "../..\n");
-    const link2 = try std.testing.allocator.print("gitdir: {s}/main/.git/worktrees/wt2\n", .{base});
-    defer std.testing.allocator.free(link2);
-    try writeTestFile(tmp.dir, "wt2/.git", link2);
-    try expectMainRoot(base, "wt2", null);
-}
-
-test "a worktree link outside the repository's worktree list keeps no main root" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTestFile(tmp.dir, "main/.git/HEAD", "ref: refs/heads/main\n");
-    try tmp.dir.createDirPath(std.testing.io, "main/.git/worktrees/real");
-    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(base);
-
-    const commondir = try std.testing.allocator.print("{s}/main/.git\n", .{base});
-    defer std.testing.allocator.free(commondir);
-    try writeTestFile(tmp.dir, "evil/fake/commondir", commondir);
-    const back_link = try std.testing.allocator.print("{s}/evil/.git\n", .{base});
-    defer std.testing.allocator.free(back_link);
-    try writeTestFile(tmp.dir, "evil/fake/gitdir", back_link);
-    const link = try std.testing.allocator.print("gitdir: {s}/evil/fake\n", .{base});
-    defer std.testing.allocator.free(link);
-    try writeTestFile(tmp.dir, "evil/.git", link);
-
-    try expectMainRoot(base, "evil", null);
-}
-
-test "a plain repository and a submodule have no main root" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "plain/.git");
-    try writeTestFile(tmp.dir, "super/.git/modules/sub/HEAD", "ref: refs/heads/main\n");
-    try tmp.dir.createDirPath(std.testing.io, "sub");
-    const base = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
-    defer std.testing.allocator.free(base);
-
-    const link = try std.testing.allocator.print("gitdir: {s}/super/.git/modules/sub\n", .{base});
-    defer std.testing.allocator.free(link);
-    try writeTestFile(tmp.dir, "sub/.git", link);
-
-    try expectMainRoot(base, "plain", null);
-    try expectMainRoot(base, "sub", null);
-}
-
-const max_fuzzed_file_bytes: usize = 8 * 1024;
-
-// fuzz_seed.slices encodes one input per string, so a seed pair is the
-// encoding of each file's bytes in a row.
-fn linkPairSeed(comptime commondir: []const u8, comptime gitdir: []const u8) []const u8 {
-    const seed = @import("fuzz_seed");
-    return comptime seed.slices(.{commondir})[0] ++ seed.slices(.{gitdir})[0];
-}
-
-const worktree_link_seeds = [_][]const u8{
-    linkPairSeed("../..\n", "../../../../wt/.git\n"),
-    linkPairSeed("", ""),
-    linkPairSeed(text_utils.repeat("\x00", 64), text_utils.repeat("\x00", 64)),
-    linkPairSeed("\n\n../..", "../../../../wt/.git\n"),
-    linkPairSeed(text_utils.repeat("../", 2000), text_utils.repeat("../", 2000)),
-};
-
-test "a worktree link's commondir and gitdir files never break the main root lookup on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzWorktreeLinkFiles, .{
-        .corpus = &(worktree_link_seeds ++ @import("fuzz_corpus").worktree_links.*),
-    });
-}
-
-fn fuzzWorktreeLinkFiles(_: void, smith: *std.testing.Smith) anyerror!void {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try writeTestFile(tmp.dir, "main/.git/HEAD", "ref: refs/heads/main\n");
-    try tmp.dir.createDirPath(std.testing.io, "main/.git/worktrees/wt");
-    try tmp.dir.createDirPath(std.testing.io, "wt");
-    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const io = std.testing.io;
+    const base = try alloc.print("/tmp/fx-repo-root-state-{d}", .{io_mod.nanoTimestamp()});
     defer alloc.free(base);
+    try std.Io.Dir.cwd().createDirPath(io, base);
+    // Best-effort cleanup of the temporary folder outside the checkout.
+    defer std.Io.Dir.cwd().deleteTree(io, base) catch {};
 
-    const link = try alloc.print("gitdir: {s}/main/.git/worktrees/wt\n", .{base});
-    defer alloc.free(link);
-    try writeTestFile(tmp.dir, "wt/.git", link);
+    const plain = try std.Io.Dir.path.join(alloc, &.{ base, "plain" });
+    defer alloc.free(plain);
+    try std.Io.Dir.cwd().createDirPath(io, plain);
 
-    var commondir_buffer: [max_fuzzed_file_bytes]u8 = undefined;
-    const commondir = commondir_buffer[0..@intCast(smith.slice(&commondir_buffer))];
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/commondir", commondir);
-    var gitdir_buffer: [max_fuzzed_file_bytes]u8 = undefined;
-    const gitdir = gitdir_buffer[0..@intCast(smith.slice(&gitdir_buffer))];
-    try writeTestFile(tmp.dir, "main/.git/worktrees/wt/gitdir", gitdir);
+    const repo = try std.Io.Dir.path.join(alloc, &.{ base, "repo" });
+    defer alloc.free(repo);
+    const repo_git = try std.Io.Dir.path.join(alloc, &.{ repo, ".git" });
+    defer alloc.free(repo_git);
+    try std.Io.Dir.cwd().createDirPath(io, repo_git);
 
-    const start = try std.Io.Dir.path.join(alloc, &.{ base, "wt" });
-    defer alloc.free(start);
-    const found = (try find(alloc, start)).?;
-    defer alloc.free(found.git_dir);
-    const main_root = try registeredMainRoot(alloc, found);
-    defer if (main_root) |value| alloc.free(value);
+    const bad = try std.Io.Dir.path.join(alloc, &.{ base, "bad" });
+    defer alloc.free(bad);
+    const bad_git = try std.Io.Dir.path.join(alloc, &.{ bad, ".git" });
+    defer alloc.free(bad_git);
+    try std.Io.Dir.cwd().createDirPath(io, bad);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = bad_git, .data = "nope\n" });
 
-    // In this layout the only folder that can be a registered main root is base/main.
-    if (main_root) |value| {
-        const expected = try std.Io.Dir.path.join(alloc, &.{ base, "main" });
-        defer alloc.free(expected);
-        try std.testing.expectEqualStrings(expected, value);
+    try std.testing.expectEqual(Lookup.missing, try findState(alloc, plain));
+    try std.testing.expectEqual(Lookup.invalid, try findState(alloc, bad));
+    switch (try findState(alloc, repo)) {
+        .found => |found| {
+            defer alloc.free(found.git_dir);
+            try std.testing.expectEqualStrings(repo, found.root);
+        },
+        else => return error.TestUnexpectedResult,
     }
 }

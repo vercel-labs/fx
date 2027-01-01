@@ -18,8 +18,8 @@
 #   ./check.sh rex-rename rex-rename-mutation-end-without-lock
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'

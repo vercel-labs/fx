@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "eval": "bun test",
-    "eval:matrix": "bun run run-matrix.ts"
+    "eval:matrix": "bun run run-matrix.ts",
+    "base-prompt:check": "bun test base-prompt-cases.test.ts",
+    "base-prompt:eval": "bun test base-prompt-quality.test.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

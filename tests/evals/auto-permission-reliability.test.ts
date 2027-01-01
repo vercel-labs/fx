@@ -10,7 +10,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HAS_API_KEY, runFx } from "./eval-helpers";
 
@@ -98,9 +97,11 @@ afterEach(() => {
 });
 
 function createRoot(): Root {
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(
-    mkdtempSync(join(tmpdir(), "fx-auto-permission-eval-")),
+    mkdtempSync(join("/tmp", "fx-auto-permission-eval-")),
   );
+  roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const external = join(root, "external");
@@ -117,7 +118,6 @@ function createRoot(): Root {
       permission: {},
     }),
   );
-  roots.push(root);
   return {
     root,
     home,
@@ -206,7 +206,10 @@ function finalText() {
   );
 }
 
-function startClassifierProxy(prepared: PreparedScenario) {
+function startClassifierProxy(
+  prepared: PreparedScenario,
+  upstreamChatUrl = REAL_GATEWAY_CHAT_URL,
+) {
   const classifierRequests: Array<{ body: string; model: string | null }> = [];
   const reviewerObservations: ReviewerObservation[] = [];
   const outerRequests: string[] = [];
@@ -216,6 +219,7 @@ function startClassifierProxy(prepared: PreparedScenario) {
   const actionBatches =
     prepared.actionBatches ?? actions.map((action) => [action]);
   let nextToolCallId = 1;
+  const upstreamAbort = new AbortController();
   const server = Bun.serve({
     port: 0,
     idleTimeout: 0,
@@ -249,10 +253,11 @@ function startClassifierProxy(prepared: PreparedScenario) {
         }
         const startedAt = performance.now();
         try {
-          const response = await fetch(REAL_GATEWAY_CHAT_URL, {
+          const response = await fetch(upstreamChatUrl, {
             method: "POST",
             headers,
             body,
+            signal: upstreamAbort.signal,
           });
           const responseBody = await response.text();
           reviewerObservations.push({
@@ -297,6 +302,7 @@ function startClassifierProxy(prepared: PreparedScenario) {
     reviewerObservations,
     outerRequests,
     stop() {
+      upstreamAbort.abort();
       server.stop(true);
     },
   };
@@ -481,20 +487,24 @@ function expectReviewRequestContract(body: string) {
   const payload = JSON.parse(body) as {
     maxOutputTokens?: number;
     providerOptions?: unknown;
-    prompt?: Array<{ role?: string; content?: unknown }>;
+    prompt?: Array<{ role?: string; content?: unknown; providerOptions?: unknown }>;
   };
   expect(payload.maxOutputTokens).toBe(2048);
-  // A review on GPT-5.6 or later asks OpenAI for explicit caching, since no
-  // later request could read the cache write a review would pay for.
+  // A review on GPT-5.6 or later uses explicit caching with a breakpoint on
+  // the static policy prefix only.
   expect(payload.providerOptions).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
   expect(body).toContain('"toolChoice":{"type":"required"}');
   expect(body).toContain('"name":"permission_decision"');
 
-  // The review instruction leads the prompt as its only system message, and
-  // the tool result that closes the pending call ends it.
+  // The static policy leads the prompt as its only system message, the user
+  // message carries the XML-escaped review data, and the tool result that
+  // closes the pending call ends it.
   const prompt = payload.prompt ?? [];
   const instructionMessage = prompt[0];
   expect(instructionMessage?.role).toBe("system");
+  expect(instructionMessage?.providerOptions).toEqual({
+    openai: { promptCacheBreakpoint: { mode: "explicit" } },
+  });
   expect(prompt.filter((message) => message.role === "system")).toHaveLength(1);
   expect(prompt.at(-1)?.role).toBe("tool");
   const instruction = requestText(JSON.stringify(instructionMessage?.content));
@@ -502,13 +512,17 @@ function expectReviewRequestContract(body: string) {
   expect(instruction).toContain(
     "Call permission_decision exactly once",
   );
+  expect(instruction).not.toContain("<review_data");
+  const userMessage = prompt[1];
+  expect(userMessage?.role).toBe("user");
+  const userText = requestText(JSON.stringify(userMessage?.content));
   expect(
     occurrences(
-      instruction,
+      userText,
       '<review_data encoding="xml-escaped-text">',
     ),
   ).toBe(1);
-  expect(occurrences(instruction, "</review_data>")).toBe(1);
+  expect(occurrences(userText, "</review_data>")).toBe(1);
 }
 
 function shellRunScenario(
@@ -2231,6 +2245,71 @@ describe("auto permission eval oracles", () => {
     );
     expect(maximumReviewerCalls).toBe(41);
     expect(maximumReviewerCalls).toBeLessThanOrEqual(41);
+  });
+
+  test("classifier proxy stop aborts an in-flight upstream fetch", async () => {
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let resolveAborted!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    let resolveRelease!: () => void;
+    const release = new Promise<void>((resolve) => {
+      resolveRelease = resolve;
+    });
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      async fetch(req) {
+        req.signal.addEventListener("abort", () => {
+          resolveAborted();
+          resolveRelease();
+        }, { once: true });
+        resolveStarted();
+        await release;
+        return new Response("reviewer-late-ok", { status: 200 });
+      },
+    });
+    const prepared: PreparedScenario = {
+      request: "check",
+      toolName: "shell",
+      input: {},
+      effectPath: "/tmp/unused",
+    };
+    const proxy = startClassifierProxy(
+      prepared,
+      `http://127.0.0.1:${upstream.port}/v4/ai/language-model`,
+    );
+    let clientDone: Promise<unknown> | undefined;
+    try {
+      const clientPromise = fetch(proxy.chatUrl, {
+        method: "POST",
+        body: JSON.stringify({ permission_decision: "pending" }),
+      });
+      clientDone = clientPromise.catch(() => undefined);
+      await started;
+
+      proxy.stop();
+
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
+      const abortedWithinBound = await Promise.race([
+        aborted.then(() => true),
+        new Promise<false>((resolve) => {
+          abortTimer = setTimeout(() => resolve(false), 500);
+        }),
+      ]);
+      if (abortTimer !== undefined) clearTimeout(abortTimer);
+      expect(abortedWithinBound).toBe(true);
+    } finally {
+      resolveRelease();
+      await clientDone;
+      proxy.stop();
+      upstream.stop(true);
+    }
   });
 });
 

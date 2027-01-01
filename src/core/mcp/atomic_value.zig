@@ -23,12 +23,6 @@ pub fn Value(comptime T: type) type {
             self.raw = value;
         }
 
-        pub fn fetchAdd(self: *Self, operand: T, comptime _: std.lang.AtomicOrder) T {
-            const previous = self.raw;
-            self.raw +%= operand;
-            return previous;
-        }
-
         pub fn cmpxchgWeak(
             self: *Self,
             expected: T,
@@ -40,6 +34,16 @@ pub fn Value(comptime T: type) type {
             self.raw = new;
             return null;
         }
+
+        pub fn cmpxchgStrong(
+            self: *Self,
+            expected: T,
+            new: T,
+            comptime success: std.lang.AtomicOrder,
+            comptime failure: std.lang.AtomicOrder,
+        ) ?T {
+            return self.cmpxchgWeak(expected, new, success, failure);
+        }
     };
 }
 
@@ -47,9 +51,11 @@ test "plain value matches the atomic API it replaces" {
     var value: Value(u64) = .init(5);
     try std.testing.expectEqual(@as(u64, 5), value.load(.acquire));
     value.store(7, .release);
-    try std.testing.expectEqual(@as(u64, 7), value.fetchAdd(2, .monotonic));
-    try std.testing.expectEqual(@as(u64, 9), value.load(.acquire));
-    try std.testing.expectEqual(@as(?u64, 9), value.cmpxchgWeak(1, 3, .acq_rel, .acquire));
-    try std.testing.expectEqual(@as(?u64, null), value.cmpxchgWeak(9, 3, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(u64, 7), value.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 7), value.cmpxchgWeak(1, 3, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(?u64, null), value.cmpxchgWeak(7, 3, .acq_rel, .acquire));
     try std.testing.expectEqual(@as(u64, 3), value.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, 3), value.cmpxchgStrong(1, 4, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(?u64, null), value.cmpxchgStrong(3, 4, .acq_rel, .acquire));
+    try std.testing.expectEqual(@as(u64, 4), value.load(.acquire));
 }

@@ -32,6 +32,12 @@
 \* match the form's by decoded value and the rest of the schema holds.
 \* Content the engine refuses is returned to the host, which can answer again.
 \* The ghost `refusedFit` records an answer that fits the form and was refused.
+\*
+\* `readable` for a URL (ELIC-03) is the engine's one rule for it, `classify` in
+\* src/mcp/protocol/elicitation_url.zig: a string that is no URL, a URL with userinfo, one with a space or control character in it, and one whose authority starts
+\* with `[` and is not an IPv6 literal with at most a port after it are unreadable, so `readable` is FALSE and a request gets the error. A URL that is readable and that fx will not
+\* open (http to another host, ftp) is readable here: the host is asked and declines it, which is the "decline" answer
+\* below, and the server of a request receives that decline.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Reqs, MaxPending, Compare

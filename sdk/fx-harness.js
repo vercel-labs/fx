@@ -1,7 +1,7 @@
 // fx as a harness of the durable core in durable.js: `createFxAgent` is that
 // core running fx engines. Everything the core needs to know about fx is
 // here; the core itself knows only the harness contract.
-import { checkPromptInput, coreAnswered, engineInternals, journalMarksWanted, normalizeInstructions, normalizeModelChoice, resumeOutputShown } from "./engine.js";
+import { checkPromptInput, coreAnswered, engineInternals, hostToolFields, journalMarksWanted, normalizeInstructions, normalizeModelChoice, resumeAfterCutoff, resumeCancelled, resumeOutputShown } from "./engine.js";
 import { createCredentialMemory, credentialMemory } from "./subscription.js";
 
 const encoder = new TextEncoder();
@@ -22,7 +22,10 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
     for (const name of ["env", "persistence", "checkpointAfterBytes", "sessionId", "inputsDurable", "toolContext"]) {
       if (Object.hasOwn(engineOptions, name)) throw new TypeError(`createFxAgent() does not accept ${name}`);
     }
-    const idempotent = idempotentTools(engineOptions.tools);
+    // Read once: the engine of each session gets this copy, so it runs the
+    // tools that were checked here, and reruns only those checked idempotent.
+    const tools = toolSnapshot(engineOptions.tools);
+    const idempotent = idempotentTools(tools);
     // One for all of this agent's sessions, so they refresh an account once.
     const credentials = createCredentialMemory();
     return {
@@ -38,7 +41,7 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
         const engine = await createEngine({
           ...withSettings(engineOptions, settings),
           ...(apiKey === undefined ? {} : { apiKey }),
-          ...(ready === undefined || engineOptions.tools === undefined ? {} : { tools: claimedTools(engineOptions.tools, ready) }),
+          ...(tools === undefined ? {} : { tools: ready === undefined ? tools : claimedTools(tools, ready) }),
           sessionId,
           [credentialMemory]: credentials,
           // The core folds the session from the marks on each record.
@@ -58,18 +61,26 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
 }
 
 // What `agent.session(id, { model, instructions })` sets for the turns it
-// starts, checked as the engine checks it and copied, since the core stores
-// it with each prompt; undefined when it sets neither.
+// starts, checked as the engine checks it, since the core stores it with each
+// prompt; undefined when it sets neither. Each setting is read once, into a
+// copy, and the copy is what is checked and stored: an accessor can return
+// something else the next time it is read.
 function sessionSettings({ model, instructions } = {}) {
+  if (model === undefined && instructions === undefined) return undefined;
+  const settings = {};
   if (model !== undefined) {
     if (typeof model !== "string" && (model === null || typeof model !== "object" || Array.isArray(model))) {
       throw new TypeError("session model must be a model id or a model object");
     }
-    normalizeModelChoice({ model });
+    settings.model = typeof model === "string" ? model : { ...model };
+    normalizeModelChoice({ model: settings.model });
   }
-  if (instructions !== undefined) normalizeInstructions(instructions);
-  if (model === undefined && instructions === undefined) return undefined;
-  return JSON.parse(JSON.stringify({ model, instructions }));
+  if (instructions !== undefined) {
+    // By index, as an Array subclass can make its own copy return anything.
+    settings.instructions = Array.isArray(instructions) ? Array.from({ length: instructions.length }, (_, index) => instructions[index]) : instructions;
+    normalizeInstructions(settings.instructions);
+  }
+  return JSON.parse(JSON.stringify(settings));
 }
 
 // The agent's engine options with a session's settings over them. A
@@ -155,8 +166,9 @@ function fxSession(engine, idempotent) {
     // with `rerun: false` not even then. Any other call is never run again:
     // the model is told it may have partly run, and the turn goes on.
     // The session's stream already holds what the turn sent before it
-    // stopped, so the resume does not send it again.
-    resume: ({ rerun = true, ...options } = {}) => fxTurn(engine.resume({ ...options, [resumeOutputShown]: true, onAmbiguous: (call) => (rerun && idempotent.has(call.name) ? "rerun" : undefined) }), internals.exited),
+    // stopped, so the resume does not send it again. With `cancelled`, the
+    // host holds a cancel of the turn: it ends cancelled and sends nothing.
+    resume: ({ rerun = true, afterCutoff = false, cancelled = false, ...options } = {}) => fxTurn(engine.resume({ ...options, [resumeOutputShown]: true, [resumeAfterCutoff]: afterCutoff === true, [resumeCancelled]: cancelled === true, onAmbiguous: (call) => (rerun && idempotent.has(call.name) ? "rerun" : undefined) }), internals.exited),
     get openTurn() {
       return internals.openTurn;
     },
@@ -167,40 +179,64 @@ function fxSession(engine, idempotent) {
   };
 }
 
+// The caller's tools, read once, in their shape: a list by index, as an Array
+// subclass can make its own methods return anything, and each tool's fields
+// once. A tool's execute() still runs as a method of the caller's tool.
+// Anything that is not a tool stays as it is, for the engine to refuse.
+function toolSnapshot(tools) {
+  const copy = (tool) => {
+    if (!tool || typeof tool !== "object") return tool;
+    const fields = hostToolFields(tool);
+    const { execute } = fields;
+    return typeof execute !== "function" ? fields : { ...fields, execute: (...args) => Reflect.apply(execute, tool, args) };
+  };
+  if (Array.isArray(tools)) return Array.from({ length: tools.length }, (_, index) => copy(tools[index]));
+  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, copy(tool)]));
+  return tools;
+}
+
+// A snapshot's tools as a list, a keyed tool named by its key when it has no
+// name of its own.
 function toolEntries(tools) {
   if (Array.isArray(tools)) return tools;
-  if (tools && typeof tools === "object") return Object.entries(tools).map(([name, tool]) => ({ ...tool, name: tool?.name ?? name }));
+  if (tools && typeof tools === "object") return Object.entries(tools).map(([key, tool]) => (tool && typeof tool === "object" ? { ...tool, name: tool.name ?? key } : tool));
   return [];
 }
 
-// The tools as a worker runs them: a turn can start before the worker's
-// claim on the session lands, and no tool runs before it does.
+// A snapshot's tools as a worker runs them: a turn can start before the
+// worker's claim on the session lands, and no tool runs before it does.
 function claimedTools(tools, ready) {
-  const claimed = (tool) => (typeof tool?.execute !== "function" ? tool : {
-    ...tool,
-    async execute(...args) {
-      if (!(await ready)) throw new Error("this worker's claim on the session failed");
-      return tool.execute(...args);
-    },
-  });
+  const claimed = (tool) => {
+    if (typeof tool?.execute !== "function") return tool;
+    const { execute } = tool;
+    return {
+      ...tool,
+      async execute(...args) {
+        if (!(await ready)) throw new Error("this worker's claim on the session failed");
+        return execute(...args);
+      },
+    };
+  };
   if (Array.isArray(tools)) return tools.map(claimed);
-  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([name, tool]) => [name, claimed(tool)]));
+  if (tools && typeof tools === "object") return Object.fromEntries(Object.entries(tools).map(([key, tool]) => [key, claimed(tool)]));
   return tools;
 }
 
 // The tools whose cut-off calls run again. Every tool the host runs must say
 // whether that is safe, so the choice is never a default: `idempotent: true`
 // when running a call twice is harmless, `false` when it is not. A tool that
-// is not an object is left for the engine to refuse.
+// is not an object is left for the engine to refuse. Each property is read
+// once, so an accessor can't show the check one answer and the rerun another.
 function idempotentTools(tools) {
   const names = new Set();
   for (const [index, tool] of toolEntries(tools).entries()) {
-    if (!tool || typeof tool !== "object" || tool.providerExecuted === true) continue;
-    if (typeof tool.idempotent !== "boolean") {
-      const name = typeof tool.name === "string" ? tool.name : index;
-      throw new TypeError(`tool ${name} must set idempotent: true if running a call twice is safe, or idempotent: false if it is not`);
+    if (!tool || typeof tool !== "object") continue;
+    const { providerExecuted, idempotent, name } = tool;
+    if (providerExecuted === true) continue;
+    if (typeof idempotent !== "boolean") {
+      throw new TypeError(`tool ${typeof name === "string" ? name : index} must set idempotent: true if running a call twice is safe, or idempotent: false if it is not`);
     }
-    if (tool.idempotent && typeof tool.name === "string") names.add(tool.name);
+    if (idempotent && typeof name === "string") names.add(name);
   }
   return names;
 }

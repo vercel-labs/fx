@@ -22,3 +22,17 @@ Every spec also checks `TypeOK`.
 ./mutants.py                 # every planted bug caught, every witness reached
 ./mutants.py ParallelBatch   # checks for one spec
 ```
+
+`Resumption.tla` also covers a turn that yielded: a turn carries one resume
+notice however often it resumes, keeps it where the model first saw it, and
+gets none for a yield. `Resumption-each.cfg` (a notice per resume) and
+`Resumption-moved.cfg` (the notice moved to the end) must fail.
+
+`Resumption.tla` also holds the crash-loop guard. A turn below three abrupt
+deaths resumes and saves `turn_resumed` before any rerun or request; at three
+abrupt deaths the turn ends with `crash_loop` and is never resumed, rerun, or
+sent again; a yield does not count (`FirstCrashResumes`, `CrashLoopStops`).
+
+`ResumptionTrace.tla` replays what real libfx did through `Resumption.tla`'s
+actions. `tests/tla/drivers/durable/resume_notice.ts` generates its
+`ResumptionObserved` module from libfx processes it runs, crashes, and fences.

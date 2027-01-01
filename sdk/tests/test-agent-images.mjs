@@ -3,7 +3,7 @@ import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFxEngine, supportsJspi } from "../node.js";
+import { createFxEngine, createMemoryPersistence, supportsJspi } from "../node.js";
 import { createFxEngine as createSharedAgent } from "../fx-sdk.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
@@ -32,6 +32,7 @@ const catalog = {
   object: "list",
   data: [
     { id: "sdk/vision-model", type: "language", tags: ["tool-use", "vision", "file-input"] },
+    { id: "openai/gpt-5", type: "language", tags: ["tool-use", "vision", "file-input"] },
     { id: "sdk/plain-model", type: "language" },
   ],
 };
@@ -147,6 +148,73 @@ function fileParts(body) {
   await agent.close();
 }
 
+// Each prompt block is read once, so what is checked is what is sent: an
+// accessor can answer one way when checked and another way after.
+{
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model" });
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const result = await runPrompt(agent, [
+    Object.defineProperties({}, { type: once("text.type", "text", "image"), text: once("text", "first text", "later text") }),
+    Object.defineProperties({}, {
+      type: once("resource.type", "resource", "text"),
+      resource: once("resource", Object.defineProperties({}, {
+        uri: once("uri", "file:///first.md", "file:///later.md"),
+        text: once("resource.text", "first resource", "later resource"),
+      }), undefined),
+    }),
+    Object.defineProperties({}, {
+      type: once("image.type", "image", "text"),
+      data: once("data", pngData, resizedPng),
+      mimeType: once("mimeType", "image/png", "image/webp"),
+      sourceRef: once("sourceRef", undefined, "uploads:later"),
+    }),
+  ]);
+  assert.equal(result.stopReason, "end_turn");
+  const sent = JSON.stringify(gateway.state.chatBodies[0].prompt);
+  for (const word of ["first text", "file:///first.md", "first resource"]) assert.ok(sent.includes(word), `the request holds ${word}`);
+  assert.ok(!sent.includes("later"), "nothing read after the check was sent");
+  assert.deepEqual(fileParts(gateway.state.chatBodies[0]), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.ok(Object.values(reads).every((count) => count === 1), `each property was read once: ${JSON.stringify(reads)}`);
+  await agent.close();
+}
+
+// Prompt blocks are walked by index: an Array subclass can make its own map()
+// return anything, and a hole is not a block.
+{
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model" });
+  class Remapped extends Array { map() { return [{ type: "text", text: "from map" }]; } }
+  assert.equal((await runPrompt(agent, Remapped.from([{ type: "text", text: "walked by index" }]))).stopReason, "end_turn");
+  const sent = JSON.stringify(gateway.state.chatBodies[0].prompt);
+  assert.ok(sent.includes("walked by index"), "the request holds the caller's block");
+  assert.ok(!sent.includes("from map"), "map() is never called");
+  assert.throws(() => agent.prompt(Remapped.from([{ type: "image", data: pngData, mimeType: "text/plain" }])), /mimeType/);
+  assert.throws(() => agent.prompt([, { type: "text", text: "after a hole" }]), /^TypeError: prompt block 0 must be an object$/);
+  await agent.close();
+}
+
+// The instructions are read once, by index, so what is checked is what is
+// sent: an Array subclass's every() can't vouch for entries that are not text.
+{
+  class Agreeable extends Array { every() { return true; } }
+  await assert.rejects(createAgent(mockGateway(), { instructions: Agreeable.from([{ toString: () => "not text" }]) }), /^TypeError: instructions must be a string or an array of strings$/);
+  let reads = 0;
+  const instructions = ["First rule."];
+  Object.defineProperty(instructions, 1, { enumerable: true, get() { reads += 1; return reads === 1 ? "Second rule." : 5; } });
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "sdk/vision-model", instructions });
+  assert.equal((await runPrompt(agent, "hello")).stopReason, "end_turn");
+  const system = JSON.stringify(gateway.state.chatBodies[0].prompt.filter((message) => message.role === "system"));
+  assert.ok(system.includes("First rule.\\n\\nSecond rule."), "the request holds the instructions that were checked");
+  assert.equal(reads, 1);
+  await agent.close();
+}
+
 // Blob and File use their own media types and share the base64 wire format
 // and the kernel's byte-sniffing path on both backends.
 {
@@ -252,6 +320,7 @@ for (const resizeImage of [undefined, (image) => image]) {
     resizeImage({ bytes, mimeType }) {
       if (mode === "throw") throw new Error("resize failed");
       if (mode === "invalid") return { bytes: "not bytes", mimeType };
+      if (mode === "long-mime") return { bytes, mimeType: "x".repeat(129) };
       if (mode === "oversized") return { bytes: new Uint8Array(4 * 1024 * 1024), mimeType };
       if (mode === "fill") return { bytes: new Uint8Array(3 * 1024 * 1024), mimeType };
       return { bytes, mimeType };
@@ -267,6 +336,11 @@ for (const resizeImage of [undefined, (image) => image]) {
   mode = "throw";
   await assert.rejects(agent.prompt(image).result, /resize failed/);
   mode = "invalid";
+  await assert.rejects(
+    agent.prompt(image).result,
+    (error) => error instanceof TypeError && /resizeImage must return/.test(error.message),
+  );
+  mode = "long-mime";
   await assert.rejects(
     agent.prompt(image).result,
     (error) => error instanceof TypeError && /resizeImage must return/.test(error.message),
@@ -301,6 +375,21 @@ for (const resizeImage of [undefined, (image) => image]) {
   ]);
   assert.equal(result.stopReason, "end_turn");
   assert.deepEqual(fileParts(gateway.state.chatBodies[0]).map((part) => part.data.data), [pngData, resizedPng]);
+  await agent.close();
+}
+
+// What resizeImage returns is read once, so the media type that was checked
+// is the one sent.
+{
+  const gateway = mockGateway();
+  let reads = 0;
+  const agent = await createAgent(gateway, {
+    model: "sdk/vision-model",
+    resizeImage: ({ bytes }) => ({ bytes, get mimeType() { reads += 1; return reads === 1 ? "image/png" : 42; } }),
+  });
+  assert.equal((await runPrompt(agent, [{ type: "image", data: pngData, mimeType: "image/png" }])).stopReason, "end_turn");
+  assert.deepEqual(fileParts(gateway.state.chatBodies[0]), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.equal(reads, 1);
   await agent.close();
 }
 
@@ -364,6 +453,22 @@ for (const resizeImage of [undefined, (image) => image]) {
 
   await assert.rejects(createAgent(mockGateway(), { modelCatalog: [{ name: "no id" }] }), /needs a string id/);
   await assert.rejects(createAgent(mockGateway(), { modelCatalog: "catalog" }), /modelCatalog must be/);
+}
+
+// A supplied catalog is read once, as JSON reads it, and its ids are checked
+// on what is sent: an id that reads differently later can't reach the core.
+{
+  const model = "sdk/catalog-vision-model";
+  let reads = 0;
+  const entry = { get id() { reads += 1; return reads === 1 ? model : 42; }, type: "language", tags: ["tool-use", "vision", "file-input"] };
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model, modelCatalog: [entry] });
+  assert.equal(reads, 1, "each entry's id is read once");
+  const result = await runPrompt(agent, [{ type: "image", data: pngData, mimeType: "image/png" }]);
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(fileParts(gateway.state.chatBodies[0]).length, 1, "the model the catalog names takes images");
+  await agent.close();
+  await assert.rejects(createAgent(mockGateway(), { modelCatalog: [{ id: { toJSON: () => 42 } }] }), /needs a string id/);
 }
 
 // Checkpoint/restore round-trips prompt images inside the checkpoint bound:
@@ -1009,9 +1114,11 @@ for (const resize of [false, true]) {
   await agent.close();
 }
 
-// History, not just the current prompt, determines the pixel limit. Crossing
-// twenty images with three seven-image turns withholds all originals at 2000px
-// without losing source bytes or refs during later turns and checkpoint restore.
+// History, not just the current prompt, determines the pixel limit. On an
+// unknown model (conservative 20/2000px cliff), crossing twenty images with
+// three seven-image turns drops only the oldest oversized image (leaving 20
+// kept) without losing source bytes or refs during later turns and checkpoint
+// restore.
 {
   const data = imageHeader("image/jpeg", 3420, 2224).toString("base64");
   const images = Array.from({ length: 21 }, (_, index) => ({ type: "image", data, mimeType: "image/jpeg", sourceRef: `host:history-${String(index + 1).padStart(2, "0")}` }));
@@ -1021,20 +1128,18 @@ for (const resize of [false, true]) {
   const agent = await createAgent(gateway, { model: "sdk/vision-model" });
   let checkpoint14;
   const assertHistoryRecovery = (body) => {
-    assertRecovery(body, refs);
+    assertRecovery(body, [refs[0]], Array.from({ length: 20 }, () => expectedFile));
     const notices = body.prompt
       .filter((message) => message.role === "user" && Array.isArray(message.content))
       .flatMap((message) => message.content)
       .filter((part) => part.type === "text")
       .flatMap((part) => part.text.split("\n"))
       .filter((line) => line.includes("not sent"));
-    assert.equal(notices.length, 21);
-    for (const sourceRef of refs) {
-      const notice = notices.find((line) => line.includes(sourceRef));
-      assert.ok(notice, `missing history recovery notice for ${sourceRef}`);
-      assert.match(notice, /3420x2224/);
-      assert.match(notice, /at most 2000 per side/);
-    }
+    assert.equal(notices.length, 1);
+    const notice = notices[0];
+    assert.ok(notice.includes(refs[0]), `missing history recovery notice for ${refs[0]}`);
+    assert.match(notice, /3420x2224/);
+    assert.match(notice, /at most 2000 per side/);
   };
   const assertRetainedBytes = (checkpoint) => {
     assert.ok(checkpoint.byteLength < 4 * 1024 * 1024);
@@ -1071,6 +1176,23 @@ for (const resize of [false, true]) {
   assert.deepEqual(fileParts(gateway.state.chatBodies[5]), Array.from({ length: 14 }, () => expectedFile));
   assert.equal(gateway.state.chatBodies.length, 6);
   await restored14.close();
+}
+
+// A known provider model without a 20-image dimension cliff (openai/gpt-5)
+// keeps all 21 large (>2000px) images on both native and WASM libfx backends.
+{
+  const data = imageHeader("image/jpeg", 3420, 2224).toString("base64");
+  const images = Array.from({ length: 21 }, (_, index) => ({ type: "image", data, mimeType: "image/jpeg", sourceRef: `host:openai-${String(index + 1).padStart(2, "0")}` }));
+  const expectedFile = { type: "file", mediaType: "image/jpeg", data: { type: "data", data } };
+  const gateway = mockGateway();
+  const agent = await createAgent(gateway, { model: "openai/gpt-5" });
+  for (let turn = 0; turn < 3; turn++) {
+    assert.equal((await runPrompt(agent, images.slice(turn * 7, (turn + 1) * 7))).stopReason, "end_turn");
+  }
+  const body = gateway.state.chatBodies[2];
+  assert.deepEqual(fileParts(body), Array.from({ length: 21 }, () => expectedFile));
+  assert.ok(!JSON.stringify(body.prompt).includes("not sent"));
+  await agent.close();
 }
 
 // Oversized originals in every supported format are withheld with a recoverable
@@ -1235,7 +1357,7 @@ for (const [index, mimeType] of mediaTypes.entries()) {
 }
 
 // A host tool's image reaches a model the catalog lists with vision but not
-// file-input, as it lists the default spacexai/grok-4.7: file-input covers
+// file-input, as it lists spacexai/grok-4.7: file-input covers
 // documents such as PDFs, and image input needs only vision.
 {
   const model = "sdk/vision-only-model";
@@ -1257,6 +1379,85 @@ for (const [index, mimeType] of mediaTypes.entries()) {
   await agent.close();
 }
 
+// A typed tool result is read once, by index, so what is checked is what the
+// model gets: an accessor can answer one way when checked and another way
+// after, and an Array subclass can make its own map() return anything.
+{
+  const model = "sdk/vision-only-model";
+  const modelCatalog = [{ id: model, type: "language", tags: ["tool-use", "vision"] }];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  class Remapped extends Array { map() { return []; } }
+  const result = () => Object.defineProperties({ type: "libfx.tool-result" }, {
+    text: once("text", "first text", 42),
+    images: once("images", Remapped.from([Object.defineProperties({ type: "image" }, {
+      data: once("data", pngData, "later data"),
+      mimeType: once("mimeType", "image/png", ""),
+    })]), []),
+  });
+  const gateway = mockGateway((body, step) => {
+    if (step === 1) return toolResponse("load_image", {});
+  });
+  const agent = await createAgent(gateway, {
+    model,
+    modelCatalog,
+    tools: [{ name: "load_image", description: "Load the host image", inputSchema: { type: "object" }, execute: result }],
+  });
+  assert.equal((await runPrompt(agent, "load the image")).stopReason, "end_turn");
+  const followup = gateway.state.chatBodies[1];
+  assert.ok(JSON.stringify(followup.prompt).includes("first text"), "the model gets the text that was checked");
+  assert.deepEqual(fileParts(followup), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.deepEqual(reads, { text: 1, images: 1, data: 1, mimeType: 1 });
+  await agent.close();
+}
+
+// With an image store, as every durable session has, the typed result is
+// still read once: its images are stored, and the result that names them is
+// built from what was read, not from the tool's object again.
+{
+  const model = "sdk/vision-only-model";
+  const modelCatalog = [{ id: model, type: "language", tags: ["tool-use", "vision"] }];
+  const reads = {};
+  const once = (name, first, later) => ({
+    enumerable: true,
+    get() { reads[name] = (reads[name] ?? 0) + 1; return reads[name] === 1 ? first : later; },
+  });
+  const result = () => Object.defineProperties({ type: "libfx.tool-result" }, {
+    text: once("text", "first text", 42),
+    images: once("images", [Object.defineProperties({ type: "image" }, {
+      data: once("data", pngData, "later data"),
+      mimeType: once("mimeType", "image/png", ""),
+    })], []),
+  });
+  const images = new Map();
+  const persistence = Object.assign(createMemoryPersistence(), {
+    [Symbol.for("libfx.persistenceImages")]: {
+      put: async (name, bytes) => { images.set(name, bytes.slice()); },
+      get: async (name) => images.get(name)?.slice(),
+    },
+  });
+  const gateway = mockGateway((body, step) => {
+    if (step === 1) return toolResponse("load_image", {});
+  });
+  const agent = await createAgent(gateway, {
+    model,
+    modelCatalog,
+    persistence,
+    tools: [{ name: "load_image", description: "Load the host image", inputSchema: { type: "object" }, execute: result }],
+  });
+  assert.equal((await runPrompt(agent, "load the image")).stopReason, "end_turn");
+  const followup = gateway.state.chatBodies[1];
+  assert.ok(JSON.stringify(followup.prompt).includes("first text"), "the model gets the text that was checked");
+  assert.doesNotMatch(JSON.stringify(followup.prompt), /invalid typed tool result/);
+  assert.deepEqual(fileParts(followup), [{ type: "file", mediaType: "image/png", data: { type: "data", data: pngData } }]);
+  assert.equal(images.size, 1, "the image went to the store");
+  assert.deepEqual(reads, { text: 1, images: 1, data: 1, mimeType: 1 });
+  await agent.close();
+}
+
 // Rich host results share the existing data/count/frame limits. Referenced
 // overflow falls back to metadata; no-ref and malformed results remain errors.
 {
@@ -1272,6 +1473,7 @@ for (const [index, mimeType] of mediaTypes.entries()) {
     { images: [image(half), image(half)], error: /tool images exceed the result limit/ },
     { images: [image(quarter), image(quarter)], error: /typed tool result exceeds the result limit/ },
     { images: [image(undefined)], error: /invalid tool image/ },
+    { images: [{ ...image(undefined, "host:long-mime"), mimeType: "x".repeat(129) }], error: /invalid tool image/ },
     ...["", "host\x00bad", "é".repeat(257), "\ud800"].map((sourceRef) => ({ images: [image(undefined, sourceRef)], error: /sourceRef/ })),
     { images: Array.from({ length: 9 }, () => image(undefined, "host:ninth")), error: /invalid typed tool result/ },
   ];

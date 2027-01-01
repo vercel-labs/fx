@@ -29,7 +29,9 @@ pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
 
-    pub const Error = error{ FileNotFound, StoreFailed, OutOfMemory };
+    /// `SessionPersistenceUncertain`: the store's session takes no more
+    /// writes after an earlier one may have landed; only a reopen helps.
+    pub const Error = error{ FileNotFound, StoreFailed, SessionPersistenceUncertain, OutOfMemory };
 
     pub const VTable = struct {
         /// Saves `content` as `name`, replacing any file of that name.
@@ -58,12 +60,15 @@ pub const Kind = enum {
     turn,
     /// An earlier compaction, saved whole when the next one folds it.
     ledger,
+    /// The text one compaction added to a turn still in progress.
+    part,
 
     fn letter(kind: Kind) u8 {
         return switch (kind) {
             .tool => 'T',
             .turn => 'M',
             .ledger => 'L',
+            .part => 'P',
         };
     }
 
@@ -73,6 +78,7 @@ pub const Kind = enum {
             .tool => if (one) "tool call" else "tool calls",
             .turn => if (one) "turn" else "turns",
             .ledger => if (one) "earlier compaction" else "earlier compactions",
+            .part => if (one) "part of a turn" else "parts of a turn",
         };
     }
 };
@@ -97,7 +103,11 @@ const archive_heading = "### ";
 const archive_tool_call_heading = "### Tool call";
 
 pub const search_result_limit = 5;
-pub const max_search_phrases = 3;
+/// How many phrases one search looks for. A model recovering context after
+/// compaction often asks for several facts at once. `search` looks for the
+/// first this many and names the rest in its result. Cost stays bounded by
+/// `max_terms` words in all.
+pub const max_search_phrases = 6;
 pub const max_file_name_bytes = file_prefix.len + 1 + 20 + file_suffix.len;
 
 /// `compacted-T<number>.txt` or `compacted-M<number>.txt` in `buffer`.
@@ -119,6 +129,7 @@ pub fn parseId(text: []const u8) ?Id {
         'T', 't' => .tool,
         'M', 'm' => .turn,
         'L', 'l' => .ledger,
+        'P', 'p' => .part,
         else => return null,
     };
     return .{ .kind = kind, .number = parseNumber(text[1..]) orelse return null };
@@ -152,7 +163,7 @@ pub const max_number: usize = 1 << 30;
 
 /// The highest turn, tool call and ledger numbers saved; zero when there are
 /// none.
-pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0 };
+pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0, parts: usize = 0 };
 
 pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
     var highest: Highest = .{};
@@ -166,6 +177,7 @@ pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
             .turn => highest.turns = @max(highest.turns, id.number),
             .tool => highest.tools = @max(highest.tools, id.number),
             .ledger => highest.ledgers = @max(highest.ledgers, id.number),
+            .part => highest.parts = @max(highest.parts, id.number),
         }
     }
     return highest;
@@ -219,7 +231,7 @@ const Doc = struct {
         return switch (id.kind) {
             .turn => 0,
             .tool => 1,
-            .ledger => 2,
+            .ledger, .part => 2,
         };
     }
 };
@@ -242,13 +254,16 @@ comptime {
 }
 
 /// Searches every saved turn and tool call, and earlier conversation
-/// archives, for `queries` and returns the best `limit` results as text for
-/// the agent. Caller owns the returned text.
-pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit: usize) ![]u8 {
+/// archives, for the first `max_search_phrases` of `queries` and returns the
+/// best `limit` results as text for the agent. The text names any queries
+/// past those, so the agent can search them in another call. Caller owns the
+/// returned text.
+pub fn search(alloc: Allocator, store: Store, all_queries: []const []const u8, limit: usize) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const queries = all_queries[0..@min(all_queries.len, max_search_phrases)];
     const query = try prepareQuery(arena, queries);
     if (query.terms.len == 0) return error.EmptySearch;
 
@@ -256,6 +271,8 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
     for (try store.list(arena)) |name| {
         const id = parseFileName(name);
         if (id == null and !isEarlierArchive(name)) continue;
+        // A part holds text its turn's M<n> holds again once the turn ends.
+        if (id != null and id.?.kind == .part) continue;
         const content = store.read(arena, name, max_file_bytes) catch |err| switch (err) {
             // Removed between listing and opening.
             error.FileNotFound => continue,
@@ -274,7 +291,7 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
     sort_utils.sort(Doc, docs.items, {}, Doc.better);
     var found: usize = 0;
     while (found < @min(limit, docs.items.len) and docs.items[found].score > 0) found += 1;
-    return formatResults(alloc, arena, queries, query, weights, docs.items, found);
+    return formatResults(alloc, arena, queries, all_queries[queries.len..], query, weights, docs.items, found);
 }
 
 /// For each query, how many records hold all of its words, and the first and
@@ -299,7 +316,7 @@ fn writeCoverage(writer: *std.Io.Writer, query: Query, docs: []const Doc) !void 
             span.last = @max(span.last, id.number);
         }
         try writer.writeAll("Every word of ");
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
         var parts: usize = 0;
         for ([_]Kind{ .turn, .tool, .ledger }) |kind| {
             const span = spans.get(kind);
@@ -512,14 +529,23 @@ fn termWeights(arena: Allocator, doc_count: usize, counts: []const u32, terms: u
 }
 
 /// The best `found` of `all`, which is sorted best first, after the coverage
-/// of each query over all of them.
-fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8, query: Query, weights: []const f64, all: []const Doc, found: usize) ![]u8 {
+/// of each query over all of them. `skipped` are queries past
+/// `max_search_phrases`, named first as not searched.
+fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8, skipped: []const []const u8, query: Query, weights: []const f64, all: []const Doc, found: usize) ![]u8 {
     const docs = all[0..found];
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
+    if (skipped.len > 0) {
+        try writer.print("Searched the first {d} of {d} phrases. Not searched: ", .{ queries.len, queries.len + skipped.len });
+        for (skipped, 0..) |text, index| {
+            if (index > 0) try writer.writeAll(", ");
+            try text_utils.writeJsonCompact(std.mem.trim(u8, text, " \t\r\n"), writer);
+        }
+        try writer.writeAll(". Search them in another read_tool_result call.\n");
+    }
     try writer.writeAll("<saved_search query=");
-    try std.json.Stringify.value(queries, .{}, writer);
+    try text_utils.writeJsonCompact(queries, writer);
     try writer.print(" matches=\"{d}\">\n", .{docs.len});
     if (docs.len == 0) try writer.writeAll("(no saved turns or tool calls match)\n") else try writeCoverage(writer, query, all);
     for (docs, 1..) |doc, rank| {
@@ -710,6 +736,25 @@ test "IDs map to one file name each" {
     try testing.expect(parseFileName("compacted-T0.txt") == null);
     try testing.expect(parseFileName("compacted-t1.txt") == null);
     try testing.expect(parseFileName("result-shell-1.txt") == null);
+    try testing.expectEqualStrings("compacted-P12.txt", fileName(&buffer, .{ .kind = .part, .number = 12 }));
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseId("P12").?);
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseId("p12").?);
+    try testing.expectEqual(Id{ .kind = .part, .number = 12 }, parseFileName("compacted-P12.txt").?);
+    try testing.expect(parseId("P0") == null);
+}
+
+test "search leaves out part records, whose text the turn's own record holds once it ends" {
+    const alloc = testing.allocator;
+    var memory: MemoryStore = .{ .alloc = alloc };
+    defer memory.deinit();
+    const store = memory.store();
+    try save(alloc, store, .{ .kind = .part, .number = 1 }, "P1 part of the turn in progress; follows P0\n[T1 shell: flamingo report]\n\n");
+    try save(alloc, store, .{ .kind = .tool, .number = 1 }, "T1 shell: ls\nResult:\nunrelated output\n");
+
+    const found = try search(alloc, store, &.{"flamingo"}, 5);
+    defer alloc.free(found);
+    try testing.expect(std.mem.find(u8, found, "P1") == null);
+    try testing.expect(std.mem.find(u8, found, "flamingo report") == null);
 }
 
 test "words match in any form and order, and rare words count more" {

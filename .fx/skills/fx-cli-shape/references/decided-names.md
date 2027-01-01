@@ -52,8 +52,8 @@ Removed. `fx mcp --profile` fails with exit 2 and names `--global`. `/allowlist 
 |---|---|
 | Settings command | `fx config list\|get\|set\|unset\|schema`; `--global`, `--workspace` (list and get), `--show-origin` |
 | Generic per-run override | `fx ask --config key=value`, with the keys `fx config set` takes |
-| Sound | `sound.turn_end`, `sound.attention_required`, `sound.max` (the older `notifications.*` is read until fx 0.0.18); `/sound on\|off\|max` and `FX_SOUND` are presets for the group |
-| Status line | `status_line.*` (the older `statusLine` is read until fx 0.0.18) |
+| Sound | `sound.turn_end`, `sound.attention_required`, `sound.max` (fx reads the older `notifications.*` forever and renames it at its next save); `/sound on\|off\|max` and `FX_SOUND` are presets for the group |
+| Status line | `status_line.*` (fx reads the older `statusLine` forever and renames it at its next save) |
 | Experiments | `experimental.<name>`; none today |
 | Home | `FX_HOME` (default `~/.fx`) |
 | Test hooks | `FX_TEST_*` |

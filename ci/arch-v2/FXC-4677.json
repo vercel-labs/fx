@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-4677",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "a pull request that edits the runner, the lane check or the ratchet to always pass still fails: the workflow runs them from the base commit, and the ratchet baseline cannot grow",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_run.py", "-k", "BaseRunnerTests"],
+      "passes": true
+    }
+  ]
+}

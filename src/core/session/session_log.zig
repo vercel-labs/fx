@@ -4,7 +4,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const model_provider = @import("../config/model_provider.zig");
 const session = @import("session.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
@@ -16,10 +15,10 @@ const session_replay = @import("session_replay.zig");
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const json_decode = @import("../shared/json_decode.zig");
-const private_file_permissions = std.Io.File.Permissions.fromMode(0o600);
+const json_depth = @import("../shared/json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const Identifier = session_event.Identifier;
 const private_dir_permissions = std.Io.File.Permissions.fromMode(0o700);
 /// Real first events stay under 2 KiB; this leaves room for two maximum-length
 /// workspace paths while keeping listing reads independent of log size.
@@ -43,7 +42,7 @@ pub const ConversationProgress = struct {
             const standalone = switch (event) {
                 .assistant, .context_checkpoint, .interrupted => true,
                 // A note counts no step, as steering does (D93, D94).
-                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => assistant.has_replay,
+                .steering, .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => assistant.has_replay,
                 else => false,
             };
             if (standalone) {
@@ -162,7 +161,7 @@ const ReplayState = struct {
             .interrupted => self.clearPendingToolCalls(),
             .user, .assistant, .steering, .turn_completed => {},
             // Only a v2 session saves a context note or runtime context (D93, D94).
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
         }
         self.last_seq = seq;
         self.turn_open = turn_open;
@@ -177,7 +176,7 @@ fn nextConversationTurnOpen(open: bool, event: session_event.ConversationEvent) 
         .context_checkpoint => open,
         // v1 logs never hold a context note or runtime context; only a v2
         // session saves them (D93, D94). Every v1 reader below refuses both.
-        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => error.InvalidConversationFrame,
+        .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => error.InvalidConversationFrame,
     };
 }
 
@@ -233,6 +232,30 @@ pub fn loadConversationRecoveryCheckpoint(
     };
 }
 
+inline fn failDurableState(err: anytype) @TypeOf(err)!session_codec.DurableSessionState {
+    return @errorCast(failDurableStateDynamic(err));
+}
+
+noinline fn failDurableStateDynamic(err: anyerror) anyerror!session_codec.DurableSessionState {
+    return err;
+}
+
+inline fn failOptDurableState(err: anytype) @TypeOf(err)!?session_codec.DurableSessionState {
+    return @errorCast(failOptDurableStateDynamic(err));
+}
+
+noinline fn failOptDurableStateDynamic(err: anyerror) anyerror!?session_codec.DurableSessionState {
+    return err;
+}
+
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
+}
+
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
+}
+
 fn loadConversationStateIfPresent(
     alloc: Allocator,
     dir: *io_mod.VerifiedDir,
@@ -275,7 +298,7 @@ fn load_conversation_state_at_boundary(
     var metadata = try session_codec.decodeSessionMetadata(alloc, metadata_bytes);
     defer metadata.deinit();
     if (!std.mem.eql(u8, metadata.value.id, expected_session_id)) {
-        return error.InvalidSessionMetadata;
+        return failOptDurableState(error.InvalidSessionMetadata);
     }
     var conversation_seq: u64 = 0;
     var open_work_id: ?[]u8 = null;
@@ -297,7 +320,7 @@ fn load_conversation_state_at_boundary(
             // A cache-sourced replay failure is a cache problem, not a log
             // problem: retry once from the raw log so the cache can never fail
             // a load.
-            debug_trace.logf("session", "history cache replay rejected id={s} err={s}; reading log", .{ expected_session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache replay rejected id={s} err={t}; reading log", .{ expected_session_id, err });
             conversation_seq = 0;
             open_work_id = null;
             frames.verified_cleanup(alloc);
@@ -343,10 +366,10 @@ fn load_conversation_state_at_boundary(
     errdefer mem_utils.free(alloc, model);
     const language = session.ConversationLanguage.fromSlice(
         metadata.value.conversation_language,
-    ) catch return error.InvalidSessionMetadata;
+    ) catch return failOptDurableState(error.InvalidSessionMetadata);
     const provider = metadata.value.provider;
     const effort = types.ReasoningEffort.parse(metadata.value.effort) orelse
-        return error.InvalidSessionMetadata;
+        return failOptDurableState(error.InvalidSessionMetadata);
     return .{
         .id = id,
         .origin_workspace_root = origin,
@@ -395,12 +418,6 @@ pub const ConversationRecoveryBoundary = struct {
     timestamp_ms: i64 = 0,
     turn_open: bool = false,
 };
-
-fn find_conversation_recovery_boundary(alloc: Allocator, dir: *io_mod.VerifiedDir) !ConversationRecoveryBoundary {
-    const scan = try scan_conversation_recovery(alloc, dir);
-    if (scan.complete) return error.SessionRecoveryNotNeeded;
-    return scan.boundary;
-}
 
 const ConversationRecovery = struct {
     boundary: ConversationRecoveryBoundary,
@@ -539,8 +556,8 @@ test "conversation recovery boundary validates prefix and never edits source" {
     for (suffixes) |suffix| {
         const bytes = try std.mem.concat(alloc, u8, &.{ prefix, suffix });
         defer alloc.free(bytes);
-        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = private_file_permissions } });
-        const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+        const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
         try std.testing.expectEqual(prefix.len, boundary.bytes);
         try std.testing.expectEqual(@as(u64, 3), boundary.seq);
         try std.testing.expect(!boundary.turn_open);
@@ -548,10 +565,10 @@ test "conversation recovery boundary validates prefix and never edits source" {
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(bytes, actual);
     }
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = prefix, .flags = .{ .permissions = private_file_permissions } });
-    try std.testing.expectError(error.SessionRecoveryNotNeeded, find_conversation_recovery_boundary(alloc, &dir));
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = "invalid\n", .flags = .{ .permissions = private_file_permissions } });
-    try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, find_conversation_recovery_boundary(alloc, &dir));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = prefix, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+    try std.testing.expectError(error.SessionRecoveryNotNeeded, classify_conversation_recovery(alloc, &dir, ""));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = "invalid\n", .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
+    try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, classify_conversation_recovery(alloc, &dir, ""));
 }
 
 test "conversation recovery rejects checkpoint cuts inside tool batches" {
@@ -570,15 +587,15 @@ test "conversation recovery rejects checkpoint cuts inside tool batches" {
         for ([_][]const u8{ "", "invalid\n" }) |tail| {
             const bytes = try alloc.print("{s}{{\"schema_version\":1,\"seq\":7,\"timestamp_ms\":1,\"event\":{{\"context_checkpoint\":{{\"covers_through_seq\":{d},\"summary\":\"checkpoint\"}}}}}}\n{s}", .{ prefix, coverage, tail });
             defer alloc.free(bytes);
-            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = private_file_permissions } });
+            try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .data = bytes, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) } });
             if (coverage >= 2 and coverage <= 4) {
-                const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+                const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
                 try std.testing.expectEqual(prefix.len, boundary.bytes);
                 try std.testing.expectEqual(@as(u64, 6), boundary.seq);
             } else if (tail.len == 0) {
-                try std.testing.expectError(error.SessionRecoveryNotNeeded, find_conversation_recovery_boundary(alloc, &dir));
+                try std.testing.expectError(error.SessionRecoveryNotNeeded, classify_conversation_recovery(alloc, &dir, ""));
             } else {
-                const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+                const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
                 try std.testing.expectEqual(bytes.len - tail.len, boundary.bytes);
             }
         }
@@ -589,7 +606,7 @@ test "conversation recovery allocation failures do not become corruption" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = private_file_permissions }, .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n" ++
         "{\"schema_version\":1,\"seq\":4,\"timestamp_ms\":1,\"event\":{\"context_checkpoint\":{\"covers_through_seq\":1,\"summary\":\"retained fact\"}}}\n" ++
@@ -597,7 +614,7 @@ test "conversation recovery allocation failures do not become corruption" {
         "{\"schema_version\":1,\"seq\":6,\"timestamp_ms\":1,\"event\":{\"tool_call\":{\"call_id\":\"call1\",\"tool_name\":\"shell\",\"arguments_json\":\"{}\"}}}\ninvalid\n" });
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(alloc: Allocator, source: *io_mod.VerifiedDir) !void {
-            const boundary = try find_conversation_recovery_boundary(alloc, source);
+            const boundary = (try classify_conversation_recovery(alloc, source, "")).boundary;
             try std.testing.expectEqual(@as(u64, 4), boundary.seq);
         }
     }.check, .{&dir});
@@ -608,13 +625,13 @@ test "conversation recovery state preserves allocation errors and contains inval
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_file, .flags = .{ .permissions = private_file_permissions }, .data = "{\"schema_version\":4,\"id\":\"recovery-source\",\"created_at_ms\":1,\"updated_at_ms\":1,\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false,\"title\":null,\"subagent_child\":false}" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = manifest_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = "{\"schema_version\":4,\"id\":\"recovery-source\",\"created_at_ms\":1,\"updated_at_ms\":1,\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false,\"title\":null,\"subagent_child\":false}" });
     const prefix =
         "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"fact\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"saved\"}}}\n" ++
         "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n";
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = private_file_permissions }, .data = prefix ++ "invalid\n" });
-    const boundary = try find_conversation_recovery_boundary(alloc, &dir);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = events_file, .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) }, .data = prefix ++ "invalid\n" });
+    const boundary = (try classify_conversation_recovery(alloc, &dir, "")).boundary;
     try std.testing.expectError(error.SessionRecoveryBoundaryInvalid, load_conversation_recovery_state(alloc, &dir, "wrong-id", boundary));
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(a: Allocator, source: *io_mod.VerifiedDir, cut: ConversationRecoveryBoundary) !void {
@@ -665,16 +682,62 @@ pub fn readConversationMetadataBytes(alloc: Allocator, dir: *io_mod.VerifiedDir)
 }
 
 fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
-        .parse_numbers = false,
-    }) catch |err| switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, bytes);
+    defer scanner.deinit();
+    const first = scanner.next() catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
-    defer parsed.deinit();
-    const object = if (parsed.value == .object) parsed.value.object else return false;
-    const version = object.get("schema_version") orelse return false;
-    return version == .number_string and std.mem.eql(u8, version.number_string, "4");
+    if (first != .object_begin) return false;
+    var schema_version_is_4 = false;
+    while (true) {
+        const key = scanner.nextAlloc(alloc, .alloc_if_needed) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        const key_slice = switch (key) {
+            .object_end => break,
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return false,
+        };
+        defer if (key == .allocated_string) alloc.free(key.allocated_string);
+        if (std.mem.eql(u8, key_slice, "schema_version")) {
+            const next_type = scanner.peekNextTokenType() catch return false;
+            if (next_type == .number) {
+                const val = scanner.nextAlloc(alloc, .alloc_if_needed) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return false,
+                };
+                defer switch (val) {
+                    .allocated_number => |s| alloc.free(s),
+                    else => {},
+                };
+                const num_slice = switch (val) {
+                    .number => |s| s,
+                    .allocated_number => |s| s,
+                    else => return false,
+                };
+                schema_version_is_4 = std.mem.eql(u8, num_slice, "4");
+            } else {
+                schema_version_is_4 = false;
+                scanner.skipValue() catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return false,
+                };
+            }
+        } else {
+            scanner.skipValue() catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+        }
+    }
+    const end = scanner.next() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return end == .end_of_document and schema_version_is_4;
 }
 
 /// One replay frame regardless of origin. Snapshot frames carry their verified
@@ -682,7 +745,6 @@ fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
 const HistoryFrame = struct {
     log_offset: u64,
     log_bytes: u32,
-    line_crc: u32,
     envelope: session_event.ConversationEnvelope,
 
     fn nextOffset(self: HistoryFrame) u64 {
@@ -704,10 +766,6 @@ const HistoryFrameSource = struct {
     buffer: [8192]u8 = undefined,
     reader: ?std.Io.File.Reader = null,
     log_next: u64 = 0,
-    /// Cache-file offset of the last frame served from the snapshot, null when
-    /// the last frame came from the log. The writable scan uses this to mirror
-    /// log truncations into the cache.
-    last_frame_snapshot_file_offset: ?u64 = null,
 
     /// Verifies the snapshot against the already-open log file and prepares a
     /// merged source. Pure log when the cache is absent or invalid.
@@ -720,7 +778,7 @@ const HistoryFrameSource = struct {
     ) !HistoryFrameSource {
         var source = HistoryFrameSource{ .log_file = log_file, .log_length = log_length };
         if (history_snapshot.openAndVerify(alloc, dir, session_id, log_file, log_length) catch |err| blk: {
-            debug_trace.logf("session", "history cache verify failed id={s} err={s}", .{ session_id, @errorName(err) });
+            debug_trace.logf("session", "history cache verify failed id={s} err={t}", .{ session_id, err });
             break :blk null;
         }) |verified| {
             source.verified = verified;
@@ -743,7 +801,6 @@ const HistoryFrameSource = struct {
         self.cursor = undefined;
         self.reader = null;
         self.log_next = 0;
-        self.last_frame_snapshot_file_offset = null;
     }
 
     fn coveredLogBytes(self: *const HistoryFrameSource) u64 {
@@ -777,9 +834,8 @@ const HistoryFrameSource = struct {
     fn reset(self: *HistoryFrameSource) void {
         if (self.verified != null) self.cursor.reset();
         self.reader = null;
-        self.last_frame_snapshot_file_offset = null;
         self.refresh() catch |err| {
-            debug_trace.logf("session", "history source refresh failed err={s}; keeping stale length", .{@errorName(err)});
+            debug_trace.logf("session", "history source refresh failed err={t}; keeping stale length", .{err});
         };
         self.log_next = self.coveredLogBytes();
     }
@@ -791,16 +847,13 @@ const HistoryFrameSource = struct {
             if (self.cursor.index < verified.frames.len) {
                 const meta = verified.frames[self.cursor.index];
                 const envelope = (try self.cursor.next(arena)) orelse return error.InvalidCache;
-                self.last_frame_snapshot_file_offset = meta.file_offset;
                 return .{
                     .log_offset = meta.log_offset,
                     .log_bytes = meta.log_bytes,
-                    .line_crc = meta.line_crc,
                     .envelope = envelope,
                 };
             }
         }
-        self.last_frame_snapshot_file_offset = null;
         return self.nextFromLog(arena);
     }
 
@@ -817,7 +870,6 @@ const HistoryFrameSource = struct {
         return .{
             .log_offset = frame_offset,
             .log_bytes = @intCast(line.bytes.len),
-            .line_crc = std.hash.Crc32.hash(line.bytes),
             .envelope = decoded.value,
         };
     }
@@ -834,7 +886,6 @@ const HistoryFrameSource = struct {
                 return .{
                     .log_offset = meta.log_offset,
                     .log_bytes = meta.log_bytes,
-                    .line_crc = meta.line_crc,
                     .envelope = envelope,
                 };
             }
@@ -844,7 +895,6 @@ const HistoryFrameSource = struct {
         return .{
             .log_offset = log_offset,
             .log_bytes = @intCast(line.bytes.len),
-            .line_crc = std.hash.Crc32.hash(line.bytes),
             .envelope = decoded.value,
         };
     }
@@ -866,7 +916,7 @@ fn replayConversationHistory(
     var turn = ConversationTurnBuilder.init(alloc);
     defer turn.deinit();
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     if (window.checkpoint_offset) |checkpoint_offset| {
         const frame = (try source.readAtLogOffset(frame_arena.allocator(), checkpoint_offset)) orelse return error.InvalidConversationFrame;
         const summary = try alloc.dupe(u8, frame.envelope.event.context_checkpoint.summary);
@@ -875,8 +925,6 @@ fn replayConversationHistory(
             .summary = summary,
             .removed_turn_count = window.prior_turn_count,
             .compaction_count = window.compaction_count,
-            .root_user_messages_complete = false,
-            .permission_feedback_complete = false,
         } });
     }
     if (window.active_user_offset) |user_offset| {
@@ -898,7 +946,7 @@ fn replayConversationHistory(
             .tool_call => |value| try turn.appendToolCall(value),
             .tool_result => |value| try turn.appendToolResult(value),
             .steering => |value| try turn.appendSteering(value.text),
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| {
                 const completed = try turn.finishAssistant(value);
                 checkpoint_turn_open = false;
@@ -990,7 +1038,7 @@ const ConversationHistoryReader = struct {
                     try self.builder.appendSteering(value.text);
                     break :blk null;
                 },
-                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => return error.InvalidConversationFrame,
+                .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
                 .turn_completed => |value| try self.builder.finishAssistant(value),
                 .interrupted => |value| try self.builder.finishInterrupted(value),
                 .context_checkpoint => blk: {
@@ -1019,7 +1067,7 @@ pub fn loadConversationArchive(
     if (readConversationMetadata(alloc, dir) catch null) |metadata| {
         defer metadata.deinit();
         const opened: ?HistoryFrameSource = HistoryFrameSource.open(alloc, dir, metadata.value.id, file, length) catch |err| blk: {
-            debug_trace.logf("session", "history cache archive open failed err={s}; reading log", .{@errorName(err)});
+            debug_trace.logf("session", "history cache archive open failed err={t}; reading log", .{err});
             break :blk null;
         };
         if (opened) |with_cache| {
@@ -1034,7 +1082,7 @@ pub fn loadConversationArchive(
     defer source.deinit(alloc);
     return load_conversation_archive_from_source(alloc, &source, false) catch |err| {
         if (err == error.OutOfMemory or source.verified == null) return err;
-        debug_trace.logf("session", "history cache archive rejected err={s}; reading log", .{@errorName(err)});
+        debug_trace.logf("session", "history cache archive rejected err={t}; reading log", .{err});
         source.verified_cleanup(alloc);
         source.reset();
         return load_conversation_archive_from_source(alloc, &source, false);
@@ -1066,7 +1114,7 @@ fn load_conversation_archive_from_source(
     var raw_turn_count: usize = 0;
     var compaction_count: usize = 0;
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     source.reset();
     while (true) {
         const frame = source.next(frame_arena.allocator()) catch |err| switch (err) {
@@ -1095,7 +1143,7 @@ fn load_conversation_archive_from_source(
                 try builder.appendSteering(value.text);
                 break :blk null;
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             .turn_completed => |value| try builder.finishAssistant(value),
             .interrupted => |value| try builder.finishInterrupted(value),
             .context_checkpoint => |value| blk: {
@@ -1108,8 +1156,6 @@ fn load_conversation_archive_from_source(
                     .summary = try alloc.dupe(u8, value.summary),
                     .removed_turn_count = raw_turn_count,
                     .compaction_count = compaction_count,
-                    .root_user_messages_complete = false,
-                    .permission_feedback_complete = false,
                 } };
             },
         };
@@ -1170,7 +1216,7 @@ const ConversationReplayScan = struct {
                     .coverage = checkpoint.covers_through_seq,
                 };
             },
-            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .model_call => return error.InvalidConversationFrame,
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .sent_rules, .model_call => return error.InvalidConversationFrame,
             else => {},
         }
     }
@@ -1185,7 +1231,7 @@ const ConversationReplayScan = struct {
             window.prior_turn_count = 0;
             source.reset();
             var frame_arena = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(frame_arena);
+            defer mem_utils.deinit_arena_ref(&frame_arena);
             while (true) {
                 const frame = (try source.next(frame_arena.allocator())) orelse break;
                 if (frame.envelope.seq > window.coverage) break;
@@ -1212,7 +1258,7 @@ fn findConversationReplayWindow(
     var scan: ConversationReplayScan = .{};
     source.reset();
     var frame_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(frame_arena);
+    defer mem_utils.deinit_arena_ref(&frame_arena);
     while (true) {
         const frame = source.next(frame_arena.allocator()) catch |err| switch (err) {
             error.TruncatedEventFrame => break,
@@ -1237,6 +1283,9 @@ pub const ConversationTurnBuilder = struct {
     runtime_context: ?[][]u8 = null,
     toolbox_menu: ?types.SavedToolboxMenu = null,
     toolbox_noted: ?types.ToolboxNoted = null,
+    turn_effort: ?types.ReasoningEffort = null,
+    effort_update: ?types.ReasoningEffort = null,
+    sent_rules: ?types.SavedSentRules = null,
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     bridge_calls: std.ArrayList(types.BridgeCallRecord) = .empty,
     /// The call a `cancelled_command` item names: the turn's command that
@@ -1244,6 +1293,9 @@ pub const ConversationTurnBuilder = struct {
     cancelled_command_call_id: ?[]u8 = null,
     /// The wait a `cancelled_wait` item names (D102).
     cancelled_wait: ?CancelledWaitNote = null,
+    /// A `cancel_question` item said the turn's "Cancelled" line asked
+    /// nothing.
+    cancel_asks_nothing: bool = false,
 
     const CancelledWaitNote = struct {
         /// Owned.
@@ -1285,6 +1337,7 @@ pub const ConversationTurnBuilder = struct {
         self.context_notes.deinit(self.alloc);
         if (self.runtime_context) |texts| types.freeRuntimeContext(self.alloc, texts);
         if (self.toolbox_menu) |menu| self.alloc.free(menu.text);
+        if (self.sent_rules) |saved| types.freeSavedSentRules(self.alloc, saved);
         for (self.model_calls.items) |record| types.freeModelCallRecordStrings(self.alloc, record);
         self.model_calls.deinit(self.alloc);
         for (self.bridge_calls.items) |record| types.freeBridgeCallRecordStrings(self.alloc, record);
@@ -1323,6 +1376,20 @@ pub const ConversationTurnBuilder = struct {
         self.cancelled_wait = .{ .call_id = owned_id, .waited_for = owned_names };
     }
 
+    /// Notes that the turn's "Cancelled" line asked nothing
+    /// (`types.CancelQuestion`). One before the turn's user message is left
+    /// out.
+    pub fn noteCancelAskedNothing(self: *ConversationTurnBuilder) void {
+        if (self.user == null) return;
+        self.cancel_asks_nothing = true;
+    }
+
+    /// Takes the noted cancel question.
+    fn takeCancelQuestion(self: *ConversationTurnBuilder) types.CancelQuestion {
+        defer self.cancel_asks_nothing = false;
+        return if (self.cancel_asks_nothing) .none else .ask;
+    }
+
     /// Takes the noted cancelled wait; the caller owns it.
     fn takeCancelledWaitNote(self: *ConversationTurnBuilder) ?CancelledWaitNote {
         const noted = self.cancelled_wait;
@@ -1331,12 +1398,39 @@ pub const ConversationTurnBuilder = struct {
     }
 
     /// Keeps a settled call's record with the turn. A record before the
-    /// turn's user message has no turn to show with and is left out.
+    /// turn's user message has no turn to show with and is left out. Its
+    /// place among the turn's steps and steering is where the log holds it,
+    /// as a steering message's is: the counts it was saved with are the
+    /// saving process's, which a continuation's process counts from its own
+    /// view of the turn (D96).
     pub fn appendModelCall(self: *ConversationTurnBuilder, record: types.ModelCallRecord) !void {
         if (self.user == null) return;
-        const owned = try types.dupeModelCallRecord(self.alloc, record);
+        var owned = try types.dupeModelCallRecord(self.alloc, record);
         errdefer types.freeModelCallRecordStrings(self.alloc, owned);
+        owned.after_tool_step_count = self.steps.items.len;
+        owned.after_steering_count = self.steering.items.len;
         try self.model_calls.append(self.alloc, owned);
+    }
+
+    /// The turn's request went out again as try `try_number`, a send the
+    /// recovery module made on its own after the failure the status line
+    /// named `cause`: the turn's newest turn call, when it failed, shows
+    /// `<cause> · retrying (try N)` in Ctrl+O. The send's own record may
+    /// never have settled, as when fx died with it on the wire, so its
+    /// `resent_as_try` cannot say so. `cause` is borrowed and copied.
+    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32, cause: ?[]const u8) !void {
+        var index = self.model_calls.items.len;
+        while (index > 0) {
+            index -= 1;
+            const record = &self.model_calls.items[index];
+            if (record.purpose != .turn) continue;
+            if (record.outcome != .failed or record.next_try != null) return;
+            const copy = if (cause) |words| try self.alloc.dupe(u8, words) else null;
+            if (record.retry_cause) |old| self.alloc.free(old);
+            record.retry_cause = copy;
+            record.next_try = try_number;
+            return;
+        }
     }
 
     /// Keeps the record of a call a command made through `fx mcp call` with
@@ -1359,7 +1453,9 @@ pub const ConversationTurnBuilder = struct {
             self.context_notes.items.len == 0 and
             self.runtime_context == null and
             self.toolbox_menu == null and
-            self.toolbox_noted == null;
+            self.toolbox_noted == null and
+            self.turn_effort == null and
+            self.sent_rules == null;
     }
 
     pub fn begin(
@@ -1405,15 +1501,17 @@ pub const ConversationTurnBuilder = struct {
         for (self.calls.items) |call| {
             if (std.mem.eql(u8, call.id, value.call_id)) return error.InvalidConversationFrame;
         }
+        const saved = types.savedArguments(value.arguments_json, value.argument_integrity);
         const call = try types.dupeToolCall(self.alloc, .{
             .id = value.call_id,
             .name = value.tool_name,
-            .arguments_json = value.arguments_json,
-            .argument_integrity = value.argument_integrity,
+            .arguments_json = saved.arguments_json,
+            .argument_integrity = saved.argument_integrity,
             .provisional_id = value.provisional_id,
             .provider_result = value.provider_result,
             .final_identity = value.final_identity,
             .provenance = value.provenance,
+            .provenance_known = value.provenance_known,
         });
         errdefer types.freeToolCall(self.alloc, call);
         try self.calls.append(self.alloc, call);
@@ -1467,7 +1565,7 @@ pub const ConversationTurnBuilder = struct {
         errdefer types.freeCommittedFilePresentationLines(self.alloc, owned_rows);
         const owned_call_id = try self.alloc.dupe(u8, lifecycle_id.call_id);
         presentation.review_lines = owned_rows;
-        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = owned_call_id };
+        presentation.lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = owned_call_id };
         return true;
     }
 
@@ -1478,6 +1576,35 @@ pub const ConversationTurnBuilder = struct {
         const result = self.findResult(call_id) orelse return false;
         if (!std.mem.eql(u8, result.tool_name, "subagent")) return false;
         result.subagent_started = true;
+        return true;
+    }
+
+    /// Gives the `read_tool_result` result of `call_id`, already appended in
+    /// this turn, what the saved call it reopened did (D105). Copies
+    /// `record`. False, keeping nothing, when the turn has no such result or
+    /// it already has one.
+    pub fn attachOpenedRecord(self: *ConversationTurnBuilder, call_id: []const u8, record: types.OpenedRecord) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
+        result.opened_record = try types.dupeOpenedRecord(self.alloc, record);
+        return true;
+    }
+
+    pub fn attachDisplayOutput(self: *ConversationTurnBuilder, call_id: []const u8, display_output: []const u8) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (result.status != .failure or result.display_output != null) return false;
+        if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
+        result.display_output = try self.alloc.dupe(u8, display_output);
+        return true;
+    }
+
+    /// Attaches the live view cap of a store-truncated tool result once; a
+    /// duplicate or out-of-range item is refused so the first valid cap wins.
+    pub fn attachViewCap(self: *ConversationTurnBuilder, call_id: []const u8, cap_bytes: usize) bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (!result.truncated or result.view_cap_bytes != null) return false;
+        if (cap_bytes <= result_store.summary_preview_bytes or cap_bytes > result_store.stored_text_max_bytes) return false;
+        result.view_cap_bytes = cap_bytes;
         return true;
     }
 
@@ -1539,15 +1666,22 @@ pub const ConversationTurnBuilder = struct {
         self.pending_assistant = null;
     }
 
-    /// The runtime context a turn captured comes right after its user message,
-    /// once (D94).
-    pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
-        if (self.user == null or self.runtime_context != null or self.steps.items.len != 0 or
-            self.calls.items.len != 0 or self.results.items.len != 0 or self.pending_assistant != null or
-            self.pending_replay != null or self.steering.items.len != 0 or self.context_notes.items.len != 0)
+    /// The effort a turn asked for comes right after its user message, once,
+    /// ahead of its toolbox records and its runtime context (D106).
+    pub fn setTurnEffort(self: *ConversationTurnBuilder, effort: types.ReasoningEffort, update: ?types.ReasoningEffort) !void {
+        if (!self.holdsOnlyTurnStart() or self.turn_effort != null or self.runtime_context != null or
+            self.toolbox_menu != null or self.toolbox_noted != null or self.sent_rules != null)
         {
             return error.InvalidConversationFrame;
         }
+        self.turn_effort = effort;
+        self.effort_update = update;
+    }
+
+    /// The runtime context a turn captured comes right after its user message,
+    /// once (D94).
+    pub fn setRuntimeContext(self: *ConversationTurnBuilder, messages: []const []const u8) !void {
+        if (!self.holdsOnlyTurnStart() or self.runtime_context != null) return error.InvalidConversationFrame;
         if (messages.len == 0) return error.InvalidConversationFrame;
         self.runtime_context = try types.dupeRuntimeContext(self.alloc, messages);
     }
@@ -1557,6 +1691,14 @@ pub const ConversationTurnBuilder = struct {
     pub fn setToolboxMenu(self: *ConversationTurnBuilder, text: []const u8, entries_hash: u64) !void {
         if (!self.holdsOnlyTurnStart() or self.toolbox_menu != null) return error.InvalidConversationFrame;
         self.toolbox_menu = .{ .text = try self.alloc.dupe(u8, text), .entries_hash = entries_hash };
+    }
+
+    /// The rules a turn gathered for the instructions come right after its
+    /// user message, once, after its toolbox records and before its runtime
+    /// context (D93).
+    pub fn setSentRules(self: *ConversationTurnBuilder, value: session_event.ConversationSentRules) !void {
+        if (!self.holdsOnlyTurnStart() or self.sent_rules != null or self.runtime_context != null) return error.InvalidConversationFrame;
+        self.sent_rules = try types.dupeSavedSentRules(self.alloc, value.workspace_root, value.instructions, value.copies, value.compaction_count);
     }
 
     /// What the turn's toolbox change note told comes right after its user
@@ -1598,7 +1740,7 @@ pub const ConversationTurnBuilder = struct {
         completed: session_event.ConversationTurnCompleted,
     ) !session.HistoryTurn {
         if (self.user == null or self.calls.items.len != 0 or self.results.items.len != 0) {
-            return error.InvalidConversationFrame;
+            return failHistoryTurn(error.InvalidConversationFrame);
         }
         const assistant = if (self.pending_assistant) |text|
             text
@@ -1607,6 +1749,7 @@ pub const ConversationTurnBuilder = struct {
         // Only an interrupted turn keeps a cancelled command's or wait's row.
         if (self.takeCancelledCommandNote()) |id| self.alloc.free(id);
         if (self.takeCancelledWaitNote()) |note| note.deinit(self.alloc);
+        _ = self.takeCancelQuestion();
         const execution = try self.takeExecution(
             completed.files,
             completed.turn_summary,
@@ -1629,7 +1772,7 @@ pub const ConversationTurnBuilder = struct {
         value: session_event.ConversationInterruption,
     ) !session.HistoryTurn {
         if (self.user == null or self.results.items.len != 0 or self.calls.items.len > 1) {
-            return error.InvalidConversationFrame;
+            return failHistoryTurn(error.InvalidConversationFrame);
         }
         if (self.calls.items.len == 0) try self.finishStandalone();
         const tool_call = if (self.calls.items.len == 1)
@@ -1660,7 +1803,7 @@ pub const ConversationTurnBuilder = struct {
                     value.command_replay_bytes.?,
                 ) orelse {
                     self.alloc.free(owned_handle);
-                    return error.ConversationSizeOverflow;
+                    return failHistoryTurn(error.ConversationSizeOverflow);
                 },
             } };
         } else null;
@@ -1708,10 +1851,12 @@ pub const ConversationTurnBuilder = struct {
             .cancelled_wait = cancelled_wait,
             .terminal_reason = value.reason,
             .cancellation_origin = value.cancellation_origin,
+            .cancel_question = self.takeCancelQuestion(),
+            .steering_handoff = value.steering_handoff and value.reason == .cancelled and tool_call == null,
         } };
     }
 
-    pub fn takeExecution(
+    fn takeExecution(
         self: *ConversationTurnBuilder,
         files_source: []const types.FileEvidence,
         turn_summary: ?types.TurnSummary,
@@ -1733,6 +1878,12 @@ pub const ConversationTurnBuilder = struct {
         self.toolbox_menu = null;
         const toolbox_noted = self.toolbox_noted;
         self.toolbox_noted = null;
+        const turn_effort = self.turn_effort;
+        self.turn_effort = null;
+        const effort_update = self.effort_update;
+        self.effort_update = null;
+        const sent_rules = self.sent_rules;
+        self.sent_rules = null;
         return .{
             .tool_steps = steps,
             .files = files,
@@ -1741,6 +1892,9 @@ pub const ConversationTurnBuilder = struct {
             .runtime_context = runtime_context,
             .toolbox_menu = toolbox_menu,
             .toolbox_noted = toolbox_noted,
+            .turn_effort = turn_effort,
+            .effort_update = effort_update,
+            .sent_rules = sent_rules,
             .turn_summary = turn_summary,
             .model_calls = model_calls,
             .bridge_calls = bridge_calls,
@@ -1872,6 +2026,36 @@ test "a cancelled command note keeps the row only for the interrupted turn's own
     try std.testing.expectEqualStrings("fx-command-out.log", with_output.interrupted.cancelled_command.?.command_artifact_handle.?);
 }
 
+test "a note that a cancel asked nothing keeps only for the turn it was noted in" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    // A note before the turn's user message is left out.
+    builder.noteCancelAskedNothing();
+    try builder.begin(.{ .text = "go" });
+    const unnoted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, unnoted);
+    try std.testing.expectEqual(types.CancelQuestion.ask, unnoted.interrupted.cancel_question);
+
+    // The turn's own note keeps.
+    try builder.begin(.{ .text = "go again" });
+    builder.noteCancelAskedNothing();
+    const noted = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, noted);
+    try std.testing.expectEqual(types.CancelQuestion.none, noted.interrupted.cancel_question);
+
+    // A turn that finished keeps no note for the next one.
+    try builder.begin(.{ .text = "finish" });
+    builder.noteCancelAskedNothing();
+    try builder.appendAssistant(.{ .text = "done" });
+    const finished = try builder.finishAssistant(.{});
+    defer types.freeHistoryTurn(alloc, finished);
+    try builder.begin(.{ .text = "then stop" });
+    const plain = try builder.finishInterrupted(.{ .reason = .cancelled });
+    defer types.freeHistoryTurn(alloc, plain);
+    try std.testing.expectEqual(types.CancelQuestion.ask, plain.interrupted.cancel_question);
+}
+
 test "review rows attach once, only to a turn's edit with no full-diff source" {
     const alloc = std.testing.allocator;
     var builder = ConversationTurnBuilder.init(alloc);
@@ -1938,6 +2122,21 @@ test "a subagent start marks only the turn's subagent result it names (D101)" {
     const results = turn.assistant.execution.tool_steps[0].tool_results;
     try std.testing.expect(results[0].subagent_started);
     try std.testing.expect(!results[1].subagent_started);
+}
+
+test "a saved tool call nested past the stringify limit loads as malformed JSON" {
+    const alloc = std.testing.allocator;
+    const at_limit = text_utils.repeat("[", json_depth.stringify_max_depth) ++ text_utils.repeat("]", json_depth.stringify_max_depth);
+    const past_limit = text_utils.repeat("[", json_depth.stringify_max_depth + 1) ++ text_utils.repeat("]", json_depth.stringify_max_depth + 1);
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "question" });
+    try builder.appendToolCall(.{ .call_id = "past", .tool_name = "tool", .arguments_json = past_limit });
+    try builder.appendToolCall(.{ .call_id = "limit", .tool_name = "tool", .arguments_json = at_limit });
+    try std.testing.expectEqualStrings("{}", builder.calls.items[0].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, builder.calls.items[0].argument_integrity);
+    try std.testing.expectEqualStrings(at_limit, builder.calls.items[1].arguments_json);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.valid, builder.calls.items[1].argument_integrity);
 }
 
 test "reasoning-only checkpoint coverage and replay count the same completed unit" {
@@ -2063,6 +2262,10 @@ fn dupeConversationToolResult(
         usize,
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
+    const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (value.display_output) |d| try alloc.dupe(u8, d) else null;
+    errdefer if (display_output) |d| alloc.free(d);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2083,6 +2286,9 @@ fn dupeConversationToolResult(
         .command_process_presentation = value.command_process_presentation,
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
+        .opened_record = opened_record,
+        .display_output = display_output,
+        .view_cap_bytes = value.view_cap_bytes,
     };
 }
 
@@ -2105,6 +2311,8 @@ fn freeConversationToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |d| alloc.free(d);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {
@@ -2148,7 +2356,7 @@ fn restoreExecutionResultBodies(
             break :blk result_store.readForReplayManaged(alloc, &capability.*.?, handle, result.stored_output_bytes) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
-                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={s}; marking content unavailable", .{ handle, @errorName(err) });
+                    debug_trace.logf("session", "event=context_result_unavailable handle={s} err={t}; marking content unavailable", .{ handle, err });
                     const unavailable = try alloc.dupe(u8, "Saved tool-result content is unavailable. The complete output could not be restored.");
                     result.truncated = true;
                     break :blk unavailable;
@@ -2218,7 +2426,7 @@ fn externalizeExecutionResults(
                 result.preview = try result_store.previewText(
                     alloc,
                     result.output,
-                    result_store.preview_bytes,
+                    result_store.summary_preview_bytes,
                 );
             }
         }
@@ -2229,8 +2437,6 @@ pub const OpenMode = enum {
     read_only,
     writable,
 };
-
-pub const CommitPosition = session_replay.CommitPosition;
 
 test {
     _ = history_snapshot;
@@ -2391,13 +2597,13 @@ pub const Root = struct {
         alloc: Allocator,
         session_id: []const u8,
     ) !session_codec.DurableSessionState {
-        if (self.sessions == null) return error.SessionNotFound;
+        if (self.sessions == null) return failDurableState(error.SessionNotFound);
         var session_dir = openSessionDir(
             &self.sessions.?,
             session_id,
             .read_only,
         ) catch |err| switch (err) {
-            error.FileNotFound => return error.SessionNotFound,
+            error.FileNotFound => return failDurableState(error.SessionNotFound),
             else => return err,
         };
         defer session_dir.close();
@@ -2405,7 +2611,7 @@ pub const Root = struct {
             alloc,
             &session_dir,
             session_id,
-        )) orelse error.SessionMigrationRequired;
+        )) orelse return failDurableState(error.SessionMigrationRequired);
     }
 
     /// Reads the child identity a legacy session records in its first event,
@@ -2429,11 +2635,20 @@ pub const Root = struct {
             else => return err,
         };
         defer session_dir.close();
-        var log_file = try openManagedFile(&session_dir, events_file, .read_only);
-        defer log_file.close(io_mod.getIo());
-        return session_replay.readSubagentChildIdentityWithin(alloc, log_file, listed_first_event_max_bytes);
+        return loadListedLegacyChildIdentityInDir(&session_dir, alloc);
     }
 };
+
+/// Reads the child identity from an already-verified session directory's
+/// `events.jsonl` without reopening the session directory.
+pub fn loadListedLegacyChildIdentityInDir(
+    session_dir: *io_mod.VerifiedDir,
+    alloc: Allocator,
+) !bool {
+    var log_file = try openManagedFile(session_dir, events_file, .read_only);
+    defer log_file.close(io_mod.getIo());
+    return session_replay.readSubagentChildIdentityWithin(alloc, log_file, listed_first_event_max_bytes);
+}
 
 fn validateLeaf(name: []const u8) !void {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or
@@ -2452,8 +2667,7 @@ fn verifyPrivateDir(dir: std.Io.Dir, mode: OpenMode) !void {
     }
 }
 
-fn verifyManagedFile(file: std.Io.File, mode: OpenMode) !void {
-    const stat = try file.stat(io_mod.getIo());
+fn verifyManagedFileStat(stat: std.Io.File.Stat, mode: OpenMode) !void {
     if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
     if (mode == .writable and stat.permissions.toMode() & 0o777 != 0o600) {
         return error.PrivateStatePermissionsUnsupported;
@@ -2484,19 +2698,30 @@ fn openSessionDir(
 
 /// Opens an existing session file without waiting on a special file such as
 /// a FIFO; non-regular, hard-linked, or linked targets are unsafe.
+fn openManagedFileWithStat(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    mode: std.Io.Dir.OpenFileOptions.Mode,
+) !io_mod.OpenedRegularFile {
+    try validateLeaf(name);
+    var opened = (if (mode == .read_only)
+        io_mod.openPrivateReadOnlyRegularFileWithStat(dir.dir, name, false)
+    else
+        io_mod.openExistingRegularFileWithStat(dir.dir, name, mode)) catch |err| switch (err) {
+        error.DurablePathUnsafe, error.IsDir, error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    errdefer opened.file.close(io_mod.getIo());
+    try verifyManagedFileStat(opened.stat, if (mode == .read_only) .read_only else .writable);
+    return opened;
+}
+
 fn openManagedFile(
     dir: *io_mod.VerifiedDir,
     name: []const u8,
     mode: std.Io.Dir.OpenFileOptions.Mode,
 ) !std.Io.File {
-    try validateLeaf(name);
-    var file = io_mod.openExistingRegularFile(dir.dir, name, mode) catch |err| switch (err) {
-        error.DurablePathUnsafe, error.IsDir, error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
-        else => return err,
-    };
-    errdefer file.close(io_mod.getIo());
-    try verifyManagedFile(file, if (mode == .read_only) .read_only else .writable);
-    return file;
+    return (try openManagedFileWithStat(dir, name, mode)).file;
 }
 
 fn readManagedFileAlloc(
@@ -2505,9 +2730,9 @@ fn readManagedFileAlloc(
     name: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var file = try openManagedFile(dir, name, .read_only);
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_bytes + 1) catch |err| switch (err) {
+    var opened = try openManagedFileWithStat(dir, name, .read_only);
+    defer opened.file.close(io_mod.getIo());
+    return io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => error.InvalidSessionFormat,
         else => err,
     };
@@ -2583,6 +2808,28 @@ test "legacy import file projection cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
 }
 
+test "a call record takes its place among the steps and steering from where the log holds it" {
+    const alloc = std.testing.allocator;
+    var builder = ConversationTurnBuilder.init(alloc);
+    defer builder.deinit();
+    try builder.begin(.{ .text = "request" });
+    // Saved by a process that counted from a later view of the turn.
+    try builder.appendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = 7, .after_steering_count = 3 });
+    for ([_][]const u8{ "call-1", "call-2" }) |id| {
+        try builder.appendToolCall(.{ .call_id = id, .tool_name = "read_file", .arguments_json = "{}" });
+        try builder.appendToolResult(.{ .call_id = id, .tool_name = "read_file", .status = .success, .artifact_ref = "result.txt", .stored_bytes = 0, .completeness = .complete });
+    }
+    try builder.appendSteering("human update");
+    try builder.appendModelCall(.{ .at_ms = 2, .provider = "gateway", .model = "m", .after_tool_step_count = 0, .after_steering_count = 0 });
+    const execution = try builder.takeExecution(&.{}, null);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls.len);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 0), execution.model_calls[0].after_steering_count);
+    try std.testing.expectEqual(@as(usize, 2), execution.model_calls[1].after_tool_step_count);
+    try std.testing.expectEqual(@as(usize, 1), execution.model_calls[1].after_steering_count);
+}
+
 test "legacy steering prefix records retain their original boundary" {
     const alloc = std.testing.allocator;
     for ([_]u8{ 1, 2 }) |schema_version| {
@@ -2640,4 +2887,15 @@ test "takeExecution frees provider replay on allocation failure" {
             try std.testing.expectEqual(@as(usize, 1), execution.files.len);
         }
     }.run, .{standalone_response});
+}
+
+test "isConversationMetadata scans the full JSON document and uses last schema_version" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":4}"));
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":3,\"schema_version\":4}"));
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":{\"nested\":3},\"schema_version\":4}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":3}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":{\"nested\":4}}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"broken\":"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4} junk"));
 }

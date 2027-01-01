@@ -444,16 +444,31 @@ export const scenarios: Scenario[] = [
   }),
   engineScenario({
     name: "u12-one-failing",
-    description: "A server whose process dies at every start: the waiting call fails transport_failed with the first failed start, the server tries again by itself and gives up after its tries in a row, and a later call fails too; another server is untouched",
+    description: "A server whose process dies at every start: the waiting call fails transport_failed with the first failed start, the server tries again by itself and gives up after its tries in a row, and a later call starts it once more and fails with that start; another server is untouched",
     servers: { a: { rules: modern(), flags: ["--exit-at-start", "1"] }, b: { rules: modern() } },
     maxAttempts: 2,
-    script: ["call a echo", "call b echo", "expect b.called.2.result", "expect a.called.1.transport_failed 15000", "expect a.phase.failed 5000", "call a echo", "expect a.called.3.transport_failed 2000"],
+    script: ["call a echo", "call b echo", "expect b.called.2.result", "expect a.called.1.transport_failed 15000", "expect a.phase.failed 5000", "call a echo", "expect a.called.3.transport_failed 2000", "expect a.phase.failed 5000"],
     machines: { a: ["engine", "stdio"], b: [...BASE, "subscription"] },
     check: (lines) =>
       first(
         same([status(lines, "a")?.phase, status(lines, "a")?.last_error], ["failed", "process"], "a's status"),
         same(status(lines, "b")?.phase, "ready", "b's phase"),
-        same(tags(lines).filter((t) => t.startsWith("a.phase")), ["a.phase.connecting", "a.phase.backoff", "a.phase.connecting", "a.phase.failed"], "a's phases"),
+        same(tags(lines).filter((t) => t.startsWith("a.phase")), ["a.phase.connecting", "a.phase.backoff", "a.phase.connecting", "a.phase.failed", "a.phase.connecting", "a.phase.failed"], "a's phases"),
+      ),
+  }),
+  engineScenario({
+    name: "u12-gave-up-comes-back",
+    description: "A server that is down until it gives up, then back: the next call starts it once more, with no reconnect, and is answered, and so is a tool list after it (tests/tla/mcp/Engine.tla Rejoin, GaveUpTakesDemand)",
+    servers: { a: { rules: modern(), flags: ["--fail-starts", "2", "--start-count", "{caseDir}/a.starts"] } },
+    maxAttempts: 2,
+    labFlags: ["--no-listen"],
+    script: ["call a echo", "expect a.called.1.transport_failed 15000", "expect a.phase.failed 5000", "call a echo", "expect a.called.2.result 10000", "tools a", "expect a.tools.ok 5000"],
+    machines: { a: BASE },
+    check: (lines, logs) =>
+      first(
+        same(status(lines, "a")?.phase, "ready", "a's phase"),
+        same(received(logs.a, "server/discover").length, 1, "detections by the process that came back"),
+        same(tags(lines).filter((t) => t.startsWith("a.phase")), ["a.phase.connecting", "a.phase.backoff", "a.phase.connecting", "a.phase.failed", "a.phase.connecting", "a.phase.ready"], "a's phases"),
       ),
   }),
   engineScenario({

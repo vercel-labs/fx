@@ -20,7 +20,7 @@ pub const WaitRequest = struct {
     questions: []const types.QuestionBatchEntry = &.{},
     server_name: ?[]const u8 = null,
 };
-pub const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
+const McpIdentity = struct { call_id: ?[]const u8, server: []const u8, tool: []const u8, transport: ?[]const u8 };
 
 pub const Event = union(enum) {
     turn_start: struct { input: []const u8, resumed: bool },
@@ -45,7 +45,9 @@ pub const Event = union(enum) {
         usage: ?types.ToolUsage = null,
     },
     /// Accepted into the engine's conversation, not a durable-write receipt.
-    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus },
+    /// `output` is what the model reads; `hook_replaced` says a PostToolUse
+    /// hook replaced the tool's own output with it.
+    tool_result: struct { call: types.ToolCall, output: []const u8, status: types.PersistedToolStatus, hook_replaced: bool },
     /// The whole permission evaluation, not necessarily a human wait.
     permission_start: types.ToolCall,
     permission_end: struct { call: types.ToolCall, decision: ?types.ToolPermissionDecision = null, error_name: ?[]const u8 = null },
@@ -104,10 +106,6 @@ pub const Observer = struct {
         self.step_index.store(0, .release);
     }
 
-    pub fn beginModel(self: *Observer, request: provider.RequestData, purpose: ModelPurpose) ModelCall {
-        return self.beginModelForTool(request, purpose, null);
-    }
-
     pub fn beginModelForTool(self: *Observer, request: provider.RequestData, purpose: ModelPurpose, parent_call_id: ?[]const u8) ModelCall {
         return self.beginModelWithSchemas(request, purpose, parent_call_id, null);
     }
@@ -144,9 +142,6 @@ pub const McpCall = struct {
     observer: *Observer,
     id: usize,
     step: usize,
-    pub fn request(self: McpCall, request_id: u64) void {
-        self.observer.sink.emit_fn(self.observer.sink.context, self.step, .{ .mcp_request = .{ .id = self.id, .request_id = request_id } });
-    }
     pub fn engineRequest(self: McpCall, request_id: u64) void {
         self.observer.sink.emit_fn(self.observer.sink.context, self.step, .{ .mcp_request = .{ .id = self.id, .request_id = request_id, .kind = .engine } });
     }
@@ -186,7 +181,7 @@ test "semantic observer model identities are independent of debug IDs and captur
     var observer = Observer{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
     observer.beginStep(1);
     const data = provider.RequestData{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    var call = observer.beginModel(data, .agent);
+    var call = observer.beginModelForTool(data, .agent, null);
     try std.testing.expectEqual(@as(usize, 1), call.id);
     observer.beginStep(2);
     call.output();

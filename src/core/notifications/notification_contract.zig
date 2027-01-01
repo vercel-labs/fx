@@ -28,6 +28,9 @@ pub const Kind = enum {
 pub const Notification = struct {
     kind: Kind,
     cue: Cue = .success,
+    /// Every message the turn a turn-end cue is for answered was a
+    /// monitor's event.
+    monitor_events_only: bool = false,
 };
 
 pub const Provider = struct {

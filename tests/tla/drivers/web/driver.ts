@@ -4,11 +4,11 @@
 // Two sources of hops, both the real code:
 //
 //   - lab.zig runs `fetch` from src/tools/web/http_fetch.zig on DNS answer
-//     sets: a fixed list of edge cases (the DNS64 answers from issue #1184,
+//     sets: a fixed list of edge cases (DNS64 answers,
 //     NAT64 addresses that wrap private ones, the RFC 8215 local-use prefix,
 //     IPv4-compatible and IPv4-mapped forms, answer sets that mix them) and
 //     seeded random sets drawn from a pool that covers every address form.
-//   - The built fx binary (FX_BIN, or zig-out/bin/fx) runs `fx ask` against a
+//   - The built fx binary (FX_TLA_BIN, or zig-out/bin/fx) runs `fx ask` against a
 //     local fake gateway that asks for web_fetch on IP literals. The run goes
 //     through `env -i` and, on macOS, `sandbox-exec` with outbound connections
 //     allowed only to localhost, so an admitted address fails at its dial on
@@ -154,7 +154,7 @@ function abstractAddress(text: string): Address {
 // --- Cases --------------------------------------------------------------------
 
 const FIXED_CASES: string[][] = [
-  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"], // issue #1184
+  ["64:ff9b::40ef:6d41", "64:ff9b::40ef:7b41", "64.239.123.65", "64.239.109.65"], // DNS64 answers
   ["64:ff9b::40ef:7b41"],
   ["64.239.123.65", "64:ff9b::7f00:1"],
   ["64:ff9b::40ef:7b41", "64:ff9b::a9fe:a9fe"],
@@ -223,12 +223,12 @@ const LAB_ROOT = [
   "",
 ].join("\n");
 
-/// Copies src/ into `dir`, applies `edit` to url_policy.zig, and builds lab.zig
+/// Copies src/ into `dir`, applies `edit` to src/mcp/auth/discovery.zig, and builds lab.zig
 /// against the copy. Returns the binary.
 function buildLab(dir: string, edit: (source: string) => string = (source) => source): string {
   const src = join(dir, "src");
   cpSync(join(REPO_ROOT, "src"), src, { recursive: true });
-  const policy = join(src, "tools", "web", "url_policy.zig");
+  const policy = join(src, "mcp", "auth", "discovery.zig");
   writeFileSync(policy, edit(readFileSync(policy, "utf8")));
   writeFileSync(join(src, "fx_web_lab_root.zig"), LAB_ROOT);
   const bin = join(dir, "web-lab");
@@ -434,7 +434,7 @@ async function firstMismatch(observations: Observation[], rule: string, parent: 
   return observations[low - 1] ?? null;
 }
 
-// Planted bugs in isPublicIpv6 (src/tools/web/url_policy.zig), each one
+// Planted bugs in isPublicIpv6 (src/mcp/auth/discovery.zig), each one
 // expression of the fix.
 const PLANTED: Array<{ name: string; target: string; planted: string }> = [
   {
@@ -488,9 +488,11 @@ async function main(): Promise<number> {
     const today = await runTrace(observations, "today", out, "today");
     console.log(`self-check, the model of fx before the change: ${today.verdict} (must be REJECTED)`);
     if (today.verdict !== "REJECTED") return today.verdict === "TOOL_ERROR" ? 2 : 1;
-    const policy = readFileSync(join(REPO_ROOT, "src", "tools", "web", "url_policy.zig"), "utf8");
+    const policy = readFileSync(join(REPO_ROOT, "src", "mcp", "auth", "discovery.zig"), "utf8");
     for (const bug of PLANTED) {
-      if (!policy.includes(bug.target)) fail(2, `self-check: the target for "${bug.name}" is gone from url_policy.zig`);
+      if (!policy.includes(bug.target)) {
+        fail(2, `self-check: the target for "${bug.name}" is gone from src/mcp/auth/discovery.zig`);
+      }
       const dir = join(out, `planted-${bug.name}`);
       mkdirSync(dir, { recursive: true });
       const bin = buildLab(dir, (source) => source.replace(bug.target, bug.planted));

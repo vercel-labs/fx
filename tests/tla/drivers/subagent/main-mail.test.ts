@@ -11,7 +11,7 @@
 //   FX_TLA_MAIL_STRESS=64                      adds a walk with 64 subagents whose reports join one turn, then
 //                                              a turn that lists them all; it logs the list's size and build time
 //   FX_TLA_REPEAT=3                            runs each walk 3 times
-//   FX_BIN=<binary>                            drives another build
+//   FX_TLA_BIN=<binary>                        drives another build
 import { expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -172,7 +172,8 @@ function observe(trace: string): Obs[] {
       observations.push(row({ op: "user" }));
     } else if (name === "queued_prompt_taken" && rest.includes("marked=true")) {
       closedTurn = false;
-      observations.push(row({ op: "next" }));
+      const count = Number(/absorbed=(\d+)/.exec(rest)?.[1] ?? "0");
+      observations.push(row({ op: "next", count }));
     } else if (name === "mail_posted") {
       posts += 1;
       observations.push(row({ op: "post", m: `m${posts}`, joined: rest.includes("delivery=joined") }));
@@ -374,7 +375,9 @@ async function checkTrace(observations: Obs[], dir: string): Promise<{ verdict: 
     `  MaxTurns = ${Math.max(1, turns)}`,
     "  Joins = TRUE",
     "  Commits = FALSE",
+    "  Cooperative = FALSE",
     "  Handoff = FALSE",
+    "  HangUps = FALSE",
     `  Bug = "none"`,
     "INVARIANTS",
     "  NotAllMatched",
@@ -476,6 +479,22 @@ test("the trace check rejects planted changes to a run", async () => {
   const twice = base("after-close-next-turn");
   const at = twice.findIndex((o) => o.op === "next");
   planted["read-twice"] = [...twice.slice(0, at + 1), { op: "take", m: "none", joined: false, count: 1, said: "none" }, ...twice.slice(at + 1)];
+  // Two reports queued while idle: the second is absorbed into the first's turn and taken together.
+  const obs = (o: Partial<Obs> & { op: string }): Obs => ({ m: "none", joined: false, count: 0, said: "none", ...o });
+  const absorbed: Obs[] = [
+    obs({ op: "user" }),
+    obs({ op: "close" }),
+    obs({ op: "finish" }),
+    obs({ op: "post", m: "m1", joined: false }),
+    obs({ op: "post", m: "m2", joined: false }),
+    obs({ op: "next", count: 1 }),
+    obs({ op: "take", count: 1 }),
+    obs({ op: "close" }),
+    obs({ op: "finish" }),
+  ];
+  expect((await checkTrace(absorbed, join(dir, "absorbed"))).verdict).toBe("ACCEPTED");
+  planted["missed-absorption"] = absorbed.map((o) => (o.op === "next" ? { ...o, count: 0 } : o));
+  planted["closed-absorbed-unread"] = absorbed.filter((o) => o.op !== "take");
   for (const [name, observations] of Object.entries(planted)) {
     const { verdict } = await checkTrace(observations, join(dir, name));
     expect(`${name}: ${verdict}`).toBe(`${name}: REJECTED`);

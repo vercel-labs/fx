@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_data = @import("../images/image_data.zig");
 const types = @import("../shared/types.zig");
@@ -19,12 +20,12 @@ pub fn parseRichResult(alloc: Allocator, bytes: []const u8, text_limit: usize, i
     if (text != .string or values != .array) return .{ .failure = try alloc.dupe(u8, "Host tool returned invalid image content") };
     const images = image_data.parseToolImages(alloc, values.array.items) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return .{ .failure = try alloc.print("Host tool image could not be used: {s}", .{@errorName(err)}) },
+        else => return .{ .failure = try fmt_rt.allocPrint(alloc, "Host tool image could not be used: {s}", .{@errorName(err)}) },
     };
     errdefer types.freeToolImages(alloc, images);
     try nameStoredImages(alloc, images, values.array.items);
     const omitted = images.len != values.array.items.len;
-    const source = if (omitted) try alloc.print("[Unsupported tool images were omitted.]\n{s}", .{text.string}) else text.string;
+    const source = if (omitted) try fmt_rt.allocPrint(alloc, "[Unsupported tool images were omitted.]\n{s}", .{text.string}) else text.string;
     defer if (omitted) alloc.free(source);
     const body = @constCast(try tool_result_limits.prepareModelOutput(alloc, "host_tool", source, text_limit));
     return .{ .rich = .{ .text = body, .images = images, .is_error = is_error } };
@@ -42,10 +43,11 @@ fn nameStoredImages(alloc: Allocator, images: []types.ToolImage, values: []const
     var named: usize = 0;
     for (images) |*image| {
         if (image.data.len == 0) continue;
-        const size = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch continue;
+        const decoder = @import("../shared/base64_decode.zig").standard;
+        const size = decoder.calcSizeForSlice(image.data) catch continue;
         const bytes = try alloc.alloc(u8, size);
         defer alloc.free(bytes);
-        std.base64.standard.Decoder.decode(bytes, image.data) catch continue;
+        decoder.decode(bytes, image.data) catch continue;
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         const name = std.fmt.bytesToHex(digest, .lower);
@@ -94,7 +96,7 @@ test "a host tool image is named only when its stored mark is the digest of its 
     const alloc = std.testing.allocator;
     const png = "\x89PNG\r\n\x1a\nhost-tool-shot";
     var encoded: [64]u8 = undefined;
-    const data = std.base64.standard.Encoder.encode(&encoded, png);
+    const data = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&encoded, png);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(png, &digest, .{});
     const name = std.fmt.bytesToHex(digest, .lower);

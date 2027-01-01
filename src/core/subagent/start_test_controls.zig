@@ -27,7 +27,7 @@ const hold_marker = @import("../shared/hold_marker.zig");
 /// How long a message waits for a starting work's turn to begin before it
 /// goes to the child's next turn. A start takes milliseconds; the limit only
 /// keeps the parent's call from waiting on a start that never comes.
-pub const default_wait_limit_ms: u64 = 10_000;
+const default_wait_limit_ms: u64 = 10_000;
 
 var holds = std.atomic.Value(u32).init(0);
 var failed_starts = std.atomic.Value(u32).init(0);
@@ -82,7 +82,7 @@ pub fn leftoverInsertFails(index: usize) bool {
 /// close of the child can land there.
 pub var test_failed_start_ended: if (builtin.is_test) ?*const fn (child_id: []const u8) void else void = if (builtin.is_test) null else {};
 
-/// Called by `Runtime.endUserWork` between the end of a waiting message's
+/// Called by `Runtime.endUserWorkWithDetails` between the end of a waiting message's
 /// failed start and the building of its report.
 pub fn failedStartEnded(child_id: []const u8) void {
     if (comptime build_options.libfx) return;
@@ -119,6 +119,19 @@ pub fn holdStart(child_id: []const u8, cancel: *const std.atomic.Value(bool)) vo
     const deadline = io_mod.milliTimestamp() + end_test_controls.max_hold_ms;
     while (!cancel.load(.seq_cst) and !end_test_controls.pathExists(files.release) and !end_test_controls.pathExists(own_release) and io_mod.milliTimestamp() < deadline) {
         io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+/// Test builds only: an inline test sets it to run code when a message
+/// begins to wait for its child's start, with the host's admission lock held.
+pub var test_start_wait_begins: if (builtin.is_test) ?*const fn (child_id: []const u8) void else void = if (builtin.is_test) null else {};
+
+/// Called by `Runtime.executeManaged` when a message begins to wait for the
+/// start of `child_id`'s work.
+pub fn startWaitBegins(child_id: []const u8) void {
+    if (comptime build_options.libfx) return;
+    if (builtin.is_test) {
+        if (test_start_wait_begins) |hook| hook(child_id);
     }
 }
 

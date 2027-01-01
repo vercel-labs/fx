@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
@@ -62,6 +62,11 @@ const listChangeReleasePath = process.env.FX_MCP_LIST_CHANGE_RELEASE_PATH;
 // test can act while a call is out and then let it end.
 const callReleasePath = process.env.FX_MCP_CALL_RELEASE_PATH;
 const callStartedPath = process.env.FX_MCP_CALL_STARTED_PATH;
+// FX_MCP_FOREVER_STARTED_PATH gets a line when a progress_forever call starts.
+const foreverStartedPath = process.env.FX_MCP_FOREVER_STARTED_PATH;
+// FX_MCP_FOREVER_GATE_PATH: a progress_forever call sends no progress until this file exists.
+const foreverGatePath = process.env.FX_MCP_FOREVER_GATE_PATH;
+const foreverCalls = new Map();
 // A held call ends with its input: fx closing a stopped server's input must
 // still let the process exit.
 const heldCalls = new Set();
@@ -99,7 +104,14 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: the test polls for the file and reads it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
 // Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
 if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
@@ -130,6 +142,45 @@ function writeEscapedKeys(line) {
     line = line.replaceAll(`"${key}":`, `"${escaped}":`);
   }
   return line;
+}
+
+// structured_copy_line: a result whose text repeats its structuredContent as JSON with other spacing, as the MCP spec
+// asks, on one stdout line FX_MCP_LINE_BYTES long or one byte shorter, so a test can put a result right under fx's
+// line limit.
+function structuredCopyLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: `{ "blob": "${blob}" }` }],
+      structuredContent: { blob },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
+}
+
+// structured_only_line: a result with only structuredContent, no text copy, on one stdout line FX_MCP_LINE_BYTES long
+// or one byte shorter, so a test can put structured data right under fx's line limit.
+function structuredOnlyLine(id) {
+  const reply = (blob) => ({ jsonrpc: "2.0", id, result: { resultType: "complete", content: [], structuredContent: { blob } } });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("s".repeat(Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes));
+}
+
+function structuredSummaryLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: "Summary: structured payload attached." }],
+      structuredContent: { head: "STRUCT_HEAD", blob, tail: "STRUCT_TAIL" },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("s".repeat(Math.max(0, Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes)));
 }
 
 function send(message) {
@@ -260,6 +311,13 @@ function sendDiscoverResponse(response) {
 function handle(message) {
   log(message);
   if (message.method === "notifications/cancelled") {
+    const foreverTimer = foreverCalls.get(message.params?.requestId);
+    if (foreverTimer) {
+      clearInterval(foreverTimer);
+      heldCalls.delete(foreverTimer);
+      foreverCalls.delete(message.params.requestId);
+      return;
+    }
     if (stalledRequestIds.delete(message.params?.requestId)) return;
     if (message.params?.requestId === subscriptionRequestId) {
       send({
@@ -329,7 +387,8 @@ function handle(message) {
               }
             : {}),
         },
-        instructions: "Use the modern echo tool.",
+        // FX_MCP_NO_INSTRUCTIONS=1 leaves the instructions out of the initialize result.
+        ...(process.env.FX_MCP_NO_INSTRUCTIONS === "1" ? {} : { instructions: "Use the modern echo tool." }),
       },
     };
     if (
@@ -780,6 +839,18 @@ function handle(message) {
       });
       return;
     }
+    if (mode === "structured_copy_line") {
+      send(structuredCopyLine(message.id));
+      return;
+    }
+    if (mode === "structured_only_line") {
+      send(structuredOnlyLine(message.id));
+      return;
+    }
+    if (mode === "structured_summary_line") {
+      send(structuredSummaryLine(message.id));
+      return;
+    }
     if (mode === "wrapped_text") {
       // A tool that returns text, answered as FastMCP servers such as
       // DeepWiki do: the text, and the same text wrapped as `result`.
@@ -815,6 +886,25 @@ function handle(message) {
     ) {
       writeFileSync(crashMarkerPath, String(process.pid));
       process.exit(42);
+    }
+    // progress_forever: a progress notification every 2 ms, and no answer. The call ends only when the client
+    // cancels it or the process ends, so progress keeps arriving until the ask's teardown cancels the call.
+    if (mode === "progress_forever") {
+      const progressToken = message.params?._meta?.progressToken;
+      if (foreverStartedPath) appendFileSync(foreverStartedPath, `${process.pid}\n`);
+      let progress = 0;
+      const timer = setInterval(() => {
+        if (foreverGatePath && !existsSync(foreverGatePath)) return;
+        progress += 1;
+        send({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { progressToken, progress, message: "MCP fixture still working" },
+        });
+      }, 2);
+      foreverCalls.set(message.id, timer);
+      heldCalls.add(timer);
+      return;
     }
     if (mode === "progress") {
       send({

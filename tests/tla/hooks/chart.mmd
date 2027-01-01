@@ -1,0 +1,37 @@
+%% FolderTrust.tla, for one repo hook file (.fx/hooks.json) on one surface.
+%% Left out: the person's own hook file (it needs only its approval, not the
+%% folder), the other surfaces (each follows the same rule), and a trust step
+%% that the person never confirms.
+%% Rule breaks (planted bugs, from folder-trust-mutation-*.cfg):
+%%   NoRepoHookInUntrustedFolder: a surface that skips the check starts a hook
+%%     in a folder nobody trusted (skip-surface), or a check only at load starts
+%%     a hook after untrust (check-at-load).
+%%   NoHookFromChangedFile: a check that does not compare the snapshot starts
+%%     the old hook after the person approved the new file (approve-now).
+%%   ChangedGuardDenies: a changed guard counts as one that waits, so the
+%%     action it guards goes ahead (changed-passes).
+stateDiagram-v2
+    [*] --> Waiting: fx opens a folder with hooks
+    Waiting: Hooks wait for trust (notice - run /trust)
+    Listed: /trust lists each hook file and its hooks
+    Running: Hooks run
+    Held: Hook file changed - its hooks do not run, and the actions they guard are denied (notice)
+    Stale: The file changed again - fx still holds the old hooks
+
+    Waiting --> Listed: you run /trust
+    Listed --> Running: you answer /trust yes
+    Listed --> Waiting: the file changes before you answer (refused - review again)
+    Running --> Held: someone edits the hook file (git pull, editor, agent)
+    Held --> Listed: you run /trust
+    Running --> Waiting: you run fx hook untrust
+    Held --> Stale: you trust the new file in another fx, before this one refreshes
+    Stale --> Running: the next turn reloads the file
+
+    Waiting --> BreakSkip: a surface starts the hook with no check
+    BreakSkip: RULE BROKEN NoRepoHookInUntrustedFolder (skip-surface)
+    Running --> BreakLoadOnly: you untrust, and the hook starts on its load-time answer
+    BreakLoadOnly: RULE BROKEN NoRepoHookInUntrustedFolder (check-at-load)
+    Stale --> BreakStale: the old hook starts because the new file is approved
+    BreakStale: RULE BROKEN NoHookFromChangedFile (approve-now)
+    Held --> BreakPass: the guarded action goes ahead as if the hook waited for trust
+    BreakPass: RULE BROKEN ChangedGuardDenies (changed-passes)

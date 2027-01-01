@@ -14,17 +14,22 @@ by CI with jq; this script fails only when the run itself fails.
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import secrets
-import signal
 import statistics
 import subprocess
 import threading
 import time
+
+FIRST_FRAME_SPEC = importlib.util.spec_from_file_location("first_frame", Path(__file__).with_name("first_frame.py"))
+assert FIRST_FRAME_SPEC is not None and FIRST_FRAME_SPEC.loader is not None
+first_frame = importlib.util.module_from_spec(FIRST_FRAME_SPEC)
+FIRST_FRAME_SPEC.loader.exec_module(first_frame)
 
 ALIASES = 400
 FUNCTIONS = 300
@@ -102,6 +107,30 @@ def check_bridge_coverage(coverage, calls):
     )
 
 
+def _parse_plain_shell_result(value):
+    if not value.startswith("state="):
+        return None
+    head, sep, body = value.partition("\noutput:\n")
+    if head.endswith("\n") or (sep and not body):
+        return None
+    line1 = head.split("\n", 1)[0]
+    parsed = {"output_delta": body if sep else ""}
+    for token in line1.split(" "):
+        if "=" not in token:
+            continue
+        key, raw = token.split("=", 1)
+        if key in ("state", "session_id", "backend", "persistence", "error"):
+            parsed[key] = raw
+        elif key in ("exit_code", "signal", "duration_ms", "running_ms", "quiet_ms", "accepted_bytes"):
+            try:
+                parsed[key] = int(raw, 10)
+            except ValueError:
+                return None
+        elif key == "handle":
+            parsed["full_output_handle"] = raw
+    return parsed if "state" in parsed else None
+
+
 def tool_result(body, call_id):
     """Decode the shell result for call_id from a fixture request body."""
     try:
@@ -112,7 +141,10 @@ def tool_result(body, call_id):
             for part in message.get("content", []):
                 if part.get("type") == "tool-result" and part.get("toolCallId") == call_id:
                     value = part.get("output", {}).get("value")
-                    return json.loads(value) if isinstance(value, str) else value
+                    if isinstance(value, str):
+                        plain = _parse_plain_shell_result(value)
+                        return plain if plain is not None else json.loads(value)
+                    return value
     except (AttributeError, TypeError, ValueError):
         return None
     return None
@@ -143,8 +175,12 @@ def main():
     args = parser.parse_args()
     if args.calls < 1:
         parser.error("--calls must be at least 1")
-    if args.rc_delay < 0:
-        parser.error("--rc-delay must not be negative")
+    if not (math.isfinite(args.rc_delay) and args.rc_delay >= 0):
+        parser.error("--rc-delay must be a finite number of seconds, 0 or more")
+    if args.timeout < 1:
+        parser.error("--timeout must be at least 1 second")
+    if os.path.lexists(args.output):
+        parser.error(f"--output {args.output} already exists; name a folder that does not exist yet")
     binary = str(Path(args.binary).resolve())
     binary_sha256 = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
     root = Path(args.output).resolve()
@@ -158,6 +194,8 @@ def main():
     (workspace / "src").mkdir()
     rc_log = home / "rc-loads.log"
 
+    # Handler threads write these; main reads them once fx has exited.
+    lock = threading.Lock()
     arrivals = []
     results = []
     rc_loads_after_ls = None
@@ -185,12 +223,13 @@ def main():
             nonlocal rc_loads_after_ls
             arrival = time.monotonic()
             body = self.rfile.read(int(self.headers["Content-Length"]))
-            index = len(arrivals)
-            arrivals.append(arrival)
-            if index > 0:
-                results.append(tool_result(body, f"shell_{index}"))
-            if index == args.calls:
-                rc_loads_after_ls = line_count(rc_log)
+            with lock:
+                index = len(arrivals)
+                arrivals.append(arrival)
+                if index > 0:
+                    results.append(tool_result(body, f"shell_{index}"))
+                if index == args.calls:
+                    rc_loads_after_ls = line_count(rc_log)
             if index <= args.calls:
                 command = "ls" if index < args.calls else "printenv PATH"
                 request = {"action": "run", "command": command, "yield_time_ms": 30000}
@@ -202,38 +241,55 @@ def main():
             events.append({"type": "finish", "finishReason": {"unified": reason, "raw": reason}, "usage": {"inputTokens": {"total": 3}, "outputTokens": {"total": 5}}})
             self.reply(("".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n").encode(), "text/event-stream")
 
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+        def server_bind(self):
+            # Skip HTTPServer.server_bind's socket.getfqdn() reverse-DNS lookup on
+            # 127.0.0.1, which can stall and open a persistent resolver fd on macOS.
+            super(http.server.HTTPServer, self).server_bind()
+            self.server_name, self.server_port = self.server_address[:2]
+
+    server = LoopbackHTTPServer(("127.0.0.1", 0), Handler)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("FX_", "OPENAI_", "GROK_", "XAI_", "AI_GATEWAY_", "VERCEL_"))}
     # These would redirect or add startup files outside the isolated HOME.
     for key in ("ZDOTDIR", "BASH_ENV", "ENV"):
         env.pop(key, None)
     base_url = f"http://127.0.0.1:{server.server_port}"
-    env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
+    env.update(HOME=str(home), AI_GATEWAY_API_KEY="fixture-key", FX_SOUND="0", FX_GATEWAY_BASE_URL=base_url, FX_TEST_GATEWAY_CHAT_URL=base_url + "/chat", FX_TEST_GATEWAY_MODELS_URL=base_url + "/coding-agent/v1/models", FX_MODEL="openai/gpt-5.5", FX_MAX_AGENT_STEPS="0")
     trace_log = root / "fx-trace.log"
     if args.with_mcp:
         env.update(FX_TRACE_LOG=str(trace_log), FX_TRACE_SCOPES=TRACE_SCOPES)
 
     timed_out = False
-    with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
-        started = time.monotonic()
-        proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "--no-save", "Run the scripted shell commands until the fixture finishes."], cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
-        try:
-            code = proc.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
-            code = proc.wait()
-        finished = time.monotonic()
-    server.shutdown()
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
+    proc = None
+    try:
+        with (root / "stdout.json").open("w") as out, (root / "stderr.log").open("w") as err:
+            started = time.monotonic()
+            proc = subprocess.Popen([binary, "ask", "--json", "--yolo", "--no-save", "Run the scripted shell commands until the fixture finishes."], cwd=workspace, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
+            try:
+                code = proc.wait(timeout=args.timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                first_frame.kill_process_group(proc)
+                code = proc.wait()
+            finished = time.monotonic()
+    finally:
+        if proc is not None:
+            first_frame.stop_process_group(proc)
+        server.shutdown()
+        serving.join()
+        server.server_close()
+    with lock:
+        arrived, shell_results, rc_loads = list(arrivals), list(results), rc_loads_after_ls
 
     try:
         result = json.loads((root / "stdout.json").read_text())
     except json.JSONDecodeError:
         result = {}
     calls = result.get("tool_calls", [])
-    ls_results = results[: args.calls]
-    probe = results[args.calls] if len(results) > args.calls else None
+    ls_results = shell_results[: args.calls]
+    probe = shell_results[args.calls] if len(shell_results) > args.calls else None
     ls_failures = sum(1 for item in ls_results if not (isinstance(item, dict) and item.get("state") == "completed" and item.get("exit_code") == 0))
     ls_failures += args.calls - len(ls_results)
     marker_present = isinstance(probe, dict) and probe.get("exit_code") == 0 and marker_dir in str(probe.get("output_delta", ""))
@@ -252,7 +308,7 @@ def main():
     completed = (
         not timed_out
         and code == 0
-        and len(arrivals) == args.calls + 2
+        and len(arrived) == args.calls + 2
         and result.get("final_output") == FINAL_TEXT
         and ls_failures == 0
         and marker_present
@@ -261,7 +317,7 @@ def main():
     )
 
     kinds = sorted({line.split(" ", 1)[0] for line in rc_log.read_text().splitlines()}) if rc_log.exists() else []
-    per_call = [(arrivals[i] - arrivals[i - 1]) * 1000 for i in range(1, min(len(arrivals), args.calls + 1))]
+    per_call = [(arrived[i] - arrived[i - 1]) * 1000 for i in range(1, min(len(arrived), args.calls + 1))]
     report = {
         "binary": binary,
         "binary_sha256": binary_sha256,
@@ -274,16 +330,16 @@ def main():
         "code": code,
         "timed_out": timed_out,
         "completed": completed,
-        "requests": len(arrivals),
-        "rc_loads": rc_loads_after_ls,
+        "requests": len(arrived),
+        "rc_loads": rc_loads,
         "rc_loads_total": line_count(rc_log),
         "ls_failures": ls_failures,
         "path_marker": marker_dir,
         "path_marker_present": marker_present,
         "total_ms": round((finished - started) * 1000, 3),
-        "first_request_ms": round((arrivals[0] - started) * 1000, 3) if arrivals else None,
+        "first_request_ms": round((arrived[0] - started) * 1000, 3) if arrived else None,
         "per_call_ms": summarize(per_call),
-        "path_probe_ms": round((arrivals[args.calls + 1] - arrivals[args.calls]) * 1000, 3) if len(arrivals) > args.calls + 1 else None,
+        "path_probe_ms": round((arrived[args.calls + 1] - arrived[args.calls]) * 1000, 3) if len(arrived) > args.calls + 1 else None,
     }
     if args.with_mcp:
         report["expected_bridge_registrations"] = expected_calls

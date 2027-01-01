@@ -112,7 +112,7 @@ Close(p) ==
 \* what another process stored as soon as it redraws for any reason.
 Redraw(p) == [shown EXCEPT ![p] = IF open[p] THEN ViewOf(cache, ident[p], now) ELSE shown[p]]
 
-\* r while the dashboard is open. Starting a fetch redraws.
+\* Ctrl+R while the dashboard is open. Starting a fetch redraws.
 Manual(p) ==
     /\ open[p]
     /\ FloorClear(p)

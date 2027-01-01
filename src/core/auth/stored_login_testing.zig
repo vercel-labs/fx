@@ -3,6 +3,7 @@
 //! developer's own login.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const oauth_session = @import("oauth_session.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,17 +27,14 @@ pub const StoredLoginHome = struct {
     }
 
     /// Saves a login for `team` that expires at `expires_at_ms`, as another fx
-    /// process's refresh or sign-in would.
+    /// process's refresh or sign-in would: in the login store, beside other
+    /// teams' logins. The old one-login record stays an older fx's.
     pub fn store(self: *StoredLoginHome, token: []const u8, team: []const u8, expires_at_ms: i64) !void {
         var buf: [512]u8 = undefined;
         const json = try std.mem.print(&buf, "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
             "\"access_token\":\"{s}\",\"refresh_token\":\"refresh\",\"expires_at_ms\":{d}," ++
             "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"{s}\"}}", .{ token, expires_at_ms, team });
-        try self.tmp.dir.writeFile(io_mod.getIo(), .{
-            .sub_path = ".fx/auth.json",
-            .data = json,
-            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
-        });
+        try oauth_session.seedLoginForTest(self.alloc, null, json);
     }
 
     pub fn deinit(self: *StoredLoginHome) void {

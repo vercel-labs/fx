@@ -10,24 +10,40 @@ pub const dim_open = "\x1b[2m";
 pub const dim_close = "\x1b[22m";
 pub const underline_open = "\x1b[4m";
 pub const underline_close = "\x1b[24m";
-pub var task_completed_open: []const u8 = shared_theme.fx_dark.task_completed_open;
-pub var task_completed_close: []const u8 = "\x1b[39m";
 pub const strike_open = "\x1b[9m";
 pub const strike_close = "\x1b[29m";
-pub var inline_code_open: []const u8 = shared_theme.fx_dark.inline_code_open;
-pub var inline_code_close: []const u8 = "\x1b[39m";
 
-pub fn setInlineCodeTheme(light: bool) void {
-    applyTheme(shared_theme.builtin(light));
+pub fn inlineCodeMark() Mark {
+    const open = shared_theme.current().inline_code_open;
+    return .{ .open = open, .close = shared_theme.closingFor(open) };
 }
 
-pub fn applyTheme(theme: shared_theme.Theme) void {
-    inline_code_open = theme.inline_code_open;
-    task_completed_open = theme.task_completed_open;
-    // Themed slots may carry bold/italic/background; the close must reset
-    // everything the open sets or attributes bleed into following text.
-    inline_code_close = shared_theme.closingFor(theme.inline_code_open);
-    task_completed_close = shared_theme.closingFor(theme.task_completed_open);
+pub fn taskCompletedMark() Mark {
+    const open = shared_theme.current().task_completed_open;
+    return .{ .open = open, .close = shared_theme.closingFor(open) };
+}
+
+/// How a markdown structure part looks when the theme leaves its color
+/// (`heading`, `quote`, `list_marker`, `rule`) empty, as the builtins do.
+const Unthemed = enum { dim, plain };
+
+const Mark = struct { open: []const u8, close: []const u8 };
+
+/// The open and close for a markdown structure color from the active theme,
+/// or the historical look when the theme leaves it empty.
+pub fn mark(open: []const u8, unthemed: Unthemed) Mark {
+    if (open.len != 0) return .{ .open = open, .close = shared_theme.closingFor(open) };
+    return switch (unthemed) {
+        .dim => .{ .open = dim_open, .close = dim_close },
+        .plain => .{ .open = "", .close = "" },
+    };
+}
+
+pub fn writeMarked(alloc: Allocator, out: *std.ArrayList(u8), open: []const u8, bytes: []const u8, unthemed: Unthemed) !void {
+    const m = mark(open, unthemed);
+    try out.appendSlice(alloc, m.open);
+    try out.appendSlice(alloc, bytes);
+    try out.appendSlice(alloc, m.close);
 }
 
 // Keeps table intersections aligned with row separators.
@@ -51,8 +67,9 @@ pub fn writeDim(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !v
 }
 
 pub fn writeHorizontalRule(alloc: Allocator, out: *std.ArrayList(u8)) !void {
-    try out.appendSlice(alloc, dim_open);
+    const m = mark(shared_theme.current().rule_open, .dim);
+    try out.appendSlice(alloc, m.open);
     var i: usize = 0;
     while (i < horizontal_rule_width) : (i += 1) try out.appendSlice(alloc, table_horiz);
-    try out.appendSlice(alloc, dim_close);
+    try out.appendSlice(alloc, m.close);
 }

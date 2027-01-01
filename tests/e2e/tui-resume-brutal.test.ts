@@ -9,6 +9,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -25,6 +26,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -45,6 +47,7 @@ type Config = {
 
 type Metrics = {
   coldProcessOpenMs?: number;
+  coldCatalogLoadMs?: number;
   open: number[];
   scope: number[];
   page: number[];
@@ -198,7 +201,7 @@ function historyBatch(batch: number, config: Config): Response {
       toolName: "read_file",
       input: {
         path: "resume-tool-payload.txt",
-        line_start: (tool * 73) % 600,
+        start_line: (tool * 73) % 600,
         line_count: 200,
       },
     });
@@ -232,7 +235,7 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -274,8 +277,8 @@ async function seedRealSession(paths: Paths, config: Config): Promise<IndexedSum
   return {
     id: sessionIds[0]!,
     created_at_ms: lines[0].ts,
-    // The listing's time is the newest turn or item line, not `closed` (D104).
-    updated_at_ms: lines.findLast((line) => ["turn_started", "item", "turn_committed", "turn_interrupted"].includes(line.kind)).ts,
+    // The listing's time is the newest message, not a turn line, a tool line or `closed` (D110).
+    updated_at_ms: lines.findLast((line) => line.kind === "item" && ["user", "assistant", "steering"].includes(line.type)).ts,
     workspace_root: created.workspace,
     origin_workspace_root: created.workspace,
     conversation_language: "en",
@@ -385,11 +388,21 @@ async function waitForMenu(
   marker: string,
   scope: "Current workspace" | "All workspaces",
 ): Promise<string> {
-  const visibleMarker = marker.slice(-7);
+  const visibleMarker = marker.slice(0, 15);
   return session.waitForPane((pane) => {
     const plain = stripAnsi(pane);
     return plain.includes(visibleMarker) && plain.includes(`[${scope}]`) && menuCount(plain) > 0;
   }, TIMEOUT * 4);
+}
+
+/// Waits until `text` is in the pane's scrollback. A resumed history fills
+/// scrollback behind the live view a slice a frame, after the live view shows.
+async function waitForScrollback(session: TmuxSession, text: string, timeout: number): Promise<void> {
+  const deadline = Date.now() + timeout;
+  while (!(await session.captureFullScrollback()).includes(text)) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${text} in scrollback`);
+    await Bun.sleep(50);
+  }
 }
 
 async function time(
@@ -406,13 +419,14 @@ async function time(
 function processStats(pid: number): { rssKib: number; threads: number; fileDescriptors: number } {
   const rssKib = Number(execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim());
   const threads = platform() === "darwin"
-    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("ps", ["-M", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/task`).length;
   const fileDescriptors = platform() === "darwin"
-    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8" })
+    ? execFileSync("/usr/sbin/lsof", ["-p", String(pid)], { encoding: "utf8", timeout: 10_000 })
       .trim().split("\n").length - 1
     : readdirSync(`/proc/${pid}/fd`).length;
   return { rssKib, threads, fileDescriptors };
@@ -429,12 +443,37 @@ async function loadNextPage(session: TmuxSession, metrics: Metrics): Promise<voi
   );
 }
 
+function parseColdCatalogTrace(tracePath: string, totalSessions: number): {
+  reused: number;
+  read: number;
+  skippedInvalid: number;
+  elapsedUs: number;
+} {
+  const trace = readFileSync(tracePath, "utf8");
+  const cacheMatch = trace.match(/session catalog cache reused=(\d+) read=(\d+) skipped_invalid=(\d+)/);
+  const loadedMatch = trace.match(
+    new RegExp(`session picker catalog loaded sessions=${totalSessions} elapsed_us=(\\d+)`),
+  );
+  if (!cacheMatch || !loadedMatch) {
+    throw new Error(
+      `Expected cold catalog trace lines for ${totalSessions} sessions in ${tracePath}; got:\n${trace}`,
+    );
+  }
+  return {
+    reused: Number(cacheMatch[1]),
+    read: Number(cacheMatch[2]),
+    skippedInvalid: Number(cacheMatch[3]),
+    elapsedUs: Number(loadedMatch[1]),
+  };
+}
+
 async function thrash(
   session: TmuxSession,
   config: Config,
   metrics: Metrics,
-  pid: number,
+  paths: Paths,
   coldStarted: number,
+  afterColdOpen: () => number,
 ): Promise<void> {
   const sizes = [
     [60, 12],
@@ -442,6 +481,7 @@ async function thrash(
     [80, 24],
     [112, 32],
   ] as const;
+  let pid: number | undefined;
   for (let cycle = 0; cycle < config.cycles; cycle += 1) {
     await time(
       metrics.open,
@@ -450,15 +490,27 @@ async function thrash(
     );
     if (cycle === 0) {
       metrics.coldProcessOpenMs = performance.now() - coldStarted;
-      expect(metrics.coldProcessOpenMs).toBeLessThan(2_000);
+      // End-to-end wall-clock alarm includes TmuxSession.create subprocesses;
+      // fx's own 2_000 ms cold catalog load budget is asserted from paths.trace below.
+      expect(metrics.coldProcessOpenMs).toBeLessThan(10_000);
       expect(metrics.open[0]).toBeLessThan(2_000);
+      pid = afterColdOpen();
     }
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
       () => waitForMenu(session, FOREIGN_TITLE, "All workspaces"),
     );
-    if (cycle === 0) expect(metrics.scope[0]).toBeLessThan(2_000);
+    if (cycle === 0) {
+      expect(metrics.scope[0]).toBeLessThan(2_000);
+      // Switching to All workspaces shows a v1 session, so the full catalog has landed.
+      const catalog = parseColdCatalogTrace(paths.trace, config.catalogEntries);
+      metrics.coldCatalogLoadMs = catalog.elapsedUs / 1_000;
+      expect(catalog.reused).toBe(config.catalogEntries - 1);
+      expect(catalog.read).toBe(0);
+      expect(catalog.skippedInvalid).toBe(0);
+      expect(metrics.coldCatalogLoadMs).toBeLessThan(2_000);
+    }
     await time(
       metrics.scope,
       () => session.sendKeys("Tab"),
@@ -483,7 +535,7 @@ async function thrash(
       }, TIMEOUT),
     );
     expect(session.paneStatus().dead).toBe(false);
-    const stats = processStats(pid);
+    const stats = processStats(pid!);
     metrics.rssKib.push(stats.rssKib);
     metrics.threads.push(stats.threads);
     metrics.fileDescriptors.push(stats.fileDescriptors);
@@ -514,13 +566,12 @@ async function runStress(config: Config): Promise<Paths> {
   let passed = false;
   let cacheBuildMs = 0;
   try {
-    // v1's listing cache: without it the listing reads every v1 session,
-    // and fx lists them without writing it back.
+    // v1's listing cache: without it the listing reads every v1 session.
     const cachePath = join(paths.home, ".fx", "sessions", ".resume-catalog");
     rmSync(cachePath, { force: true });
     const buildStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.trace, FX_TRACE_SCOPES: "core,session" },
       stderrPath: paths.stderr, width: 112, height: 32, minimumHistoryLines: 50_000,
@@ -529,7 +580,14 @@ async function runStress(config: Config): Promise<Paths> {
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
     cacheBuildMs = performance.now() - buildStarted;
-    expect(existsSync(cachePath)).toBe(false);
+    // The listing writes the rows it verified, so this cold one builds the
+    // cache the next listing answers from. It lands while the menu is open.
+    const cacheDeadline = performance.now() + TIMEOUT * 4;
+    while (!existsSync(cachePath) && performance.now() < cacheDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(existsSync(cachePath)).toBe(true);
+    expect(statSync(cachePath).size).toBeGreaterThan(0);
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => {
       const plain = stripAnsi(pane);
@@ -541,9 +599,10 @@ async function runStress(config: Config): Promise<Paths> {
     session = null;
     expect(readFileSync(paths.stderr, "utf8")).toBe("");
     writeFileSync(paths.stderr, "");
+    writeFileSync(paths.trace, "");
     const coldStarted = performance.now();
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -560,25 +619,27 @@ async function runStress(config: Config): Promise<Paths> {
       ),
     });
     await session.waitForComposer(TIMEOUT * 4);
-    const pid = session.processPid();
-    const initial = processStats(pid);
-    metrics.rssKib.push(initial.rssKib);
-    metrics.threads.push(initial.threads);
-    metrics.fileDescriptors.push(initial.fileDescriptors);
 
-    if (config.profileSeconds !== undefined) {
-      profiler = Bun.spawn([
-        "/usr/bin/sample",
-        String(pid),
-        String(config.profileSeconds),
-        "1",
-        "-mayDie",
-        "-file",
-        paths.profile,
-      ], { stdout: "pipe", stderr: "pipe" });
-    }
+    await thrash(session, config, metrics, paths, coldStarted, () => {
+      const pid = session!.processPid();
+      const initial = processStats(pid);
+      metrics.rssKib.push(initial.rssKib);
+      metrics.threads.push(initial.threads);
+      metrics.fileDescriptors.push(initial.fileDescriptors);
 
-    await thrash(session, config, metrics, pid, coldStarted);
+      if (config.profileSeconds !== undefined) {
+        profiler = Bun.spawn([
+          "/usr/bin/sample",
+          String(pid),
+          String(config.profileSeconds),
+          "1",
+          "-mayDie",
+          "-file",
+          paths.profile,
+        ], { stdout: "pipe", stderr: "pipe" });
+      }
+      return pid;
+    });
 
     await session.sendText("/resume");
     await waitForMenu(session, REAL_TITLE, "Current workspace");
@@ -587,10 +648,13 @@ async function runStress(config: Config): Promise<Paths> {
       () => session!.sendKeys("Enter"),
       () => session!.waitForText(FINAL_MARKER, TIMEOUT * 20),
     );
+    // The live view shows first; the history then fills scrollback behind it,
+    // oldest row first, so the last chat row lands after the first.
+    const lastChatMarker = `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`;
+    await waitForScrollback(session, "RESUME_CHAT_000000", TIMEOUT * 4);
+    await waitForScrollback(session, lastChatMarker, TIMEOUT * 4);
     expect(await session.captureFullScrollback()).toContain("RESUME_CHAT_000000");
-    expect(await session.captureFullScrollback()).toContain(
-      `RESUME_CHAT_${pad(config.chatBatches * config.chatLinesPerBatch - 1)}`,
-    );
+    expect(await session.captureFullScrollback()).toContain(lastChatMarker);
     expect(await session.captureFullScrollback()).toContain("resume-tool-payload.txt");
 
     if (profiler) await profiler.exited;
@@ -613,6 +677,7 @@ async function runStress(config: Config): Promise<Paths> {
       },
       cacheBuildMs: Number(cacheBuildMs.toFixed(3)),
       coldProcessOpenMs: Number(metrics.coldProcessOpenMs!.toFixed(3)),
+      coldCatalogLoadMs: Number(metrics.coldCatalogLoadMs!.toFixed(3)),
       firstOpenMs: Number(metrics.open[0]!.toFixed(3)),
       firstScopeSwitchMs: Number(metrics.scope[0]!.toFixed(3)),
       samples: metrics,

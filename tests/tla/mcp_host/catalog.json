@@ -17,6 +17,12 @@
     "module": "SignIn",
     "smoke": "SignIn.cfg",
     "stress": "SignIn.stress.cfg",
+    "stressParts": {
+      "accept": "SignIn.stress-accept.cfg",
+      "refuse": "SignIn.stress-refuse.cfg",
+      "fail": "SignIn.stress-fail.cfg",
+      "refuse-unrenewed": "SignIn.stress-refuse-unrenewed.cfg"
+    },
     "findings": [
       { "config": "SignIn.findings.cfg", "invariant": "SignedInOnlyAfterCheck" },
       { "config": "SignIn.findings-saved.cfg", "invariant": "RefusedNeverSaved" },
@@ -117,7 +123,7 @@
         "invariant": "NoRewriteOfMisspelled"
       }
     ],
-    "repair": []
+    "repair": ["ConfigEdit.reload.cfg"]
   },
   {
     "module": "McpRules",
@@ -145,7 +151,9 @@
     "smoke": "SharedServers.cfg",
     "stress": "SharedServers.stress.cfg",
     "findings": [],
-    "repair": []
+    "repair": [
+      "SharedServers.builds.cfg"
+    ]
   },
   {
     "module": "OwnerWake",
@@ -153,6 +161,23 @@
     "stress": "OwnerWake.stress.cfg",
     "findings": [
       { "config": "OwnerWake.findings.cfg", "invariant": "HeldStartLooksAgainSoon" }
+    ],
+    "repair": []
+  },
+  {
+    "module": "HostSwap",
+    "smoke": "HostSwap.cfg",
+    "stress": "HostSwap.stress.cfg",
+    "findings": [],
+    "repair": []
+  },
+  {
+    "module": "MenuSelection",
+    "smoke": "MenuSelection.cfg",
+    "stress": "MenuSelection.stress.cfg",
+    "findings": [
+      { "config": "MenuSelection.findings-current.cfg", "invariant": "SearchNeverPicksChoice" },
+      { "config": "MenuSelection.findings-index.cfg", "invariant": "SearchNeverPicksChoice" }
     ],
     "repair": []
   }

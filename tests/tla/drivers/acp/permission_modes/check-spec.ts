@@ -6,7 +6,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { outDir } from "../../lib/tlc";
-import { SPEC_DIR, runTlc, sha256File, tlcToolchain, utcStamp, writeJson } from "./tlc";
+import { SPEC_DIR, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
 type Mutant = { id: string; note: string; from: string; to: string; expect: string };
 
@@ -122,6 +122,20 @@ const MUTANTS: Mutant[] = [
     from: `[] m = "full-access" -> "direct/ran"`,
     to: `[] m = "full-access" -> "reviewed/ran"`,
     expect: "PromptEnforcesMode",
+  },
+  {
+    id: "mid-turn-captured",
+    note: "a turn's tool steps keep the mode the turn started in (fx before the mid-turn fix)",
+    from: `Obs(kind, v, ok, FALSE, NoView, Enforce(next), kept)`,
+    to: `Obs(kind, v, ok, FALSE, NoView, Enforce(cur), kept)`,
+    expect: "ToolStepEnforcesMode",
+  },
+  {
+    id: "mid-turn-config-refused",
+    note: "set_config_option refuses a mode change while a turn runs (fx before the mid-turn fix)",
+    from: `LET ok == v \\in Modes\n        next`,
+    to: `LET ok == v \\in Modes /\\ kind # "midset"\n        next`,
+    expect: "UnknownRejected",
   },
   {
     id: "rejection-changes-mode",

@@ -1,9 +1,10 @@
 #!/bin/sh
-# Model-check the empty-reply nudge, the malformed tool call feedback, and the
-# recovery after a reply cut off at its output limit in the agent step loop
-# (src/core/agent/runtime/orchestrator.zig) with TLC and require each config's
-# expected verdict.
+# Model-check the empty-reply nudge, the malformed tool call feedback, the
+# recovery after a reply cut off at its output limit, and the response language
+# guard in the agent step loop (src/core/agent/runtime/orchestrator.zig and
+# response_language.zig) with TLC and require each config's expected verdict.
 #
+# EmptyReply.tla is the empty-reply nudge (src/core/agent/runtime/orchestrator.zig).
 # empty-reply.cfg and empty-reply-deep.cfg are the design and must pass.
 # empty-reply-today.cfg is fx before it, which ended an empty reply that
 # stopped for `other` with "Done." (EverySeparateEmptyNudged). Each
@@ -15,10 +16,42 @@
 #   ignore-limit      a nudge sent with no step left                        StepsBounded
 #   placeholder       a second empty reply ends with "Done."                NoPlaceholder
 #   nudge-text        a reply with text that stops for other is nudged      NudgeOnlyAfterEmptyOther
+#   nudge-media       an answer of only an image or other media is nudged   NudgeOnlyAfterEmptyOther
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
-# EmptyReplyTrace.tla checks turns of the built fx binary against the model;
-# tests/tla/drivers/agent_runtime/driver.ts runs it.
+# ImitatedTurn.tla is a reply that goes on past its end with the next message
+# (src/core/agent/runtime/imitated_turn.zig). imitated-turn.cfg is the design
+# and must pass. imitated-turn-today.cfg is fx before it, which ran the calls
+# of such a reply. Each imitated-turn-mutation-*.cfg plants one defect, and the
+# rule it names must catch it:
+#
+#   no-cap            a note after every such reply                         EndsAfterThird
+#   no-reset          a count that survives a reply with no imitated part   GoesOnByItself
+#   run-call          the reply's tool call runs                            ImitatedCallNeverRuns
+#   ignore-limit      a note sent with no step left                         StepsBounded
+#
+# ResponseLanguage.tla is the response language guard
+# (src/core/agent/runtime/response_language.zig). response-language.cfg is the
+# design and must pass. response-language-today.cfg is the guard before this
+# change: a digit before a word, as in "2what", made a clause English, so the
+# request was read as English and its reply in another script was dropped
+# (RequestedLanguageAccepted). response-language-limit.cfg admits, as an
+# assumption (AllowUnmarked), the one case that no text rule can remove, and the
+# guard still rejects it (RequestedLanguageAccepted). Each response-language-mutation-*.cfg
+# plants one defect, and the property it names must catch it:
+#
+#   ascii-ignored          rule a is not checked                           RequestedLanguageAccepted
+#   marks-ignored          rule b is not checked                           RequestedLanguageAccepted
+#   named-ignored          rule c is not checked                           RequestedLanguageAccepted
+#   prefix-words           a word that only starts with an authority word  RequestedLanguageAccepted
+#   english-reply-ignored  a reply with an English word is read as its script  EnglishReplyKept
+#   abstain-all            the guard never expects a script                EnglishGuardKept
+#   retry-twice            no cap on corrections                           OneCorrection
+#   tools-reject           a reply with tool calls is replaced             CallsKept
+#
+# EmptyReplyTrace.tla and ResponseLanguageTrace.tla check turns of the built fx
+# binary against the models; tests/tla/drivers/agent_runtime/driver.ts and
+# tests/tla/drivers/agent_runtime/response_language.ts run them.
 #
 # malformed-tool-call.cfg and malformed-tool-call-deep.cfg are the design of
 # the feedback after a reply that ends with MALFORMED_FUNCTION_CALL and must
@@ -51,11 +84,26 @@
 #   no-reset      the cut count survives a step that was not cut  EveryCutGetsNote
 #   run-cut       a call the cut left unfinished runs           CutCallNeverRuns
 #   ignore-limit  a note sent with no step left                 StepsBounded
-#   no-raise      the turn keeps the limit that ran out         RaisedAfterCut
-#   drop-parts    the answer keeps only the reply that ended it AnswerHasEveryPart
+#   no-raise              the turn keeps the limit that ran out         RaisedAfterCut
+#   lower-below-observed  the turn caps below a first cut's output      NeverLowerBelowObserved
+#   drop-parts            the answer keeps only the reply that ended it AnswerHasEveryPart
 #
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
+#
+# PendingCancel.tla checks PendingCallScope cancel, settle, and immediate-stop
+# conflict outcomes (src/core/agent/runtime/orchestrator.zig).
+# pending-cancel-fixed.cfg is the design and must pass. Each
+# pending-cancel-bug-*.cfg plants one defect, and the rule it names must catch
+# it:
+#
+#   drop-finished         cancelAndPrepend skips buffered finished slots       EveryStartedHasExactlyOneOutcome
+#   drop-tail-cancelled   persistCancelled drops remaining[1..] to pending UI  EveryStartedHasExactlyOneOutcome
+#   skip-poll-terminal    cancelAndPrepend skips polling exited_unpolled slots FinishedPreservedAsCompleted
+#   conflict-overwrite    resolveConflict(.immediate_stop) overwrites finished FinishedPreservedAsCompleted
+#
+# pending-cancel-witness-reordered.cfg checks non-vacuity by reaching a cancel
+# of [running, finished, running] plus an unstarted call (NoReorderedWitness).
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -67,8 +115,8 @@
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
 
-cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -80,6 +128,7 @@ EmptyReply empty-reply-mutation-double-nudge NoDoubleNudge
 EmptyReply empty-reply-mutation-ignore-limit StepsBounded
 EmptyReply empty-reply-mutation-placeholder NoPlaceholder
 EmptyReply empty-reply-mutation-nudge-text NudgeOnlyAfterEmptyOther
+EmptyReply empty-reply-mutation-nudge-media NudgeOnlyAfterEmptyOther
 EmptyReply empty-reply-mutation-summarize-first EverySeparateEmptyNudged
 MalformedToolCall malformed-tool-call -
 MalformedToolCall malformed-tool-call-deep -
@@ -100,5 +149,40 @@ OutputLimit output-limit-mutation-no-reset EveryCutGetsNote
 OutputLimit output-limit-mutation-run-cut CutCallNeverRuns
 OutputLimit output-limit-mutation-ignore-limit StepsBounded
 OutputLimit output-limit-mutation-no-raise RaisedAfterCut
+OutputLimit output-limit-mutation-lower-below-observed NeverLowerBelowObserved
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
+ImitatedTurn imitated-turn -
+ImitatedTurn imitated-turn-today ImitatedCallNeverRuns
+ImitatedTurn imitated-turn-mutation-no-cap EndsAfterThird
+ImitatedTurn imitated-turn-mutation-no-reset GoesOnByItself
+ImitatedTurn imitated-turn-mutation-run-call ImitatedCallNeverRuns
+ImitatedTurn imitated-turn-mutation-ignore-limit StepsBounded
+ResponseLanguage response-language -
+ResponseLanguage response-language-today RequestedLanguageAccepted
+ResponseLanguage response-language-limit RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-ascii-ignored RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-marks-ignored RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-named-ignored RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-prefix-words RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-english-reply-ignored EnglishReplyKept
+ResponseLanguage response-language-mutation-abstain-all EnglishGuardKept
+ResponseLanguage response-language-mutation-retry-twice OneCorrection
+ResponseLanguage response-language-mutation-tools-reject CallsKept
+RepetitionBreaker repetition-breaker -
+RepetitionBreaker repetition-breaker-today NoUnboundedRepetition
+RepetitionBreaker repetition-breaker-mutation-stops-on-cap NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-stops-too-large NeverStopsOnRepetitionOrSize
+RepetitionBreaker repetition-breaker-mutation-hot-retry WaitsBeforeRetry
+RepetitionBreaker repetition-breaker-mutation-stuck-relaxed RelaxedOnlyAfterTwoSame
+RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool ToolsOffWhileReconciling
+RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoRetryAfterToolViolation
+RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
+RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
+PendingCancel pending-cancel-fixed -
+PendingCancel pending-cancel-bug-drop-finished EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-drop-tail-cancelled EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-skip-poll-terminal FinishedPreservedAsCompleted
+PendingCancel pending-cancel-bug-conflict-overwrite FinishedPreservedAsCompleted
+PendingCancel pending-cancel-witness-reordered NoReorderedWitness
+
 VERDICTS

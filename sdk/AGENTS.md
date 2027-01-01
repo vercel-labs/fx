@@ -33,9 +33,9 @@ The SDK has two WebAssembly surfaces and one shared JavaScript host layer:
 | A durability over a World the app supplies; `local()` and `vercel()` are built on it | `sdk/durable/world.mjs` |
 | TypeScript declarations for every entry point | `sdk/types/`, checked by `sdk/tests/test-types.mjs` |
 | Checkpoint format, including the libfx version, tool set, and model each checkpoint records | `src/core/agent/runtime/checkpoint.zig` |
-| Images a session saves once, by name: naming in journal events and checkpoints, and the two-phase open | `src/core/session/session_codec.zig`, `src/acp/libfx_journal.zig`, and `src/acp/server.zig` |
+| Images a session saves once, by name: naming in journal events and checkpoints, and the two-phase open | `src/core/session/session_codec.zig`, `src/core/session/libfx_journal.zig`, and `src/acp/server.zig` |
 | A session's image store (the internal `persistenceImages` key) and storing before sending | `sdk/engine.js`; a durable session's images are World streams in `sdk/durable.js` |
-| Commands required by CI | `.github/workflows/ci.yml` |
+| Commands required by CI | `.github/workflows/pr.yml` |
 
 Do not treat the demos or this file as the implementation contract. When prose and behavior disagree, establish the current behavior from code and focused tests before changing either.
 
@@ -66,7 +66,7 @@ Do not treat the demos or this file as the implementation contract. When prose a
 | How a session saves images: naming, the image store, staging at open | Core and terminal builds, `bun sdk/tests/test-journal.mjs native wasm` and `wasm native`, `test-checkpoint.mjs` both ways, the Zig tests of `checkpoint.zig` and `journal.zig`, then `tests/tla/sdk/check.sh` and `bun tests/tla/drivers/drive-images.mjs` with `--backend native` and `wasm`, which walks the graph of `ImageStore.tla`; change the spec with the code. For durable sessions, also the durable sessions row |
 | Terminal adapter, input encoding, resize, cleanup, config, or prompt history | Terminal build and the headless terminal suite |
 | `libfx/browser` modules, the `.wasm` they name, or what they do on import | `sdk/tests/test-browser-import.mjs`, then `test-next-package.mjs` with each bundler, which builds a client page |
-| What Node.js or a browser bundle loads from libfx, the package's size, or its manifest and types | Package with every platform addon, then run what CI's SDK package guards job runs: `test-node-load-graph.mjs`, `test-browser-bundles.mjs` after `npm ci --prefix sdk/tests/tools`, `test-package-size.mjs`, publint, and attw. Raise a budget in `sdk/tests/package-size-budgets.json` only for a change that has to grow the package |
+| What Node.js or a browser bundle loads from libfx, the package's size, or its manifest and types | Package with every platform addon, then run what CI's SDK package guards job runs: `test-node-load-graph.mjs`, `test-browser-bundles.mjs` after `npm ci --prefix sdk/tests/tools`, `test-package-size.mjs`, publint, and attw. The size check fails over a ceiling in `sdk/tests/package-size-ceilings.json`, and on a pull request that grows a package more than 1% against its base, unless it has the `ci:size-growth` label; the rules are in `sdk/tests/package-size-rules.mjs`, tested by `sdk/tests/test-package-size-rules.mjs`. Raise a ceiling only in a pull request of its own |
 | Terminal session persistence or browser device login | Terminal build plus `sdk/tests/test-term-session-resume.mjs` or `sdk/tests/test-term-login.mjs` |
 | Browser workspace metadata, permissions, execution, limits, or cancellation | Terminal build plus `sdk/node/test-term-workspace.mjs` |
 | Browser workspace AGENTS.md reads | Terminal build plus `sdk/node/test-term-agents-md.mjs` |
@@ -99,6 +99,7 @@ npm ci --prefix sdk/node
 npm run --prefix sdk/node test:term
 node --experimental-wasm-jspi sdk/tests/test-term-session-resume.mjs
 node --experimental-wasm-jspi sdk/tests/test-term-login.mjs
+node --experimental-wasm-jspi sdk/tests/test-term-refused-turn.mjs
 ```
 
 For a live Gateway transport change, `AI_GATEWAY_API_KEY` must already be present in the environment before running the opt-in smoke test:

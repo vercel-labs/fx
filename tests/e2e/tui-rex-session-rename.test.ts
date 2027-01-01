@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardownSync } from "../evals/eval-helpers";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
@@ -39,6 +39,8 @@ type FixtureOptions = {
   script?: string | null;
   status?: string;
   sessionLabel?: string;
+  /// Opens fx in the home folder, with rex installed inside it.
+  openInHome?: boolean;
 };
 
 /// A fake `rex` that keeps the session label in `label` and Rex's rename
@@ -69,28 +71,33 @@ const OLD_REX_SCRIPT = [
 
 function createFixture(options: FixtureOptions = {}): Fixture {
   const root = realpathSync(createIsolatedTestHome());
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  const rexBin = join(root, "rexbin");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  mkdirSync(rexBin, { recursive: true });
-  // A model-written title would replace the first prompt's title later.
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, ...options.settings }));
-  if (options.script !== null) {
-    writeFileSync(join(rexBin, "rex"), options.script ?? fakeRexScript());
-    chmodSync(join(rexBin, "rex"), 0o755);
+  try {
+    const home = join(root, "home");
+    const workspace = options.openInHome ? home : join(root, "workspace");
+    const rexBin = options.openInHome ? join(home, "Library", "rex", "bin") : join(root, "rexbin");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(rexBin, { recursive: true });
+    // A model-written title would replace the first prompt's title later.
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false, ...options.settings }));
+    if (options.script !== null) {
+      writeFileSync(join(rexBin, "rex"), options.script ?? fakeRexScript());
+      chmodSync(join(rexBin, "rex"), 0o755);
+    }
+    writeFileSync(join(rexBin, "status.json"), options.status ?? NAMING_ON);
+    writeFileSync(join(rexBin, "label"), options.sessionLabel ?? MADE_UP_LABEL);
+    return {
+      root,
+      home,
+      workspace: realpathSync(workspace),
+      rexBin,
+      trace: join(root, "trace.log"),
+      stderr: join(root, "stderr.log"),
+    };
+  } catch (err) {
+    runTeardownSync([["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(root)]], true);
+    throw err;
   }
-  writeFileSync(join(rexBin, "status.json"), options.status ?? NAMING_ON);
-  writeFileSync(join(rexBin, "label"), options.sessionLabel ?? MADE_UP_LABEL);
-  return {
-    root,
-    home,
-    workspace: realpathSync(workspace),
-    rexBin,
-    trace: join(root, "trace.log"),
-    stderr: join(root, "stderr.log"),
-  };
 }
 
 function launchFx(fixture: Fixture, gateway: Gateway, args = ""): Promise<TmuxSession> {
@@ -156,8 +163,12 @@ async function waitForTrace(fixture: Fixture, needle: string, count = 1): Promis
 
 /// Runs one chat with one prompt, then `steps`, then quits. Returns the
 /// screen and scrollback from just before the quit.
-async function runChat(fixture: Fixture, steps: (session: TmuxSession) => Promise<void>): Promise<string> {
-  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
+async function runChat(
+  fixture: Fixture,
+  steps: (session: TmuxSession) => Promise<void>,
+  titleResponses: Response[] = [],
+): Promise<string> {
+  const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER), { titleResponses });
   const session = await launchFx(fixture, gateway);
   try {
     await session.waitForStableComposer(15_000);
@@ -206,6 +217,23 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a bare /rename renames the Rex session to the title the model names from the chat",
+  () =>
+    withFixture({}, async (fixture) => {
+      await runChat(fixture, async (session) => {
+        await waitForTrace(fixture, RENAMED);
+        await session.sendText("/rename");
+        await session.waitForText('renamed to "Login redirect fix"', TIMEOUT);
+        await waitForTrace(fixture, RENAMED, 2);
+        expect(sessionLabel(fixture)).toBe("Login redirect fix");
+      }, [fakeGatewayFinalText("Login redirect fix")]);
+      expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} ${PROMPT}`, `session rename -- ${BLOCK} Login redirect fix`]);
+      expect(readText(fixture.stderr)).toBe("");
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "names the Rex session after a resumed chat's saved title",
   () =>
     withFixture({}, async (fixture) => {
@@ -224,6 +252,17 @@ test.skipIf(!tmuxAvailable())(
         await session.kill();
         gateway.stop();
       }
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "names the Rex session when fx is opened in the home folder that holds rex",
+  () =>
+    withFixture({ openInHome: true }, async (fixture) => {
+      await runChat(fixture, () => waitForTrace(fixture, RENAMED).then(() => {}));
+      expect(sessionLabel(fixture)).toBe(PROMPT);
+      expect(readText(fixture.stderr)).toBe("");
     }),
   TEST_TIMEOUT,
 );
@@ -275,6 +314,31 @@ test.skipIf(!tmuxAvailable())(
       expect(rexCalls(fixture)).toEqual(["skill status --json"]);
       expect(screen).not.toContain("unknown command");
       expect(readText(fixture.stderr)).toBe("");
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "after /close on the first instance, /rename renames the Rex session from the instance left open",
+  () =>
+    withFixture({}, async (fixture) => {
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(ANSWER));
+      const session = await launchFx(fixture, gateway, " --instances 2");
+      try {
+        await session.waitForPane((pane) => pane.includes("fx 1/2"), TIMEOUT);
+        await session.waitForComposer(15_000);
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !pane.includes("fx 1/2") && !pane.includes("fx 2/2"), TIMEOUT);
+        await session.waitForComposer(15_000);
+        await session.sendText("/rename second-after-close");
+        await waitForTrace(fixture, RENAMED);
+        expect(sessionLabel(fixture)).toBe("second-after-close");
+        expect(renameCalls(fixture)).toEqual([`session rename -- ${BLOCK} second-after-close`]);
+        expect(readText(fixture.stderr)).toBe("");
+      } finally {
+        await session.kill();
+        gateway.stop();
+      }
     }),
   TEST_TIMEOUT,
 );

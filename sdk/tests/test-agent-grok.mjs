@@ -8,6 +8,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxAgent, createFxEngine, memory, supportsJspi } from "../node.js";
+import { opaqueRedirect, redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const backend = process.argv[2] || "native";
 if (!new Set(["native", "wasm"]).has(backend)) throw new Error("usage: test-agent-grok.mjs [native|wasm]");
@@ -46,8 +47,8 @@ const replySse =
   'data: {"type":"response.output_text.delta","output_index":0,"delta":"libfx on grok"}\n\n' +
   'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":23,"output_tokens":7}}}\n\n';
 
-/** A host fetch that plays the subscription proxy and xAI's OAuth endpoints. */
-function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "unused", refreshedAccount = accountId }) {
+/** A host fetch that plays the subscription proxy and xAI's OAuth endpoints. `refuse(headers)` answers every reply request. */
+function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "unused", refreshedAccount = accountId, refuse }) {
   const log = [];
   let replies = 0;
   const fetch = async (input, init = {}) => {
@@ -67,6 +68,7 @@ function grokWorld({ rejectFirstReply = false, rejectToken, refreshedToken = "un
     }
     if (url === responsesUrl && method === "POST") {
       replies += 1;
+      if (refuse) return refuse(headers);
       if (rejectFirstReply && replies === 1) return Response.json({ error: "token expired" }, { status: 401 });
       if (rejectToken && headers.get("authorization") === `Bearer ${rejectToken}`) return Response.json({ error: "token expired" }, { status: 401 });
       return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -408,6 +410,285 @@ await assert.rejects(createFxEngine({ ...backendOptions, apiKey: "key", refreshL
     assert.equal(replyRequests(world.log).length, 1, "nothing is sent for the session without a model");
   } finally {
     await agent.close();
+  }
+}
+
+// 10. The engine takes every status but 200 as a refusal and shows its body,
+// so a redirect that quotes the token, plain and escaped, shows it masked.
+for (const status of [302, 307]) {
+  const access = `at-redirect-${status}`;
+  const escaped = [...access].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const world = grokWorld({
+    refuse: (headers) => new Response(
+      `{"error":"moved for ${headers.get("authorization")}","escaped":"${escaped}"}`,
+      { status, headers: { "content-type": "application/json", location: "https://cli-chat-proxy.grok.com/elsewhere" } },
+    ),
+  });
+  const shown = [];
+  const engine = await createFxEngine({
+    ...backendOptions,
+    provider: "grok",
+    model: "grok-4.5",
+    fetch: world.fetch,
+    onEvent: (event) => shown.push(event),
+    credentials: () => credentialsFor(access),
+  });
+  try {
+    const turn = engine.prompt("say ok");
+    for await (const event of turn) shown.push(event);
+    const result = await turn.result;
+    assert.notEqual(result.stopReason, "end_turn");
+    shown.push(result);
+  } finally {
+    await engine.close();
+  }
+  assert.equal(replyRequests(world.log)[0].headers.get("authorization"), `Bearer ${access}`, "the token reached the server");
+  const text = JSON.stringify(shown);
+  assert.match(text, new RegExp(`moved for Bearer \\*{${access.length}}`), `the ${status} reaches the host with the token masked`);
+  const decoded = text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  assert.equal(decoded.includes(access), false, `the ${status} must not repeat the token`);
+}
+
+// 11. A refresh carries the refresh token in its body, and a 307 keeps the
+// body, so the refresh never follows a redirect: it fails, the redirect's
+// target hears nothing, and no reply is sent on the expiring token. The
+// refused refresh fails its request without a transport retry, so each
+// request that needed a refresh sends the refresh token once, also when the
+// browser answers with an opaque redirect, when the host's fetch follows the
+// redirect to its target, and when the redirect refuses the account check
+// that sends the refreshed token.
+for (const host of ["refused", "opaque", "followed", "account check refused"]) {
+  const issuer = await redirectingIssuer({ access_token: "at-redirected", refresh_token: "rt-redirected", expires_in: 21600, token_type: "Bearer" });
+  const redirect = host === "opaque" ? opaqueRedirect : host === "followed" ? issuer.follow : issuer.send;
+  const redirected = host === "account check refused" ? userinfoUrl : tokenUrl;
+  const world = grokWorld({ refreshedToken: "at-redirected" });
+  const shown = [];
+  let refreshes = 0;
+  let checks = 0;
+  try {
+    const outcome = await runTurn({
+      fetch: (input, init) => {
+        const url = String(input?.url ?? input);
+        if (url === tokenUrl) refreshes += 1;
+        if (url === userinfoUrl) checks += 1;
+        return url === redirected ? redirect(input, init) : world.fetch(input, init);
+      },
+      onEvent: (event) => shown.push(event),
+      credentials: () => credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 }),
+    }).catch((error) => ({ error }));
+    const requests = shown.filter((event) => event.type === "transport.start" && [modelsUrl, languageModelsUrl, responsesUrl].includes(event.endpoint));
+    assert.deepEqual(requests.map((event) => `${event.method} ${event.endpoint}`), [`GET ${modelsUrl}`, `POST ${responsesUrl}`], `${host}: the model list and the reply are each sent once`);
+    assert.equal(refreshes, requests.length, `${host}: each request sends the refresh token once`);
+    assert.equal(checks, host === "account check refused" ? requests.length : 0, `${host}: each request sends the refreshed token for its account check at most once`);
+    const retried = new Set(shown.filter((event) => event.type === "transport.retry").map((event) => event.attempt));
+    assert.deepEqual(requests.filter((event) => retried.has(event.attempt)), [], `${host}: a refused refresh is never retried`);
+    assert.equal(issuer.reached.length, host === "followed" ? requests.length : 0, `${host}: the redirect's target hears at most one refresh for each request`);
+    assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", "the turn fails without a refresh");
+    assert.equal(replyRequests(world.log).length, 0, "nothing is sent on the expiring credentials");
+    assert.ok(shown.some((event) => event.type === "transport.error"), "the refresh fails the request");
+  } finally {
+    await issuer.close();
+  }
+}
+
+// 12. When /oauth2/token rotates the refresh token and /oauth2/userinfo fails
+// transiently, the agent preserves the rotated refresh token with the old
+// access token, never sends the unverified access token, and completes the
+// turn by refreshing the rotated token without re-spending the old one.
+{
+  const spent = [];
+  const saved = [];
+  const sentTokens = [];
+  let userinfoAttempts = 0;
+  let stored = credentialsFor("at-expiring", { expiresAt: Date.now() + 60_000 });
+  const fetch = async (input, init = {}) => {
+    const url = String(input?.url ?? input);
+    const headers = new Headers(init.headers);
+    if (url === tokenUrl) {
+      const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+      if (spent.includes(rt)) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      spent.push(rt);
+      if (rt === "rt-1") {
+        return Response.json({ access_token: "at-unverified", refresh_token: "rt-2", expires_in: 21600, token_type: "Bearer" });
+      }
+      return Response.json({ access_token: "at-recovered", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+    }
+    if (url === userinfoUrl) {
+      userinfoAttempts += 1;
+      if (userinfoAttempts === 1) return new Response("unavailable", { status: 503 });
+      return Response.json({ sub: accountId, email: "user@example.com" });
+    }
+    if (url === modelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(models);
+    }
+    if (url === languageModelsUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return Response.json(languageModels);
+    }
+    if (url === responsesUrl) {
+      sentTokens.push(headers.get("authorization"));
+      return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(`unexpected ${url}`, { status: 599 });
+  };
+  const agent = createFxAgent({
+    ...backendOptions,
+    durability: memory(),
+    provider: "grok",
+    model: "grok-4.5",
+    fetch,
+    credentials: () => stored,
+    onCredentials: (next) => {
+      saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken, accountId: next.accountId });
+      stored = next;
+    },
+  });
+  try {
+    const turn = agent.session().prompt("say ok");
+    let text = "";
+    for await (const event of turn) if (event.type === "text_delta") text += event.delta;
+    assert.equal((await turn.result).stopReason, "end_turn");
+    assert.equal(text, "libfx on grok");
+    assert.deepEqual(spent, ["rt-1", "rt-2"], "agent rotates rt-1 -> rt-2 and retries with rt-2, never re-spending rt-1");
+    assert.equal(sentTokens.includes("Bearer at-unverified"), false, "unverified access token is never sent to Grok");
+    assert.equal(sentTokens.includes("Bearer at-expiring"), false, "expiring access token is never sent to Grok");
+    assert.deepEqual(saved[0], { accessToken: "at-expiring", refreshToken: "rt-2", accountId }, "host saves old access token with rotated refresh token");
+    assert.ok(saved.some((entry) => entry.accessToken === "at-recovered" && entry.refreshToken === "rt-3"), "host receives recovered credentials");
+  } finally {
+    await agent.close();
+  }
+}
+
+// 13. Seeded outside fuzz across engine/agent, expiry/401, failure kinds,
+// rotation, and transient onCredentials failure.
+{
+  let seed = 0x670c2026;
+  const pick = (items) => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return items[seed % items.length];
+  };
+  const surfaces = ["engine", "agent"];
+  const modes = ["expiry", "401"];
+  const failKinds = ["503", "502", "missing_sub", "network", "account_changed"];
+  const runOnce = async (surface, handle) => {
+    try {
+      const turn = surface === "engine" ? handle.prompt("say ok") : handle.session().prompt("say ok");
+      let text = "";
+      for await (const event of turn) if (event.type === "text_delta") text += event.delta;
+      return { result: await turn.result, text };
+    } catch (error) {
+      return { error, text: "" };
+    }
+  };
+  for (let i = 0; i < 20; i += 1) {
+    const surface = pick(surfaces);
+    const mode = pick(modes);
+    const failKind = pick(failKinds);
+    const rotated = pick([true, false]);
+    const failSaveOnce = pick([true, false]);
+    const label = `fuzz ${i} (${surface}, ${mode}, ${failKind}, rotated=${rotated}, failSave=${failSaveOnce})`;
+    const spent = [];
+    const reused = [];
+    const saved = [];
+    const sentTokens = [];
+    let failedUserinfo = false;
+    let remainingSaveFailures = failSaveOnce ? 1 : 0;
+    let stored = credentialsFor("at-1", { expiresAt: Date.now() + (mode === "expiry" ? 60_000 : sixHours) });
+    const fetch = async (input, init = {}) => {
+      const url = String(input?.url ?? input);
+      const headers = new Headers(init.headers);
+      if (url === tokenUrl) {
+        const rt = new URLSearchParams(String(init.body)).get("refresh_token");
+        if (rotated && failKind !== "account_changed" && spent.includes(rt)) {
+          reused.push(rt);
+          return Response.json({ error: "invalid_grant" }, { status: 400 });
+        }
+        spent.push(rt);
+        if (failKind === "account_changed") {
+          const body = { access_token: "at-unverified", expires_in: 21600, token_type: "Bearer" };
+          if (rotated) body.refresh_token = "rt-foreign";
+          return Response.json(body);
+        }
+        if (spent.length === 1) {
+          const body = { access_token: "at-unverified", expires_in: 21600, token_type: "Bearer" };
+          if (rotated) body.refresh_token = "rt-2";
+          return Response.json(body);
+        }
+        return Response.json({ access_token: "at-recovered", refresh_token: "rt-3", expires_in: 21600, token_type: "Bearer" });
+      }
+      if (url === userinfoUrl) {
+        if (failKind === "account_changed") return Response.json({ sub: "other-account" });
+        if (!failedUserinfo) {
+          failedUserinfo = true;
+          if (failKind === "503") return new Response("unavailable", { status: 503 });
+          if (failKind === "502") return new Response("bad gateway", { status: 502 });
+          if (failKind === "missing_sub") return Response.json({ email: "user@example.com" });
+          const err = new Error("read ECONNRESET");
+          err.code = "ECONNRESET";
+          throw err;
+        }
+        return Response.json({ sub: accountId, email: "user@example.com" });
+      }
+      if (url === modelsUrl) {
+        sentTokens.push(headers.get("authorization"));
+        return Response.json(models);
+      }
+      if (url === languageModelsUrl) {
+        sentTokens.push(headers.get("authorization"));
+        return Response.json(languageModels);
+      }
+      if (url === responsesUrl) {
+        const auth = headers.get("authorization");
+        sentTokens.push(auth);
+        if (mode === "401" && auth === "Bearer at-1") return Response.json({ error: "token expired" }, { status: 401 });
+        return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      return new Response(`unexpected ${url}`, { status: 599 });
+    };
+    const options = {
+      ...backendOptions,
+      ...(surface === "agent" ? { durability: memory() } : {}),
+      provider: "grok",
+      model: "grok-4.5",
+      fetch,
+      credentials: () => stored,
+      onCredentials: (next) => {
+        saved.push({ accessToken: next.accessToken, refreshToken: next.refreshToken });
+        if (remainingSaveFailures > 0) {
+          remainingSaveFailures -= 1;
+          throw new Error("transient save failure");
+        }
+        stored = next;
+      },
+    };
+    const handle = surface === "engine" ? await createFxEngine(options) : createFxAgent(options);
+    try {
+      let outcome = await runOnce(surface, handle);
+      if (failKind !== "account_changed" && (outcome.error || outcome.result.stopReason !== "end_turn")) {
+        outcome = await runOnce(surface, handle);
+      }
+      assert.equal(sentTokens.includes("Bearer at-unverified"), false, `${label}: unverified token is never sent`);
+      if (failKind === "account_changed") {
+        assert.ok(outcome.error || outcome.result.stopReason !== "end_turn", `${label}: foreign account does not finish turn`);
+        assert.deepEqual(saved, [], `${label}: foreign credentials are never saved`);
+        assert.equal(spent.includes("rt-foreign"), false, `${label}: foreign refresh token is never redeemed`);
+      } else {
+        assert.equal(outcome.error, undefined, `${label}: unexpected error ${outcome.error?.message}`);
+        assert.equal(outcome.result.stopReason, "end_turn", `${label}: turn completes after recovery`);
+        assert.equal(outcome.text, "libfx on grok", `${label}: expected reply text`);
+        if (rotated) {
+          assert.deepEqual(reused, [], `${label}: rotated refresh token is not re-redeemed`);
+          assert.deepEqual(spent, ["rt-1", "rt-2"], `${label}: retries with rotated rt-2`);
+          assert.deepEqual(saved[0], { accessToken: "at-1", refreshToken: "rt-2" }, `${label}: keeps old accessToken with rt-2`);
+        } else {
+          assert.deepEqual(spent, ["rt-1", "rt-1"], `${label}: unrotated retries rt-1`);
+        }
+        assert.ok(saved.some((entry) => entry.accessToken === "at-recovered" && entry.refreshToken === "rt-3"), `${label}: recovered token saved`);
+      }
+    } finally {
+      await handle.close();
+    }
   }
 }
 

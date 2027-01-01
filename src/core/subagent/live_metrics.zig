@@ -1,6 +1,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 
 /// The most bytes of a call's label that status keeps.
 pub const max_label_bytes = 160;
@@ -15,24 +16,25 @@ const max_masked_label_bytes = 2 * max_raw_label_bytes;
 const ellipsis = "\u{2026}";
 
 /// What a subagent's running turn reports to its parent while it runs: its
-/// token count, and its latest tool call that has not ended, for `status`.
+/// latest tool call that has not ended and its turn activity, for `status`.
 /// The child's turn writes it, on its slot thread or, in the interactive
 /// app, on the main thread; the parent reads it from any thread.
 pub const LiveMetrics = struct {
-    input_tokens: std.atomic.Value(u64) = .init(0),
     call_mutex: std.Io.Mutex = .init,
     call: Call = .{},
+    activity: Activity = .{},
 
-    pub fn snapshot(self: *const LiveMetrics) Snapshot {
-        return .{ .input_tokens = self.input_tokens.load(.monotonic) };
+    /// Clears the call and activity for the slot's next work.
+    pub fn reset(self: *LiveMetrics) void {
+        self.clearActivity();
     }
 
-    /// Clears the counts and the call for the slot's next work.
-    pub fn reset(self: *LiveMetrics) void {
-        self.input_tokens.store(0, .monotonic);
+    /// Clears the current call and turn activity.
+    pub fn clearActivity(self: *LiveMetrics) void {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         self.call = .{};
+        self.activity = .{};
     }
 
     /// Records call `call_id` as the subagent's current call, with its
@@ -46,6 +48,24 @@ pub const LiveMetrics = struct {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         self.call = next;
+        self.activity.tool_count +|= 1;
+    }
+
+    /// Records the turn's latest phase and step start time under `call_mutex`.
+    pub fn notePhase(self: *LiveMetrics, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
+        self.call_mutex.lockUncancelable(io_mod.getIo());
+        defer self.call_mutex.unlock(io_mod.getIo());
+        if (step_id != 0 and step_id < self.activity.last_step_id) return;
+        const step_changed = step_id != 0 and step_id != self.activity.last_step_id;
+        if (step_changed) {
+            self.activity.last_step_id = step_id;
+            self.activity.step_count +|= 1;
+            self.activity.step_started_ms = now_ms;
+        }
+        if (step_changed or self.activity.phase != phase) {
+            self.activity.phase = phase;
+            self.activity.phase_started_ms = now_ms;
+        }
     }
 
     /// Ends call `call_id` if it is the current one. A call that started
@@ -57,16 +77,41 @@ pub const LiveMetrics = struct {
         if (self.call.active and std.mem.eql(u8, self.call.id(), id)) self.call = .{};
     }
 
-    /// The current call, if one runs.
-    pub fn currentCall(self: *LiveMetrics) ?Call {
+    /// The current call and turn activity read together under `call_mutex`.
+    pub fn currentStatus(self: *LiveMetrics) ?Status {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
-        return if (self.call.active) self.call else null;
+        const call: ?Call = if (self.call.active) self.call else null;
+        const activity: ?Activity = if (self.activity.any()) self.activity else null;
+        if (call == null and activity == null) return null;
+        return .{ .call = call, .activity = activity };
     }
 };
 
-pub const Snapshot = struct {
-    input_tokens: u64 = 0,
+pub const Status = struct {
+    call: ?Call = null,
+    activity: ?Activity = null,
+};
+
+pub const Activity = struct {
+    last_step_id: u64 = 0,
+    step_count: u32 = 0,
+    tool_count: u32 = 0,
+    phase: ?types.TurnPhase = null,
+    phase_started_ms: i64 = 0,
+    step_started_ms: i64 = 0,
+
+    pub fn phaseMs(self: Activity, now_ms: i64) u64 {
+        return if (now_ms > self.phase_started_ms) @intCast(now_ms - self.phase_started_ms) else 0;
+    }
+
+    pub fn stepMs(self: Activity, now_ms: i64) u64 {
+        return if (now_ms > self.step_started_ms) @intCast(now_ms - self.step_started_ms) else 0;
+    }
+
+    pub fn any(self: Activity) bool {
+        return self.step_count > 0 or self.tool_count > 0 or self.phase != null;
+    }
 };
 
 /// A subagent's current tool call, copied by value.
@@ -93,8 +138,8 @@ pub const Call = struct {
 };
 
 /// Writes `raw` into `out` as one terminal-safe line of at most
-/// `max_label_bytes`: secrets are masked as tool-call arguments are
-/// (`text_utils.maskSecrets`), whitespace runs become one space, control
+/// `max_label_bytes`: secrets are masked, also a key the label already cut
+/// short (`text_utils.maskSecretsCutShort`), whitespace runs become one space, control
 /// bytes and invalid UTF-8 get visible escapes, and a cut label ends in an
 /// ellipsis. The label reaches another agent's model through status and the
 /// quiet note. Returns the length written.
@@ -103,7 +148,7 @@ pub fn storeLabel(out: *[max_label_bytes]u8, raw: []const u8) usize {
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const alloc = fixed.allocator();
     const searched = text_utils.utf8PrefixByBytes(raw, max_masked_label_bytes);
-    const masked = text_utils.maskSecrets(alloc, searched) catch return storeFallback(out);
+    const masked = text_utils.maskSecretsCutShort(alloc, searched) catch return storeFallback(out);
     const head = text_utils.utf8PrefixByBytes(masked, max_raw_label_bytes);
     const encoded = text_utils.encodeTerminalSafeInline(alloc, head, max_label_bytes - ellipsis.len) catch return storeFallback(out);
     var len = encoded.bytes.len;
@@ -135,6 +180,13 @@ test "a call's label masks secrets, also ones a cut would split" {
     try std.testing.expect(std.mem.endsWith(u8, late, "[redacted]"));
 }
 
+test "a call's label masks a key the label cut short" {
+    var out: [max_label_bytes]u8 = undefined;
+    const label = out[0..storeLabel(&out, "Running curl -H 'Authorization: token ghp_SplitSecret123456...' api")];
+    try std.testing.expect(std.mem.find(u8, label, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, label, "[redacted]...") != null);
+}
+
 test "a call's label stays one line, terminal-safe, and bounded" {
     var out: [max_label_bytes]u8 = undefined;
     const plain = out[0..storeLabel(&out, "Waiting for npm test")];
@@ -158,15 +210,93 @@ test "a call ends only itself, and a later call stays current" {
     metrics.callStarted("call-1", "Running a", 1_000);
     metrics.callStarted("call-2", "Running b", 2_000);
     metrics.callEnded("call-1");
-    const current = metrics.currentCall().?;
+    const current = metrics.currentStatus().?.call.?;
     try std.testing.expectEqualStrings("Running b", current.label());
     try std.testing.expectEqual(@as(u64, 3_000), current.runningMs(5_000));
     try std.testing.expectEqual(@as(u64, 0), current.runningMs(1_000));
     metrics.callEnded("call-2");
-    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus().?.call == null);
     metrics.callStarted("call-3", "Running c", 3_000);
     metrics.reset();
-    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus() == null);
+}
+
+test "activity tracks steps, phases, tool counts, and clears on reset" {
+    var metrics: LiveMetrics = .{};
+    try std.testing.expect(metrics.currentStatus() == null);
+
+    metrics.notePhase(0, .working, 1_000);
+    const step0 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 0), step0.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .working), step0.phase);
+    try std.testing.expect(step0.any());
+
+    metrics.notePhase(1, .working, 2_000);
+    metrics.notePhase(1, .thinking, 5_000);
+    metrics.notePhase(1, .thinking, 8_000);
+    const step1 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 1), step1.step_count);
+    try std.testing.expectEqual(@as(u64, 8_000), step1.stepMs(10_000));
+    try std.testing.expectEqual(@as(u64, 5_000), step1.phaseMs(10_000));
+    try std.testing.expectEqual(@as(u64, 0), step1.phaseMs(1_000));
+    try std.testing.expectEqual(@as(u64, 0), step1.stepMs(1_000));
+
+    metrics.notePhase(2, .thinking, 10_000);
+    const step2 = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 2), step2.step_count);
+    try std.testing.expectEqual(@as(u64, 0), step2.stepMs(10_000));
+    try std.testing.expectEqual(@as(u64, 0), step2.phaseMs(10_000));
+
+    metrics.callStarted("call-1", "read_file", 11_000);
+    metrics.callEnded("call-1");
+    const after_call = metrics.currentStatus().?;
+    try std.testing.expect(after_call.call == null);
+    try std.testing.expectEqual(@as(u32, 1), after_call.activity.?.tool_count);
+
+    metrics.activity.step_count = std.math.maxInt(u32);
+    metrics.activity.tool_count = std.math.maxInt(u32);
+    metrics.notePhase(3, .generating, 12_000);
+    metrics.callStarted("call-2", "grep_files", 12_000);
+    const saturated = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(std.math.maxInt(u32), saturated.step_count);
+    try std.testing.expectEqual(std.math.maxInt(u32), saturated.tool_count);
+
+    metrics.reset();
+    try std.testing.expect(metrics.currentStatus() == null);
+}
+
+test "clearActivity clears call and activity" {
+    var metrics: LiveMetrics = .{};
+    metrics.notePhase(2, .thinking, 1_000);
+    metrics.callStarted("call-1", "read_file", 2_000);
+    try std.testing.expect(metrics.currentStatus() != null);
+
+    metrics.clearActivity();
+    try std.testing.expect(metrics.currentStatus() == null);
+
+    metrics.notePhase(1, .working, 3_000);
+    const next = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 1), next.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), next.step_count);
+}
+
+test "notePhase ignores a regressed nonzero step_id" {
+    var metrics: LiveMetrics = .{};
+    metrics.notePhase(3, .generating, 5_000);
+    metrics.notePhase(2, .thinking, 9_000);
+    const act = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), act.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), act.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .generating), act.phase);
+    try std.testing.expectEqual(@as(i64, 5_000), act.step_started_ms);
+    try std.testing.expectEqual(@as(i64, 5_000), act.phase_started_ms);
+
+    metrics.notePhase(0, .thinking, 10_000);
+    const updated = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), updated.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), updated.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .thinking), updated.phase);
+    try std.testing.expectEqual(@as(i64, 10_000), updated.phase_started_ms);
 }
 
 test "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes" {
@@ -182,6 +312,10 @@ test "a subagent's call label stays bounded, one line, and terminal-safe on fuzz
     });
 }
 
+test "every saved input of the subagent_call_label fuzz target starts with the length of bytes that fit its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_call_label, fuzz_call_label_bytes);
+}
+
 /// 200 four-byte characters, past the raw limit, so the cut lands inside one.
 const long_label_seed: [800]u8 = blk: {
     var bytes: [800]u8 = undefined;
@@ -189,11 +323,14 @@ const long_label_seed: [800]u8 = blk: {
     break :blk bytes;
 };
 
+/// The longest input `fuzzCallLabel` reads: past the longest label it masks.
+const fuzz_call_label_bytes = max_masked_label_bytes + 256;
+
 /// Whatever the bytes, the stored label fits its buffer and is valid UTF-8
 /// with no control bytes. The input runs past the secret search, so that
 /// limit is fuzzed too.
 fn fuzzCallLabel(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [max_masked_label_bytes + 256]u8 = undefined;
+    var buffer: [fuzz_call_label_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const input = buffer[0..len];
     var out: [max_label_bytes]u8 = undefined;

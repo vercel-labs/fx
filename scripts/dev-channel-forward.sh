@@ -21,6 +21,13 @@
 
 set -euo pipefail
 
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
+
 if [ "$#" -ne 3 ]; then
   echo "usage: dev-channel-forward.sh <channel-commit> <build-commit> <main-commit>" >&2
   exit 2
@@ -39,15 +46,15 @@ decide() {
 }
 
 channel_known=false
-if [ -n "$channel_sha" ] && git cat-file -e "${channel_sha}^{commit}" 2>/dev/null; then
+if [ -n "$channel_sha" ] && clean_git . cat-file -e "${channel_sha}^{commit}" 2>/dev/null; then
   channel_known=true
 fi
 
 if [ "$channel_known" = true ] && [ "$channel_sha" != "$build_sha" ] &&
-  git merge-base --is-ancestor "$build_sha" "$channel_sha"; then
+  clean_git . merge-base --is-ancestor "$build_sha" "$channel_sha"; then
   decide false "the channel names ${channel_sha}, which already includes ${build_sha}; leaving it unchanged"
 fi
-if [ "$channel_known" = true ] && git merge-base --is-ancestor "$channel_sha" "$build_sha"; then
+if [ "$channel_known" = true ] && clean_git . merge-base --is-ancestor "$channel_sha" "$build_sha"; then
   decide true "the channel names ${channel_sha}; moving it to ${build_sha}"
 fi
 if [ -z "$main_sha" ]; then

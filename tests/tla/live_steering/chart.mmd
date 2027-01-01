@@ -1,0 +1,27 @@
+%% One message a person sends while the main agent works, as
+%% LiveSteering.tla models it. The worker is not on the chart: no arrow here
+%% waits for it, and it can start a tool in every state (WorkNeverWaits).
+%% Every state before "With the worker" also ends on a withdrawal or on Esc
+%% twice, and is saved when fx closes; the chart draws those arrows once.
+%% Left out: a late reply or answer (changes nothing, LateReply,
+%% LateAnswer), a full queue (AcceptFull), a withdrawal of a message the
+%% worker has (WithdrawHanded), and the end of a turn (Finish).
+stateDiagram-v2
+    [*] --> Received: you send it / "Got it." shows at once
+    Received --> AskingTalker: the submit checks pass, a Talker request is free
+    Received --> WaitingItsTurn: the submit checks pass, every Talker request is busy / a notice
+    Received --> [*]: a submit check refuses it
+    AskingTalker --> [*]: the Talker answers a status question / its reply shows
+    AskingTalker --> WaitingItsTurn: the Talker reads a correction / its reply shows
+    AskingTalker --> WaitingItsTurn: the Talker fails / a notice
+    AskingTalker --> QuestionOpen: the Talker asks you
+    QuestionOpen --> WaitingItsTurn: you answer / counts as new input now
+    QuestionOpen --> [*]: you close the question
+    WaitingItsTurn --> WithWorker: every message sent before it is decided
+    WithWorker --> Held: the post does not reach the worker / a notice
+    WithWorker --> [*]: the worker takes it and confirms it, or Esc twice
+    WaitingItsTurn --> [*]: you withdraw it, or Esc twice
+    Held --> Saved: fx closes
+    Saved --> Received: the next launch restores it before its checks
+    Saved --> WaitingItsTurn: the next launch restores it after its checks
+    Saved --> QuestionOpen: the next launch asks its question again

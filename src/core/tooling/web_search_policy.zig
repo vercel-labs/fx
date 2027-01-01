@@ -1,16 +1,16 @@
 const std = @import("std");
 const web_search_contract = @import("web_search_contract.zig");
 
-pub const SearchBackendId = web_search_contract.SearchBackendId;
-pub const BackendFeatureMode = web_search_contract.BackendFeatureMode;
-pub const BackendCapabilities = web_search_contract.BackendCapabilities;
+const SearchBackendId = web_search_contract.SearchBackendId;
+const BackendFeatureMode = web_search_contract.BackendFeatureMode;
+const BackendCapabilities = web_search_contract.BackendCapabilities;
 
 pub const BackendPolicy = struct {
     id: SearchBackendId,
     features: BackendCapabilities,
 };
 
-pub const InputFeatures = struct {
+const InputFeatures = struct {
     has_allowed_domains: bool = false,
     has_blocked_domains: bool = false,
 };
@@ -27,13 +27,6 @@ pub const WebSearchPolicy = struct {
     backend_policies: []const BackendPolicy = &.{},
 };
 
-pub fn hasAdmittedBackendPolicy(backends: []const BackendPolicy) bool {
-    for (backends) |backend| {
-        if (backendPolicyIsAdmitted(backend)) return true;
-    }
-    return false;
-}
-
 pub fn selectBackend(policy: WebSearchPolicy, input: InputFeatures) ?BackendPolicy {
     // Relaxed filter behavior needs a separate explicit opt-in contract.
     if (!policy.strict_filters and (input.has_allowed_domains or input.has_blocked_domains)) return null;
@@ -44,7 +37,7 @@ pub fn selectBackend(policy: WebSearchPolicy, input: InputFeatures) ?BackendPoli
     return null;
 }
 
-pub fn backendCanSatisfy(backend: BackendPolicy, input: InputFeatures) bool {
+fn backendCanSatisfy(backend: BackendPolicy, input: InputFeatures) bool {
     if (!backendPolicyIsAdmitted(backend)) return false;
     if (input.has_allowed_domains and !strictFilterIsSupported(backend.features.allowed_domains)) return false;
     if (input.has_blocked_domains and !strictFilterIsSupported(backend.features.blocked_domains)) return false;

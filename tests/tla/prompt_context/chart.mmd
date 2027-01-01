@@ -1,0 +1,26 @@
+%% PromptCache.tla: project and folder rules in one session, with fx's own summary.
+%% Omits branch, skill, attachment, runtime, effort and workspace changes, and provider blocks.
+stateDiagram-v2
+    state "Project rules" as Project {
+        [*] --> Original
+        Original --> Edited: edit the file between turns
+        Edited: The next message carries the edit
+        Edited --> Current: fx summarizes the earlier messages
+        Current: The instructions include the edit
+        Current --> Current: next step or turn
+        Edited --> Stale: bug, keep the old instructions
+        Stale: CurrentProjectRuleAfterSummary fails
+        Stale --> Late: refresh on the next turn instead
+        Late: MidSessionKeepsHistory fails
+    }
+    state "Folder rules" as Folder {
+        [*] --> Unseen
+        Unseen --> Delivered: read a file in the folder
+        Delivered: The tool result carries the rules
+        Delivered --> Earlier: start the next turn
+        Earlier --> Earlier: remind on the first visit this turn
+        Delivered --> Unseen: fx summarizes the tool result
+        Earlier --> Unseen: fx summarizes the earlier turn
+        Delivered --> Missing: bug, remember a delivery the summary removed
+        Missing: ScopedRulesConsistent fails
+    }

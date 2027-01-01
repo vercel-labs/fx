@@ -3,6 +3,7 @@
 //! records, and the journal is removed. A journal that a crash left is folded into the manifest
 //! at the next run's start, under the lock (sandbox.foldJournal).
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
@@ -31,9 +32,6 @@ pub const Record = struct {
 
 pub const Parsed = struct {
     records: []const Record,
-    /// True when the journal ends without a newline. A crash cut that record short. It is ignored,
-    /// and its file counts as changed on this machine (N9).
-    torn: bool,
 };
 
 const Wire = struct {
@@ -57,7 +55,7 @@ pub fn encodeLine(alloc: Allocator, record: Record) Allocator.Error![]u8 {
         .m = record.mtime_ns,
         .h = record.sha256,
     };
-    std.json.Stringify.value(wire, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(wire, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.written();
 }
@@ -67,11 +65,11 @@ pub fn parse(arena: Allocator, bytes: []const u8) Error!Parsed {
     var records: std.ArrayList(Record) = .empty;
     var rest = bytes;
     while (rest.len > 0) {
-        const end = std.mem.findScalar(u8, rest, '\n') orelse return .{ .records = records.items, .torn = true };
+        const end = std.mem.findScalar(u8, rest, '\n') orelse return .{ .records = records.items };
         try records.append(arena, try parseLine(arena, rest[0..end]));
         rest = rest[end + 1 ..];
     }
-    return .{ .records = records.items, .torn = false };
+    return .{ .records = records.items };
 }
 
 fn parseLine(arena: Allocator, line: []const u8) Error!Record {
@@ -147,7 +145,7 @@ pub fn append(alloc: Allocator, dir: *io_mod.VerifiedDir, record: Record) !void 
     const io = io_mod.getIo();
     const line = try encodeLine(alloc, record);
     const existed = try exists(dir.dir, file_name);
-    var file = try io_mod.openAppendNoFollow(dir.dir, file_name, 0o600);
+    var file = try io_mod.openAppendNoFollow(dir.dir, file_name);
     defer file.close(io);
     try file.writeStreamingAll(io, line);
     try file.sync(io);
@@ -181,7 +179,6 @@ test "a journal line encodes one record, and parse reads it back (V9)" {
     const line = try encodeLine(arena, record);
     try std.testing.expect(line[line.len - 1] == '\n');
     const parsed = try parse(arena, line);
-    try std.testing.expectEqual(false, parsed.torn);
     try std.testing.expectEqual(@as(usize, 1), parsed.records.len);
     try std.testing.expectEqual(Kind.brought, parsed.records[0].kind);
     try std.testing.expectEqualStrings("zig-out/bin/fx", parsed.records[0].rel);
@@ -190,7 +187,7 @@ test "a journal line encodes one record, and parse reads it back (V9)" {
     try std.testing.expectEqualStrings(sha, parsed.records[0].sha256);
 }
 
-test "a journal that ends in a torn record parses the complete lines and marks the tail torn (V9)" {
+test "a journal that ends in a torn record parses the complete lines and ignores the tail (V9)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -198,7 +195,6 @@ test "a journal that ends in a torn record parses the complete lines and marks t
     const complete = "{\"k\":\"f\",\"p\":\"a.txt\",\"s\":1,\"m\":2,\"h\":\"" ++ sha ++ "\"}\n";
     const torn = "{\"k\":\"b\",\"p\":\"b.txt\",\"s\"";
     const parsed = try parse(arena, complete ++ complete ++ torn);
-    try std.testing.expectEqual(true, parsed.torn);
     try std.testing.expectEqual(@as(usize, 2), parsed.records.len);
 }
 
@@ -256,7 +252,6 @@ test "append writes one fsynced line per record, and remove deletes the journal 
     defer journal_file.close(io_mod.getIo());
     const bytes = try io_mod.readFileToEnd(arena, &journal_file, max_bytes);
     const parsed = try parse(arena, bytes);
-    try std.testing.expectEqual(false, parsed.torn);
     try std.testing.expectEqual(@as(usize, 2), parsed.records.len);
     try std.testing.expectEqualStrings("b.txt", parsed.records[1].rel);
 

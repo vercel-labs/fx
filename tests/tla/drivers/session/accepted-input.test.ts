@@ -1,8 +1,9 @@
 // Runs the real fx binary along tests/tla/session/AcceptedInput.tla (Design
 // "a2"): launches fx in tmux with a fake gateway and the stalled HTTP MCP
-// fixture across five scenarios covering Submit during a held MCP call,
-// delivery at a steering boundary, retract via Up, /new, SIGKILL, -c, and
-// resubmitting restored composer text as a new prompt. After each step the
+// fixture across six scenarios covering Submit during a held MCP call,
+// delivery at a steering boundary, retract via Up, /new, SIGKILL, -c,
+// resubmitting restored composer text as a new prompt, and a delivery write
+// the disk cuts short (`FailedWrite = "cut_back"`). After each step the
 // driver reads fx's session log (`input_accepted`, `input_delivered`,
 // `input_withdrawn`, `item user` and `steering`) and tmux pane (`┋` rows,
 // composer, scrollback notices), and TLC checks each trace against the "a2"
@@ -10,12 +11,12 @@
 //
 // Planted deviations from a kept trace must be rejected, an empty trace must
 // return TOOL_ERROR, and running against an fx binary built before EB-03
-// (`FX_BIN=<base>`) must reject the kill scenario trace.
+// (`FX_TLA_BIN=<base>`) must reject the kill scenario trace.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifacts, binary, targetModule } from "../lib/context";
+import { artifacts, binary, targetModule, worktree } from "../lib/context";
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const {
@@ -31,6 +32,9 @@ const {
 } = await targetModule("tmux-helpers.ts");
 const { startModernMcpHttpFixture } = await targetModule("fixtures/mcp-modern-http.ts");
 const { logLines, onlySessionId, rootSessionIds, savedText, storeRoot } = await targetModule("saved-sessions.ts");
+const { loadsPreloadedLibraries } = await targetModule("preloaded-libraries.ts");
+// The cut-short write comes from a library the loader preloads into fx.
+const PRELOADS_LIBRARIES = loadsPreloadedLibraries(binary);
 
 const TIMEOUT = 90_000;
 const PANE_WAIT_TIMEOUT = 30_000;
@@ -40,7 +44,7 @@ const RESTORE_SINGULAR_NOTICE =
 const RESTORE_PLURAL_NOTICE =
   "prompts you sent before fx stopped were not delivered. They are back in the composer.";
 const SWITCH_SINGULAR_NOTICE =
-  "1 queued prompt was not sent. It comes back when you reopen this session.";
+  "1 queued prompt was not sent. It comes back when you reopen the session you left.";
 
 type Op =
   | "turn_started"
@@ -50,6 +54,7 @@ type Op =
   | "withdraw"
   | "switch"
   | "crash"
+  | "failed_write"
   | "restart"
   | "resume";
 
@@ -103,7 +108,7 @@ function observedModule(observations: Observation[]): string {
     1,
     ...observations.flatMap((o) => [o.id, ...o.acceptedIds, ...o.deliveredIds, ...o.withdrawnIds, ...o.composer, ...o.screen, ...o.notices]),
   );
-  const maxCrashes = Math.max(1, observations.filter((o) => o.op === "crash").length);
+  const maxCrashes = Math.max(1, observations.filter((o) => o.op === "crash" || o.op === "failed_write").length);
   const maxSwitches = Math.max(1, observations.filter((o) => o.op === "switch").length);
   return [
     "---------------------------- MODULE AcceptedInputObserved ----------------------------",
@@ -125,6 +130,7 @@ const TRACE_CFG = [
   "  MaxSwitches <- TMaxSwitches",
   '  Design = "a2"',
   '  Mutant = "none"',
+  '  FailedWrite = "cut_back"',
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotAllMatched",
@@ -349,6 +355,28 @@ interface PromptSpec {
   text: string;
 }
 
+// fx keeps its resume notice as a steering item, and an old log keeps it as a user turn.
+const resumeNoticeText = "Resuming from unexpected session interruption.";
+const oldResumeNote = "<session_resumed>";
+
+function isResumeNotice(line: any): boolean {
+  return line.kind === "item" && line.type === "steering" && line.data?.text === resumeNoticeText;
+}
+
+// A continued turn repeats its prompt as a user item after its turn_continued marker.
+function countHostResumeItems(lines: any[]): number {
+  let continued = false;
+  let count = 0;
+  for (const line of lines) {
+    if (line.kind === "turn_started") continued = false;
+    else if (line.kind === "item" && line.type === "turn_continued") continued = true;
+    else if (line.kind === "item" && line.type === "user") {
+      if (continued || JSON.stringify(line.data ?? "").includes(oldResumeNote)) count += 1;
+    }
+  }
+  return count;
+}
+
 function readLogSnapshot(home: string, sessionId: string) {
   const lines = logLines(home, sessionId) as any[];
   const rawToModelId = new Map<number, number>();
@@ -374,10 +402,9 @@ function readLogSnapshot(home: string, sessionId: string) {
   ];
   const deliveredIds = mapIds("input_delivered");
   const withdrawnIds = mapIds("input_withdrawn");
-  const userLines = lines.filter((l) => l.kind === "item" && l.type === "user");
-  const userItems = userLines.length;
-  const recoveryTurns = userLines.filter((l) => JSON.stringify(l.data ?? "").includes("<session_resumed>")).length;
-  const steeringItems = lines.filter((l) => l.kind === "item" && l.type === "steering").length;
+  const userItems = lines.filter((l) => l.kind === "item" && l.type === "user").length;
+  const recoveryTurns = countHostResumeItems(lines);
+  const steeringItems = lines.filter((l) => l.kind === "item" && l.type === "steering" && !isResumeNotice(l)).length;
   const starts = lines.filter((l) => l.kind === "turn_started").length;
   const ends = lines.filter((l) => l.kind === "turn_committed" || l.kind === "turn_interrupted").length;
   return {
@@ -437,7 +464,7 @@ function observe(opts: {
     userItems: log.userItems,
     steeringItems: log.steeringItems,
     recoveryTurns: log.recoveryTurns,
-    turnOpen: opts.op === "crash" || opts.op === "switch" ? false : log.logTurnOpen,
+    turnOpen: opts.op === "crash" || opts.op === "failed_write" || opts.op === "switch" ? false : log.logTurnOpen,
   };
 }
 
@@ -1044,6 +1071,165 @@ test.skipIf(!tmuxAvailable())(
     }
 
     const dir = join(artifacts, "new-and-resume");
+    writeJson(join(dir, "observations.json"), observations);
+    const result = await checkTrace(observations, dir);
+    expect(result.verdict, result.detail).toBe("ACCEPTED");
+  },
+  TIMEOUT,
+);
+
+// A delivery batch the disk cuts short must leave none of its lines, so the
+// next launch neither continues the turn nor offers the prompt again
+// (`FailedWrite = "cut_back"`). The preloaded fixture keeps the user line and
+// 27 bytes of the next line, then fails the rest with EFBIG, as a file-size
+// limit does.
+test.skipIf(!tmuxAvailable() || !PRELOADS_LIBRARIES)(
+  "scenario 6: a delivery write the disk cuts short leaves its prompt undelivered, and Enter sends it once",
+  async () => {
+    const fixture = createFixture("fx-tla-failed-write-");
+    const library = join(fixture.root, process.platform === "darwin" ? "write-fault.dylib" : "write-fault.so");
+    const compiled = Bun.spawnSync([
+      "cc",
+      ...(process.platform === "darwin" ? ["-dynamiclib"] : ["-shared", "-fPIC"]),
+      "-O2", "-Wall", "-Wextra",
+      join(worktree, "tests", "e2e", "fixtures", "session-write-fault.c"),
+      "-o", library,
+      ...(process.platform === "darwin" ? [] : ["-ldl"]),
+    ]);
+    expect(compiled.exitCode, compiled.stderr.toString()).toBe(0);
+    const receipt = join(fixture.root, "cut.txt");
+
+    const p1 = "First prompt before the cut-short write.";
+    const p2 = "CUT_SHORT_DELIVERY_PROMPT";
+    const prompts: PromptSpec[] = [
+      { id: 1, text: p1 },
+      { id: 2, text: p2 },
+    ];
+    const bodiesWithP2: string[] = [];
+    let resubmitting = false;
+    let releaseFirst: (() => void) | null = null;
+    let releaseResubmit: (() => void) | null = null;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes(p2)) {
+        bodiesWithP2.push(body);
+        if (!resubmitting) return fakeGatewayFinalText("SENT_BEFORE_ENTER");
+        return new Promise<Response>((resolve) => {
+          releaseResubmit = () => resolve(fakeGatewayFinalText("RESUBMITTED_ONCE_OK"));
+        });
+      }
+      if (body.includes(p1) && releaseFirst === null) {
+        return new Promise<Response>((resolve) => {
+          releaseFirst = () => resolve(fakeGatewayFinalText("FIRST_TURN_OK"));
+        });
+      }
+      return fakeGatewayFinalText("FIRST_TURN_OK");
+    });
+
+    const observations: Observation[] = [];
+    let active: InstanceType<typeof TmuxSession> | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", {
+        [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
+        FX_TEST_WRITE_SUFFIX: "/log.jsonl",
+        FX_TEST_WRITE_MATCH: p2,
+        FX_TEST_WRITE_KEEP_AFTER: "27",
+        FX_TEST_WRITE_RECORD: receipt,
+      })).session;
+      await active.sendText(p1);
+      await waitForCondition(() => releaseFirst !== null, "first request held");
+      const sessionId = onlySessionId(fixture.home);
+      observations.push(observe({ op: "turn_started", id: 1, home: fixture.home, sessionId, prompts, pane: await active.capturePane() }));
+
+      releaseFirst!();
+      await active.waitForPane((pane) => pane.includes("FIRST_TURN_OK") && hasEmptyComposer(pane) && turnSettled(pane), PANE_WAIT_TIMEOUT);
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_committed"),
+        "first turn committed",
+      );
+      observations.push(observe({ op: "close_turn", id: 0, home: fixture.home, sessionId, prompts, pane: await active.capturePane() }));
+
+      await active.sendText(p2);
+      await active.waitForPane((pane) => pane.includes("a file-size limit was reached") && turnSettled(pane), PANE_WAIT_TIMEOUT);
+      expect(readFileSync(receipt, "utf8")).toContain("cut kept=");
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(PANE_WAIT_TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+      observations.push(observe({ op: "failed_write", id: 2, home: fixture.home, sessionId, prompts }));
+
+      const second = await launchFx(fixture, gateway, `--resume ${sessionId}`, "second", {}, false);
+      active = second.session;
+      const resumedPane = await active.waitForPane(
+        (pane) => pane.includes(p1) && composerText(pane).includes(p2) && turnSettled(pane),
+        PANE_WAIT_TIMEOUT,
+      );
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "input_withdrawn"),
+        "restored prompt withdrawn on disk",
+      );
+      const restartObs = observe({
+        op: "restart",
+        id: 0,
+        home: fixture.home,
+        sessionId,
+        prompts,
+        pane: resumedPane,
+        scrollback: await active.captureFullScrollback(),
+      });
+      observations.push(restartObs);
+      expect(bodiesWithP2).toHaveLength(0);
+
+      resubmitting = true;
+      active.sendKeysImmediate(["Enter"]);
+      await waitForCondition(() => releaseResubmit !== null, "resubmitted request held");
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).filter((l) => l.kind === "turn_started").length >= 2,
+        "resubmitted turn started on disk",
+      );
+      const resubmitId = readLogSnapshot(fixture.home, sessionId).acceptedIds.at(-1)!;
+      const resubmitPrompts: PromptSpec[] = [...prompts, { id: resubmitId, text: p2 }];
+      observations.push(
+        observe({
+          op: "turn_started",
+          id: resubmitId,
+          home: fixture.home,
+          sessionId,
+          prompts: resubmitPrompts,
+          pane: await active.capturePane(),
+          activeNotices: restartObs.notices,
+        }),
+      );
+
+      releaseResubmit!();
+      await active.waitForPane(
+        (pane) => pane.includes("RESUBMITTED_ONCE_OK") && hasEmptyComposer(pane) && turnSettled(pane),
+        PANE_WAIT_TIMEOUT,
+      );
+      await waitForCondition(
+        () => (logLines(fixture.home, sessionId) as any[]).filter((l) => l.kind === "turn_committed").length >= 2,
+        "resubmitted turn committed",
+      );
+      observations.push(
+        observe({
+          op: "close_turn",
+          id: 0,
+          home: fixture.home,
+          sessionId,
+          prompts: resubmitPrompts,
+          pane: await active.capturePane(),
+          activeNotices: restartObs.notices,
+        }),
+      );
+      expect(bodiesWithP2).toHaveLength(1);
+      expect(bodiesWithP2[0]!.split(p2).length - 1).toBe(1);
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+
+    const dir = join(artifacts, "failed-delivery-write");
     writeJson(join(dir, "observations.json"), observations);
     const result = await checkTrace(observations, dir);
     expect(result.verdict, result.detail).toBe("ACCEPTED");

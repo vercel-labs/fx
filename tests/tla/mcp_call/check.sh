@@ -4,5 +4,8 @@
 # and DESIGN.md traceability. `bun run verify` in this folder is the gate;
 # this script is the tests/tla/<area>/check.sh entry point that runs it.
 set -euo pipefail
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
+if [ "$#" -gt 0 ]; then
+  exec bun run verify -- "$@"
+fi
 exec bun run verify

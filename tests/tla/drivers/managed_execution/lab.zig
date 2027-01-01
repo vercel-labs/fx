@@ -3,11 +3,11 @@
 //! file named by its first argument and writes one JSON result per operation
 //! to the file named by its second.
 //!
-//! The lab plays `Runtime.wait`'s part and knows nothing about the model: it
-//! keeps one command's start, last output, and exit, opens and polls one wait
-//! at the times the driver names, and reports what the module decided. Like
-//! `Runtime.wait`, it ends a wait on a finished command before it asks the
-//! module.
+//! The lab plays `Runtime.waitOrYield`'s part and knows nothing about the
+//! model: it keeps one command's start, last output, exit, and steering flag,
+//! opens and polls one wait at the times the driver names, and reports what
+//! the module decided. Like `Runtime.waitOrYield`, it checks a finished
+//! command first, then steering, then `quiet_notice.poll`.
 const std = @import("std");
 const quiet_notice = @import("quiet_notice");
 
@@ -16,12 +16,14 @@ const Op = struct {
     now: i64 = 0,
     limit: u64 = 0,
     ceiling: u64 = 0,
+    active: bool = false,
 };
 
 const Result = struct {
     running: bool,
     waiting: bool,
     armed: bool,
+    deferred: bool = false,
     quiet_ms: u64,
     end: ?[]const u8 = null,
     crossed: ?bool = null,
@@ -35,6 +37,8 @@ const Lab = struct {
     started_ms: i64 = 0,
     last_output_ms: i64 = 0,
     running: bool = true,
+    steer_due: bool = false,
+    deferred: bool = false,
     wait: ?quiet_notice.Wait = null,
 };
 
@@ -48,11 +52,21 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "output")) {
         if (!lab.running) result.@"error" = "output after exit";
         lab.last_output_ms = op.now;
+        lab.deferred = false;
     } else if (is(op.op, "finish")) {
         lab.running = false;
     } else if (is(op.op, "begin")) {
         if (lab.wait != null) result.@"error" = "a wait is already open";
+        lab.steer_due = false;
         lab.wait = quiet_notice.beginWait(op.now, lab.last_output_ms, op.ceiling, lab.limit_ms);
+    } else if (is(op.op, "steer")) {
+        if (lab.wait == null) {
+            result.@"error" = "no wait is open";
+            return;
+        }
+        if (!lab.running) result.@"error" = "steer after exit";
+        if (lab.steer_due) result.@"error" = "already steering";
+        lab.steer_due = true;
     } else if (is(op.op, "poll")) {
         const wait = lab.wait orelse {
             result.@"error" = "no wait is open";
@@ -63,6 +77,9 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         var crossed = false;
         if (!lab.running) {
             end = "done";
+        } else if (lab.steer_due) {
+            end = "steer";
+            crossed = quiet_notice.crossedAt(wait, op.now, lab.last_output_ms, lab.limit_ms);
         } else {
             const step = quiet_notice.poll(wait, op.now, lab.last_output_ms, lab.limit_ms);
             armed = step.wait.armed;
@@ -74,22 +91,25 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         }
         if (end) |reason| {
             lab.wait = null;
+            lab.steer_due = false;
+            const times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
+            const notice = if (times) |value| value.notice else false;
+            var resolved = false;
+            if (!notice) {
+                lab.deferred = false;
+            } else if (crossed or lab.deferred) {
+                if (op.active) {
+                    lab.deferred = true;
+                } else {
+                    lab.deferred = false;
+                    resolved = true;
+                }
+            }
             result.end = reason;
-            result.crossed = crossed;
+            result.crossed = resolved;
             result.ended_armed = armed;
-            result.times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
+            result.times = times;
         }
-    } else if (is(op.op, "steer")) {
-        const wait = lab.wait orelse {
-            result.@"error" = "no wait is open";
-            return;
-        };
-        const crossed = if (lab.running) quiet_notice.crossedAt(wait, op.now, lab.last_output_ms, lab.limit_ms) else false;
-        lab.wait = null;
-        result.end = "steer";
-        result.crossed = crossed;
-        result.ended_armed = wait.armed;
-        result.times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
     } else {
         result.@"error" = "unknown op";
     }
@@ -120,6 +140,7 @@ pub fn main(init: std.process.Init) !void {
         run(&lab, op, &result);
         result.running = lab.running;
         result.waiting = lab.wait != null;
+        result.deferred = lab.deferred;
         if (lab.wait) |wait| result.armed = wait.armed;
         result.quiet_ms = quiet_notice.quietMs(op.now, lab.last_output_ms);
         try std.json.Stringify.value(result, .{}, out);

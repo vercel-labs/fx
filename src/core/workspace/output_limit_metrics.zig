@@ -4,6 +4,7 @@
 //! its text or to take a smaller step, or ended the turn. The provider still answered such a reply with a success,
 //! so the network record alone does not show it as a problem. Callers pass
 //! model slugs, tool names, and counts only, never arguments or text.
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -27,6 +28,9 @@ pub const Action = enum {
 pub const Record = struct {
     model: []const u8,
     subagent_id: u64 = 0,
+    /// The chat whose turn was cut (`diagnostics.openChat`); 0 when the
+    /// caller named none.
+    chat: u64 = 0,
     turn_id: u64,
     step_id: u64,
     /// The limit the request asked for, or null when fx sent none.
@@ -47,6 +51,8 @@ pub const Stop = struct {
     sequence: u64 = 0,
     timestamp_ms: i64 = 0,
     subagent_id: u64 = 0,
+    /// See `Record.chat`.
+    chat: u64 = 0,
     turn_id: u64 = 0,
     step_id: u64 = 0,
     output_limit: u32 = 0,
@@ -105,10 +111,6 @@ const Ring = struct {
         }
         return count;
     }
-
-    fn clear(self: *Ring) void {
-        self.* = .{};
-    }
 };
 
 var mutex: std.Io.Mutex = .init;
@@ -123,6 +125,7 @@ fn stopFrom(input: Record) Stop {
     var stop: Stop = .{
         .timestamp_ms = io_mod.milliTimestamp(),
         .subagent_id = input.subagent_id,
+        .chat = input.chat,
         .turn_id = input.turn_id,
         .step_id = input.step_id,
         .output_limit = input.output_limit orelse 0,
@@ -161,16 +164,17 @@ pub fn snapshot(out: []Stop) usize {
     return ring.snapshot(out);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    ring.clear();
+    ring = .{};
 }
 
 test "output limit stops keep the newest in order, cut long names, and reset" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     for (0..ring_capacity + 2) |index| {
         record(.{
             .model = "google/gemini-4-neon",
@@ -217,6 +221,6 @@ test "output limit stops keep the newest in order, cut long names, and reset" {
     try std.testing.expectEqual(@as(?u64, null), newest[0].outputTokens());
     try std.testing.expectEqual(Action.ended_turn, newest[0].action);
 
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&stops));
 }

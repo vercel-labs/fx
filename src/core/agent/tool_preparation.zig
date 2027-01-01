@@ -5,6 +5,7 @@ const io_mod = @import("../shared/io.zig");
 const permissions = @import("../permissions/permissions.zig");
 const types = @import("../shared/types.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const tool_args = @import("../tooling/tool_args.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -16,22 +17,23 @@ const ToolCall = types.ToolCall;
 /// preparation result takes ownership of `model_output` on success.
 pub const CallbackTerminal = struct {
     model_output: []u8,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .success,
 };
 
-pub const ClassifierFn = *const fn (
+const ClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!?CallbackTerminal;
 
-pub const CandidateClassifierFn = *const fn (
+const CandidateClassifierFn = *const fn (
     ctx: ?*anyopaque,
     alloc: Allocator,
     call: ToolCall,
 ) anyerror!bool;
 
-pub const Classifiers = struct {
+const Classifiers = struct {
     ctx: ?*anyopaque = null,
     idempotent: ClassifierFn,
     validation: ClassifierFn,
@@ -39,7 +41,7 @@ pub const Classifiers = struct {
     deferred_dynamic: ?CandidateClassifierFn = null,
 };
 
-pub const Config = struct {
+const Config = struct {
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
@@ -53,7 +55,7 @@ pub const ToolStatus = enum {
     failure,
 };
 
-pub const TerminalKind = enum {
+const TerminalKind = enum {
     idempotent_skip,
     validation_failure,
     availability_failure,
@@ -67,15 +69,17 @@ pub const TerminalKind = enum {
 pub const Terminal = struct {
     kind: TerminalKind,
     model_output: ?[]u8 = null,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .failure,
 
     pub fn deinit(self: *Terminal, alloc: Allocator) void {
         if (self.model_output) |output| alloc.free(output);
+        if (self.display_output) |output| alloc.free(output);
         self.* = undefined;
     }
 };
 
-pub const CandidateKind = enum {
+const CandidateKind = enum {
     registered,
     advertised_dynamic,
     deferred_dynamic,
@@ -156,7 +160,7 @@ pub const ReadyCallBatch = struct {
 
 /// Classifies one effective `.ready` lifecycle call without permission,
 /// presentation, execution, or product-state mutation.
-pub fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
+fn prepareReadyCall(alloc: Allocator, call: ToolCall, config: Config) !Result {
     if (call.provenance == .provider_executed or call.argument_integrity != .valid) {
         return error.NotLifecycleReady;
     }
@@ -269,7 +273,10 @@ fn classifyWithCallback(
     call: ToolCall,
 ) anyerror!?CallbackTerminal {
     const terminal = try classifier(classifiers.ctx, alloc, call) orelse return null;
-    errdefer alloc.free(terminal.model_output);
+    errdefer {
+        alloc.free(terminal.model_output);
+        if (terminal.display_output) |display| alloc.free(display);
+    }
     try checkCancellation(cancel_flag);
     return terminal;
 }
@@ -278,6 +285,7 @@ fn terminalFromCallback(kind: TerminalKind, terminal: CallbackTerminal) Terminal
     return .{
         .kind = kind,
         .model_output = terminal.model_output,
+        .display_output = terminal.display_output,
         .status = terminal.status,
     };
 }
@@ -379,30 +387,12 @@ fn isCapturedCommandCall(
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const action = parsed.value.object.get("action") orelse return false;
-    return action == .string and std.mem.eql(u8, action.string, expected_action);
+    if (action != .string or !std.mem.eql(u8, action.string, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) return tool_args.monitorStartCommand(parsed.value.object) != null;
+    return true;
 }
 
-/// Reprojects a prepared registered ordinary candidate immediately before its
-/// permission boundary. A mismatch means the scope used for project context is
-/// no longer the scope the raw permission/dispatch path would observe.
-pub fn ordinaryApplicableTargetsFresh(
-    alloc: Allocator,
-    call: ToolCall,
-    tool_registry: tool_dispatch.Registry,
-    workspace_root: []const u8,
-    candidate: *const Candidate,
-) Allocator.Error!bool {
-    return ordinaryApplicableTargetsFreshInScope(
-        alloc,
-        call,
-        tool_registry,
-        workspace_root,
-        null,
-        candidate,
-    );
-}
-
-pub const OrdinaryTargetFreshness = enum {
+const OrdinaryTargetFreshness = enum {
     fresh,
     target_changed,
     target_unavailable,
@@ -451,24 +441,6 @@ pub fn ordinaryApplicableTargetFreshnessInScope(
         .fresh
     else
         .target_changed;
-}
-
-pub fn ordinaryApplicableTargetsFreshInScope(
-    alloc: Allocator,
-    call: ToolCall,
-    tool_registry: tool_dispatch.Registry,
-    workspace_root: []const u8,
-    access_scope: ?workspace_access.AccessScope,
-    candidate: *const Candidate,
-) Allocator.Error!bool {
-    return (try ordinaryApplicableTargetFreshnessInScope(
-        alloc,
-        call,
-        tool_registry,
-        workspace_root,
-        access_scope,
-        candidate,
-    )) == .fresh;
 }
 
 /// Re-prepares the targets of a call whose preparation could not resolve them
@@ -591,13 +563,17 @@ test "advertised dynamic calls stay opaque while unsupported calls are terminal"
     defer dynamic.deinit(alloc);
     try std.testing.expectEqual(CandidateKind.advertised_dynamic, dynamic.candidate.kind);
     try std.testing.expectEqual(@as(usize, 0), dynamic.candidate.applicable_targets.len);
-    try std.testing.expect(try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "dynamic", .name = "mcp_filesystem", .arguments_json = "{not parsed by Fx" },
-        empty_registry,
-        "/tmp/workspace",
-        &dynamic.candidate,
-    ));
+    try std.testing.expectEqual(
+        OrdinaryTargetFreshness.fresh,
+        try ordinaryApplicableTargetFreshnessInScope(
+            alloc,
+            .{ .id = "dynamic", .name = "mcp_filesystem", .arguments_json = "{not parsed by Fx" },
+            empty_registry,
+            "/tmp/workspace",
+            null,
+            &dynamic.candidate,
+        ),
+    );
 
     var unsupported = try prepareReadyCall(alloc, .{
         .id = "unsupported",
@@ -799,13 +775,17 @@ test "registered candidates expose only authoritative canonical targets" {
         @as(usize, 0),
         missing.candidate.applicable_targets.len,
     );
-    try std.testing.expect(try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"build/pkg/missing.txt\"}" },
-        registry,
-        workspace,
-        &missing.candidate,
-    ));
+    try std.testing.expectEqual(
+        OrdinaryTargetFreshness.fresh,
+        try ordinaryApplicableTargetFreshnessInScope(
+            alloc,
+            .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"build/pkg/missing.txt\"}" },
+            registry,
+            workspace,
+            null,
+            &missing.candidate,
+        ),
+    );
 
     var command = try prepareReadyCall(alloc, .{
         .id = "command",
@@ -859,6 +839,40 @@ test "registered candidates expose only authoritative canonical targets" {
     try std.testing.expectEqualStrings("old contents", unchanged);
 }
 
+test "a write to the hooks trust file is a terminal whose owner frees its text" {
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(std.testing.io, ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const tools = [_]tool_dispatch.Tool{builtin_tools.write_file};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+    var result = try prepareReadyCall(alloc, .{
+        .id = "trust",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\".fx/hooks-trust.json\",\"content\":\"{}\"}",
+    }, .{ .tool_registry = registry, .workspace_root = home, .classifiers = test_classifiers });
+    defer result.deinit(alloc);
+    switch (result) {
+        .terminal => |terminal| {
+            try std.testing.expectEqual(TerminalKind.file_mutation_failure, terminal.kind);
+            try std.testing.expectEqualStrings(
+                "the hooks trust file changes only through fx hook trust",
+                terminal.model_output.?,
+            );
+        },
+        .candidate => return error.TestExpectedTerminal,
+    }
+}
+
 test "ordinary applicable target freshness detects retarget and resolution failure" {
     const builtin_tools = @import("../../builtins/tools.zig");
     const alloc = std.testing.allocator;
@@ -899,20 +913,28 @@ test "ordinary applicable target freshness detects retarget and resolution failu
         .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}",
     }, config);
     defer command.deinit(alloc);
-    try std.testing.expect(try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
-        config.tool_registry,
-        config.workspace_root,
-        &read.candidate,
-    ));
-    try std.testing.expect(try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "command", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}" },
-        config.tool_registry,
-        config.workspace_root,
-        &command.candidate,
-    ));
+    try std.testing.expectEqual(
+        OrdinaryTargetFreshness.fresh,
+        try ordinaryApplicableTargetFreshnessInScope(
+            alloc,
+            .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
+            config.tool_registry,
+            config.workspace_root,
+            null,
+            &read.candidate,
+        ),
+    );
+    try std.testing.expectEqual(
+        OrdinaryTargetFreshness.fresh,
+        try ordinaryApplicableTargetFreshnessInScope(
+            alloc,
+            .{ .id = "command", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}" },
+            config.tool_registry,
+            config.workspace_root,
+            null,
+            &command.candidate,
+        ),
+    );
     try tmp.dir.deleteFile(std.testing.io, "workspace/link");
     try tmp.dir.symLink(std.testing.io, "new", "workspace/link", .{ .is_directory = true });
     try std.testing.expectEqual(
@@ -926,20 +948,14 @@ test "ordinary applicable target freshness detects retarget and resolution failu
             &read.candidate,
         ),
     );
-    try std.testing.expect(!try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"link/input.txt\"}" },
-        config.tool_registry,
-        config.workspace_root,
-        &read.candidate,
-    ));
-    try std.testing.expect(!try ordinaryApplicableTargetsFresh(
+    try std.testing.expect((try ordinaryApplicableTargetFreshnessInScope(
         alloc,
         .{ .id = "command", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"link\"}" },
         config.tool_registry,
         config.workspace_root,
+        null,
         &command.candidate,
-    ));
+    )) != .fresh);
     var missing = try prepareReadyCall(alloc, .{
         .id = "missing",
         .name = "read_file",
@@ -958,13 +974,6 @@ test "ordinary applicable target freshness detects retarget and resolution failu
             &missing.candidate,
         ),
     );
-    try std.testing.expect(!try ordinaryApplicableTargetsFresh(
-        alloc,
-        .{ .id = "missing", .name = "read_file", .arguments_json = "{\"path\":\"new/input.txt\"}" },
-        config.tool_registry,
-        config.workspace_root,
-        &missing.candidate,
-    ));
     try tmp.dir.deleteFile(std.testing.io, "workspace/link");
     var replaced_link = try tmp.dir.createFile(std.testing.io, "workspace/link", .{});
     replaced_link.close(std.testing.io);
@@ -1007,23 +1016,28 @@ test "legacy ordinary applicable target freshness detects newly resolvable scope
         CandidateKind.legacy_target_resolution,
         missing.candidate.kind,
     );
-    try std.testing.expect(try ordinaryApplicableTargetsFresh(
-        alloc,
-        call,
-        config.tool_registry,
-        config.workspace_root,
-        &missing.candidate,
-    ));
+    try std.testing.expectEqual(
+        OrdinaryTargetFreshness.fresh,
+        try ordinaryApplicableTargetFreshnessInScope(
+            alloc,
+            call,
+            config.tool_registry,
+            config.workspace_root,
+            null,
+            &missing.candidate,
+        ),
+    );
 
     var file = try tmp.dir.createFile(std.testing.io, "workspace/nested/later.txt", .{});
     file.close(std.testing.io);
-    try std.testing.expect(!try ordinaryApplicableTargetsFresh(
+    try std.testing.expect((try ordinaryApplicableTargetFreshnessInScope(
         alloc,
         call,
         config.tool_registry,
         config.workspace_root,
+        null,
         &missing.candidate,
-    ));
+    )) != .fresh);
 }
 
 test "late resolved applicable targets return a file created after preparation" {

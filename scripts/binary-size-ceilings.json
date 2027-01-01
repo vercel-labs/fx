@@ -1,0 +1,14 @@
+{
+  "aarch64-linux": {
+    "bytes": 16279552
+  },
+  "x86_64-linux": {
+    "bytes": 19325952
+  },
+  "aarch64-macos": {
+    "bytes": 16109568
+  },
+  "x86_64-macos": {
+    "bytes": 19620864
+  }
+}

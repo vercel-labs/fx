@@ -209,5 +209,17 @@
     "old": "          /\\ events' = Recorded(events, k)\n    /\\ UNCHANGED <<cur, alive, retired, leases, hostOf, got, shownUrl, saved, ck, next, badRedeem, foreignTaken, unread, swapped, gone>>\n\n\\* A host's end",
     "new": "          /\\ events' = Recorded(Recorded(events, k), k)\n    /\\ UNCHANGED <<cur, alive, retired, leases, hostOf, got, shownUrl, saved, ck, next, badRedeem, foreignTaken, unread, swapped, gone>>\n\n\\* A host's end",
     "invariant": "OneEndOneEvent"
+  },
+  {
+    "description": "A listener that took its sign-in's return keeps listening until the login ends, so a fixed callback port stays taken while the code is redeemed and the token checked (fx before Listener.accept closed it)",
+    "old": "CloseOnReturn == TRUE",
+    "new": "CloseOnReturn == FALSE",
+    "invariant": "NoListenerAfterReturn"
+  },
+  {
+    "description": "A stray request, an icon's or another sign-in's return, closes the listener the browser still has to come back to",
+    "old": "    /\\ taken' = [taken EXCEPT ![k] = @ \\/ phase'[k] = \"consumed\"]",
+    "new": "    /\\ taken' = [taken EXCEPT ![k] = TRUE]",
+    "invariant": "WaitingHasListener"
   }
 ]

@@ -1,10 +1,45 @@
 const std = @import("std");
-const activity_overlay = @import("activity_overlay.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const frame_layout = @import("frame_layout.zig");
+const theme_retint = @import("../../core/shared/theme_retint.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const paint_plan = @import("paint_plan.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
+
+/// How a frame shows the cells fx owns. Rule: fx ask under `NO_COLOR` or `TERM=dumb` shows them with no style at all.
+/// `.styled` shows each cell's style; `.neutral` shows none of fx's color,
+/// emphasis or hyperlinks.
+pub const FramePresentation = enum {
+    styled,
+    neutral,
+};
+
+/// The style a frame of `presentation` shows a cell fx owns with: a neutral
+/// frame shows none of fx's color, emphasis or hyperlinks. The frame and the
+/// screen proof's expected rows both take a cell's style from here, so the
+/// proof compares the shadow with what the frame writes.
+pub fn presentedStyle(presentation: FramePresentation, style: vt_emulator.Style) vt_emulator.Style {
+    return switch (presentation) {
+        .styled => style,
+        .neutral => .{},
+    };
+}
+
+/// Writes raw transcript bytes, which reach the terminal without passing a
+/// grid (a frame's document append or replay), as a frame of `presentation`
+/// shows fx's cells: a neutral frame drops every SGR and OSC 8 sequence, so a
+/// grid fed the output holds each cell with `presentedStyle(.neutral, ...)`;
+/// a styled one drops only colors when `colors_enabled` is off. Returns how
+/// many bytes it wrote for `bytes[0..mark]` (`vt_emulator.writeRawStyles`).
+pub fn writePresented(out: *std.Io.Writer, presentation: FramePresentation, bytes: []const u8, mark: usize) !usize {
+    const styles: vt_emulator.RawStyles = switch (presentation) {
+        .neutral => .none,
+        .styled => if (vt_emulator.colors_enabled) .all else .no_colors,
+    };
+    return vt_emulator.writeRawStyles(out, styles, bytes, mark);
+}
 
 const Allocator = std.mem.Allocator;
 
@@ -20,16 +55,17 @@ pub const FrameCell = struct {
     owner: paint_plan.CellOwner,
 };
 
-pub const OwnerWritePolicy = enum {
+const OwnerWritePolicy = enum {
     same_owner,
-    activity_over_transcript,
-    diagnostic_overwrite,
 };
 
-pub const FrameSurfaceError = error{
+const FrameSurfaceError = error{
     OutOfMemory,
     InvalidGridSize,
     AnsiBandOverflow,
+    /// A band's bytes failed the terminal engine for a reason other than
+    /// memory; the trace names it.
+    AnsiBandUnreadable,
     OutOfBounds,
     OwnerConflict,
     PreservedShellMutation,
@@ -41,7 +77,7 @@ pub const FrameSurfaceError = error{
     MissingCombiningSuffixResource,
 };
 
-pub const AnsiBandWriteResult = struct {
+const AnsiBandWriteResult = struct {
     rows_touched: u16,
     first_row: u16,
     last_row: u16,
@@ -68,7 +104,7 @@ const AnsiBandWritePlan = struct {
 
         var dest_row = start_row;
         while (dest_row <= end_row) : (dest_row += 1) {
-            if (!surface.ownerPlannedForRow(dest_row, owner, policy)) return error.WriteOutsideBand;
+            if (!surface.ownerPlannedForRow(dest_row, owner)) return error.WriteOutsideBand;
         }
 
         return .{
@@ -114,6 +150,12 @@ pub const FrameSurface = struct {
     combining_suffixes: std.ArrayList([]u8) = .empty,
     plan: paint_plan.PaintPlan,
     cursor_target: ?paint_plan.FrameCursorTarget,
+    /// The escape map from the theme in use to the theme the screen shows,
+    /// as a theme switch's retint takes it (`theme_retint.tokens`), so every
+    /// band painted this frame shows in that theme. Rows kept from the
+    /// shadow are not painted, so they keep the colors the terminal shows.
+    /// Empty while the screen shows the theme in use.
+    shown_theme: []const theme_retint.Token = &.{},
 
     pub fn initFromShadow(alloc: Allocator, plan: paint_plan.PaintPlan, previous: vt_emulator.Grid) FrameSurfaceError!FrameSurface {
         if (plan.layout.rows == 0 or plan.layout.cols == 0) return error.InvalidGridSize;
@@ -291,9 +333,25 @@ pub const FrameSurface = struct {
         };
         errdefer temp.deinit();
         temp.autowrap = plan.autowrap;
+        // A band holds outside text, such as a server's sign-in address or a
+        // link in a model's question, so a link or marks past the engine's
+        // limits draw unlinked or without the extra marks instead of failing
+        // the frame, which would end fx.
+        temp.over_limit = .drop;
+
+        const retinted = try theme_retint.rewrite(self.alloc, bytes, self.shown_theme);
+        defer if (retinted) |text| self.alloc.free(text);
+        const shown = retinted orelse bytes;
 
         var stats: vt_emulator.FeedStats = .{};
-        temp.feedWithStats(bytes, &stats) catch return error.OutOfMemory;
+        temp.feedWithStats(shown, &stats) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // Under `.drop` only bytes fx should never write are left, such
+            // as a CSI with more parameters than the engine reads. They end
+            // the frame under their own name, never as a failed allocation.
+            debug_trace.logf("frame_surface", "band feed failed err={t} bytes={d}", .{ err, shown.len });
+            return error.AnsiBandUnreadable;
+        };
         if (plan.overflowed(temp, stats)) return error.AnsiBandOverflow;
 
         return .{ .grid = temp, .stats = stats };
@@ -350,7 +408,7 @@ pub const FrameSurface = struct {
     pub fn neutralizeFxOwnedPresentation(self: *FrameSurface) void {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;
-            cell.style = .{};
+            cell.style = presentedStyle(.neutral, cell.style);
         }
     }
 
@@ -478,19 +536,11 @@ pub const FrameSurface = struct {
             self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "preserved_shell_mutation");
             return error.PreservedShellMutation;
         }
-        if (!self.ownerPlannedForRow(row, next_owner, policy)) {
+        if (!self.ownerPlannedForRow(row, next_owner)) {
             self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "write_outside_band");
             return error.WriteOutsideBand;
         }
         if (current_owner == next_owner) return;
-        if (policy == .activity_over_transcript and
-            next_owner == .activity and
-            current_owner == .transcript and
-            self.activityOverlayRow() == row)
-        {
-            return;
-        }
-        if (policy == .diagnostic_overwrite and next_owner == .diagnostic_clear) return;
         self.traceOwnerViolation(row, col, current_owner, next_owner, policy, "owner_conflict");
         return error.OwnerConflict;
     }
@@ -519,15 +569,14 @@ pub const FrameSurface = struct {
         );
     }
 
-    fn ownerPlannedForRow(self: FrameSurface, row: u16, owner: paint_plan.CellOwner, policy: OwnerWritePolicy) bool {
+    fn ownerPlannedForRow(self: FrameSurface, row: u16, owner: paint_plan.CellOwner) bool {
         return switch (owner) {
             .preserved_shell => self.plan.preserved_band.containsRow(row),
             .transcript => self.plan.transcript_band.containsRow(row),
             .gap => self.plan.blank_band.containsRow(row) or self.plan.footer_gap_band.containsRow(row),
-            .activity => self.plan.activity_band.containsRow(row) or
-                (policy == .activity_over_transcript and self.activityOverlayRow() == row),
+            .activity => self.plan.activity_band.containsRow(row),
             .footer => self.plan.footer_band.containsRow(row),
-            .diagnostic_clear => self.invalidationContains(row) or policy == .diagnostic_overwrite,
+            .diagnostic_clear => self.invalidationContains(row),
         };
     }
 
@@ -536,7 +585,7 @@ pub const FrameSurface = struct {
             .preserved_shell => self.plan.preserved_band.containsRow(row) or !self.anyOwnedBandContains(row),
             .transcript => self.plan.transcript_band.containsRow(row),
             .gap => self.plan.blank_band.containsRow(row) or self.plan.footer_gap_band.containsRow(row),
-            .activity => self.plan.activity_band.containsRow(row) or self.activityOverlayRow() == row,
+            .activity => self.plan.activity_band.containsRow(row),
             .footer => self.plan.footer_band.containsRow(row),
             .diagnostic_clear => self.invalidationContains(row),
         };
@@ -549,13 +598,6 @@ pub const FrameSurface = struct {
             self.plan.footer_gap_band.containsRow(row) or
             self.plan.footer_band.containsRow(row) or
             self.invalidationContains(row);
-    }
-
-    fn activityOverlayRow(self: FrameSurface) u16 {
-        return switch (self.plan.activity) {
-            .overlay_entry => |row| row,
-            .none, .transient_row => 0,
-        };
     }
 
     fn invalidationContains(self: FrameSurface, row: u16) bool {
@@ -616,10 +658,10 @@ fn firstInvalidationName(set: paint_plan.FrameInvalidationSet) []const u8 {
 }
 
 fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
-    const activity_placement: activity_overlay.ActivityPlacement = if (activity == .activity)
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } }
+    const live_band: ?paint_plan.LiveBand = if (activity == .activity)
+        .{ .row = 4, .gap_above = 0 }
     else
-        .none;
+        null;
     const activity_band = if (activity == .activity)
         paint_plan.FrameBand{ .top = 4, .bottom = 4, .owner = .activity }
     else
@@ -632,8 +674,6 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 5,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .viewport = .{
             .top_row = 2,
@@ -655,7 +695,7 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
             .hint = 6,
             .total_rows = 2,
         },
-        .activity = activity_placement,
+        .activity = live_band,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 4, .owner = .transcript },
         .activity_band = activity_band,
@@ -664,16 +704,7 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 5, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
-}
-
-fn overlayPlan() paint_plan.PaintPlan {
-    var plan = testPlan(.transcript);
-    plan.activity = .{ .overlay_entry = 3 };
-    plan.activity_band = paint_plan.FrameBand.empty(.activity);
-    return plan;
 }
 
 fn shadowGrid(alloc: Allocator, cols: u16, rows: u16) !vt_emulator.Grid {
@@ -723,6 +754,36 @@ test "frame surface presentation neutralization preserves shell cells and fx geo
     try std.testing.expect(fx_after.style.eql(.{}));
 }
 
+test "a band painted while the screen shows another theme takes that theme's color for each slot" {
+    const alloc = std.testing.allocator;
+    var shadow = try shadowGrid(alloc, 8, 6);
+    defer shadow.deinit();
+    try shadow.feed("\x1b[1;1H\x1b[31mS\x1b[0m");
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const dotmatrix = try shared_theme.parse(scratch.allocator(), shared_theme.namedTheme("dotmatrix").?.bytes(false), .{});
+    var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+    var surface = try FrameSurface.initFromShadow(alloc, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    surface.shown_theme = theme_retint.tokens(shared_theme.fx_dark, dotmatrix, &buf);
+
+    // fx's status line and dim text share one color but not one escape, so
+    // each shows in its own dotmatrix color, as a theme switch shows them.
+    const text = try std.mem.concat(alloc, u8, &.{ shared_theme.fx_dark.statusline_style, "S", shared_theme.fx_dark.dim_style, "D\x1b[0m" });
+    defer alloc.free(text);
+    _ = try surface.writeAnsiBand(2, 1, text, .transcript, .same_owner);
+    var reader = try vt_emulator.Grid.init(alloc, 1, 1);
+    defer reader.deinit();
+    try reader.feed(dotmatrix.statusline_style);
+    try std.testing.expect(surface.cellAt(2, 1).?.style.fg.eql(reader.current_style.fg));
+    try reader.feed(dotmatrix.dim_style);
+    try std.testing.expect(surface.cellAt(2, 2).?.style.fg.eql(reader.current_style.fg));
+    try std.testing.expect(!surface.cellAt(2, 1).?.style.fg.eql(surface.cellAt(2, 2).?.style.fg));
+    // Shell rows are copied, not painted, so they keep their own colors.
+    try std.testing.expectEqual(paint_plan.CellOwner.preserved_shell, surface.cellAt(1, 1).?.owner);
+    try std.testing.expect(surface.cellAt(1, 1).?.style.fg.eql(.{ .indexed = 1 }));
+}
+
 test "frame surface initializes transcript footer and activity owners" {
     var shadow = try shadowGrid(std.testing.allocator, 8, 6);
     defer shadow.deinit();
@@ -770,18 +831,6 @@ test "full-terminal scroll invalidation does not allow painting preserved shell 
     try std.testing.expectEqual(paint_plan.CellOwner.preserved_shell, surface.cellAt(1, 1).?.owner);
 }
 
-test "frame surface permits activity over transcript only for overlay policy" {
-    var shadow = try shadowGrid(std.testing.allocator, 8, 6);
-    defer shadow.deinit();
-    var surface = try FrameSurface.initFromShadow(std.testing.allocator, overlayPlan(), shadow);
-    defer surface.deinit();
-
-    const activity_cell = FrameCell{ .codepoint = '*', .width = 1, .style = .{}, .owner = .activity };
-    try std.testing.expectError(error.WriteOutsideBand, surface.writeCell(3, 1, activity_cell, .same_owner));
-    try surface.writeCell(3, 1, activity_cell, .activity_over_transcript);
-    try std.testing.expectEqual(paint_plan.CellOwner.activity, surface.cellAt(3, 1).?.owner);
-}
-
 test "frame surface traces owner violations without cell payloads" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -797,13 +846,12 @@ test "frame surface traces owner violations without cell payloads" {
 
     var shadow = try shadowGrid(alloc, 8, 6);
     defer shadow.deinit();
-    var plan = overlayPlan();
+    var plan = testPlan(.transcript);
     try plan.invalidation.append(.{ .reason = .resize, .top = 2, .bottom = 4 });
     var surface = try FrameSurface.initFromShadow(alloc, plan, shadow);
     defer surface.deinit();
 
-    const activity_cell = FrameCell{ .codepoint = '*', .width = 1, .style = .{}, .owner = .activity };
-    try surface.writeCell(3, 1, activity_cell, .activity_over_transcript);
+    surface.cells[surface.index(3, 1).?].owner = .activity;
     const transcript_cell = FrameCell{ .codepoint = 's', .width = 1, .style = .{}, .owner = .transcript };
     try std.testing.expectError(error.OwnerConflict, surface.writeCell(3, 1, transcript_cell, .same_owner));
 
@@ -986,6 +1034,52 @@ test "frame surface writeAnsiBandNoWrap clamps printable footer overflow" {
     try std.testing.expectEqual(@as(u21, 'x'), surface.cellAt(5, 4).?.codepoint);
 }
 
+test "frame surface draws a row with a link or marks past the engine's limits, unlinked" {
+    // A footer row with a 5 KB link, such as a server's sign-in address,
+    // keeps its frame, and fx does not end with "out of memory".
+    var shadow = try shadowGrid(std.testing.allocator, 8, 6);
+    defer shadow.deinit();
+    var surface = try FrameSurface.initFromShadow(std.testing.allocator, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    const link = "\x1b]8;;https://example.com/" ++ text_utils.repeat("a", 5 * 1024) ++ "\x1b\\";
+    const flood = "e" ++ text_utils.repeat("\u{0301}", 40);
+    _ = try surface.writeAnsiBandNoWrap(5, 1, link ++ "ab\x1b]8;;\x1b\\" ++ flood ++ "f", .footer, .same_owner);
+    try std.testing.expectEqual(@as(u21, 'a'), surface.cellAt(5, 1).?.codepoint);
+    try std.testing.expect(surface.cellAt(5, 1).?.style.eql(.{}));
+    try std.testing.expectEqual(@as(u21, 'e'), surface.cellAt(5, 3).?.codepoint);
+    try std.testing.expectEqual(@as(u21, 'f'), surface.cellAt(5, 4).?.codepoint);
+}
+
+test "a band the terminal engine cannot read ends its frame under its own name, and the trace names why" {
+    // Such a band does not end fx with "out of memory".
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var shadow = try shadowGrid(alloc, 8, 6);
+    defer shadow.deinit();
+    var surface = try FrameSurface.initFromShadow(alloc, testPlan(.transcript), shadow);
+    defer surface.deinit();
+    // A CSI with more parameters than the engine reads, which fx never writes.
+    const too_many = "\x1b[" ++ text_utils.repeat("1;", 20) ++ "1mab";
+    try std.testing.expectError(error.AnsiBandUnreadable, surface.writeAnsiBandNoWrap(5, 1, too_many, .footer, .same_owner));
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(std.testing.io, &read_buf);
+    const trace = try reader.interface.allocRemaining(alloc, .limited(64 * 1024));
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "band feed failed err=TooManyCsiParameters") != null);
+}
+
 test "frame surface writeAnsiBandNoWrap still rejects hard-newline footer overflow" {
     var shadow = try shadowGrid(std.testing.allocator, 8, 6);
     defer shadow.deinit();
@@ -1131,4 +1225,90 @@ test "frame surface validates wide cell trailing cells" {
     try std.testing.expectEqual(@as(u8, 2), surface.cellAt(2, 1).?.width);
     try std.testing.expectEqual(@as(u8, 0), surface.cellAt(2, 2).?.width);
     try surface.validate();
+}
+
+/// Raw transcript bytes with every style a renderer writes: emphasis,
+/// indexed, 256 and truecolor, OSC 8 links closed by ST and by BEL, wide
+/// runes, a row that wraps, and sequences that are not styles.
+const presented_raw_document =
+    "\x1b[1mbold\x1b[22m \x1b[3mitalic\x1b[23m \x1b[4munder\x1b[24m\r\n" ++
+    "\x1b[2;9mdim strike\x1b[0m \x1b[7mrev\x1b[27m\r\n" ++
+    "\x1b[31mred \x1b[38;5;75mblue\x1b[39m \x1b[38;2;10;20;30;48;2;1;2;3mtrue\x1b[0m\r\n" ++
+    "\x1b[4;38;5;75m\x1b]8;;https://example.com/a\x1b\\link\x1b]8;;\x1b\\\x1b[0m and \x1b]8;id=7;https://b.example\x07bel\x1b]8;;\x07\r\n" ++
+    "\x1b[48;5;236m界界 wide\x1b[K\x1b[0m\r\n" ++
+    "\x1b[1;38;5;255mthis row is longer than the screen is wide and wraps\x1b[0m\r\n" ++
+    "\x1b[?7lplain \x1b[2Ktext\x1b[?7h";
+
+fn expectNoStyleSequence(bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| : (index = escape + 1) {
+        try std.testing.expect(!std.mem.startsWith(u8, bytes[escape..], "\x1b]8;"));
+        var end = escape + 2;
+        if (escape + 1 >= bytes.len or bytes[escape + 1] != '[') continue;
+        while (end < bytes.len and (std.ascii.isDigit(bytes[end]) or bytes[end] == ';' or bytes[end] == ':')) end += 1;
+        try std.testing.expect(end >= bytes.len or bytes[end] != 'm');
+    }
+}
+
+test "a neutral frame's raw bytes give every cell the style presentedStyle gives it" {
+    const alloc = std.testing.allocator;
+    var presented: std.Io.Writer.Allocating = .init(alloc);
+    defer presented.deinit();
+    _ = try writePresented(&presented.writer, .neutral, presented_raw_document, presented_raw_document.len);
+    try expectNoStyleSequence(presented.written());
+
+    var raw = try vt_emulator.Grid.init(alloc, 20, 10);
+    defer raw.deinit();
+    try raw.feed(presented_raw_document);
+    var neutral = try vt_emulator.Grid.init(alloc, 20, 10);
+    defer neutral.deinit();
+    try neutral.feed(presented.written());
+
+    var styled_cells: usize = 0;
+    var linked_cells: usize = 0;
+    var wide_cells: usize = 0;
+    for (raw.cells, neutral.cells) |raw_cell, neutral_cell| {
+        if (!raw_cell.style.eql(.{})) styled_cells += 1;
+        if (raw_cell.style.hyperlink_id != 0) linked_cells += 1;
+        if (raw_cell.width == 2) wide_cells += 1;
+        try std.testing.expectEqual(raw_cell.codepoint, neutral_cell.codepoint);
+        try std.testing.expectEqual(raw_cell.width, neutral_cell.width);
+        try std.testing.expect(presentedStyle(.neutral, raw_cell.style).eql(neutral_cell.style));
+    }
+    // The document styles cells, links some, and has wide runes and a wrap.
+    try std.testing.expect(styled_cells > 40);
+    try std.testing.expectEqual(@as(usize, 7), linked_cells);
+    try std.testing.expectEqual(@as(usize, 2), wide_cells);
+    try std.testing.expectEqual(raw.cursor_row, neutral.cursor_row);
+    try std.testing.expectEqual(raw.cursor_col, neutral.cursor_col);
+    try std.testing.expectEqual(raw.autowrap, neutral.autowrap);
+}
+
+test "raw bytes split anywhere are presented as the whole, and split where the raw bytes split" {
+    const alloc = std.testing.allocator;
+    defer vt_emulator.colors_enabled = true;
+    for ([_]FramePresentation{ .styled, .neutral }) |presentation| for ([_]bool{ true, false }) |colors| {
+        vt_emulator.colors_enabled = colors;
+        var whole: std.Io.Writer.Allocating = .init(alloc);
+        defer whole.deinit();
+        _ = try writePresented(&whole.writer, presentation, presented_raw_document, presented_raw_document.len);
+        var previous_split: usize = 0;
+        for (0..presented_raw_document.len + 1) |mark| {
+            var split: std.Io.Writer.Allocating = .init(alloc);
+            defer split.deinit();
+            const split_at = try writePresented(&split.writer, presentation, presented_raw_document, mark);
+            // A skip cut inside a sequence still writes one whole document.
+            try std.testing.expectEqualStrings(whole.written(), split.written());
+            try std.testing.expect(split_at >= previous_split and split_at <= split.written().len);
+            previous_split = split_at;
+            // What the bytes before the split show is what the raw bytes
+            // before the split show, through the same presentation.
+            var head: std.Io.Writer.Allocating = .init(alloc);
+            defer head.deinit();
+            _ = try writePresented(&head.writer, presentation, presented_raw_document[0..mark], mark);
+            if (presentation == .neutral) try expectNoStyleSequence(split.written()[0..split_at]);
+            try std.testing.expect(std.mem.startsWith(u8, head.written(), split.written()[0..split_at]));
+        }
+        if (presentation == .styled and colors) try std.testing.expectEqualStrings(presented_raw_document, whole.written());
+    };
 }

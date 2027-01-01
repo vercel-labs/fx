@@ -51,7 +51,7 @@ type Case = {
   // Searches limited to these roots; every folder when absent.
   roots?: string[];
 };
-type Search = { tool: "glob_files" | "grep_files"; root: string };
+type Search = { tool: "glob_files" | "grep_files"; root: string; pattern?: string; filtered?: boolean };
 type Observation = {
   id: string;
   repo: boolean;
@@ -61,6 +61,9 @@ type Observation = {
   tool: string;
   root: string;
   keep: boolean;
+  filtered: boolean;
+  pass: string[];
+  match_names: string[];
   listed: string[];
   truncated: boolean;
   note: { count: number; names: string[] };
@@ -71,8 +74,11 @@ type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
 const MODEL = "openai/gpt-5";
 // The names fx skips outside a repository (src/main.zig ignored_list_entries),
 // without .git, which every scan drops whatever the mode.
-const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage"];
+const SKIP = [".zig-cache", "zig-out", "node_modules", ".next", "dist", "build", "coverage", "target"];
 const NOTE = /^\.\.\. skipped (\d+) entr(?:y|ies) named (.+) outside a git repository; pass path to search one$/;
+// A filtered search whose first segment can match only root folders starting
+// with s, and whose `**/*` matches any file below them.
+const FILTERED_PATTERN = "s*/**/*";
 const tlaDir = join(TLA_ROOT, "indexer");
 
 function option(name: string, fallback: number): number {
@@ -145,6 +151,20 @@ function prefixes(path: string): string[] {
 
 function foldersOf(layout: Layout): string[] {
   return [...new Set(layout.files.flatMap((file) => prefixes(file)))].sort();
+}
+
+// What FILTERED_PATTERN can match in a layout: root folder names its first
+// segment can match, and the files below them that pass its file filter.
+function filteredLayout(layout: Layout): { matchNames: string[]; pass: string[] } {
+  const matchNames = [...new Set(foldersOf(layout).map((path) => path.split("/")[0]!))]
+    .filter((name) => name.startsWith("s"))
+    .sort();
+  const wanted = new Set(matchNames);
+  const pass = layout.files.filter((file) => {
+    const parts = file.split("/");
+    return parts.length > 1 && wanted.has(parts[0]!);
+  }).sort();
+  return { matchNames, pass };
 }
 
 function stressLayout(packages: number): Layout {
@@ -280,6 +300,17 @@ function writeLayout(workspace: string, layout: Layout) {
 
 type Env = Record<string, string>;
 
+// `run` when ps or pgrep answered with 0 or 1 (1 is a process that is
+// gone, or no child). One that timed out, also one that exited 1 on its
+// deadline's SIGTERM (Bun sets exitedDueToTimeout), that a signal ended, or
+// that failed any other way throws, so an empty answer never stands for it.
+function answered<T extends { exitCode: number | null; signalCode?: string | null; exitedDueToTimeout?: boolean }>(run: T, label: string): T {
+  if (run.exitedDueToTimeout) throw new Error(`${label} did not answer: ETIMEDOUT`);
+  if (run.exitCode === null || run.signalCode) throw new Error(`${label} did not answer: ended by ${run.signalCode ?? "a signal"}`);
+  if (run.exitCode !== 0 && run.exitCode !== 1) throw new Error(`${label} failed: exit status ${run.exitCode}`);
+  return run;
+}
+
 // The fx process under a tmux pane, once it has started: the wrappers tmux
 // runs first are not fx, and killing one would not crash it.
 async function startedFxPid(tui: any): Promise<number> {
@@ -288,9 +319,9 @@ async function startedFxPid(tui: any): Promise<number> {
     const queue = [tui.panePid()];
     while (queue.length > 0) {
       const pid = queue.shift()!;
-      const name = Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString().trim();
+      const name = answered(Bun.spawnSync(["ps", "-o", "comm=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }), `ps -o comm= -p ${pid}`).stdout.toString().trim();
       if (name.split("/").pop() === "fx") return pid;
-      const children = Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+      const children = answered(Bun.spawnSync(["pgrep", "-P", String(pid)], { stdout: "pipe", stderr: "ignore", timeout: 10_000 }), `pgrep -P ${pid}`).stdout.toString();
       queue.push(...children.split("\n").map(Number).filter((child) => Number.isSafeInteger(child) && child > 0));
     }
     await sleep(2);
@@ -384,6 +415,7 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
   for (const folder of c.roots ?? ["", ...foldersOf(c.layout)]) {
     for (const tool of ["glob_files", "grep_files"] as const) searches.push({ tool, root: folder });
   }
+  if (!c.roots || c.roots.includes("")) searches.push({ tool: "glob_files", root: "", pattern: FILTERED_PATTERN, filtered: true });
   const served: number[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     const index = served.length;
@@ -396,7 +428,7 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
       ]);
     }
     const input = search.tool === "glob_files"
-      ? { pattern: "**/*", ...(search.root ? { path: search.root } : {}) }
+      ? { pattern: search.pattern ?? "**/*", ...(search.root ? { path: search.root } : {}) }
       : { pattern: "NEEDLE", mode: "files_with_matches", ...(search.root ? { path: search.root } : {}) };
     return helpers.fakeGatewaySse([
       { type: "tool-call", toolCallId: `call_${index}`, toolName: search.tool, input },
@@ -453,6 +485,8 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
       const output = text(result.output);
       const parsed = parseResult(output);
       if (parsed.unknown.length > 0) return { observations: [], error: `call_${index} (${search.tool} ${search.root || "."}) has lines the driver cannot read: ${JSON.stringify(parsed.unknown)}`, evidence };
+      const filtered = search.filtered === true;
+      const filter = filtered ? filteredLayout(c.layout) : { matchNames: [], pass: [] };
       observations.push({
         id: `${c.id}#${index}`,
         repo: c.repo,
@@ -462,6 +496,9 @@ async function runCase(helpers: any, c: Case, scratch: string, out: string): Pro
         tool: search.tool,
         root: search.root,
         keep: keepsHidden(search, c.repo),
+        filtered,
+        pass: filter.pass,
+        match_names: filter.matchNames,
         listed: parsed.listed,
         truncated: parsed.truncated,
         note: parsed.note,
@@ -496,6 +533,8 @@ function observedModule(observations: Observation[], layouts: Map<string, { repo
   const value = (o: Observation) => {
     const key = keyOf.get(o.id.split("#")[0]!)!;
     return `[repo |-> ${o.repo ? "TRUE" : "FALSE"}, fs |-> ${key}fs, files |-> ${key}files, folders |-> ${key}folders, ` +
+      `filtered |-> ${o.filtered ? "TRUE" : "FALSE"}, pass |-> ${set(o.pass)}, ` +
+      `match_names |-> {${o.match_names.map(str).join(", ")}}, ` +
       `snapshot |-> ${str(o.snapshot)}, reused |-> ${o.reused ? "TRUE" : "FALSE"}, root |-> ${seq(o.root)}, ` +
       `keep |-> ${o.keep ? "TRUE" : "FALSE"}, listed |-> ${set(o.listed)}, truncated |-> ${o.truncated ? "TRUE" : "FALSE"}, ` +
       `note |-> [count |-> ${o.note.count}, names |-> {${o.note.names.map(str).join(", ")}}]]`;

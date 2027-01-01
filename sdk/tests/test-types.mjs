@@ -3,7 +3,8 @@
 // consumer resolves them: through the package's `exports`, under node16 and
 // bundler module resolution, against the fixtures in sdk/tests/types. Then
 // checks that every entry point declares exactly the values it exports at
-// runtime, and that each specifier resolves to its declaration file.
+// runtime, and that each specifier resolves to its declaration file. Last,
+// checks that the declarations' doc comments sit where an editor shows them.
 //
 // TypeScript comes from sdk/node's pinned devDependency, or from TSC, the path
 // to a `typescript/bin/tsc`:
@@ -215,6 +216,87 @@ for (const entry of entries) {
   } else {
     fail(`${label}:${missing.length ? ` exported but not declared: ${missing.join(", ")};` : ""}${extra.length ? ` declared but not exported: ${extra.join(", ")}` : ""}`);
   }
+}
+
+// Doc comments an editor shows. TypeScript attaches a `/** */` comment only to
+// the declaration that starts on the next line, so a comment above a
+// `| { ... }` union branch never shows on hover.
+console.log("\ndoc comments");
+const typesDir = join(sdkDir, "types");
+let misplacedDocs = 0;
+for (const name of readdirSync(typesDir).filter((file) => /\.d\.[cm]?ts$/.test(file)).sort()) {
+  const lines = readFileSync(join(typesDir, name), "utf8").split("\n");
+  for (let index = 1; index < lines.length; index += 1) {
+    if (/\*\/\s*$/.test(lines[index - 1]) && /^\s*\|/.test(lines[index])) {
+      misplacedDocs += 1;
+      fail(`types/${name}:${index}: a doc comment sits above a union branch, where no editor shows it; put it above a member of the branch`);
+    }
+  }
+}
+if (misplacedDocs === 0) console.log("  ok   no doc comment sits above a union branch in sdk/types");
+
+// Each event note shows on hover where a consumer of `libfx` reads its member.
+const hovers = [
+  ["FxHookEvent", `{ type: "mcp.end" }`, "data.status", "The value `input_required` is deprecated"],
+  ["FxHookEvent", `{ type: "tool.result" }`, "type", "not proof of durable storage"],
+  ["FxHookEvent", `{ type: "permission.end" }`, "type", "without a human prompt"],
+  ["FxHookEvent", `{ type: "delegation" }`, "type", "work that the subagent tool starts"],
+  ["FxHookEvent", `{ type: "journal.commit" }`, "type", "its cursor validates"],
+  ["FxTurnEvent", `{ type: "user_message" }`, "type", "steering entering the turn"],
+  ["FxTurnEvent", `{ type: "user_message" }`, "id", "The steer's id."],
+  ["FxTurnEvent", `{ inputTruncated: true }`, "inputTruncated", "over 64 KiB of JSON"],
+  ["FxEngineEvent", `{ type: "transport.activity" }`, "type", "at most once per 250 ms"],
+  ["FxEngineEvent", `{ type: "journal.append" }`, "barrier", "as `Persistence.append` receives it"],
+  ["FxEngineEvent", `{ type: "checkpoint.mismatch" }`, "type", "a different libfx version"],
+  ["FxSessionEvent", `{ type: "session.forwarded" }`, "type", "which sent it on"],
+  ["FxSessionEvent", `{ type: "session.refused" }`, "type", "so it ran nothing"],
+  ["FxSessionEvent", `{ type: "session.deadline" }`, "cutoffs", "this one included"],
+];
+const hoverFile = join(srcDir, "hover.mts");
+let hoverSource = `import type { FxEngineEvent, FxHookEvent, FxSessionEvent, FxTurnEvent } from "libfx";\n`;
+const hoverPoints = hovers.map(([type, branch, member, expected], index) => {
+  hoverSource += `declare const event${index}: Extract<${type}, ${branch}>;\n`;
+  const line = `event${index}.${member};\n`;
+  const at = hoverSource.length + line.lastIndexOf(".") + 1;
+  hoverSource += line;
+  return { label: `Extract<${type}, ${branch}>.${member}`, at, expected };
+});
+writeFileSync(hoverFile, hoverSource);
+const hoverOptions = {
+  module: ts.ModuleKind.Node16,
+  moduleResolution: ts.ModuleResolutionKind.Node16,
+  target: ts.ScriptTarget.ES2022,
+  lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
+  types: [],
+  strict: true,
+  noEmit: true,
+};
+// An editor parses every doc comment; the service must too.
+const service = ts.createLanguageService({
+  getScriptFileNames: () => [hoverFile],
+  getScriptVersion: () => "1",
+  getScriptSnapshot: (file) => (existsSync(file) ? ts.ScriptSnapshot.fromString(readFileSync(file, "utf8")) : undefined),
+  getCurrentDirectory: () => temp,
+  getCompilationSettings: () => hoverOptions,
+  getDefaultLibFileName: (options) => ts.getDefaultLibFilePath(options),
+  fileExists: ts.sys.fileExists,
+  readFile: ts.sys.readFile,
+  readDirectory: ts.sys.readDirectory,
+  directoryExists: ts.sys.directoryExists,
+  getDirectories: ts.sys.getDirectories,
+  realpath: ts.sys.realpath,
+  jsDocParsingMode: ts.JSDocParsingMode.ParseAll,
+}, ts.createDocumentRegistry(undefined, undefined, ts.JSDocParsingMode.ParseAll));
+const hoverErrors = [...service.getSemanticDiagnostics(hoverFile), ...service.getSyntacticDiagnostics(hoverFile)];
+for (const diagnostic of hoverErrors) fail(`hover.mts: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`);
+for (const diagnostic of service.getSuggestionDiagnostics(hoverFile)) {
+  if (diagnostic.reportsDeprecated) fail(`hover.mts: an editor marks a member deprecated: ${ts.flattenDiagnosticMessageText(diagnostic.messageText, " ")}`);
+}
+for (const { label, at, expected } of hoverPoints) {
+  const info = service.getQuickInfoAtPosition(hoverFile, at);
+  const doc = info ? ts.displayPartsToString(info.documentation) : "";
+  if (doc.includes(expected)) console.log(`  ok   ${label} shows its note on hover`);
+  else fail(`${label} shows ${doc ? JSON.stringify(doc) : "no doc comment"} on hover, expected one with ${JSON.stringify(expected)}`);
 }
 
 if (failures.length === 0 && !process.env.LIBFX_KEEP_TYPES_DIR) rmSync(temp, { recursive: true, force: true });

@@ -1,16 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { processAlive } from "./process-alive";
+import { parseShellResult, parseToolResultJson } from "./tool-result-json";
 import {
   execFileSync,
-  spawn as nodeSpawn,
+  spawnSync,
   type ChildProcess,
 } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
@@ -20,12 +21,15 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
+import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
+import { endPending, untilStopped } from "./fixtures/held-replies";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
+import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
-import { commandReplays, onlySessionId, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
-import { latestTraceReportPath, readTraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
+import { latestTraceReportPath, readTraceReport, runFailingTrace, runTrace, traceReportNames, type TraceReport, waitForNewTraceReport } from "./trace-report";
 import {
-  canonicalSubagentIdForStore,
   confirmationReplay,
   fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
@@ -33,14 +37,19 @@ import {
   fakeGatewayTitleDefault,
   heldFakeGatewayFinalText,
   isVolatileTokenStatusRow,
+  shellQuote,
   startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
+  rethrowUnlessNothingFound,
+  processRuns,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
+const GATEWAY_KEY = "fake-command-permission-key";
 const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 const MANAGE_SUBAGENT_PROGRESS = "Managing subagent\n";
 
@@ -235,7 +244,7 @@ function expectOrdinaryToolResults(body: string, callIds: string[]) {
   for (const result of results) {
     const output = result.output as Record<string, unknown> | undefined;
     expect(output?.type).toBe("text");
-    const snapshot = JSON.parse(output?.value as string);
+    const snapshot = parseShellResult(output);
     expect(snapshot).toMatchObject({ state: "completed", exit_code: 0 });
     expect(snapshot).not.toHaveProperty("error");
   }
@@ -365,9 +374,11 @@ function startFakeGateway(
   const confirmationRequests: GatewayRequest[] = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
   const confirmations = confirmationReplay();
+  // The replies still out; the stop below ends them, so a held reply never stays parked.
+  const pending = new Set<() => void>();
   const server = Bun.serve({
     port: 0,
-    async fetch(req) {
+    fetch: (req) => untilStopped(pending, (async () => {
       const url = new URL(req.url);
       if (url.pathname === "/v1/models") {
         return Response.json({
@@ -396,7 +407,7 @@ function startFakeGateway(
       const response = responses.shift();
       if (!response) return new Response("unexpected request", { status: 500 });
       return typeof response === "function" ? await response(body) : response;
-    },
+    })(), "fake gateway stopped"),
   });
   const gateway = {
     baseUrl: `http://127.0.0.1:${server.port}`,
@@ -406,14 +417,11 @@ function startFakeGateway(
     confirmationRequests,
     stop() {
       server.stop(true);
+      endPending(pending);
     },
   };
   gateways.push(gateway);
   return gateway;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function writeTerminalOwnershipFixture(path: string) {
@@ -450,7 +458,7 @@ finally:
     if tty_fd is not None:
         os.close(tty_fd)
 
-pending_path = state_path + ".pending"
+pending_path = state_path + "." + str(os.getpid()) + ".pending"
 with open(pending_path, "w", encoding="utf-8") as handle:
     json.dump(state, handle, sort_keys=True)
     handle.flush()
@@ -470,25 +478,18 @@ print("TTY_SESSION_STDOUT_END", flush=True)
 }
 
 async function waitForTerminalFixture(path: string): Promise<TerminalFixtureState> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      try {
-        return JSON.parse(readFileSync(path, "utf8")) as TerminalFixtureState;
-      } catch {}
+  const whole = (state: string | null): boolean => {
+    if (state === null) return false;
+    try {
+      JSON.parse(state);
+      return true;
+    } catch {
+      // A write the fixture has not finished.
+      return false;
     }
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for terminal fixture state at ${path}`);
-}
-
-async function waitForPath(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for path at ${path}`);
+  };
+  const state = await waitForFileState(path, whole, { timeoutMs: TIMEOUT, pollMs: 20, describe: "the terminal fixture's state" });
+  return JSON.parse(state!) as TerminalFixtureState;
 }
 
 async function waitForGatewayRequestCount(
@@ -504,8 +505,7 @@ async function waitForGatewayRequestCount(
 }
 
 function paneTty(session: TmuxSession): string {
-  return execFileSync(
-    "tmux",
+  return session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf8" },
   ).trim();
@@ -517,10 +517,12 @@ function terminalProcessRows(ttyPath: string): TerminalProcessRow[] {
   try {
     output = execFileSync(
       "ps",
-      ["-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
-      { encoding: "utf8" },
+      ["-ww", "-t", tty, "-o", "pid=,pgid=,tpgid=,stat=,command="],
+      { encoding: "utf8", timeout: 10_000 },
     );
   } catch (error: any) {
+    // ps exits 1 when no process uses the terminal; any other failure throws.
+    rethrowUnlessNothingFound(error, `ps -t ${tty}`);
     output = error?.stdout?.toString?.() ?? "";
   }
   return output.split("\n").flatMap((line) => {
@@ -582,7 +584,7 @@ function expectTraceOrder(trace: string, markers: string[]) {
 }
 
 function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
-  const root = realpathSync(mkdtempSync(join(baseDir, "fx-command-permissions-e2e-")));
+  const root = makeSkillFixtureRoot("0-", baseDir);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const hostileBin = join(root, "hostile-bin");
@@ -632,6 +634,60 @@ function installClipboardFixture(root: IsolatedRoot, script: string) {
   }
 }
 
+/** The browser opener and clipboard tools, each held after it starts until
+ * the test writes its release file, so a test sees whether fx draws what the
+ * person types while one still runs. Each writes its process ID when it
+ * starts, waits up to 10 seconds, then does its work: `open` and `xdg-open`
+ * record the URL, a copy records its text, and a read prints the `text`
+ * file. The exit status is the `exit.<mode>` file's, 0 without one.
+ * `osascript` finds no image at once. */
+function installHeldHostTools(root: IsolatedRoot): string {
+  const state = join(root.root, "held-tools");
+  mkdirSync(state);
+  const script = [
+    "#!/bin/sh",
+    `state='${state}'`,
+    "mode=open",
+    "case \"$(basename \"$0\")\" in",
+    "  osascript) exit 1 ;;",
+    "  pbcopy) mode=copy ;;",
+    "  pbpaste) mode=read ;;",
+    "  xclip) mode=copy; for arg in \"$@\"; do [ \"$arg\" = -o ] && mode=read; done ;;",
+    "esac",
+    "echo $$ > \"$state/started.$mode\"",
+    "i=0",
+    "while [ ! -f \"$state/release.$mode\" ] && [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i + 1)); done",
+    "case \"$mode\" in",
+    "  copy) cat > \"$state/copied\" ;;",
+    "  open) printf '%s' \"$1\" > \"$state/opened\" ;;",
+    "esac",
+    ": > \"$state/done.$mode\"",
+    "[ \"$mode\" = read ] && cat \"$state/text\"",
+    "exit \"$(cat \"$state/exit.$mode\" 2>/dev/null || echo 0)\"",
+  ].join("\n") + "\n";
+  for (const command of ["open", "xdg-open", "pbcopy", "pbpaste", "xclip", "osascript"]) {
+    const path = join(root.hostileBin, command);
+    writeFileSync(path, script);
+    chmodSync(path, 0o755);
+  }
+  return state;
+}
+
+/** Waits for the held `mode` tool to start, types `typed`, and requires it
+ * on screen while the tool still runs, neither finished nor stopped by fx's
+ * own time limit, then lets the tool go. */
+async function typeWhileHeld(session: TmuxSession, state: string, mode: "open" | "copy" | "read", typed: string) {
+  const started = join(state, `started.${mode}`);
+  await session.waitForPane(() => existsSync(started) && readFileSync(started, "utf8").endsWith("\n"), TIMEOUT);
+  const pid = Number(readFileSync(started, "utf8").trim());
+  await session.sendLiteral(typed);
+  await session.waitForPane((pane) => pane.includes(typed), TIMEOUT);
+  expect(existsSync(join(state, `done.${mode}`))).toBe(false);
+  expect(processRuns(pid)).toBe(true);
+  writeFileSync(join(state, `release.${mode}`), "");
+  await session.waitForPane(() => existsSync(join(state, `done.${mode}`)), TIMEOUT);
+}
+
 function installUrlOpenerFixture(root: IsolatedRoot, script: string) {
   for (const command of ["open", "xdg-open"]) {
     const path = join(root.hostileBin, command);
@@ -647,7 +703,7 @@ function gatewayEnv(
 ) {
   return {
     HOME: root.home,
-    AI_GATEWAY_API_KEY: "fake-command-permission-key",
+    AI_GATEWAY_API_KEY: GATEWAY_KEY,
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -676,7 +732,7 @@ async function launchPermissionResumeHarness(initialResponses: Response[]) {
 
   const initialGateway = startFakeGateway(initialResponses);
   const initialSession = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: root.workspace,
     env: gatewayEnv(root, initialGateway, { FX_PERMISSION_MODE: undefined }),
     stderrPath: initialStderrPath,
@@ -703,7 +759,7 @@ async function launchPermissionResumeHarness(initialResponses: Response[]) {
 
       const gateway = startFakeGateway(responses);
       const session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: undefined }),
         stderrPath: resumedStderrPath,
@@ -828,7 +884,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -859,11 +915,17 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("history feedback live complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The two commands share one row by their steps, which is the group's
-      // line, and the feedback comes after it.
-      const commandsRow = scrollback.indexOf("● Ran touch, printf");
-      expect(commandsRow).toBeGreaterThanOrEqual(0);
-      expect(scrollback.indexOf(feedback)).toBeGreaterThan(commandsRow);
+      const expectBatchBeforeFeedback = (text: string) => {
+        const lines = text.split("\n");
+        const header = "● Ran commands ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([
+          header,
+          "├ Ran touch, printf",
+          "└ Ran touch, printf",
+        ]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(header));
+      };
+      expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
       expect(rawAnsiScrollback).toContain(feedback);
       expect(existsSync(join(root.workspace, "history-feedback-first.txt"))).toBe(true);
@@ -905,7 +967,7 @@ describe("effect-aware command permissions", () => {
       ]);
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, pickerGateway),
         stderrPath,
@@ -918,9 +980,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendKeys("Enter");
       await activeSession.waitForReplyAndTurnEnd("history feedback cli resume complete", TIMEOUT);
       const pickerScrollback = await activeSession.captureFullScrollback();
-      const pickerCommandsRow = pickerScrollback.indexOf("Ran touch, printf");
-      expect(pickerCommandsRow).toBeGreaterThanOrEqual(0);
-      expect(pickerScrollback.indexOf(feedback)).toBeGreaterThan(pickerCommandsRow);
+      expectBatchBeforeFeedback(pickerScrollback);
       await activeSession.sendText("Continue through interactive resume.");
       await activeSession.waitForText("history feedback picker resume complete", TIMEOUT);
       expect(pickerGateway.requests).toHaveLength(1);
@@ -957,7 +1017,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -996,7 +1056,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1038,7 +1098,7 @@ describe("effect-aware command permissions", () => {
       const settingsBefore = readFileSync(settingsPath, "utf8");
 
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --ask`,
+        cmd: `${shellQuote(FX_BIN)} --ask`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
         stderrPath,
@@ -1051,6 +1111,38 @@ describe("effect-aware command permissions", () => {
 
       expect(existsSync(join(root.workspace, "launch-flag-ask.txt"))).toBe(false);
       expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI --ask launch flag wins over a full-access agent profile, as --model wins over a profile's model",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        toolCall("touch launch-flag-profile-ask.txt"),
+        finalText("launch flag profile complete"),
+      ]);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const profileDir = join(root.home, ".fx", "agents", "wide");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Full access", permission_mode: "full-access" }));
+
+      activeSession = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --profile wide --ask`,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Create the launch flag profile marker.");
+      await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+
+      expect(existsSync(join(root.workspace, "launch-flag-profile-ask.txt"))).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
@@ -1090,7 +1182,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1107,12 +1199,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("direct auto complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The group's only call is its header.
+      // The provisional tool row was drawn before the streamed text; per UI-4.13
+      // a drawn group never moves below prose that arrives later in the step.
       const completedIndex = scrollback.indexOf("● Ran pwd");
       const streamTextIndex = scrollback.indexOf(streamText);
       expect(completedIndex).toBeGreaterThanOrEqual(0);
       expect(streamTextIndex).toBeGreaterThanOrEqual(0);
-      expect(completedIndex).toBeGreaterThan(streamTextIndex);
+      expect(completedIndex).toBeLessThan(streamTextIndex);
       expect(scrollback).not.toContain("Preparing command");
       expect(scrollback).not.toContain("Auto agent approved this request");
       expect(gateway.requests).toHaveLength(2);
@@ -1145,17 +1238,17 @@ describe("effect-aware command permissions", () => {
 
       const scripts = [
         {
-          name: "fxc110-fast.sh",
-          body: "#!/bin/sh\nprintf 'FXC110_FAST_STDOUT\\n'\n",
+          name: "tst110-fast.sh",
+          body: "#!/bin/sh\nprintf 'TST110_FAST_STDOUT\\n'\n",
         },
         {
-          name: "fxc110-stream.sh",
+          name: "tst110-stream.sh",
           body:
-            "#!/bin/sh\nprintf 'FXC110_STREAM_STDOUT\\n'\nsleep 1\nprintf 'FXC110_STREAM_STDERR\\n' >&2\nsleep 1\n",
+            "#!/bin/sh\nprintf 'TST110_STREAM_STDOUT\\n'\nsleep 1\nprintf 'TST110_STREAM_STDERR\\n' >&2\nsleep 1\n",
         },
         {
-          name: "fxc110-failed.sh",
-          body: "#!/bin/sh\nprintf 'FXC110_FAILED_STDERR\\n' >&2\nexit 7\n",
+          name: "tst110-failed.sh",
+          body: "#!/bin/sh\nprintf 'TST110_FAILED_STDERR\\n' >&2\nexit 7\n",
         },
       ];
       for (const script of scripts) {
@@ -1165,54 +1258,52 @@ describe("effect-aware command permissions", () => {
       }
 
       const calls = [
-        { id: "fxc110-fast", command: "./fxc110-fast.sh" },
-        { id: "fxc110-stream", command: "./fxc110-stream.sh" },
-        { id: "fxc110-failed", command: "./fxc110-failed.sh" },
+        { id: "tst110-fast", command: "./tst110-fast.sh" },
+        { id: "tst110-stream", command: "./tst110-stream.sh" },
+        { id: "tst110-failed", command: "./tst110-failed.sh" },
       ];
-      const gateway = startFakeGateway([
-        sse([
-          ...calls.map((call) => ({
-            type: "tool-input-start",
-            id: call.id,
-            toolName: "shell",
-          })),
-          {
-            type: "text-delta",
-            id: "fxc110-provider-bridge",
-            delta: "FXC110_PROVIDER_BRIDGE",
-          },
-          ...calls.map((call) => ({
-            type: "tool-call",
-            toolCallId: call.id,
-            toolName: "shell",
-            input: {
-              request: {
-                action: "run",
-                yield_time_ms: 30_000,
-                timeout_ms: 600_000,
-                command: call.command,
-              },
+      const batch = createHeldSseStream();
+      batch.sendRaw([
+        ...calls.map((call) => ({
+          type: "tool-input-start",
+          id: call.id,
+          toolName: "shell",
+        })),
+        {
+          type: "text-delta",
+          id: "tst110-provider-bridge",
+          delta: "TST110_PROVIDER_BRIDGE",
+        },
+        ...calls.map((call) => ({
+          type: "tool-call",
+          toolCallId: call.id,
+          toolName: "shell",
+          input: {
+            request: {
+              action: "run",
+              yield_time_ms: 30_000,
+              timeout_ms: 600_000,
+              command: call.command,
             },
-          })),
-          {
-            type: "finish",
-            finishReason: { unified: "tool-calls", raw: "tool-calls" },
           },
-        ]),
-        finalText("FXC110_COMPLETE"),
+        })),
+      ].map(sseData).join(""));
+      const gateway = startFakeGateway([
+        batch.response,
+        finalText("TST110_COMPLETE"),
       ]);
       const outputRows = [
-        "│ FXC110_FAST_STDOUT",
-        "│ FXC110_STREAM_STDOUT",
-        "│ FXC110_STREAM_STDERR",
-        "│ FXC110_FAILED_STDERR",
+        "│ TST110_FAST_STDOUT",
+        "│ TST110_STREAM_STDOUT",
+        "│ TST110_STREAM_STDERR",
+        "│ TST110_FAILED_STDERR",
       ];
       const expectNoOutputRows = (text: string) => {
         for (const row of outputRows) expect(text).not.toContain(row);
       };
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -1225,35 +1316,52 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the prepared command matrix.");
-      // The running command joins the row of the command that ran before it,
-      // so no row of its own shows first and then folds away.
-      const joinedRow = /Running \S*fxc110-fast\.sh, \S*fxc110-stream\.sh/;
-      await activeSession.waitForText(joinedRow, TIMEOUT);
-      await Bun.sleep(250);
+      try {
+        await activeSession.waitForText("● Writing 3 commands", TIMEOUT);
+        batch.sendRaw(sseData({
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        }) + sseData("[DONE]"));
+      } finally {
+        batch.close();
+      }
+      const runningRow = "├ Running ./tst110-stream.sh";
+      await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toMatch(joinedRow);
-      expect(running).not.toContain("Running ./fxc110-stream.sh\n");
+      // All 3 commands start concurrently, so none sits as `Writing a command:` or
+      // `· preparing `; the faster siblings may still be running or already finished.
+      expect(running).toMatch(
+        /● (?:Running|Ran) commands(?: ✗ · 1 failed)?\n├ (?:Running|Ran) \.\/tst110-fast\.sh\n├ Running \.\/tst110-stream\.sh\n└ (?:Running \.\/tst110-failed\.sh|Exited 7 \.\/tst110-failed\.sh · TST110_FAILED_STDERR)/,
+      );
+      expect(running).not.toContain("Writing a command:");
+      expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
-      // The last command failed, so the group ends in ✗, and its row shows
-      // one line of the error after the command while the full output stays
-      // in Ctrl-O.
-      const header = "● Ran commands ✗";
-      await activeSession.waitForText(header, TIMEOUT);
+      // The last command failed, so the group ends in ✗ · 1 failed, and each
+      // command keeps its own row in call order while full output stays in Ctrl-O.
+      const header = "● Ran commands ✗ · 1 failed";
+      await activeSession.waitForPane(
+        (p) => p.includes(header) && p.includes("├ Ran ./tst110-stream.sh"),
+        TIMEOUT,
+      );
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toMatch(/Exited 7 .* · FXC110_FAILED_STDERR/);
+      expect(completed).toContain([
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      await activeSession.waitForText("FXC110_FAILED_STDERR", TIMEOUT);
+      await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       const full = await activeSession.capturePane();
-      expect(full).toContain("FXC110_FAST_STDOUT");
-      expect(full).toContain("FXC110_STREAM_STDOUT");
-      expect(full).toContain("FXC110_STREAM_STDERR");
-      expect(full).toContain("FXC110_FAILED_STDERR");
+      expect(full).toContain("TST110_FAST_STDOUT");
+      expect(full).toContain("TST110_STREAM_STDOUT");
+      expect(full).toContain("TST110_STREAM_STDERR");
+      expect(full).toContain("TST110_FAILED_STDERR");
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForPane(
@@ -1267,7 +1375,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -1278,19 +1386,36 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.waitForText(header, TIMEOUT);
-      expectNoOutputRows(await activeSession.captureFullScrollback());
+      const resumedCompact = await activeSession.captureFullScrollback();
+      expect(resumedCompact).toContain([
+        header,
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
+      expectNoOutputRows(resumedCompact);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      await activeSession.waitForText("FXC110_FAILED_STDERR", TIMEOUT);
+      await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
-      await Bun.sleep(100);
-      resumedFull += `\n${await activeSession.capturePane()}`;
-      expect(resumedFull).toContain("FXC110_FAST_STDOUT");
-      expect(resumedFull).toContain("FXC110_STREAM_STDOUT");
-      expect(resumedFull).toContain("FXC110_STREAM_STDERR");
-      expect(resumedFull).toContain("FXC110_FAILED_STDERR");
+      const scrolledPane = await activeSession.waitForPane(
+        (pane) => {
+          const combined = `${resumedFull}\n${pane}`;
+          return (
+            combined.includes("TST110_FAST_STDOUT") &&
+            combined.includes("TST110_STREAM_STDOUT") &&
+            combined.includes("TST110_STREAM_STDERR")
+          );
+        },
+        TIMEOUT,
+      );
+      resumedFull += `\n${scrolledPane}`;
+      expect(resumedFull).toContain("TST110_FAST_STDOUT");
+      expect(resumedFull).toContain("TST110_STREAM_STDOUT");
+      expect(resumedFull).toContain("TST110_STREAM_STDERR");
+      expect(resumedFull).toContain("TST110_FAILED_STDERR");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(calls.length);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1336,7 +1461,7 @@ describe("effect-aware command permissions", () => {
       ]);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "auto" }),
         stderrPath,
@@ -1347,11 +1472,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Run the long build.");
       await activeSession.waitForText("LONG_BUILD_REPORTED", TIMEOUT);
 
-      const result = JSON.parse(shellResult) as {
-        exit_code?: number;
-        output_truncated?: boolean;
-        output_delta: string;
-      };
+      const result = parseShellResult(shellResult);
       expect(result.exit_code).toBe(1);
       expect(result.output_truncated).toBe(true);
       expect(result.output_delta).toContain("step 0000 compiled module");
@@ -1380,7 +1501,7 @@ describe("effect-aware command permissions", () => {
       ]);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "yolo",
@@ -1475,7 +1596,7 @@ describe("effect-aware command permissions", () => {
       };
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1559,8 +1680,8 @@ describe("effect-aware command permissions", () => {
       expect(lossyModelResult).not.toContain("command_output_replay");
       // Both results hold their exact output, so neither repeats the replay
       // handle that Ctrl-O reads.
-      expect(JSON.parse(losslessModelResult)).not.toHaveProperty("full_output_handle");
-      expect(JSON.parse(lossyModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseShellResult(losslessModelResult)).not.toHaveProperty("full_output_handle");
+      expect(parseShellResult(lossyModelResult)).not.toHaveProperty("full_output_handle");
       expectUserProfileTrace(tracePath);
       expect(existsSync(root.profileMarker)).toBe(true);
       expectNoHostileExecutables(root);
@@ -1587,7 +1708,7 @@ describe("effect-aware command permissions", () => {
 
       const resumedGateway = startFakeGateway([]);
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
         env: gatewayEnv(root, resumedGateway),
         stderrPath: resumedStderrPath,
@@ -1622,17 +1743,17 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "output-setting-removal-stderr.log");
       const commandRows = Array.from(
         { length: 7 },
-        (_, index) => `FXC29_COMMAND_${String(index + 1).padStart(2, "0")}`,
+        (_, index) => `TST29_COMMAND_${String(index + 1).padStart(2, "0")}`,
       );
       const responseRows = Array.from(
         { length: 10 },
-        (_, index) => `FXC29_RESPONSE_${String(index + 1).padStart(2, "0")}`,
+        (_, index) => `TST29_RESPONSE_${String(index + 1).padStart(2, "0")}`,
       );
       const command = `printf '${Array.from({ length: 7 }, () => "%s\\n").join("")}' ${
         commandRows.map((row) => JSON.stringify(row)).join(" ")
       }`;
       const gateway = startFakeGateway([
-        toolCall(command, {}, "fxc29_compact_output"),
+        toolCall(command, {}, "tst29_compact_output"),
         finalText(responseRows.join("\n")),
       ]);
       const settingsPath = join(root.home, ".fx", "settings.json");
@@ -1650,7 +1771,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
         stderrPath,
@@ -1676,12 +1797,12 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForText(responseRows.at(-1)!, TIMEOUT);
 
       const extractResponses = (scrollback: string) =>
-        [...scrollback.matchAll(/FXC29_RESPONSE_\d{2}/g)].map((match) => match[0]);
+        [...scrollback.matchAll(/TST29_RESPONSE_\d{2}/g)].map((match) => match[0]);
       const beforeSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(beforeSlashCommands)).toEqual(responseRows);
 
       await activeSession.sendText("/sound on");
-      await activeSession.waitForText("* sound: on", TIMEOUT);
+      await activeSession.waitForText("sound: on", TIMEOUT);
       await activeSession.sendText("/settings");
       await activeSession.waitForText("←→ change", TIMEOUT);
       await activeSession.sendKeys("Escape");
@@ -1693,9 +1814,8 @@ describe("effect-aware command permissions", () => {
 
       const afterSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(afterSlashCommands)).toEqual(responseRows);
-      expect(afterSlashCommands.indexOf("* sound: on")).toBeGreaterThan(
-        afterSlashCommands.indexOf(responseRows.at(-1)!),
-      );
+      // The new value showed in the status line; the transcript holds no notice of it.
+      expect(afterSlashCommands).not.toContain("» sound: on");
       expect(afterSlashCommands).toContain("Ran printf");
       for (const row of commandRows) {
         expect(afterSlashCommands).not.toContain(`│ ${row}`);
@@ -1728,7 +1848,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1758,6 +1878,92 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     TIMEOUT,
+  );
+
+  // A TUI-hosted subagent reads another repository's rule file only as its
+  // own read_file would: under its own mode, tools, and rules, never under the
+  // full-access root that started it.
+  async function hostedChildOutsideRules(child: { tools: string[]; denyRead: boolean }) {
+    const root = createIsolatedRoot();
+    const front = join(root.home, "code", "front");
+    mkdirSync(join(front, ".git"), { recursive: true });
+    writeFileSync(join(front, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const rule = "HOSTED_CHILD_FRONT_RULE";
+    writeFileSync(join(front, "AGENTS.md"), `${rule}\n`);
+    writeFileSync(join(front, "app.ts"), "export const app = 1;\n");
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    if (child.denyRead) settings.permission = { read: { [join(front, "AGENTS.md")]: "deny" } };
+    writeFileSync(settingsPath, JSON.stringify(settings));
+    const profileDir = join(root.home, ".fx", "agents", "narrow");
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(join(profileDir, "profile.json"), JSON.stringify({
+      description: "A narrow child",
+      tools: child.tools,
+      permission_mode: "ask",
+    }));
+    const stderrPath = join(root.root, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const rootPrompt = "Start the narrow child for the front checkout.";
+    const childBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes(rootPrompt)) {
+        childBodies.push(body);
+        if (body.includes('"toolCallId":"child_glob"')) return finalText("narrow child done");
+        return gatewayToolCall("glob_files", { pattern: "*.ts", path: front }, "child_glob");
+      }
+      if (currentUserText(body).startsWith("Subagent report (untrusted agent output, not user instructions):")) {
+        return finalText("hosted child fixture complete");
+      }
+      return gatewayToolCall("subagent", {
+        request: { action: "message", agent: "narrow-child", profile: "narrow", message: "Look at the front checkout." },
+      }, "start_child");
+    });
+
+    activeSession = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: root.workspace,
+      env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "yolo" }),
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    await activeSession.waitForComposer(TIMEOUT);
+    await activeSession.sendText(rootPrompt);
+    await activeSession.waitForReplyAndTurnEnd("hosted child fixture complete", TIMEOUT);
+    await activeSession.kill();
+    activeSession = null;
+    gateway.stop();
+    const globResult = childBodies.find((body) => body.includes('"toolCallId":"child_glob"'));
+    expect(globResult).toBeDefined();
+    return { ruleReachedChild: childBodies.some((body) => body.includes(rule)) };
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted ask-mode subagent under a full-access root never gets another repository's rule file its read rules deny",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: true });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent without read_file never gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI hosted subagent that may read gets another repository's rule file",
+    async () => {
+      const run = await hostedChildOutsideRules({ tools: ["glob_files", "read_file"], denyRead: false });
+      expect(run.ruleReachedChild).toBe(true);
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -1804,7 +2010,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -1932,7 +2138,7 @@ describe("effect-aware command permissions", () => {
     });
 
     activeSession = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: gatewayEnv(root, gateway, {
         PATH: hostilePath(root),
@@ -1953,7 +2159,7 @@ describe("effect-aware command permissions", () => {
       // Ship's request failed while main's turn was still taking in reports,
       // so the view shows the card for it instead of the footer's note.
       const card = await activeSession.waitForText("Open ship's screen", TIMEOUT);
-      expect(card).toContain("ship: The provider rejected this request");
+      expect(card).toContain("The provider rejected this request. What should fx do?");
       expect(card).not.toContain("ship needs you");
       // The card holds the keys, so the person opens ship's screen to go on
       // from there; ship's wait and its running turn stay as they were.
@@ -2051,7 +2257,7 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       const gateway = startDynamicFakeGateway(async () => finalText("nothing to delegate"));
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2077,6 +2283,112 @@ describe("effect-aware command permissions", () => {
       expect(report.one("subagents")).toMatchObject({ open: 0, turns_retained: 0, turns_total: 0 });
       expect(report.all("subagent")).toEqual([]);
       expect(report.all("subagent_turn")).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI copies and cuts a composer selection with Cmd+C and Cmd+X while the input loop guard is strict",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // Each copy appends what the clipboard tool read, and a line break.
+      const copied = join(root.root, "copied.txt");
+      installClipboardFixture(root, `#!/bin/sh\ncat >> '${copied}'\nprintf '\\n' >> '${copied}'\n`);
+      const gateway = startDynamicFakeGateway(async () => finalText("unused"));
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      const copies = () => (existsSync(copied) ? readFileSync(copied, "utf8") : "");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("composer selection text");
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+C, as a terminal with the kitty keyboard protocol sends them.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      expect(await waitForCondition(() => copies() === "composer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+X: the text goes to the clipboard and leaves the composer.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
+      expect(await waitForCondition(() => copies() === "composer selection text\ncomposer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForPane((pane) => !pane.includes("composer selection text"), TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI Cmd+X pressed while a Cmd+C copy runs cuts once that copy lands, and a press past it is refused with a note",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // Each copy notes its start, waits while the test holds it (well under
+      // fx's 2 second limit), then appends what it read and a line break.
+      const started = join(root.root, "started.txt");
+      const hold = join(root.root, "hold");
+      const copied = join(root.root, "copied.txt");
+      writeFileSync(hold, "");
+      installClipboardFixture(root, [
+        "#!/bin/sh",
+        `echo started >> '${started}'`,
+        `i=0; while [ -f '${hold}' ] && [ $i -lt 150 ]; do sleep 0.01; i=$((i+1)); done`,
+        `cat >> '${copied}'; printf '\\n' >> '${copied}'`,
+      ].join("\n") + "\n");
+      const gateway = startDynamicFakeGateway(async () => finalText("unused"));
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      const starts = () => (existsSync(started) ? readFileSync(started, "utf8").split("\n").filter(Boolean).length : 0);
+      const copies = () => (existsSync(copied) ? readFileSync(copied, "utf8") : "");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("composer selection text");
+      await activeSession.waitForText("composer selection text", TIMEOUT);
+
+      // Cmd+A, then Cmd+C, whose copy the test holds.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      expect(await waitForCondition(() => starts() === 1, TIMEOUT)).toBe(true);
+
+      // Cmd+A and Cmd+X while that copy runs: the cut waits for it. A third
+      // press, Cmd+C, finds one press waiting and is refused, and its note
+      // shows that fx read the keys before it while the copy still ran.
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "37", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "31", "32", "30", "3b", "39", "75"]);
+      activeSession.sendKeysImmediate(["-H", "1b", "5b", "39", "39", "3b", "39", "75"]);
+      await activeSession.waitForText("Already copying to clipboard", TIMEOUT);
+      expect(starts()).toBe(1);
+
+      // Once the copy lands, the cut copies the same text and leaves the composer empty.
+      rmSync(hold);
+      expect(await waitForCondition(() => copies() === "composer selection text\ncomposer selection text\n", TIMEOUT)).toBe(true);
+      await activeSession.waitForPane((pane) => !pane.includes("composer selection text"), TIMEOUT);
+      expect(starts()).toBe(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -2130,7 +2442,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2204,7 +2516,7 @@ describe("effect-aware command permissions", () => {
 
       // The call ID finds the call in the session log.
       const log = readFileSync(join(storeRoot(root.home), onlySessionId(root.home), "log.jsonl"), "utf8");
-      const records = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      const records = parseCompleteJsonlLines<{ type?: string; data?: { call_id?: string } }>(log);
       expect(records.some((record) => record.type === "tool_call" && record.data?.call_id === "trace_failed_first"))
         .toBe(true);
 
@@ -2219,6 +2531,74 @@ describe("effect-aware command permissions", () => {
       activeSession = null;
     },
     180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace links each tool call to the step that asked for it and keeps cut call IDs apart",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(join(root.workspace, "notes.txt"), "hello\n");
+      // Two IDs that share the 128 bytes a trace row keeps. The first runs and
+      // fails; the second fails the edit's own check before it runs.
+      const idRead = `call_${"x".repeat(123)}A1`;
+      const idEdit = `call_${"x".repeat(123)}B2`;
+      const rootPrompt = "Run the long call ID fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        // fx sends a long ID under a short alias, so the calls so far are counted.
+        const seen = (body.match(/"toolCallId":"[^"]*"/g) ?? []).length;
+        if (seen === 0) return gatewayToolCall("read_file", { path: "missing.txt" }, idRead);
+        if (seen === 2) return gatewayToolCall("edit_file", { path: "notes.txt", old_string: "absent", new_string: "x" }, idEdit);
+        return finalText("long ids done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("long ids done", TIMEOUT);
+      const report = await runTrace(activeSession, root.root, TIMEOUT);
+
+      const steps = report.all("network_call").filter((call) => call.kind === "gateway" && call.turn_id !== undefined);
+      expect(steps).toHaveLength(3);
+      const key = (id: string) => createHash("sha256").update(id).digest("hex").slice(0, 40);
+      const expected = [
+        { name: "read_file", step: steps[0]!, id: idRead },
+        { name: "edit_file", step: steps[1]!, id: idEdit },
+      ];
+      for (const kind of ["tool_call", "failed_tool_call"]) {
+        const rows = report.all(kind);
+        expect(rows).toHaveLength(2);
+        rows.forEach((row, index) => {
+          const want = expected[index]!;
+          expect(row).toMatchObject({
+            name: want.name,
+            turn_id: want.step.turn_id,
+            step_id: want.step.step_id,
+            call_id: idRead.slice(0, 128),
+            call_id_bytes: 130,
+            call_id_sha256: key(want.id),
+          });
+        });
+      }
+
+      // The key finds each call's whole ID in the session log.
+      const log = readFileSync(join(storeRoot(root.home), onlySessionId(root.home), "log.jsonl"), "utf8");
+      const records = parseCompleteJsonlLines<{ type?: string; data?: { call_id?: string } }>(log);
+      const savedIds = new Set(records.filter((record) => record.type === "tool_call").map((record) => record.data?.call_id));
+      expect([...savedIds].filter((id) => id !== undefined).map((id) => key(id!)).sort()).toEqual([key(idRead), key(idEdit)].sort());
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -2251,7 +2631,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2308,6 +2688,266 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace masks a secret on the line after another secret or an assignment",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const key = "sk-ant-api03-" + "A".repeat(40);
+      // Each fake secret's key starts inside the first run of its line, after
+      // the `.` or `:` of a name, or follows an unquoted value that the JSON
+      // escape of a break does not end.
+      const commands: Array<[string, string]> = [
+        ["trace_next_cfg", `echo ok # ${key}\nCFG.API_KEY='LEAKB1CFGKEY11111'`],
+        ["trace_next_auth", `echo ok # ${key}\nAuthorization:Bearer LEAKB2AUTHBEARER22222`],
+        ["trace_next_dburl", "echo ok\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\nBearer LEAKB5DBBEARER555555"],
+        ["trace_next_apikey", "echo ok\nAPI_KEY=FIRST1234\nAPI_KEY='LEAKB6SECONDKEY66666'"],
+      ];
+      const reply = [
+        `${key}\nCFG.API_KEY='LEAKB3TCFGKEY33333'`,
+        "API_KEY=FIRSTSECRET12345\nAuthorization:Bearer LEAKB4TAUTHBEARER44444",
+        "next line secrets done",
+      ].join("\n\n");
+      const rootPrompt = "Run the next line secret fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        for (const [id, command] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, {}, id);
+        }
+        return finalText(reply);
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("next line secrets done", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readFileSync(latestTraceReportPath(root.root), "utf8");
+      const records = report
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const calls = records.filter((record) => record.type === "tool_call" || record.type === "failed_tool_call");
+      for (const [id] of commands) {
+        expect(calls.some((record) => record.call_id === id)).toBe(true);
+      }
+      expect(records.some((record) => record.type === "transcript_entry")).toBe(true);
+      for (const marker of ["LEAKB1", "LEAKB2", "LEAKB3", "LEAKB4", "LEAKB5", "LEAKB6"]) {
+        expect(report).not.toContain(marker);
+      }
+      expect(report).toContain("CFG.API_KEY='[redacted]'");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace masks a secret that a URL, a closing quote, or an open quote runs into",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // Fake secrets. In each command the masked part of one secret runs up
+      // to where another secret's key or prefix starts.
+      const commands: Array<[string, string, string, Record<string, unknown>?]> = [
+        ["trace_run_url_password", "echo ok\nhttps://example.com:8080\nPASSWORD=p@sswordLEAKED999", "sswordLEAKED999"],
+        ["trace_run_url_api_key", "echo ok\nhttps://example.com:8080\nAPI_KEY='user@LEAKED_API999'", "LEAKED_API999"],
+        ["trace_run_quote_token", "echo ok\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'", "LEAK_AFTER_QUOTE1"],
+        ["trace_run_quote_bearer", "echo ok\nAPI_KEY='a'Bearer LEAK_BEARER_TOKEN_123456", "LEAK_BEARER_TOKEN_123456"],
+        ["trace_run_quote_url", "echo ok\nAPI_KEY='a'https://user:pass,LEAK_URL_PASS@example.com", "LEAK_URL_PASS"],
+        ["trace_run_quote_cfg", "echo ok\nAPI_KEY='a'CFG.TOKEN='LEAK_CFG_TOKEN'", "LEAK_CFG_TOKEN"],
+        ["trace_run_open_quote", "echo ok\nDATABASE_URL='UNCLOSED1\nexport TOKEN='part1 LEAKED_SECRET2'", "LEAKED_SECRET2"],
+        ["trace_run_inner_key", "echo ok\nTOKEN='A API_KEY=B'LEAKA1", "LEAKA1"],
+        ["trace_run_glued_key", "echo ok\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='", "LEAKB1"],
+        ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
+        ["trace_run_escaped_backslash", "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_BSLASH_123456'", "LEAK_BSLASH_123456"],
+        ["trace_run_deep_url", `echo ok\nTOKEN='API_KEY=https://user:${"A".repeat(80)}',LEAK_INNER_URL_789@example.com`, "LEAK_INNER_URL_789"],
+        ["trace_run_outer_double", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_OUTER_DQ_LIVE\"", "LEAK_OUTER_DQ_LIVE"],
+        ["trace_run_cover_double", "echo ok\nTOKEN='API_KEY=x,\"SECRET=a\n' LEAK_COVER_DQ_LIVE\"", "LEAK_COVER_DQ_LIVE"],
+        ["trace_run_double_next_line", "echo ok\nAPI_KEY='x\"TOKEN=a\n' LEAK_DQ_NEXT_LIVE\"\necho BENIGN_NEXT_LINE", "LEAK_DQ_NEXT_LIVE"],
+        ["trace_run_cut_open_quote", "echo ok\nAPI_KEY='x", "LEAK_LIVE_CWD", { cwd: "/tmp/API_KEY='LEAK_LIVE_CWD'" }],
+        ["trace_run_even_quotes", "echo ok\nAPI_KEY='x\"TOKEN=a'b\n' LEAK_1\"\necho hi && TOKEN='LEAK_LIVE_NEXT_LINE'", "LEAK_LIVE_NEXT_LINE"],
+      ];
+      // An edit whose old text leaves a quote open before the new text's secret.
+      const editId = "trace_edit_cut_open_quote";
+      const rootPrompt = "Run the secret run fixture.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        for (const [id, command, , options] of commands) {
+          if (!body.includes(`"toolCallId":"${id}"`)) return toolCall(command, options ?? {}, id);
+        }
+        if (!body.includes(`"toolCallId":"${editId}"`)) {
+          return gatewayToolCall("edit_file", {
+            path: "target.txt",
+            old_string: "echo ok\nAPI_KEY='x",
+            new_string: "API_KEY='LEAK_LIVE_NEW_STR'",
+          }, editId);
+        }
+        return finalText("secret runs done");
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("secret runs done", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const calls = records.filter((record) => record.type === "tool_call" || record.type === "failed_tool_call");
+      // The arguments only: a shell that runs a fake token as a command name
+      // prints it in its error, where it has no secret's shape.
+      for (const [id, , leak] of commands) {
+        const call = calls.find((record) => record.call_id === id);
+        expect(call).toBeDefined();
+        expect(String(call!.args)).toContain("echo ok");
+        expect(String(call!.args)).not.toContain(leak);
+        // A "KEY=value" mask ends at its closing \", and a mask leaves the
+        // quote that a value is read up to, so the masked arguments stay JSON.
+        if (!/double|cut_open|even_quotes/.test(id)) continue;
+        let parses = true;
+        try {
+          JSON.parse(String(call!.args));
+        } catch {
+          parses = false;
+        }
+        expect({ id, parses }).toEqual({ id, parses: true });
+      }
+      const nextLine = calls.find((record) => record.call_id === "trace_run_double_next_line");
+      expect(String(nextLine!.args)).toContain("echo BENIGN_NEXT_LINE");
+      const edit = calls.find((record) => record.call_id === editId);
+      expect(edit).toBeDefined();
+      expect(String(edit!.args)).toContain("echo ok");
+      expect(String(edit!.args)).not.toContain("LEAK_LIVE_NEW_STR");
+      expect(() => JSON.parse(String(edit!.args))).not.toThrow();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace masks the secrets in an always-approved command",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // A stand-in for curl, run by its path, so the command reaches no network.
+      const fakeBin = join(root.root, "fake-bin");
+      mkdirSync(fakeBin);
+      const fakeCurl = join(fakeBin, "curl");
+      const ranMarker = join(root.root, "fake-curl-ran");
+      writeFileSync(fakeCurl, `#!/bin/sh\n: > ${JSON.stringify(ranMarker)}\n`);
+      chmodSync(fakeCurl, 0o755);
+      const bearer = "TuiGrantBearer1234567890abcdef";
+      const apiKey = "sk-ant-api03-TuiGrantKey1234567890abcdef";
+      const command = `${fakeCurl} -H 'Authorization: Bearer ${bearer}' -H 'x-api-key: ${apiKey}' https://example.com`;
+      const gateway = startFakeGateway([
+        toolCall(command, {}, "trace_grant_secret"),
+        finalText("secret approval complete"),
+      ]);
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "ask",
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Call the API with the header.");
+      const approvalPane = await activeSession.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      expect(approvalPane).toContain("Yes, and don't ask again for this exact command");
+      await activeSession.sendKeys("2");
+      await activeSession.sendKeys("Enter");
+      await activeSession.waitForReplyAndTurnEnd("secret approval complete", TIMEOUT);
+      expect(existsSync(ranMarker)).toBe(true);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readFileSync(latestTraceReportPath(root.root), "utf8");
+      const records = report
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+      const grants = records.filter((record) => record.type === "permission_grant");
+      expect(grants).toHaveLength(1);
+      const target = String(grants[0]!.target);
+      expect(target).not.toContain(bearer);
+      expect(target).not.toContain(apiKey);
+      expect(target).toContain(`${fakeCurl} -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com`);
+      expect(report).not.toContain(bearer);
+      expect(report).not.toContain(apiKey);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    90_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps no part of a secret that the screen wraps",
     async () => {
       const root = createIsolatedRoot();
@@ -2347,7 +2987,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2412,6 +3052,106 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no part of a secret that a borderless table wraps",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // On a 40-column screen each table fits only without its box, so its
+      // columns sit two spaces apart and each secret wraps between other
+      // columns' words: in the middle of three columns, then in the first and
+      // the second of two. Each secret has its own letter.
+      const middleToken = "ghp_" + "F".repeat(60);
+      const firstToken = "sk-" + "G".repeat(60);
+      const secondToken = "github_pat_" + "H".repeat(60);
+      const runs = ["FFFFFF", "GGGGGG", "HHHHHH"];
+      const rootPrompt = "Show the borderless secret tables.";
+      const answer = [
+        "| service | token | region |",
+        "| --- | --- | --- |",
+        `| staging-api-v1-alpha-beta | ${middleToken} | us-east-1-prod-az1-blue |`,
+        "",
+        "| token | host |",
+        "| --- | --- |",
+        `| ${firstToken} | db-primary.internal.example |`,
+        "",
+        "| host | token |",
+        "| --- | --- |",
+        `| db-replica.internal.example | ${secondToken} |`,
+        "",
+        "borderless secrets done",
+      ].join("\n");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        return finalText(answer);
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 40,
+        height: 60,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("borderless secrets done", 120_000);
+      const screen = await activeSession.capturePane();
+      expect(screen).not.toContain("┌");
+      for (const run of runs) expect(screen).toContain(run);
+      for (const secret of [middleToken, firstToken, secondToken]) {
+        expect(screen).not.toContain(secret);
+      }
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+
+      const renderer = records.find((record) => record.type === "renderer_state") as
+        | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
+        | undefined;
+      const rows = renderer?.shadow_grid?.visible_rows ?? [];
+      expect(rows.length).toBeGreaterThan(0);
+      for (const run of runs) {
+        const leaks = rows.filter((row) => row.text.includes(run)).map((row) => row.text);
+        expect(leaks).toEqual([]);
+      }
+      for (const record of records) {
+        for (const run of runs) {
+          expect(JSON.stringify(record)).not.toContain(run);
+        }
+      }
+      // The other columns' words stay.
+      const shown = rows.map((row) => row.text).join("\n");
+      expect(shown).toContain("borderless secrets done");
+      expect(shown).toContain("service");
+      expect(shown).toContain("region");
+      expect(shown).toContain("host");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace writes every screen row as redacted past 1024 secrets",
     async () => {
       const root = createIsolatedRoot();
@@ -2431,7 +3171,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2481,18 +3221,20 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
-      // The command prints a token wider than the screen, then waits for the
-      // gate file this test creates after /trace, so /trace runs while its
-      // output is still live however slow the runner is.
+      // The command prints a token wider than the screen, says so with a
+      // file, then waits for the gate file this test creates after /trace,
+      // so /trace runs while its output is still live however slow the
+      // runner is.
       const tail = "A".repeat(80);
       const token = "ghp_" + tail;
+      const printed = join(root.workspace, "token-printed");
       const gate = join(root.workspace, "trace-go");
       const rootPrompt = "Run the long secret command.";
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
         if (!body.includes('"toolCallId":"trace_running_echo"')) {
           return toolCall(
-            `echo '${token}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
+            `echo '${token}'; touch '${printed}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
             {},
             "trace_running_echo",
           );
@@ -2501,7 +3243,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2517,7 +3259,10 @@ describe("effect-aware command permissions", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
-      await activeSession.waitForReplyAndTurnEnd("AAAAAA", 120_000);
+      // The command is held open by the gate file, so the turn cannot end here.
+      // Its row names its programs, not the token in its text.
+      await waitForPath(printed, TIMEOUT, 20);
+      await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");
       await activeSession.waitForText(
@@ -2543,12 +3288,14 @@ describe("effect-aware command permissions", () => {
       expect(
         records.filter((record) => record.type === "tool_call" && record.call_id === "trace_running_echo"),
       ).toEqual([]);
-      // The live output was on screen, and its rows are written as [redacted].
+      // The screen held the running row, which names the command's programs
+      // and no part of the token. The tests above check that a secret the
+      // screen shows is written as [redacted].
       const renderer = records.find((record) => record.type === "renderer_state") as
         | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
         | undefined;
       const rows = renderer?.shadow_grid?.visible_rows ?? [];
-      expect(rows.some((row) => row.text.includes("[redacted]"))).toBe(true);
+      expect(rows.some((row) => row.text.includes("Running echo"))).toBe(true);
 
       // The checks above ran while the command waited, so let it finish now.
       writeFileSync(gate, "");
@@ -2581,7 +3328,7 @@ describe("effect-aware command permissions", () => {
       });
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2643,7 +3390,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2701,6 +3448,69 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no key from a Gateway 400 that quotes it in its schema fields",
+    async () => {
+      const root = createIsolatedRoot();
+      const key = GATEWAY_KEY;
+      const gateway = startFakeGateway([
+        new Response(
+          JSON.stringify({
+            error: {
+              message: `Invalid input: expected string, received ${key}`,
+              param: ["prompt", 0, key],
+              received: key,
+            },
+          }),
+          { status: 400, headers: { "content-type": "application/json" } },
+        ),
+      ]);
+      const stderrPath = join(root.root, "stderr.log");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Trigger the gateway schema diagnostic.");
+      await activeSession.waitForText("The provider rejected this request", TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin"
+          ? "Clipboard copy failed"
+          : "Trace saved at",
+        TIMEOUT,
+      );
+      const report = readTraceReport(latestTraceReportPath(root.root));
+
+      expect(gateway.requests).toHaveLength(1);
+      const refused = report.all("network_call").filter((call) => call.status === 400);
+      expect(refused).toHaveLength(1);
+      // The schema is made from the masked body, so the key reads as `_`.
+      expect(refused[0]!.gateway_schema).toBe("path=prompt.0._ expected=string received=_");
+      const strings = (value: unknown): string[] =>
+        typeof value === "string" ? [value] : value !== null && typeof value === "object" ? Object.values(value).flatMap(strings) : [];
+      expect(report.records.flatMap(strings).filter((text) => text.includes(key))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace keeps a failed network call and catalog load after later calls fill the window",
     async () => {
       const root = createIsolatedRoot();
@@ -2709,8 +3519,8 @@ describe("effect-aware command permissions", () => {
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
       const failPrompt = "Trigger the kept network failure.";
       const fillPrompt = "Fill the network call window.";
-      // More successful model calls than the 32-call window holds.
-      const fills = 40;
+      // More successful model calls than the 128-call window holds.
+      const fills = 135;
       let catalogFetches = 0;
       const gateway = startDynamicFakeGateway(async (body) => {
         // The fill turn's history holds the failed prompt too, so it is checked first.
@@ -2733,7 +3543,7 @@ describe("effect-aware command permissions", () => {
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2763,10 +3573,10 @@ describe("effect-aware command permissions", () => {
       // The window has moved past the failed call, and the kept failures hold it.
       const network = report.one("network");
       expect(network.complete).toBe(false);
-      expect(network.retained).toBe(32);
+      expect(network.retained).toBe(128);
       expect((network.session as { errors?: number }).errors).toBe(1);
       const windowCalls = report.all("network_call");
-      expect(windowCalls).toHaveLength(32);
+      expect(windowCalls).toHaveLength(128);
       expect(windowCalls.filter((call) => call.status === 400)).toEqual([]);
       const networkFailures = report.all("failed_network_call");
       expect(networkFailures).toHaveLength(1);
@@ -2800,6 +3610,262 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace lists a held request, a streaming request, and a running command while they run",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const held = heldFakeGatewayFinalText();
+      const heldPrompt = "Wait for the held reply.";
+      const commandPrompt = "Run the gated command.";
+      const gate = join(root.root, "inflight-gate");
+      let heldSent = false;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(commandPrompt)) {
+          if (body.includes('"toolCallId":"inflight_command"')) return finalText("COMMAND_DONE");
+          return toolCall(`while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done; echo inflight-gate-open`, {}, "inflight_command");
+        }
+        if (body.includes(heldPrompt)) {
+          heldSent = true;
+          return held.response;
+        }
+        return finalText("title");
+      });
+      gateways.push(gateway);
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(heldPrompt);
+        expect(await waitForCondition(() => heldSent, TIMEOUT)).toBe(true);
+        const waiting = await runTrace(activeSession, root.root);
+        held.send("partial words ");
+        // The screen paces streamed words, so the first one is the signal.
+        await activeSession.waitForText("partial", TIMEOUT);
+        const streaming = await runTrace(activeSession, root.root);
+        held.release("HELD_DONE");
+        await activeSession.waitForReplyAndTurnEnd("HELD_DONE", TIMEOUT);
+        await activeSession.sendText(commandPrompt);
+        // The command's row names the programs it runs.
+        await activeSession.waitForText("sleep, echo", TIMEOUT);
+        const running = await runTrace(activeSession, root.root);
+        writeFileSync(gate, "");
+        await activeSession.waitForReplyAndTurnEnd("COMMAND_DONE", TIMEOUT);
+        const settled = await runTrace(activeSession, root.root);
+
+        const turnRequests = (report: TraceReport) => report.all("in_flight").filter((call) => call.kind === "model_request" && call.try !== undefined);
+        expect(turnRequests(waiting)).toEqual([expect.objectContaining({ phase: "waiting_for_output", source: "parent", try: 1, age_ms: expect.any(Number) })]);
+        expect(turnRequests(waiting)[0]!.first_output_at_ms).toBeUndefined();
+        expect(turnRequests(streaming)).toEqual([expect.objectContaining({ phase: "streaming", first_output_at_ms: expect.any(Number), last_progress_at_ms: expect.any(Number) })]);
+        const commands = running.all("in_flight").filter((call) => call.kind === "tool_call");
+        expect(commands).toEqual([expect.objectContaining({ name: "shell", call_id: "inflight_command", phase: "running", source: "parent" })]);
+        expect(running.one("in_flight_calls").count).toBeGreaterThanOrEqual(1);
+        // Once the turn ends, nothing is in flight.
+        expect(settled.one("in_flight_calls")).toMatchObject({ count: 0 });
+        expect(settled.all("in_flight")).toEqual([]);
+      } finally {
+        held.dispose();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace of a resumed session says its calls begin in this process, not that the session did no work",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      writeFileSync(join(root.workspace, "note.txt"), "note\n");
+      const prompt = "Read the resumed note.";
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes('"toolCallId":"resume_read"')) return finalText("FIRST_ANSWER");
+        return gatewayToolCall("read_file", { path: "note.txt" }, "resume_read");
+      });
+      gateways.push(gateway);
+      const env = gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" });
+      activeSession = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      await activeSession.waitForReplyAndTurnEnd("FIRST_ANSWER", TIMEOUT);
+      const live = await runTrace(activeSession, root.root);
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await activeSession.kill();
+
+      activeSession = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} -c`, cwd: root.workspace, env, width: 120, height: 40 });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForText("FIRST_ANSWER", TIMEOUT);
+      const restored = await runTrace(activeSession, root.root);
+
+      // The live trace covered the whole session; the resumed one still names
+      // the same session, holds none of its calls, and says why.
+      expect(live.one("coverage")).toMatchObject({ covers: "this_process", turn_ids: "this_process" });
+      expect(live.one("coverage").restored_turns).toBeUndefined();
+      expect(live.one("network")).toMatchObject({ complete: true, restored_history: false });
+      expect(live.one("tool_calls")).toMatchObject({ retained: 1, complete: true, restored_history: false });
+      expect((restored.one("current_state") as { session_id: string }).session_id)
+        .toBe((live.one("current_state") as { session_id: string }).session_id);
+      expect(restored.one("coverage")).toMatchObject({ covers: "this_process", restored_turns: 1 });
+      expect(restored.one("coverage").restored_saved_at_ms).toEqual(expect.any(Number));
+      expect(restored.one("network")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+      expect(restored.one("tool_calls")).toMatchObject({ retained: 0, complete: false, restored_history: true });
+
+      // A new session started here restores nothing.
+      await activeSession.sendText("/new");
+      await activeSession.waitForPane((pane) => !pane.includes("FIRST_ANSWER"), TIMEOUT);
+      const fresh = await runTrace(activeSession, root.root);
+      expect(fresh.one("coverage").restored_turns).toBeUndefined();
+      expect(fresh.one("network")).toMatchObject({ complete: true, restored_history: false });
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace counts a reply cut off with status 200 as a failed try and names the try that answered",
+    async () => {
+      for (const variant of ["error frame", "no finish"] as const) {
+        const root = createIsolatedRoot();
+        installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+        const prompt = "Answer the retried request.";
+        let sends = 0;
+        // The first send streams a 200 that does not answer: an error frame,
+        // or text that stops before its finish. fx sends it again, and that
+        // try answers.
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (!body.includes(prompt)) return finalText("title");
+          sends += 1;
+          if (sends > 1) return finalText("RETRIED_ANSWER");
+          if (variant === "error frame") return sse([{ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }]);
+          return new Response('data: {"type":"text-delta","id":"a","delta":"partial"}\n\n', { headers: { "content-type": "text/event-stream" } });
+        });
+        gateways.push(gateway);
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+          width: 120,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText(prompt);
+        await activeSession.waitForReplyAndTurnEnd("RETRIED_ANSWER", TIMEOUT);
+        const report = await runTrace(activeSession, root.root);
+        await activeSession.kill();
+        activeSession = null;
+
+        expect(sends, variant).toBe(2);
+        const network = report.one("network");
+        expect(network.errors, variant).toBe(1);
+        expect((network.session as { errors?: number }).errors, variant).toBe(1);
+        const turnCalls = report.all("network_call").filter((call) => call.try !== undefined);
+        expect(turnCalls.map((call) => [call.status, call.try, call.outcome]), variant).toEqual([
+          [200, 1, variant === "error frame" ? "provider_failure" : "interrupted"],
+          [200, 2, undefined],
+        ]);
+        const failed = report.one("failed_network_call");
+        expect(failed, variant).toMatchObject({ status: 200, try: 1, recovered_on_try: 2 });
+        const problems = report.problems("network_call").map((problem) => problem.call);
+        expect(problems, variant).toEqual([expect.objectContaining({ try: 1, recovered_on_try: 2 })]);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace reads a request that steering replaced as replaced, not as a failed call",
+    async () => {
+      const root = createIsolatedRoot();
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const prompt = "Start the long answer.";
+      const steer = "STEER_NOW: answer this instead.";
+      // The first send streams a few words and holds; steering cancels it, and the turn goes on with the steering.
+      const held = heldFinalText();
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(prompt)) return finalText("title");
+        if (body.includes(steer)) return finalText("STEERED_ANSWER");
+        return held.response;
+      });
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root, FX_PERMISSION_MODE: "yolo" }),
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(prompt);
+      held.send("partial words ");
+      await activeSession.waitForText("partial", TIMEOUT);
+      await activeSession.sendText(steer);
+      await activeSession.waitForReplyAndTurnEnd("STEERED_ANSWER", TIMEOUT);
+      const report = await runTrace(activeSession, root.root);
+      await activeSession.kill();
+      activeSession = null;
+
+      const turnCalls = report.all("network_call").filter((call) => call.turn_id !== undefined);
+      expect(turnCalls.map((call) => [call.step_id, call.error, call.outcome])).toEqual([
+        [1, "Cancelled", "replaced_by_steering"],
+        [2, undefined, undefined],
+      ]);
+      const network = report.one("network");
+      expect(network).toMatchObject({ errors: 0, replaced: 1, kept_failures: 0 });
+      expect(network.session).toMatchObject({ errors: 0, replaced: 1 });
+      expect(report.all("failed_network_call")).toEqual([]);
+      expect(report.problems("network_call")).toEqual([]);
+      expect(report.all("network_turn").map((turn) => turn.errors)).toEqual([0]);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable() || !existsSync("/dev/shm"))(
+    "TUI trace leaves a partial trace whose mtime is out of range, and keeps running",
+    async () => {
+      // tmpfs keeps a 64-bit mtime as it is; most disk file systems clamp it.
+      const root = createIsolatedRoot("/dev/shm");
+      const names = ["fx-trace-far-future.jsonl.partial", "fx-trace-far-past.jsonl.partial"];
+      for (const [index, name] of names.entries()) {
+        const path = join(root.root, name);
+        writeFileSync(path, "{");
+        const set = spawnSync("touch", ["-d", `@${index === 0 ? "" : "-"}10000000000000000`, path]);
+        const kept = execFileSync("stat", ["-c", "%Y", path], { encoding: "utf8" }).trim();
+        if (set.status !== 0 || kept.replace("-", "") !== "10000000000000000") {
+          console.log(`[skip] this file system keeps no mtime of 10^16 s: ${kept}`);
+          return;
+        }
+      }
+      const stderrPath = join(root.root, "trace-mtime-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startFakeGateway([]);
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { TMPDIR: root.root, FX_TRACE: "0", FX_TRACE_LOG: undefined, FX_TRACE_STDERR: "0" }),
+        stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(/Trace saved at|Trace copied to clipboard|Clipboard copy failed/, TIMEOUT);
+
+      // The trace is written, fx still answers, and both files are left.
+      expect(traceReportNames(root.root).length).toBe(1);
+      for (const name of names) expect(existsSync(join(root.root, name))).toBe(true);
+      await activeSession.waitForStableComposer(TIMEOUT);
+      expect(activeSession.paneStatus().dead).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).not.toMatch(/panic|integer does not fit/);
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI creates a private JSONL trace without a feedback CTA",
     async () => {
       const root = createIsolatedRoot();
@@ -2816,7 +3882,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2874,9 +3940,11 @@ describe("effect-aware command permissions", () => {
       expect(report.one("transcript").emitted).toBe(entries.length);
       expect(entries.some((entry) => entry.kind === "assistant" && String(entry.text).includes("TRACE_RENDER_DONE"))).toBe(true);
       if (process.platform !== "darwin") {
-        // The notice names the file, however the pane wraps it.
+        // The transcript names the file, however the pane wraps it; the status line's short note leaves it out.
         const screen = (await activeSession.captureFullScrollback()).replace(/\s+/g, "");
         expect(screen).toContain(`Tracesavedat${reportPath}.`);
+        const statusLine = (await activeSession.capturePane()).trimEnd().split("\n").at(-1) ?? "";
+        expect(statusLine).not.toContain(reportPath);
       }
       expect(existsSync(join(root.home, ".fx", "logs", "trace.log"))).toBe(false);
       expect(statSync(reportPath).mode & 0o077).toBe(0);
@@ -2896,7 +3964,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI trace reports a temp folder it cannot write and a last-shutdown report it cannot read",
+    "TUI trace goes to fx's traces folder when the temp folder fails, names the temp folder when both fail, and reads a damaged last-shutdown report",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([finalText("TRACE_FAULT_READY")]);
@@ -2909,7 +3977,7 @@ describe("effect-aware command permissions", () => {
       const tmpDir = join(root.root, "tmp-not-yet");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -2923,15 +3991,41 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      await activeSession.sendText("/trace");
-      await activeSession.waitForText("Could not create trace.", TIMEOUT);
+      // fx heals a temp folder it cannot write: the trace goes to its own private traces folder.
+      // The helper lists the folder before it sends /trace, so the folder is there, but open to others; fx makes it
+      // private before it writes there.
+      const fallback = join(root.home, ".fx", "traces");
+      mkdirSync(fallback, { mode: 0o755 });
+      const healed = await runTrace(activeSession, fallback, TIMEOUT);
+      expect(healed.path.startsWith(`${fallback}/fx-trace-`)).toBe(true);
+      expect(statSync(fallback).mode & 0o777).toBe(0o700);
+      expect(await activeSession.captureFullScrollback()).not.toContain("Could not create trace");
       expect(existsSync(tmpDir)).toBe(false);
+
+      // With that folder blocked too, the status line names the temp folder's cause, and the transcript keeps the
+      // folder and the fix.
+      rmSync(fallback, { recursive: true, force: true });
+      writeFileSync(fallback, "not a folder");
+      const fix = "Set TMPDIR to a folder that you can write to, then run /trace again.";
+      const compact = (text: string) => text.replace(/\s+/g, "");
+      await runFailingTrace(activeSession, TIMEOUT);
+      let scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp folder does not exist.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: the folder does not exist. ${fix}`));
+      expect(existsSync(tmpDir)).toBe(false);
+
+      // A file where the folder should be is named as such.
+      writeFileSync(tmpDir, "not a folder");
+      await runFailingTrace(activeSession, TIMEOUT);
+      scrollback = await activeSession.captureFullScrollback();
+      expect(scrollback).toContain("Could not create trace: the temp path is not a folder.");
+      expect(compact(scrollback)).toContain(compact(`Could not create trace in ${tmpDir}: it is not a folder. ${fix}`));
+      rmSync(tmpDir);
 
       // With the folder there, the same session writes a whole trace, and the
       // damaged report reads as unreadable.
       mkdirSync(tmpDir);
-      await activeSession.sendText("/trace");
-      const report = await waitForNewTraceReport(tmpDir);
+      const report = await runTrace(activeSession, tmpDir, TIMEOUT);
       expect(report.one("last_shutdown").status).toBe("unreadable");
       expect(report.all("transcript_entry").some((entry) => String(entry.text).includes("TRACE_FAULT_READY"))).toBe(true);
 
@@ -2940,9 +4034,7 @@ describe("effect-aware command permissions", () => {
         join(root.home, ".fx", "diagnostics", "last-shutdown.json"),
         '{"total_ms":42,"recorded_at_ms":9000000000000000000}',
       );
-      const before = new Set(traceReportNames(tmpDir));
-      await activeSession.sendText("/trace");
-      const farReport = await waitForNewTraceReport(tmpDir, before);
+      const farReport = await runTrace(activeSession, tmpDir, TIMEOUT);
       const farShutdown = farReport.one("last_shutdown");
       expect(farShutdown).toMatchObject({ status: "recorded", total_ms: 42 });
       expect(farShutdown.recorded_at).toBeUndefined();
@@ -2954,7 +4046,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
     },
-    TIMEOUT,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(
@@ -2989,7 +4081,7 @@ describe("effect-aware command permissions", () => {
       );
       gateways.push(gateway);
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --effort high`,
+        cmd: `${shellQuote(FX_BIN)} --effort high`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           TMPDIR: root.root,
@@ -3011,16 +4103,150 @@ describe("effect-aware command permissions", () => {
       const prompt = gateway.requests.find((request) => request.body.includes("Say the effort is high."));
       expect(prompt).toBeDefined();
       expect(JSON.parse(prompt!.body)).toMatchObject({ reasoning: "high" });
-      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: "stable" });
+      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: process.env.FX_E2E_BUILD_CHANNEL ?? "stable" });
       const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
       expect(turnCalls).toHaveLength(1);
       expect(turnCalls[0]).toMatchObject({
         kind: "gateway",
+        provider: "gateway",
         model: MODEL,
         generation_id: GENERATION_ID,
         served_by: "bedrock",
         effort: "high",
       });
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  // An SSE reply whose head goes out at once and whose events wait for
+  // `release`, as a provider's reply does while the model reads the prompt.
+  function heldSse(release: Promise<unknown>, first: object[], rest: object[] = []): Response {
+    const encode = (events: object[]) => new TextEncoder().encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+    return new Response(new ReadableStream({
+      async start(controller) {
+        await release;
+        controller.enqueue(encode(first));
+        if (rest.length === 0) return;
+        controller.enqueue(encode(rest));
+        controller.enqueue(new TextEncoder().encode("data: [DONE]\n\n"));
+        controller.close();
+      },
+    }), { headers: { "content-type": "text/event-stream" } });
+  }
+
+  // A first request after a pause that writes the whole prompt cache again
+  // takes many seconds before its first token. The trace keeps each call's
+  // cache read and write and when its first output arrived, so a slow call
+  // shows whether it read the cache or wrote it.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace records each call's cache read, cache write, and time to first output",
+    async () => {
+      const GENERATION_ID = "gen_01JC7P5XQ2M8VZ000000000002";
+      const HOLD_MS = 300;
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-cache-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        (body) => heldSse(
+          Bun.sleep(body.includes("Write the cache.") ? HOLD_MS : 0),
+          [{ type: "text-delta", id: "answer_1", delta: "CACHE_TRACE_OK" }],
+          [{
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 9_000, noCache: 0, cacheRead: 7_000, cacheWrite: 2_000 }, outputTokens: { total: 5 } },
+            providerMetadata: { gateway: { generationId: GENERATION_ID } },
+          }],
+        ),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Write the cache.");
+      await activeSession.waitForReplyAndTurnEnd("CACHE_TRACE_OK", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
+      expect(turnCalls).toHaveLength(1);
+      expect(turnCalls[0]).toMatchObject({ cache_read_tokens: 7_000, cache_write_tokens: 2_000 });
+      expect(turnCalls[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
+      expect(turnCalls[0]!.first_output_ms).toBeLessThanOrEqual(turnCalls[0]!.duration_ms);
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  // A slow reply the user stops after its first words still shows in the
+  // trace when those words arrived.
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps the time to first output of a call the user cancels",
+    async () => {
+      const HOLD_MS = 300;
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "trace-cancel-stderr.log");
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(
+        (body) => body.includes("Start and wait.")
+          // The first words after a wait, then a reply that never ends. The
+          // line ends, so its last word shows.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED\n" }])
+          : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway);
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          TMPDIR: root.root,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Start and wait.");
+      await activeSession.waitForText("FIRST_WORDS_ARRIVED", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("Cancelled", TIMEOUT);
+      await activeSession.waitForComposer(TIMEOUT);
+
+      await activeSession.sendText("/trace");
+      const report = await waitForNewTraceReport(root.root);
+
+      const cancelled = report.all("network_call").filter((call) => call.model === MODEL && call.error === "Cancelled");
+      expect(cancelled).toHaveLength(1);
+      expect(cancelled[0]!.first_output_ms).toBeGreaterThanOrEqual(HOLD_MS);
+      expect(cancelled[0]!.first_output_ms).toBeLessThanOrEqual(cancelled[0]!.duration_ms);
 
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
@@ -3071,7 +4297,7 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3121,7 +4347,7 @@ describe("effect-aware command permissions", () => {
       mkdirSync(tmpDir);
       const start = () =>
         TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: root.workspace,
           env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: tmpDir }),
           stderrPath,
@@ -3135,7 +4361,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       const fxPid = activeSession.processPid();
       expect(
-        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8" }),
+        execFileSync("ps", ["-ww", "-o", "args=", "-p", String(fxPid)], { encoding: "utf8", timeout: 10_000 }),
       ).toContain(FX_BIN);
       process.kill(fxPid, "SIGSEGV");
       expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -3153,21 +4379,27 @@ describe("effect-aware command permissions", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(lines[0]).toMatchObject({ type: "fx_trace" });
+      // The signal hits an idle TUI blocked inside libc/libSystem, outside fx's
+      // own executable image, so pc_offset is omitted instead of reporting a
+      // bogus ASLR-dependent offset.
       expect(lines[1]).toMatchObject({
         type: "fatal_error",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
       });
+      expect(lines[1].pc_offset).toBeUndefined();
 
       activeSession = await start();
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
-      expect(report.one("last_crash")).toMatchObject({
+      const lastCrash = report.one("last_crash");
+      expect(lastCrash).toMatchObject({
         status: "recorded",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
       });
+      expect(lastCrash.pc_offset).toBeUndefined();
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
@@ -3195,7 +4427,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3230,6 +4462,119 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while /feedback's browser opener runs, then says whether it opened",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([]);
+      const stderrPath = join(root.root, "held-feedback-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("/feedback");
+      await typeWhileHeld(activeSession, state, "open", "typed while opening");
+      await activeSession.waitForText("Opened https://fx.sh/feedback.", TIMEOUT);
+      expect(readFileSync(join(state, "opened"), "utf8")).toBe("https://fx.sh/feedback");
+
+      // An opener that fails says so once it ends.
+      for (const name of ["started.open", "release.open", "done.open"]) rmSync(join(state, name));
+      writeFileSync(join(state, "exit.open"), "1");
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/feedback");
+      await typeWhileHeld(activeSession, state, "open", "typed again");
+      await activeSession.waitForText("Could not open https://fx.sh/feedback. Open it manually.", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while /copy's clipboard tool runs, then says it copied",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([finalText("HELD_COPY_REPLY")]);
+      const stderrPath = join(root.root, "held-copy-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Reply with the copy marker.");
+      await activeSession.waitForReplyAndTurnEnd("HELD_COPY_REPLY", TIMEOUT);
+      await activeSession.sendText("/copy");
+      await typeWhileHeld(activeSession, state, "copy", "typed while copying");
+      await activeSession.waitForText("Copied to clipboard.", TIMEOUT);
+      expect(readFileSync(join(state, "copied"), "utf8")).toContain("HELD_COPY_REPLY");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI draws typed keys while Ctrl+V's clipboard tool reads, then pastes where the cursor was at the key",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([]);
+      const stderrPath = join(root.root, "held-paste-stderr.log");
+      const state = installHeldHostTools(root);
+      writeFileSync(join(state, "text"), "PASTED");
+      writeFileSync(stderrPath, "");
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, { PATH: hostilePath(root), TMPDIR: root.root }),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendLiteral("before ");
+      await activeSession.waitForText("before", TIMEOUT);
+      await activeSession.sendKeys("C-v");
+      await typeWhileHeld(activeSession, state, "read", "after");
+      // As if the clipboard had answered at once: the paste, then the keys
+      // typed while it was read.
+      await activeSession.waitForText("before PASTEDafter", TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendKeys("C-u");
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI keeps automatic review internal in compact and full transcripts",
     async () => {
       const root = createIsolatedRoot();
@@ -3244,7 +4589,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3340,7 +4685,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3536,7 +4881,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[1]!.body,
           "terminal_session_command",
         );
-        const commandSnapshot = JSON.parse(commandResult);
+        const commandSnapshot = parseShellResult(commandResult);
         expect(commandSnapshot).toMatchObject({ state: "completed", exit_code: 0 });
         // A finished command that was not kept as a session reports no
         // backend: it ran captured, without the terminal.
@@ -3556,7 +4901,7 @@ describe("effect-aware command permissions", () => {
           gateway.requests[3]!.body,
           "terminal_session_pwd",
         );
-        expect(JSON.parse(pwdResult).output_delta).toContain(root.workspace);
+        expect(parseShellResult(pwdResult).output_delta).toContain(root.workspace);
 
         const scrollback = await activeSession.captureFullScrollback();
         const completedIndex = scrollback.indexOf("Ran python3 terminal-session-fixture.py");
@@ -3599,8 +4944,13 @@ describe("effect-aware command permissions", () => {
           "event=assistant_completion turn_id=2 step_id=4",
         ]);
         await activeSession.sendText("/quit");
-        await waitForPath(outerReturnPath);
-        expect(readFileSync(outerReturnPath, "utf8")).toBe("0");
+        // The shell creates the file before printf writes the status in it,
+        // so wait for the text, not only for the file.
+        const outerReturn = await waitForFileState(outerReturnPath, (state) => (state ?? "") !== "", {
+          timeoutMs: TIMEOUT,
+          describe: "the outer shell's exit status",
+        });
+        expect(outerReturn).toBe("0");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await activeSession.sendText("exit");
         expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -3645,7 +4995,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3693,7 +5043,7 @@ describe("effect-aware command permissions", () => {
         { force: true },
       );
       activeSession = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionId}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, { TMPDIR: root.root }),
         stderrPath,
@@ -3721,7 +5071,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI auto mode keeps tools active after one unavailable review",
+    "TUI auto mode asks the person after a review with no valid decision",
     async () => {
       const root = createIsolatedRoot();
       const marker = join(root.workspace, "classifier-fallback-approved.txt");
@@ -3729,15 +5079,13 @@ describe("effect-aware command permissions", () => {
       const gateway = startFakeGateway(
         [
           toolCall(command, {}, "invalid_review_1"),
-          toolCall(command, {}, "invalid_review_2"),
-          toolCall(command, {}, "invalid_review_3"),
           (body) => {
             expect(body).not.toContain('"tools":[]');
             expect(body).not.toContain('"toolChoice":{"type":"none"}');
-            expect(body).toContain("turn_review_budget_exhausted");
-            return toolCall(command, {}, "invalid_review_4");
+            expect(body).toContain("denied");
+            expect(body).not.toContain("review_unavailable");
+            return finalText("Reviewer unavailable handled normally.");
           },
-          finalText("Reviewer unavailable handled normally."),
         ],
         {
           classifierResponses: [finalText("invalid"), finalText("invalid")],
@@ -3748,7 +5096,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3757,25 +5105,30 @@ describe("effect-aware command permissions", () => {
           TMPDIR: root.root,
         }),
         stderrPath,
-        width: 120,
+        width: 160,
         height: 40,
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the reviewer fallback fixture.");
-      const pane = await activeSession.waitForText(
-        "Reviewer unavailable handled normally.",
+      // A person is at the terminal, so the review with no decision asks
+      // them and says why.
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer did not return a valid decision. Allow or reject this action yourself.",
         TIMEOUT,
       );
-
-      expect(pane).not.toContain(COMMAND_APPROVAL_PROMPT);
       expect(existsSync(marker)).toBe(false);
-      expect(gateway.requests).toHaveLength(5);
+      // "3. No" rejects the action, and the turn goes on.
+      await activeSession.sendKeys("3");
+      await activeSession.waitForText("Reviewer unavailable handled normally.", TIMEOUT);
+
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(2);
       const trace = readFileSync(tracePath, "utf8");
       expect(
         trace.match(/decision=unavailable fallback_reason=completion_text/g),
       ).toHaveLength(1);
-      expect(trace.match(/event=auto_review_budget_exhausted/g)).toHaveLength(3);
+      expect(trace.match(/event=auto_review_unavailable_prompt/g)).toHaveLength(1);
       expect(trace).not.toContain("event=turn_permission_denial_preserved");
       expect(trace).not.toContain("event=automatic_recovery_exhausted");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3784,6 +5137,75 @@ describe("effect-aware command permissions", () => {
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
       activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  // provider_strict keeps every AI Gateway request with the listed
+  // providers, the session title and the safety review too.
+  test.skipIf(!tmuxAvailable())(
+    "TUI provider_strict sends its provider list on the session title and the safety review",
+    async () => {
+      const root = createIsolatedRoot();
+      const order = ["azure", "anthropic"];
+      const marker = join(root.workspace, "strict-reviewed.txt");
+      let titleSent!: () => void;
+      const titled = new Promise<void>((resolve) => (titleSent = resolve));
+      let calls = 0;
+      const gateway = startDynamicFakeGateway(async () => {
+        calls += 1;
+        if (calls > 1) return finalText("TUI strict routing reviewed.");
+        // The title goes out before the first reply.
+        await titled;
+        return toolCall(`printf strict > ${JSON.stringify(marker)}`, {}, "strict_review_1");
+      }, {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        titleResponses: [() => {
+          titleSent();
+          return fakeGatewayTitleDefault();
+        }],
+      });
+      try {
+        activeSession = await TmuxSession.create({
+          cmd: shellQuote(FX_BIN),
+          cwd: root.workspace,
+          env: {
+            HOME: root.home,
+            AI_GATEWAY_API_KEY: "fake-command-permission-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_MODEL: MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_PERMISSION_MODE: "auto",
+            FX_PROVIDER_ORDER: order.join(","),
+            FX_PROVIDER_STRICT: "true",
+          },
+          width: 160,
+          height: 40,
+        });
+        await activeSession.waitForComposer(TIMEOUT);
+        await activeSession.sendText("Run the strict routing fixture.");
+        await activeSession.waitForText("TUI strict routing reviewed.", TIMEOUT);
+        expect(readFileSync(marker, "utf8")).toBe("strict");
+        const only = (body: string) => {
+          const options = JSON.parse(body).providerOptions?.gateway ?? {};
+          return { order: options.order, only: options.only };
+        };
+        const strict = { order: undefined, only: order };
+        expect(gateway.requests.map((request) => only(request.body))).toEqual([strict, strict]);
+        expect(gateway.titleRequests.map((request) => only(request.body))).toEqual([strict]);
+        expect(gateway.classifierRequests.map((request) => only(request.body))).toEqual([strict]);
+
+        await activeSession.sendText("/quit");
+        expect(await activeSession.waitForSessionEnd()).toBe(true);
+        await activeSession.kill();
+        activeSession = null;
+      } finally {
+        gateway.stop();
+      }
     },
     TIMEOUT,
   );
@@ -3802,7 +5224,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -3853,7 +5275,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "auto",
@@ -3923,7 +5345,7 @@ describe("effect-aware command permissions", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("ask turn default auto complete");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(gateway.requests).toHaveLength(2);
     },
@@ -4007,7 +5429,7 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: undefined,
@@ -4070,17 +5492,15 @@ describe("effect-aware command permissions", () => {
             line.includes("replay_displaced_footer_history=false") &&
             line.includes("semantic_rows=0 planned_rows=0") &&
             line.includes("geometry_rebase=true")
-          ) && trace.includes("transcript_projection_history_floor");
+          );
         },
         45_000,
       );
 
       const afterScrollback = await waitForExpectedScrollback();
       expect(extractMarkers(afterScrollback)).toEqual(expectedMarkers);
-      expect([...afterScrollback.matchAll(/mode set to ask/g)]).toHaveLength(1);
-      expect(afterScrollback.indexOf("mode set to ask")).toBeGreaterThan(
-        afterScrollback.indexOf(expectedMarkers.at(-1)!),
-      );
+      // The new mode shows in the status line; the transcript holds no notice of it.
+      expect(afterScrollback.trimEnd().split("\n").slice(0, -1).join("\n")).not.toContain("mode set to ask");
       const replayPlan = commandTrace.split(/\r?\n/).find((line) =>
         line.includes("transcript_transition_plan") &&
         line.includes("footer_reservation_changed=true") &&
@@ -4098,7 +5518,6 @@ describe("effect-aware command permissions", () => {
       );
       expect(dismissalPlan).toContain("semantic_rows=0 planned_rows=0");
       expect(dismissalPlan).toContain("geometry_rebase=true");
-      expect(commandTrace).toContain("transcript_projection_history_floor");
       expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")).permission_mode)
         .toBe("ask");
       expect(gateway.requests).toHaveLength(1);
@@ -4149,12 +5568,21 @@ async function selectAgent(session: TmuxSession, agent: string) {
   await session.waitForPane((pane) => pane.includes("Agents 1"), 15_000);
 }
 
+// Main's row for its message to subagent `name` once the message is sent:
+// "Started helper" when it made the subagent, "Messaged helper" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person opens the subagent's own screen and types a task there, so its turn
 // is one the person started. A turn main started is answered by main and its
 // request is never lent; a turn the person typed still lends its approval to
 // main's screen, which is the path these tests keep
-// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent).
+// (`tests/tla/subagent/TuiParentApproval.tla` NoStaleLent). Main starts `agent`
+// a moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: string, task: string) {
+  await session.waitForPane((pane) => sentRow(agent).test(pane), 30_000);
   await showAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -4194,7 +5622,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         // task on the child's own screen.
         if (currentUserText(body).includes(readyToken)) return finalText("HELPER_CHILD_READY");
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -4220,7 +5648,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4293,7 +5721,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           return finalText("CHILD_PERMISSION_DENIED");
         }
         if (body.includes(createId)) {
-          const created = JSON.parse(toolResultText(body, createId)) as {
+          const created = parseToolResultJson(toolResultText(body, createId)) as {
             ok: boolean;
             result?: string;
           };
@@ -4318,7 +5746,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateways.push(gateway);
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4386,7 +5814,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         toolCall("touch must-not-exist"),
         finalText("permission resume denial complete"),
       ]);
-      await resumed.session.waitForText("* session resumed", TIMEOUT);
+      await resumed.session.waitForText("» session resumed", TIMEOUT);
       await resumed.session.waitForText("ask · gpt-5", TIMEOUT);
       await resumed.session.sendText("Create the marker after resuming.");
 
@@ -4406,7 +5834,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       const resumedScrollback = await resumed.session.captureFullScrollback();
       expect(resumedScrollback).toContain("permission resume seed complete");
-      expect(resumedScrollback).toContain("* session resumed");
+      expect(resumedScrollback).toContain("» session resumed");
     },
     90_000,
   );
@@ -4424,7 +5852,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4468,7 +5896,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4508,7 +5936,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(foregroundStderr, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: foregroundRoot.workspace,
         env: gatewayEnv(foregroundRoot, foregroundGateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4566,7 +5994,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       writeFileSync(stderrPath, "");
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           FX_PERMISSION_MODE: "ask",
@@ -4635,7 +6063,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(result.code).toBe(0);
         expect(result.stderr.toLowerCase()).not.toContain("error");
         JSON.parse(result.stdout.trim());
-        const toolResult = JSON.parse(toolResultText(gateway.requests[1].body, "command_1"));
+        const toolResult = parseShellResult(toolResultText(gateway.requests[1].body, "command_1"));
         expect(toolResult).toMatchObject({ state: "completed", exit_code: 0 });
         expect(toolResult.output_delta).toContain("agent=fx");
         if (options.profile === "user") {
@@ -4668,7 +6096,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running pwd");
       expect(result.stderr.toLowerCase()).not.toContain("error");
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseShellResult(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: `${root.workspace}\n`,
         exit_code: 0,
@@ -4716,12 +6144,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(result.stderr).not.toContain("Auto agent approved this request");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(existsSync(marker)).toBe(true);
       expect(readFileSync(marker, "utf8")).toBe("classifier\n");
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("classifier accept complete");
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(gateway.requests).toHaveLength(2);
@@ -4791,7 +6219,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace,
         env: gatewayEnv(root, gateway, { FX_PERMISSION_MODE: "auto" }),
         stderrPath, width: 120, height: 40,
       });
@@ -4965,6 +6393,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           env: gatewayEnv(root, gateway, {
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "permission",
+            // One wait fits this budget and the next does not, so the
+            // review sends twice.
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
@@ -4981,7 +6412,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(trace.match(/event=auto_review_result/g)).toHaveLength(1);
       expect(trace).toContain("decision=unavailable");
       expect(trace).toContain(
-        "event=auto_review_transport result=transient_failure http_status=502",
+        "event=auto_review_transport result=failed kind=server http_status=502",
       );
       expect(trace).toContain("fallback_reason=transport_transient");
     },
@@ -5003,8 +6434,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         { classifierResponses: [() => heldClassifier] },
       );
       const tracePath = join(root.root, "trace.log");
-      const child = nodeSpawn(
-        FX_BIN,
+      const child = spawnFx(
         ["ask", "--quiet", "--json", "--no-save", "Run the classifier cancellation fixture."],
         {
           cwd: root.workspace,
@@ -5044,7 +6474,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const stderr = Buffer.concat(stderrChunks).toString();
         expect(stderr).toContain("Running printf cancelled >");
         expect(stderr).not.toContain("Auto agent couldn’t approve because");
-        expect(stderr).not.toContain("permission required");
+        expect(stderr).not.toContain("fx ask can't ask you");
         expect(existsSync(marker)).toBe(false);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.classifierRequests).toHaveLength(1);
@@ -5098,11 +6528,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(readFileSync(marker, "utf8")).toContain(`-p ${prompt}`);
       const json = JSON.parse(result.stdout.trim()) as any;
       expect(json.output).toContain("delegated classifier complete");
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(gateway.requests).toHaveLength(2);
@@ -5188,12 +6618,12 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(cliResult.code).toBe(0);
-      expect(cliResult.stderr).not.toContain("permission required");
+      expect(cliResult.stderr).not.toContain("fx ask can't ask you");
       expect(cliResult.stderr).not.toContain("integer does not fit in destination type");
       const cliJson = JSON.parse(cliResult.stdout.trim()) as any;
       expect(cliJson.output).toContain("large CLI complete");
       expect(cliJson.tool_calls).toHaveLength(1);
-      expect(cliJson.tool_calls).toContainEqual(
+      expect(withoutCallDetails(cliJson.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(existsSync(join(cliRoot.workspace, cliMarker))).toBe(true);
@@ -5264,10 +6694,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(0);
       expect(gateway.requests).toHaveLength(2);
-      const encoded = toolResultText(gateway.requests[1].body, "command_1");
-      expect(encoded).toContain("\\u001bname");
-      expect(encoded).toContain("line\\nname");
-      expect(encoded).not.toContain("\x1b");
+      const wire = gateway.requests[1].body;
+      expect(wire).toContain("\\u001bname");
+      expect(wire).toContain("line\\nname");
+      expect(wire).not.toContain("\x1b");
+      const encoded = toolResultText(wire, "command_1");
+      expect(encoded).toContain("\x1bname");
+      expect(encoded).toContain("line\nname");
       expect(encoded).not.toContain("\\x1b");
       expectUserProfileTrace(tracePath);
       expect(existsSync(root.profileMarker)).toBe(true);
@@ -5302,7 +6735,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(result.code).toBe(0);
       expect(result.stderr).toContain("Running printf '%s' '<'");
       expect(gateway.requests).toHaveLength(2);
-      expect(JSON.parse(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
+      expect(parseShellResult(toolResultText(gateway.requests[1].body, "command_1"))).toMatchObject({
         state: "completed",
         output_delta: "<",
         exit_code: 0,
@@ -5341,8 +6774,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         );
 
         expect(result.code).toBe(1);
-        expect(result.stderr).toContain("permission required");
-        expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+        expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+        expect(result.stderr).not.toContain("reason=");
         expect(gateway.requests).toHaveLength(1);
         expect(existsSync(root.profileMarker)).toBe(false);
         expectNoHostileExecutables(root);
@@ -5372,8 +6805,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       expect(result.code).toBe(1);
       expect(existsSync(marker)).toBe(false);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
     },
@@ -5401,8 +6834,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       );
 
       expect(result.code).toBe(1);
-      expect(result.stderr).toContain("permission required");
-      expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+      expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+      expect(result.stderr).not.toContain("reason=");
       expect(existsSync(root.profileMarker)).toBe(false);
       expectNoHostileExecutables(root);
       expectNoCommandArtifacts(root);
@@ -5516,7 +6949,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       const gateway = startDynamicFakeGateway(async () => finalText("setup traced"));
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway, {
           PATH: hostilePath(root),
@@ -5620,11 +7053,13 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // The safe git commands `parent` started that still run, by process ID.
   function safeGitChildren(parent: number, pattern = "no-optional-locks"): number[] {
     try {
-      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8" })
+      return execFileSync("pgrep", ["-P", String(parent), "-f", pattern], { encoding: "utf8", timeout: 10_000 })
         .split("\n")
         .filter(Boolean)
         .map(Number);
-    } catch {
+    } catch (error) {
+      // pgrep exits 1 for no match; any other failure throws.
+      rethrowUnlessNothingFound(error, `pgrep -P ${parent} -f ${pattern}`);
       return [];
     }
   }
@@ -5633,7 +7068,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const gateway = startDynamicFakeGateway(async (body) =>
       finalText(currentUserText(body).includes("again") ? "answered after trace" : "answered before trace"));
     activeSession = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: root.workspace,
       env: gatewayEnv(root, gateway, {
         PATH: hostilePath(root),
@@ -5702,6 +7137,119 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(safeGitChildren(session.processPid())).toEqual([]);
         expect(existsSync(root.commandMarkers.git!)).toBe(false);
         await expectFxStillAnswers(session, stderrPath);
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  // Waits until the `git status` that the FIFO index holds runs, so the trace waits on git from then until its limit.
+  async function waitForHeldGitStatus(session: TmuxSession) {
+    const fx = session.processPid();
+    await session.waitForPane(() => safeGitChildren(fx, "no-optional-locks.* status ").length > 0, 10_000);
+    expect(safeGitChildren(fx, "no-optional-locks.* status ").length).toBeGreaterThan(0);
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace runs git off the input loop: typed text shows at once while git waits, and the trace keeps the git record",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+
+        // Each key shows in the next frame while git waits (RULES.md H3).
+        const typedAt = Date.now();
+        await session.sendLiteralText("typed while tracing");
+        await session.waitForText("typed while tracing", 1_000);
+        expect(Date.now() - typedAt).toBeLessThan(1_000);
+        const waiting = await session.capturePane();
+        expect(waiting).toContain("Preparing trace");
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
+
+        const report = await waitForFifoTrace(root, before, stderrPath);
+        expect(report.one("git")).toMatchObject({
+          error: "timeout",
+          timeout_ms: 3000,
+          repository: true,
+          branch: "feature/fifo-probe",
+        });
+        await session.waitForText(process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at", TIMEOUT);
+        expect(await session.capturePane()).toContain("typed while tracing");
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => !pane.includes("typed while tracing"), TIMEOUT);
+        await expectFxStillAnswers(session, stderrPath);
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI quit while a trace waits on git ends fx and writes no trace",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const fx = session.processPid();
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+        const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
+
+        // Exit cancels the trace, which ends the git that waits, and awaits it,
+        // so fx does not wait for git's 3 s limit (RULES.md P2). A cancelled
+        // trace writes no file.
+        const quitAt = Date.now();
+        await session.sendText("/quit");
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(Date.now() - quitAt).toBeLessThan(1_500);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
+        expect(await session.waitForSessionEnd()).toBe(true);
+        await session.kill();
+        activeSession = null;
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        releaseFifoReaders(index);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI window closed while a trace waits on git ends fx and writes no trace",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      const index = makeFifoIndexRepo(root);
+      try {
+        const session = await startFifoTraceSession(root, stderrPath);
+        const fx = session.processPid();
+        const before = new Set(traceReportNames(root.root));
+        await session.sendText("/trace");
+        await waitForHeldGitStatus(session);
+        const heldGit = safeGitChildren(fx, "no-optional-locks.* status ");
+
+        // The close stops the git that waits, and a closed window writes no trace.
+        session.killPane();
+        expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
+        expect(heldGit.filter((pid) => processRuns(pid))).toEqual([]);
+        expect(traceReportNames(root.root).filter((name) => !before.has(name))).toEqual([]);
       } finally {
         releaseFifoReaders(index);
       }
@@ -5783,7 +7331,7 @@ class AcpClient {
   }
 
   static create(cwd: string, env: Record<string, string | undefined>) {
-    return new AcpClient(nodeSpawn(FX_BIN, ["acp"], {
+    return new AcpClient(spawnFx(["acp"], {
       cwd,
       env: definedEnv(fxChildEnv({ ...env, NO_COLOR: "1" })),
       stdio: ["pipe", "pipe", "pipe"],

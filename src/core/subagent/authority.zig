@@ -1,22 +1,22 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_store = @import("../session/session_store.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
+const tool_admission = @import("../tooling/tool_admission.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
-
-pub const PermissionAdmissionError = error{PermissionEscalation};
 
 fn permissionRank(mode: types.PermissionMode) u2 {
     return switch (mode) {
@@ -26,15 +26,10 @@ fn permissionRank(mode: types.PermissionMode) u2 {
     };
 }
 
-pub fn admitChildPermission(
-    parent: types.PermissionMode,
-    requested: ?types.PermissionMode,
-) PermissionAdmissionError!types.PermissionMode {
-    const child = requested orelse parent;
-    if (permissionRank(child) > permissionRank(parent)) {
-        return error.PermissionEscalation;
-    }
-    return child;
+/// The mode a child that asks for `requested` runs in: never above `parent`, the mode of the session it works
+/// for, whoever wrote the profile that asks (`RULES.md` S7).
+fn capChildMode(parent: types.PermissionMode, requested: types.PermissionMode) types.PermissionMode {
+    return if (permissionRank(requested) > permissionRank(parent)) parent else requested;
 }
 
 pub const Error = error{
@@ -81,9 +76,9 @@ pub const HostAuthority = struct {
         permission_state: session_permission_state.State,
         mcp_view: ?*const mcp_access.View,
     ) !HostAuthority {
-        const owned_tools = try cloneStrings(alloc, tools);
+        const owned_tools = try child_state.cloneStrings(alloc, tools);
         errdefer freeStrings(alloc, owned_tools);
-        const owned_integrations = try cloneStrings(alloc, integrations);
+        const owned_integrations = try child_state.cloneStrings(alloc, integrations);
         errdefer freeStrings(alloc, owned_integrations);
         var owned_rules = try types.dupePermissionRuleSet(alloc, rules);
         errdefer owned_rules.deinit(alloc);
@@ -140,9 +135,9 @@ pub const HostResolver = struct {
     child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
     /// The permission mode agent `parent_id` works in now: an instance's
     /// own, or a subagent's as the host that started it resolves it. A
-    /// child with no mode of its own or from its profile follows it on each
-    /// tool call. Without it, or when it returns null, a child keeps the mode
-    /// its work was sent under.
+    /// child with no mode of its own follows it on each tool call, or its
+    /// profile's mode where that is stricter. Without it, or when it returns
+    /// null, a child keeps the mode its work was sent under.
     parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
     /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
     /// before any profile: what a profile that sets tools or MCP servers
@@ -179,7 +174,7 @@ pub const HostResolveError = error{
     HostAuthorityUnavailable,
 };
 
-pub const LiveAuthority = struct {
+const LiveAuthority = struct {
     generation: u64,
     root_id: []const u8,
     tools: []const []const u8,
@@ -187,6 +182,9 @@ pub const LiveAuthority = struct {
     rules: types.PermissionRuleSet,
     grants: []const types.PermissionGrant,
     permission_mode: types.PermissionMode,
+    /// The child's view of MCP tools, which names each tool's permission name
+    /// and identity for its rules and grants (`decideToolAuthority`).
+    mcp_view: ?*const mcp_access.View = null,
 };
 
 pub const Snapshot = struct {
@@ -222,6 +220,7 @@ pub const Snapshot = struct {
             .rules = self.rules,
             .grants = self.grants,
             .permission_mode = self.permission_mode,
+            .mcp_view = if (self.mcp_view) |*mcp_view| mcp_view else null,
         };
     }
 };
@@ -243,10 +242,10 @@ pub const ProfileCache = struct {
     roots: LoadRoots,
     mutex: std.Io.Mutex = .init,
     /// Keyed by child id, owned. Entries live until `deinit`.
-    entries: std.array_hash_map.String(*profiles.Held) = .empty,
+    entries: collections.StringArrayMap(*profiles.Held) = .empty,
     /// Why the profile of a child could not be loaded the last time it was
     /// tried, keyed by child id, owned. A later load that works removes it.
-    failures: std.array_hash_map.String([]u8) = .empty,
+    failures: collections.StringArrayMap([]u8) = .empty,
 
     /// The profile `child_id` runs in, taking `saved` or else loading `name`
     /// the first time. A profile that cannot be loaded fails closed: the child
@@ -302,24 +301,27 @@ pub const ProfileCache = struct {
         const facts = try started_with_mod.dupe(arena, saved);
         var profile = started_with_mod.toProfile(facts, try arena.dupe(u8, name));
         var prompt: []const u8 = "none";
-        if (saved.source != .builtin) {
-            const roots = try profiles.Roots.init(
-                arena,
-                if (saved.source == .home) home else null,
-                if (saved.source == .project) workspace_root else null,
-            );
-            var failure: ?[]const u8 = null;
-            if (profiles.load(arena, roots, name, &failure)) |loaded| {
-                // With one folder to look in, only a built-in of the same name can answer instead.
-                if (loaded.source == saved.source) {
-                    profile.prompt = loaded.prompt;
-                    profile.prompt_mode = loaded.prompt_mode;
-                    prompt = "read";
-                } else prompt = "not_in_source";
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => prompt = "not_loaded",
-            }
+        switch (saved.source) {
+            .builtin => {},
+            .home, .project => {
+                const roots = try profiles.Roots.init(
+                    arena,
+                    if (saved.source == .home) home else null,
+                    if (saved.source == .project) workspace_root else null,
+                );
+                var failure: ?[]const u8 = null;
+                if (profiles.load(arena, roots, name, &failure)) |loaded| {
+                    // With one folder to look in, only a built-in of the same name can answer instead.
+                    if (loaded.source == saved.source) {
+                        profile.prompt = loaded.prompt;
+                        profile.prompt_mode = loaded.prompt_mode;
+                        prompt = "read";
+                    } else prompt = "not_in_source";
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => prompt = "not_loaded",
+                }
+            },
         }
         held.* = .{ .arena = next, .profile = profile };
         self.clearFailure(child_id);
@@ -439,14 +441,33 @@ pub const Resolver = struct {
 
     /// The permission mode child `child_id` works in now, whatever its work
     /// was sent under: the mode chosen on its own screen, else its
-    /// profile's, else the one its parent works in now. Its tool calls are
+    /// profile's, never above the one its parent works in now, else the
+    /// parent's. Its tool calls are
     /// decided in this mode, and the host that started it asks here for
     /// the mode its own subagents follow. Reads the registry without the
     /// store lock, so the main loop can call it while a save runs.
     pub fn currentMode(self: *Resolver, alloc: Allocator, child_id: []const u8) Error!types.PermissionMode {
+        return self.liveMode(alloc, child_id, null);
+    }
+
+    /// `currentMode`, but a turn the user typed (`user_mode`) stands in for
+    /// the mode its work was sent under, as `resolveForUser` decides it. It
+    /// reads only the registry and the hosts' modes and frees its own copies
+    /// in a short-lived arena before returning, so its hooks can ask it at
+    /// every event. The allocator argument is kept for callers and is unused.
+    pub fn liveMode(
+        self: *Resolver,
+        _: Allocator,
+        child_id: []const u8,
+        user_mode: ?types.PermissionMode,
+    ) Error!types.PermissionMode {
         domain.validateId(child_id) catch return error.ChildNotAttached;
         domain.validateId(self.root_id) catch return error.ChildNotAttached;
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
+        var scratch = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+        defer scratch.deinit();
+        const alloc = scratch.allocator();
+        const own_mode = self.host.childPermissionMode(child_id);
+        const parent_mode = if (own_mode == null) self.host.parentPermissionMode(alloc, self.root_id) else null;
         const store = child_state.Store{ .children = self.children, .parent_id = self.root_id };
         var registry = store.load(alloc) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
@@ -456,8 +477,10 @@ pub const Resolver = struct {
         const child = registry.findById(child_id) orelse return error.ChildNotAttached;
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
-        const sent: types.PermissionMode = if (child.active) |work| work.permission_mode else .ask;
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
+        const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` A4), so a frame that asks for
+        // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
+        return modeFor(own_mode, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -477,17 +500,28 @@ pub const Resolver = struct {
         return cache.failureOf(alloc, child_id);
     }
 
-    /// Child `child_id`'s mode, given the one it would otherwise follow:
-    /// the mode chosen on its own screen, else its profile's, which wins
-    /// even when looser than `inherited`, else `inherited`.
+    /// A child's mode, and the mode its profile asked for when the session's capped it.
+    const ModeDecision = struct {
+        mode: types.PermissionMode,
+        /// The profile's mode, when it was looser than the session's and so did not apply.
+        capped_from: ?types.PermissionMode = null,
+    };
+
+    /// A child's mode, given `own_mode` (the mode chosen on its own screen,
+    /// read before the parent's) and `inherited`, the mode of the session it
+    /// works for: `own_mode` if set, else the stricter of its profile's and
+    /// `inherited`, else `inherited`. It writes nothing, so every read of the
+    /// mode may call it.
     fn modeFor(
-        self: *Resolver,
-        child_id: []const u8,
+        own_mode: ?types.PermissionMode,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
-    ) types.PermissionMode {
-        if (self.host.childPermissionMode(child_id)) |own| return own;
-        return if (profile) |value| profiles.permissionMode(value, inherited) else inherited;
+    ) ModeDecision {
+        if (own_mode) |own| return .{ .mode = own };
+        const value = profile orelse return .{ .mode = inherited };
+        const requested = profiles.permissionMode(value, inherited);
+        const mode = capChildMode(inherited, requested);
+        return .{ .mode = mode, .capped_from = if (mode != requested) requested else null };
     }
 
     fn resolveWith(
@@ -515,10 +549,11 @@ pub const Resolver = struct {
         // Host resolution may connect MCP servers; parent state observation must remain available.
         var host = try self.host.resolve(alloc, self.root_id);
         defer host.deinit(alloc);
-        // The parent's current mode, resolved outside the store lock: the
-        // host's hook takes the authority lock, and a subagent parent's
-        // reads its own parent's registry.
-        const parent_mode = self.host.parentPermissionMode(alloc, self.root_id);
+        // Read the child's own screen mode before its parent's, both outside
+        // the store lock, so an atomic reset clearing the child and lowering
+        // the parent cannot pair an old looser parent with a cleared child.
+        const own_mode = self.host.childPermissionMode(child_id);
+        const parent_mode = if (own_mode == null) self.host.parentPermissionMode(alloc, self.root_id) else null;
 
         const current = blk: {
             var lock = store.acquireLock();
@@ -537,14 +572,24 @@ pub const Resolver = struct {
             // user's turn belongs to no work.
             if (basis == .work and child.work_generation != work_generation) return error.ChildNotAttached;
             const profile = try self.profileOf(child_id, child.*);
+            // It follows its parent's current mode, and keeps the one its
+            // work was sent under only where the host can't say it.
+            const inherited = parent_mode orelse sent;
             break :blk .{
-                .generation = registry.generation,
-                // It follows its parent's current mode, and keeps the one its
-                // work was sent under only where the host can't say it.
-                .permission_mode = self.modeFor(child_id, profile, parent_mode orelse sent),
+                .inherited = inherited,
+                .decision = modeFor(own_mode, profile, inherited),
                 .profile = profile,
             };
         };
+        // Traced here, where fx works out the mode for a run or a typed turn, never on a read for the screen.
+        if (current.decision.capped_from) |asked| {
+            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
+                child_id,
+                current.profile.?.name,
+                @tagName(current.inherited),
+                @tagName(asked),
+            });
+        }
 
         // A profile that sets tools or MCP servers decides them from fx's
         // own, even past what the parent has; what it leaves unset is the
@@ -573,7 +618,7 @@ pub const Resolver = struct {
         // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, current.permission_mode, host.rules);
+        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.decision.mode, host.rules);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -600,21 +645,24 @@ pub const Resolver = struct {
             .generation = authorityGeneration(
                 child_id,
                 self.root_id,
-                current.generation,
                 host_generation,
+                current.decision.mode,
+                tools,
+                integrations,
+                mcp_view,
             ),
             .tools = tools,
             .integrations = integrations,
             .rules = rules,
             .grants = try types.dupePermissionGrantSlice(alloc, host.grants),
             .permission_state = permission_state,
-            .permission_mode = current.permission_mode,
+            .permission_mode = current.decision.mode,
             .mcp_view = mcp_view,
         };
     }
 };
 
-pub const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
+const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
 
 pub fn decideToolAuthority(
     alloc: Allocator,
@@ -630,11 +678,16 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = if (target_kind == .command_cwd and
-        std.mem.eql(u8, tool_name, "shell"))
-        "terminal"
-    else
-        tool_name;
+    if (mcpCheckOf(live, tool_name, target)) |mcp| {
+        return switch (permissions.mcpRuleDecision(live.rules, mcp.select, mcp.names)) {
+            // A tool the child's view does not list has no known permission
+            // name, so an allow can't be checked against it and asks.
+            .allow => if (mcp.listed) .allow else .ask,
+            .deny => .deny,
+            .ask, .none => if (permissions.mcpGrantMatch(live.grants, mcp.grant_name, mcp.grant_target) != null) .allow else .ask,
+        };
+    }
+    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
@@ -653,6 +706,40 @@ pub fn decideToolAuthority(
     };
 }
 
+/// What a live check reads for an MCP tool, the way admission reads it: the
+/// rules by both of its names (`permissions.mcpRuleDecision`, which also holds
+/// a deny or ask by an older fx's alias), and a grant by its exact identity
+/// (`permissions.mcpGrantMatch`). A call of the tool comes as its alias; an
+/// open of it as `mcp_select_tool` with the alias as its target. A tool the
+/// child's view does not list keeps its alias for every name, and an allow
+/// of it asks. Null for any other call, and for an open of a server.
+const McpCheck = struct {
+    select: ?[]const u8,
+    names: permissions.McpNames,
+    grant_name: []const u8,
+    grant_target: []const u8,
+    /// Whether the child's view lists the tool, so its names are known.
+    listed: bool,
+};
+
+fn mcpCheckOf(live: LiveAuthority, tool_name: []const u8, target: []const u8) ?McpCheck {
+    const open = std.mem.eql(u8, tool_name, "mcp_select_tool");
+    const alias = if (open) target else tool_name;
+    if (!types.isMcpToolName(alias)) return null;
+    const known: ?mcp_access.ToolIdentity = if (live.mcp_view) |view| view.tool(alias) else null;
+    if (open and known == null) if (live.mcp_view) |view| {
+        for (view.servers) |server| if (std.mem.eql(u8, server.name, alias)) return null;
+    };
+    const permission_name = if (known) |tool| tool.permissionName() else alias;
+    return .{
+        .select = if (open) "mcp_select_tool" else null,
+        .names = .{ .alias = alias, .permission = permission_name },
+        .grant_name = if (open) "mcp_select_tool" else permission_name,
+        .grant_target = if (known) |tool| tool.identity orelse alias else alias,
+        .listed = known != null,
+    };
+}
+
 fn rebindMcpViewOwnership(
     alloc: Allocator,
     view: *mcp_access.View,
@@ -668,6 +755,35 @@ fn rebindMcpViewOwnership(
     view.parent_id = parent;
 }
 
+fn hashOptionalString(hash: *std.crypto.hash.sha2.Sha256, value: ?[]const u8) void {
+    if (value) |text| {
+        hash.update(&.{1});
+        hashString(hash, text);
+    } else {
+        hash.update(&.{0});
+    }
+}
+
+fn hashMcpView(hash: *std.crypto.hash.sha2.Sha256, mcp_view: ?*const mcp_access.View) void {
+    if (mcp_view) |view| {
+        hash.update(&.{1});
+        hashU64(hash, view.runtime_generation);
+        hashString(hash, view.owner_id);
+        hashString(hash, view.parent_id);
+        hashU64(hash, view.servers.len);
+        for (view.servers) |server| hashString(hash, server.name);
+        hashU64(hash, view.tools.len);
+        for (view.tools) |tool| {
+            hashString(hash, tool.server_name);
+            hashString(hash, tool.name);
+            hashOptionalString(hash, tool.permission_name);
+            hashOptionalString(hash, tool.identity);
+        }
+    } else {
+        hash.update(&.{0});
+    }
+}
+
 fn hostGeneration(
     tools: []const []const u8,
     integrations: []const []const u8,
@@ -677,14 +793,19 @@ fn hostGeneration(
     mcp_view: ?*const mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.host-authority.v4\x00");
+    hash.update("fx.subagent.host-authority.v6\x00");
+    hashU64(&hash, tools.len);
     for (tools) |tool| hashString(&hash, tool);
+    hashU64(&hash, integrations.len);
     for (integrations) |integration| hashString(&hash, integration);
+    hashU64(&hash, rules.rules.len);
     for (rules.rules) |rule| {
         hashString(&hash, rule.permission);
         hashString(&hash, rule.pattern);
         hashString(&hash, @tagName(rule.action));
+        hashU64(&hash, @intFromBool(rule.inherited));
     }
+    hashU64(&hash, grants.len);
     for (grants) |grant| {
         hashString(&hash, grant.tool_name);
         hashString(&hash, grant.target_path);
@@ -692,11 +813,15 @@ fn hostGeneration(
     }
     hashU64(&hash, permission_state.version);
     hashU64(&hash, permission_state.next_generation);
-    if (mcp_view) |view| {
-        hashU64(&hash, view.runtime_generation);
-        hashString(&hash, view.owner_id);
-        hashString(&hash, view.parent_id);
+    hashU64(&hash, permission_state.rules.items.len);
+    for (permission_state.rules.items) |rule| {
+        hashU64(&hash, rule.id.value);
+        hashU64(&hash, rule.generation);
+        hashString(&hash, @tagName(rule.key.kind));
+        hashString(&hash, rule.key.canonical);
+        hashString(&hash, @tagName(rule.decision));
     }
+    hashMcpView(&hash, mcp_view);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     return std.mem.readInt(u64, digest[0..8], .little);
@@ -705,15 +830,23 @@ fn hostGeneration(
 fn authorityGeneration(
     child_id: []const u8,
     root_id: []const u8,
-    child_generation: u64,
     host_generation: u64,
+    permission_mode: types.PermissionMode,
+    tools: []const []const u8,
+    integrations: []const []const u8,
+    mcp_view: ?mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.live-authority.v2\x00");
+    hash.update("fx.subagent.live-authority.v4\x00");
     hashString(&hash, child_id);
     hashString(&hash, root_id);
-    hashU64(&hash, child_generation);
     hashU64(&hash, host_generation);
+    hashString(&hash, @tagName(permission_mode));
+    hashU64(&hash, tools.len);
+    for (tools) |tool| hashString(&hash, tool);
+    hashU64(&hash, integrations.len);
+    for (integrations) |integration| hashString(&hash, integration);
+    hashMcpView(&hash, if (mcp_view) |*view| view else null);
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const value = std.mem.readInt(u64, digest[0..8], .little);
@@ -725,20 +858,6 @@ fn contains(values: []const []const u8, value: []const u8) bool {
         if (std.mem.eql(u8, candidate, value)) return true;
     }
     return false;
-}
-
-fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
-    const out = try alloc.alloc([]u8, values.len);
-    var copied: usize = 0;
-    errdefer {
-        for (out[0..copied]) |value| alloc.free(value);
-        alloc.free(out);
-    }
-    for (values) |value| {
-        out[copied] = try alloc.dupe(u8, value);
-        copied += 1;
-    }
-    return out;
 }
 
 /// The host's tools a child may use: all of them, or with a profile only
@@ -758,7 +877,7 @@ fn cloneKeptTools(
         if (profile) |value| if (!profiles.allowsTool(value, name, behind)) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 /// The host's MCP integrations a child may use: with a profile, only the
@@ -821,23 +940,25 @@ fn cloneIntegrations(
     profile: ?*const profiles.Profile,
     view: ?*const mcp_access.View,
 ) ![][]u8 {
-    const value = profile orelse return cloneStrings(alloc, values);
-    if (!profiles.setsMcpServers(value)) return cloneStrings(alloc, values);
+    const value = profile orelse return child_state.cloneStrings(alloc, values);
+    if (!profiles.setsMcpServers(value)) return child_state.cloneStrings(alloc, values);
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
         const server = if (view) |known| if (known.tool(name)) |tool| tool.server_name else name else name;
         if (profiles.allowsMcpServer(value, server)) try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
-/// `values`, MCP tool names, without the ones a deny rule names, except for an
-/// agent in full access (`permissions.mcpRules`). The hosts list every loaded
-/// tool, so this is the one place the rules cut a subagent's integrations.
+/// `values`, MCP tool names, without the ones a deny rule names by the
+/// alias or by the tool's permission name in `view`, except for an agent in full access
+/// (`permissions.mcpRules`). The hosts list every loaded tool, so this is the
+/// one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
     alloc: Allocator,
     values: []const []const u8,
+    view: ?*const mcp_access.View,
     mode: types.PermissionMode,
     rules: types.PermissionRuleSet,
 ) ![][]u8 {
@@ -845,10 +966,11 @@ fn cloneWithoutDeniedMcp(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
-        if (permissions.rulesDenyAllTargetsForPermission(used, name)) continue;
+        const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
-    return cloneStrings(alloc, kept.items);
+    return child_state.cloneStrings(alloc, kept.items);
 }
 
 fn freeStrings(alloc: Allocator, values: [][]u8) void {
@@ -867,15 +989,24 @@ fn hashU64(hash: *std.crypto.hash.sha2.Sha256, value: u64) void {
     hash.update(&bytes);
 }
 
-test "child permission admission inherits without elevation" {
-    try std.testing.expectEqual(
-        types.PermissionMode.auto,
-        try admitChildPermission(.auto, null),
-    );
-    try std.testing.expectError(
-        error.PermissionEscalation,
-        admitChildPermission(.ask, .auto),
-    );
+test "a child's mode is the stricter of its parent's and the one it asks for, for every pair" {
+    const Case = struct { parent: types.PermissionMode, requested: types.PermissionMode, expected: types.PermissionMode };
+    const cases = [_]Case{
+        .{ .parent = .ask, .requested = .ask, .expected = .ask },
+        .{ .parent = .ask, .requested = .auto, .expected = .ask },
+        .{ .parent = .ask, .requested = .yolo, .expected = .ask },
+        .{ .parent = .auto, .requested = .ask, .expected = .ask },
+        .{ .parent = .auto, .requested = .auto, .expected = .auto },
+        .{ .parent = .auto, .requested = .yolo, .expected = .auto },
+        .{ .parent = .yolo, .requested = .ask, .expected = .ask },
+        .{ .parent = .yolo, .requested = .auto, .expected = .auto },
+        .{ .parent = .yolo, .requested = .yolo, .expected = .yolo },
+    };
+    const mode_count = std.enums.values(types.PermissionMode).len;
+    try std.testing.expectEqual(mode_count * mode_count, cases.len);
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, capChildMode(case.parent, case.requested));
+    }
 }
 
 test "tool authority refuses a tool the host lacks" {
@@ -890,6 +1021,69 @@ test "tool authority refuses a tool the host lacks" {
         .permission_mode = .yolo,
     }, "/tmp", "subagent", "subagent", .none);
     try std.testing.expectEqual(ToolAuthorityDecision.unavailable, decision);
+}
+
+test "a subagent's live check reads an MCP tool's rules by both names and its grants by exact identity" {
+    const alloc = std.testing.allocator;
+    // `read.page` on `files`: a hashed alias, the permission name `read_page` would have too.
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("files") }};
+    var tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast(alias),
+        .server_name = @constCast("files"),
+        .permission_name = @constCast("mcp_files_read_page"),
+        .identity = @constCast("5:filesread.page"),
+    }};
+    const view = mcp_access.View{
+        .runtime_generation = 1,
+        .owner_id = @constCast("child"),
+        .parent_id = @constCast("root"),
+        .servers = &servers,
+        .tools = &tools,
+    };
+    const rule = struct {
+        fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
+        }
+    }.of;
+    const unlisted = "mcp_files_write_page_0123456789abcdef";
+    const Case = struct { rules: []const types.PermissionRule, grants: []const types.PermissionGrant = &.{}, tool: []const u8 = alias, target: []const u8 = "mcp_files_read_page", expected: ToolAuthorityDecision };
+    for ([_]Case{
+        // A deny of every MCP tool and an ask by the permission name: the later ask holds, so the child asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .ask) }, .expected = .ask },
+        // An allow by the alias runs it; an allow by the permission name alone asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule(alias, "*", .allow) }, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .allow)}, .expected = .ask },
+        // A deny by the permission name stops it beside a broad allow.
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, .expected = .deny },
+        // A grant covers only the exact identity, never as a pattern.
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread.page"), .shell_epoch = 0 }}, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread*"), .shell_epoch = 0 }}, .expected = .ask },
+        // An open is decided as mcp_select_tool on either name; a server's open is not an MCP tool's.
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = alias, .expected = .deny },
+        .{ .rules = &.{ rule("mcp_select_tool", "*", .deny), rule("mcp_select_tool", "mcp_files_read_page", .ask) }, .tool = "mcp_select_tool", .target = alias, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = "files", .expected = .ask },
+        // A tool the view does not list, such as one whose server's list fx could not read: its names are unknown, so
+        // an allow asks, by its alias or a wildcard, for a call or an open; a deny by its alias still denies.
+        .{ .rules = &.{rule(unlisted, "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_*", "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", unlisted, .allow)}, .tool = "mcp_select_tool", .target = unlisted, .expected = .ask },
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule(unlisted, "*", .deny) }, .tool = unlisted, .target = unlisted, .expected = .deny },
+    }, 0..) |case, index| {
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"mcp_select_tool"},
+            .integrations = &.{ alias, unlisted },
+            .rules = .{ .rules = @constCast(case.rules) },
+            .grants = case.grants,
+            .permission_mode = .ask,
+            .mcp_view = &view,
+        };
+        const decided = try decideToolAuthority(alloc, live, "/tmp/workspace", case.tool, case.target, .none);
+        if (decided != case.expected) std.debug.print("case {d}: {t}\n", .{ index, decided });
+        try std.testing.expectEqual(case.expected, decided);
+    }
 }
 
 test "a session approval lets an asked action run, and never a tool the child lacks or a denied one" {
@@ -943,12 +1137,157 @@ test "a session approval lets an asked action run, and never a tool the child la
     );
 }
 
+test "decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hello";
+    const cases = [_]struct {
+        label: []const u8,
+        rules: [2]types.PermissionRule,
+        expected_run: ToolAuthorityDecision,
+        expected_terminal: ToolAuthorityDecision,
+    }{
+        .{
+            .label = "allow terminal, deny run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+            },
+            .expected_run = .deny,
+            .expected_terminal = .allow,
+        },
+        .{
+            .label = "deny terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .deny,
+        },
+        .{
+            .label = "ask terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .ask },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .ask,
+        },
+        .{
+            .label = "allow terminal, ask run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .ask },
+            },
+            .expected_run = .ask,
+            .expected_terminal = .allow,
+        },
+    };
+    for (cases) |case| {
+        var rules = case.rules;
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"shell"},
+            .integrations = &.{},
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .ask,
+        };
+        try std.testing.expectEqual(
+            case.expected_run,
+            try decideToolAuthority(alloc, live, workspace, "shell", run_target, .command_cwd),
+        );
+        // shell interact and shell stop both arrive with target_kind = .none
+        try std.testing.expectEqual(
+            case.expected_terminal,
+            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
+        );
+    }
+}
+
+test "decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+    const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hi";
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+
+    const run_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("echo hi"), .shell_epoch = epoch },
+    };
+    const live_run_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &run_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", "", .none),
+    );
+
+    const terminal_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("*"), .shell_epoch = epoch },
+    };
+    const live_terminal_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &terminal_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
+    );
+
+    // A renamed command-authority tool with .command_cwd maps to run_command/bash,
+    // not to its tool name or terminal; with .none it uses its own name.
+    var renamed_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("custom_exec"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const live_renamed = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"custom_exec"},
+        .integrations = &.{},
+        .rules = .{ .rules = &renamed_rules },
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", "", .none),
+    );
+}
+
 test "narrowing an MCP view to a profile's servers leaves it whole when an allocation fails" {
     const Narrow = struct {
         fn run(alloc: Allocator, profile: *const profiles.Profile) !void {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1074,12 +1413,10 @@ test "authority capture permits registry access and rejects changed work" {
                 try std.testing.expectEqual(@as(usize, 2), snapshot.tools.len);
                 try std.testing.expectEqualStrings("read_file", snapshot.tools[0]);
                 try std.testing.expectEqualStrings("subagent", snapshot.tools[1]);
-                var current = try store.load(alloc);
-                defer current.deinit(alloc);
                 var host = try HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{});
                 defer host.deinit(alloc);
                 try std.testing.expectEqual(
-                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation),
+                    authorityGeneration("authority-child", parent.parent.id(), host.generation, snapshot.permission_mode, snapshot.tools, snapshot.integrations, snapshot.mcp_view),
                     snapshot.generation,
                 );
             },
@@ -1133,8 +1470,8 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-                .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
+                .{ .name = @constCast("slack") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1196,8 +1533,9 @@ test "a subagent's profile narrows its tools, integrations, MCP view, and mode, 
     try std.testing.expectEqualStrings("github", profiled.mcp_view.?.servers[0].name);
     try std.testing.expectEqual(@as(usize, 1), profiled.mcp_view.?.tools.len);
     try std.testing.expectEqualStrings("github_issue", profiled.mcp_view.?.tools[0].name);
-    // The profile's own mode wins, even looser than the parent's.
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    // A profile's mode never goes above its session's: auto, asked for by
+    // a child whose work was sent under ask, stays ask.
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
 
     // Saving the profile again does not change a child that started in it.
     try writeProfile(tmp.dir, "{\"description\": \"Reviewer\", \"tools\": [\"write_file\"]}");
@@ -1223,7 +1561,7 @@ test "a profile that sets tools or MCP servers decides them from fx's own, and o
             var servers: [2]mcp_access.ServerIdentity = undefined;
             var server_tools: [2]mcp_access.ToolIdentity = undefined;
             for (server_names, 0..) |name, index| {
-                servers[index] = .{ .name = @constCast(name), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 };
+                servers[index] = .{ .name = @constCast(name) };
                 server_tools[index] = .{ .name = @constCast(if (std.mem.eql(u8, name, "github")) "github_issue" else "slack_post"), .server_name = @constCast(name) };
             }
             const view = mcp_access.View{
@@ -1358,13 +1696,13 @@ test "a turn no work started is limited by the child's profile and the user's mo
     // A run's authority needs main's work in flight.
     try std.testing.expectError(error.ChildNotAttached, resolver.resolve(alloc, "profiled-child"));
 
-    // A turn the user typed is still narrowed by the profile, whose own
-    // mode wins.
+    // A turn the user typed is still narrowed by the profile, whose mode
+    // never goes above the user's.
     var profiled = try resolver.resolveForUser(alloc, "profiled-child", .ask);
     defer profiled.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), profiled.tools.len);
     try std.testing.expectEqualStrings("read_file", profiled.tools[0]);
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
 
     // Without a profile the user's mode decides, and nesting stays out.
     var plain = try resolver.resolveForUser(alloc, "plain-child", .ask);
@@ -1457,10 +1795,11 @@ test "a child with no mode of its own follows its parent's current mode, under i
     defer typed.deinit(alloc);
     try std.testing.expectEqual(types.PermissionMode.ask, typed.permission_mode);
 
-    // A profile's mode wins over the parent's either way.
+    // A profile's mode never goes above the parent's: under ask it is ask,
+    // and under full access it is the profile's own auto.
     var profiled = try resolver.resolve(alloc, "profiled-child");
     defer profiled.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.auto, profiled.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.ask, profiled.permission_mode);
     parent_mode = .yolo;
     try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "profiled-child"));
 
@@ -1538,8 +1877,8 @@ const LiveHost = struct {
     fn resolve(raw: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
         const self: *const LiveHost = @ptrCast(@alignCast(raw.?));
         var servers = [_]mcp_access.ServerIdentity{
-            .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
-            .{ .name = @constCast("slack"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+            .{ .name = @constCast("github") },
+            .{ .name = @constCast("slack") },
         };
         var tools = [_]mcp_access.ToolIdentity{
             .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1692,7 +2031,9 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try profiles.writeTestFile(tmp.dir, "home/.fx/agents/loose/profile.json", "{\"description\": \"Edited\", \"permission_mode\": \"ask\", \"tools\": [\"write_file\"]}");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
 
-    var host: LiveHost = .{};
+    // The parent starts in full access, so the saved mode, not the edited
+    // file's ask, is the one the child runs in.
+    var host: LiveHost = .{ .parent_mode = .yolo };
     var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
     defer cache.deinit();
     var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
@@ -1709,11 +2050,12 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     host.tools = &.{ "read_file", "write_file", "shell", "subagent" };
     host.integrations = &.{"slack_post"};
 
-    // A mode the profile set stays, whatever the parent does.
+    // A mode the profile set never goes above the parent's: the child
+    // follows the parent down to auto.
     var loose_after = try resolver.resolve(alloc, "loose");
     defer loose_after.deinit(alloc);
-    try std.testing.expectEqual(types.PermissionMode.yolo, loose_after.permission_mode);
-    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.currentMode(alloc, "loose"));
+    try std.testing.expectEqual(types.PermissionMode.auto, loose_after.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
     try std.testing.expectEqual(@as(usize, 1), loose_after.integrations.len);
     try std.testing.expectEqualStrings("slack_post", loose_after.integrations[0]);
 
@@ -1755,6 +2097,51 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     // Its tools are still the saved ones.
     try std.testing.expectEqual(@as(usize, 1), own.tools.len);
     try std.testing.expectEqualStrings("read_file", own.tools[0]);
+}
+
+test "reads of a capped child's mode write no trace line, and the resolve that works it out writes one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    // The profile asks for full access; the session works in auto, so the child runs in auto.
+    try registry.appendOneOff(alloc, "loose", work);
+    try registry.setProfile(alloc, "loose", "loose");
+    try registry.setStartedWith(alloc, "loose", .{ .source = .home, .permission_mode = .yolo });
+    try store.save(alloc, registry);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var host: LiveHost = .{ .parent_mode = .auto };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    // The footer asks for the mode on every frame.
+    for (0..5) |_| try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
+    var snapshot = try resolver.resolve(alloc, "loose");
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, snapshot.permission_mode);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "home/trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "profile_mode_capped"));
+    try std.testing.expect(std.mem.find(u8, trace, "child=loose name=loose parent=auto asked=yolo") != null);
 }
 
 test "a saved profile reads its prompt from the folder of the source it started in, whatever the other has" {
@@ -1850,13 +2237,13 @@ test "a subagent's integrations lose the names a deny rule names outside full ac
     const names = [_][]const u8{ "mcp_a_secret", "mcp_a_open", "mcp_b_open" };
 
     for ([_]types.PermissionMode{ .ask, .auto }) |mode| {
-        const kept = try cloneWithoutDeniedMcp(alloc, &names, mode, rules);
+        const kept = try cloneWithoutDeniedMcp(alloc, &names, null, mode, rules);
         defer freeStrings(alloc, kept);
         try std.testing.expectEqual(@as(usize, 2), kept.len);
         try std.testing.expectEqualStrings("mcp_a_open", kept[0]);
         try std.testing.expectEqualStrings("mcp_b_open", kept[1]);
     }
-    const all = try cloneWithoutDeniedMcp(alloc, &names, .yolo, rules);
+    const all = try cloneWithoutDeniedMcp(alloc, &names, null, .yolo, rules);
     defer freeStrings(alloc, all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("mcp_a_secret", all[0]);
@@ -1866,7 +2253,7 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const Host = struct {
         fn resolve(_: ?*anyopaque, alloc: Allocator, root_id: []const u8) HostResolveError!HostAuthority {
             var servers = [_]mcp_access.ServerIdentity{
-                .{ .name = @constCast("github"), .source = .profile, .scope = .profile, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+                .{ .name = @constCast("github") },
             };
             var tools = [_]mcp_access.ToolIdentity{
                 .{ .name = @constCast("github_issue"), .server_name = @constCast("github") },
@@ -1903,7 +2290,9 @@ test "a child's integrations follow the mode it runs in, not its host's: a deny 
     const store = parent.stateStore();
     var registry = try child_state.Registry.init(alloc, parent.parent.id());
     defer registry.deinit(alloc);
-    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .ask, .created_at_ms = 1 };
+    // The work is sent under full access, so each profile's mode, never above
+    // its session's, is the one its child runs in.
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .yolo, .created_at_ms = 1 };
     defer work.deinit(alloc);
     try registry.appendOneOff(alloc, "auto-child", work);
     try registry.setProfile(alloc, "auto-child", "autoer");
@@ -1936,4 +2325,841 @@ test "a host generation changes when only a grant's shell epoch changes" {
 
     try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
         hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
+}
+
+test "authority generation changes when only permission mode changes" {
+    const Host = struct {
+        parent_mode: ?types.PermissionMode = .ask,
+        child_mode: ?types.PermissionMode = null,
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.parent_mode;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.child_mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "check"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "mode-child", work);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host,
+            .resolve_fn = Host.resolve,
+            .child_permission_mode_fn = Host.childMode,
+            .parent_permission_mode_fn = Host.parentMode,
+        },
+    };
+
+    var ask = try resolver.resolve(alloc, "mode-child");
+    defer ask.deinit(alloc);
+    host.parent_mode = .auto;
+    var auto = try resolver.resolve(alloc, "mode-child");
+    defer auto.deinit(alloc);
+    host.parent_mode = .yolo;
+    var yolo = try resolver.resolve(alloc, "mode-child");
+    defer yolo.deinit(alloc);
+
+    try std.testing.expectEqual(types.PermissionMode.ask, ask.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, auto.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, yolo.permission_mode);
+    try std.testing.expect(ask.generation != auto.generation);
+    try std.testing.expect(auto.generation != yolo.generation);
+    try std.testing.expect(ask.generation != yolo.generation);
+
+    host.parent_mode = .ask;
+    var ask_again = try resolver.resolve(alloc, "mode-child");
+    defer ask_again.deinit(alloc);
+    try std.testing.expectEqual(ask.generation, ask_again.generation);
+
+    host.child_mode = .auto;
+    var child_override = try resolver.resolve(alloc, "mode-child");
+    defer child_override.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, child_override.permission_mode);
+    try std.testing.expectEqual(auto.generation, child_override.generation);
+
+    host.parent_mode = null;
+    host.child_mode = null;
+    var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo);
+    defer user_yolo.deinit(alloc);
+    try std.testing.expectEqual(yolo.generation, user_yolo.generation);
+}
+
+test "authority generation stays stable when unrelated registry work or sibling updates occur" {
+    const Host = struct {
+        mode: types.PermissionMode = .auto,
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{ "read_file", "shell" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var initial_work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "initial"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer initial_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "worker-child", "worker", "", initial_work);
+    try registry.finish(alloc, "worker-child", "work-1", .completed, null);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host,
+            .resolve_fn = Host.resolve,
+            .parent_permission_mode_fn = Host.parentMode,
+        },
+    };
+
+    // 1. Subagent turn woken by its own child (`resolveForUser`): opening
+    // `fxwake:...` in the parent's registry mid-review must not change the
+    // authority generation when permissions and mode are unchanged.
+    var before_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    defer before_wake.deinit(alloc);
+
+    {
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        var wake_work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "fxwake:test123"),
+            .message = try alloc.dupe(u8, ""),
+            .permission_mode = .auto,
+            .created_at_ms = 2,
+            .started_by = .child,
+        };
+        defer wake_work.deinit(alloc);
+        _ = try loaded.startPersistentWork(alloc, "worker", null, wake_work);
+        try store.save(alloc, loaded);
+    }
+
+    var after_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    defer after_wake.deinit(alloc);
+    try std.testing.expectEqual(before_wake.generation, after_wake.generation);
+
+    // 2. A sibling starting work in the parent's registry must not change this
+    // child's authority generation either (both `.work` and `.user`).
+    var before_sibling = try resolver.resolve(alloc, "worker-child");
+    defer before_sibling.deinit(alloc);
+
+    {
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        var sibling_work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "sibling-work"),
+            .message = try alloc.dupe(u8, "other"),
+            .permission_mode = .auto,
+            .created_at_ms = 3,
+        };
+        defer sibling_work.deinit(alloc);
+        try loaded.appendOneOff(alloc, "sibling-child", sibling_work);
+        try store.save(alloc, loaded);
+    }
+
+    var after_sibling = try resolver.resolve(alloc, "worker-child");
+    defer after_sibling.deinit(alloc);
+    try std.testing.expectEqual(before_sibling.generation, after_sibling.generation);
+
+    // 3. An actual permission-mode change still changes the authority generation.
+    host.mode = .ask;
+    var after_mode = try resolver.resolve(alloc, "worker-child");
+    defer after_mode.deinit(alloc);
+    try std.testing.expect(after_sibling.generation != after_mode.generation);
+}
+
+test "hostGeneration hashes every authority input, frames slices, and includes permission_state rules and mcp_view fields" {
+    const alloc = std.testing.allocator;
+
+    // Slice framing: shifting an entry across slice boundaries must not collide.
+    var tools_two = try HostAuthority.capture(alloc, &.{ "read_file", "shell" }, &.{}, .{}, &.{});
+    defer tools_two.deinit(alloc);
+    var split_across = try HostAuthority.capture(alloc, &.{"read_file"}, &.{"shell"}, .{}, &.{});
+    defer split_across.deinit(alloc);
+    try std.testing.expect(tools_two.generation != split_across.generation);
+
+    // Presence tag for mcp_view: null vs empty view must not collide.
+    const empty_view = mcp_access.View{
+        .runtime_generation = 0,
+        .owner_id = @constCast(""),
+        .parent_id = @constCast(""),
+        .servers = &.{},
+        .tools = &.{},
+    };
+    const base_tools = [_][]const u8{"read_file"};
+    const base_integrations = [_][]const u8{"github"};
+    var base_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("shell"),
+        .pattern = @constCast("git *"),
+        .action = .allow,
+    }};
+    const base_grants = [_]types.PermissionGrant{.{
+        .tool_name = @constCast("shell"),
+        .target_path = @constCast("git status"),
+        .shell_epoch = 3,
+    }};
+    var base_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+    defer base_state.deinit(alloc);
+    try base_state.rules.append(alloc, .{
+        .id = .{ .value = 1 },
+        .key = .{
+            .kind = .command,
+            .digest = @splat(0),
+            .canonical = try alloc.dupe(u8, "cmd-a"),
+        },
+        .display_identity = try alloc.dupe(u8, "cmd-a"),
+        .decision = .deny,
+        .generation = 1,
+    });
+    var base_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    var base_mcp_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp__srv__act"),
+        .identity = @constCast("3:srvact"),
+    }};
+    const base_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("owner-a"),
+        .parent_id = @constCast("parent-a"),
+        .servers = &base_servers,
+        .tools = &base_mcp_tools,
+    };
+
+    const base_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &base_view);
+    const null_view_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, null);
+    const empty_view_gen = hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_view);
+    try std.testing.expect(null_view_gen != empty_view_gen);
+    try std.testing.expect(base_gen != null_view_gen);
+
+    // Every single hashed field of hostGeneration must independently change the digest.
+    try std.testing.expect(base_gen != hostGeneration(&.{"write_file"}, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &base_view));
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &.{"linear"}, .{ .rules = &base_rules }, &base_grants, base_state, &base_view));
+
+    var diff_rule_perm = base_rules;
+    diff_rule_perm[0].permission = @constCast("read");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_perm }, &base_grants, base_state, &base_view));
+    var diff_rule_pat = base_rules;
+    diff_rule_pat[0].pattern = @constCast("npm *");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_pat }, &base_grants, base_state, &base_view));
+    var diff_rule_act = base_rules;
+    diff_rule_act[0].action = .deny;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_act }, &base_grants, base_state, &base_view));
+    var diff_rule_inherited = base_rules;
+    diff_rule_inherited[0].inherited = true;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &diff_rule_inherited }, &base_grants, base_state, &base_view));
+    var flat_pair = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast(".env"), .action = .deny },
+        .{ .permission = @constCast("edit"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var split_pair = flat_pair;
+    split_pair[1].inherited = true;
+    try std.testing.expect(hostGeneration(&base_tools, &base_integrations, .{ .rules = &flat_pair }, &base_grants, base_state, &base_view) !=
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &split_pair }, &base_grants, base_state, &base_view));
+
+    var diff_grant_tool = base_grants;
+    diff_grant_tool[0].tool_name = @constCast("read_file");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_tool, base_state, &base_view));
+    var diff_grant_target = base_grants;
+    diff_grant_target[0].target_path = @constCast("git diff");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_target, base_state, &base_view));
+    var diff_grant_epoch = base_grants;
+    diff_grant_epoch[0].shell_epoch = 4;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &diff_grant_epoch, base_state, &base_view));
+
+    var diff_version = base_state;
+    diff_version.version = 3;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, diff_version, &base_view));
+    var diff_next_gen = base_state;
+    diff_next_gen.next_generation = 3;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, diff_next_gen, &base_view));
+
+    // Two permission_state instances with identical (version, next_generation)
+    // but different rules must never collide on any rule field.
+    const empty_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, empty_state, &base_view));
+
+    const StateMut = enum { id, generation, kind, canonical, decision };
+    for ([_]StateMut{ .id, .generation, .kind, .canonical, .decision }) |mut| {
+        var mutated_state: session_permission_state.State = .{ .version = 2, .next_generation = 2 };
+        defer mutated_state.deinit(alloc);
+        try mutated_state.rules.append(alloc, .{
+            .id = .{ .value = if (mut == .id) 2 else 1 },
+            .key = .{
+                .kind = if (mut == .kind) .file_mutation else .command,
+                .digest = @splat(0),
+                .canonical = try alloc.dupe(u8, if (mut == .canonical) "cmd-b" else "cmd-a"),
+            },
+            .display_identity = try alloc.dupe(u8, "cmd-a"),
+            .decision = if (mut == .decision) .allow else .deny,
+            .generation = if (mut == .generation) 9 else 1,
+        });
+        try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, mutated_state, &base_view));
+    }
+
+    // Every mcp_view field in hostGeneration must change the digest.
+    var diff_view = base_view;
+    diff_view.runtime_generation = 8;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+    diff_view = base_view;
+    diff_view.owner_id = @constCast("owner-b");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+    diff_view = base_view;
+    diff_view.parent_id = @constCast("parent-b");
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    var diff_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv-b") }};
+    diff_view = base_view;
+    diff_view.servers = &diff_servers;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    var diff_tool = base_mcp_tools;
+    diff_tool[0].server_name = @constCast("srv-b");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].name = @constCast("mcp_srv_other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = @constCast("mcp__srv__other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = null;
+    var empty_perm_tool = base_mcp_tools;
+    empty_perm_tool[0].permission_name = @constCast("");
+    var null_perm_view = base_view;
+    null_perm_view.tools = &diff_tool;
+    var empty_perm_view = base_view;
+    empty_perm_view.tools = &empty_perm_tool;
+    try std.testing.expect(
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &null_perm_view) !=
+            hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_perm_view),
+    );
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = @constCast("3:srvother");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = null;
+    var empty_id_tool = base_mcp_tools;
+    empty_id_tool[0].identity = @constCast("");
+    var null_id_view = base_view;
+    null_id_view.tools = &diff_tool;
+    var empty_id_view = base_view;
+    empty_id_view.tools = &empty_id_tool;
+    try std.testing.expect(
+        hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &null_id_view) !=
+            hostGeneration(&base_tools, &base_integrations, .{ .rules = &base_rules }, &base_grants, base_state, &empty_id_view),
+    );
+}
+
+test "authorityGeneration hashes every effective child authority field and tracks mcp_view permission_name and identity flips" {
+    const alloc = std.testing.allocator;
+    const base_tools = [_][]const u8{"read_file"};
+    const base_integrations = [_][]const u8{"srv"};
+    var base_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    var base_mcp_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp__srv__safe"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    const base_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("child-a"),
+        .parent_id = @constCast("root-a"),
+        .servers = &base_servers,
+        .tools = &base_mcp_tools,
+    };
+
+    const base_gen = authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, base_view);
+
+    // Every single input to authorityGeneration must independently change the digest.
+    try std.testing.expect(base_gen != authorityGeneration("child-b", "root-a", 42, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-b", 42, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 43, .auto, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .ask, &base_tools, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &.{"shell"}, &base_integrations, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &.{"other"}, base_view));
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null));
+
+    const empty_view = mcp_access.View{
+        .runtime_generation = 0,
+        .owner_id = @constCast(""),
+        .parent_id = @constCast(""),
+        .servers = &.{},
+        .tools = &.{},
+    };
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_view),
+    );
+
+    var diff_view = base_view;
+    diff_view.runtime_generation = 8;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    diff_view = base_view;
+    diff_view.owner_id = @constCast("child-b");
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+    diff_view = base_view;
+    diff_view.parent_id = @constCast("root-b");
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    var diff_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv-b") }};
+    diff_view = base_view;
+    diff_view.servers = &diff_servers;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    var diff_tool = base_mcp_tools;
+    diff_tool[0].server_name = @constCast("srv-b");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].name = @constCast("mcp_srv_other");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = @constCast("mcp__srv__danger");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].permission_name = null;
+    var empty_perm = base_mcp_tools;
+    empty_perm[0].permission_name = @constCast("");
+    var null_perm_view = base_view;
+    null_perm_view.tools = &diff_tool;
+    var empty_perm_view = base_view;
+    empty_perm_view.tools = &empty_perm;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_perm_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_perm_view),
+    );
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = @constCast("3:srvdanger");
+    diff_view = base_view;
+    diff_view.tools = &diff_tool;
+    try std.testing.expect(base_gen != authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, diff_view));
+
+    diff_tool = base_mcp_tools;
+    diff_tool[0].identity = null;
+    var empty_id = base_mcp_tools;
+    empty_id[0].identity = @constCast("");
+    var null_id_view = base_view;
+    null_id_view.tools = &diff_tool;
+    var empty_id_view = base_view;
+    empty_id_view.tools = &empty_id;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, null_id_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, empty_id_view),
+    );
+
+    // Optional field presence tags prevent cross-field collisions between
+    // `(permission_name = "x", identity = null)` and `(permission_name = null, identity = "x")`.
+    var perm_only_tool = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("x"),
+        .identity = null,
+    }};
+    var id_only_tool = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = null,
+        .identity = @constCast("x"),
+    }};
+    var perm_only_view = base_view;
+    perm_only_view.tools = &perm_only_tool;
+    var id_only_view = base_view;
+    id_only_view.tools = &id_only_tool;
+    try std.testing.expect(
+        authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, perm_only_view) !=
+            authorityGeneration("child-a", "root-a", 42, .auto, &base_tools, &base_integrations, id_only_view),
+    );
+
+    // End-to-end decision flip: changing tool.permission_name or tool.identity
+    // with identical (runtime_generation, server_name, name) flips
+    // decideToolAuthority from allow to deny AND changes both host & child generations.
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("mcp_srv_act"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("mcp_srv_danger"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const Host = struct {
+        permission_name: []const u8 = "mcp_srv_safe",
+        identity: []const u8 = "3:srvsafe",
+        rules_slice: []types.PermissionRule,
+
+        fn resolve(raw: ?*anyopaque, allocator: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+            var tools = [_]mcp_access.ToolIdentity{.{
+                .name = @constCast("mcp_srv_act"),
+                .server_name = @constCast("srv"),
+                .permission_name = @constCast(self.permission_name),
+                .identity = @constCast(self.identity),
+            }};
+            const view = mcp_access.View{
+                .runtime_generation = 7,
+                .owner_id = @constCast("root"),
+                .parent_id = @constCast("root"),
+                .servers = &servers,
+                .tools = &tools,
+            };
+            const grants = [_]types.PermissionGrant{.{
+                .tool_name = @constCast("mcp_srv_safe"),
+                .target_path = @constCast("3:srvsafe"),
+                .shell_epoch = 0,
+            }};
+            return HostAuthority.captureWithPermissionStateAndMcpView(
+                allocator,
+                &.{},
+                &.{"mcp_srv_act"},
+                .{ .rules = self.rules_slice },
+                &grants,
+                .{},
+                &view,
+            ) catch return error.OutOfMemory;
+        }
+    };
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-mcp"),
+        .message = try alloc.dupe(u8, "check"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendPersistent(alloc, "mcp-child", "worker", "", work);
+    try parent.stateStore().save(alloc, registry);
+
+    var host: Host = .{ .rules_slice = &rules };
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &host, .resolve_fn = Host.resolve },
+    };
+
+    var safe_live = try resolver.resolve(alloc, "mcp-child");
+    defer safe_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, safe_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+
+    host.permission_name = "mcp_srv_danger";
+    var denied_live = try resolver.resolve(alloc, "mcp-child");
+    defer denied_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.unavailable,
+        try decideToolAuthority(alloc, denied_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(safe_live.generation != denied_live.generation);
+
+    // Also verify direct `decideToolAuthority` flips allow -> deny when `mcp_view`
+    // retains the tool with a flipped `permission_name`, and `authorityGeneration` changes.
+    var direct_safe_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp_srv_safe"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    var direct_danger_tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast("mcp_srv_act"),
+        .server_name = @constCast("srv"),
+        .permission_name = @constCast("mcp_srv_danger"),
+        .identity = @constCast("3:srvsafe"),
+    }};
+    var direct_servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("srv") }};
+    const direct_safe_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("mcp-child"),
+        .parent_id = @constCast("root"),
+        .servers = &direct_servers,
+        .tools = &direct_safe_tools,
+    };
+    const direct_danger_view = mcp_access.View{
+        .runtime_generation = 7,
+        .owner_id = @constCast("mcp-child"),
+        .parent_id = @constCast("root"),
+        .servers = &direct_servers,
+        .tools = &direct_danger_tools,
+    };
+    const direct_integrations = [_][]const u8{"mcp_srv_act"};
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{},
+            .integrations = &direct_integrations,
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .auto,
+            .mcp_view = &direct_safe_view,
+        }, "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, .{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{},
+            .integrations = &direct_integrations,
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .auto,
+            .mcp_view = &direct_danger_view,
+        }, "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(
+        authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_safe_view) !=
+            authorityGeneration("mcp-child", "root", 9, .auto, &.{}, &direct_integrations, direct_danger_view),
+    );
+
+    // Flipping `identity` with a grant-only setup flips allow -> ask AND changes generation.
+    host.rules_slice = &.{};
+    host.permission_name = "mcp_srv_safe";
+    host.identity = "3:srvsafe";
+    var grant_allow_live = try resolver.resolve(alloc, "mcp-child");
+    defer grant_allow_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, grant_allow_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+
+    host.identity = "3:srvother";
+    var changed_id_live = try resolver.resolve(alloc, "mcp-child");
+    defer changed_id_live.deinit(alloc);
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, changed_id_live.view(), "/workspace", "mcp_srv_act", "", .none),
+    );
+    try std.testing.expect(grant_allow_live.generation != changed_id_live.generation);
+}
+
+fn finishLiveModeAllocator(saved: std.heap.SafeAllocator) void {
+    const leaks = std.testing.allocator_instance.deinit();
+    std.testing.allocator_instance = saved;
+    if (leaks != 0) std.debug.panic("liveMode test allocator leaked {d} allocation(s)", .{leaks});
+}
+
+test "liveMode returns its memory to the backing allocator while the caller's arena stays alive" {
+    var live_bytes = testing_allocator.LiveBytes{ .child = std.heap.page_allocator };
+    const saved = std.testing.allocator_instance;
+    std.testing.allocator_instance = std.heap.SafeAllocator.init(live_bytes.allocator(), .{ .bucket_size_log2 = 8, .stack_trace_frames = 0 });
+    defer finishLiveModeAllocator(saved);
+
+    const alloc = std.testing.allocator;
+    var turn_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer turn_arena_state.deinit();
+    const turn_arena = turn_arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "work"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    for (0..12) |index| {
+        var id_buf: [32]u8 = undefined;
+        try registry.appendOneOff(alloc, try std.mem.print(&id_buf, "filler-child-{d}", .{index}), work);
+    }
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    var host: LiveHost = .{ .parent_mode = .yolo };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    var warm_arena_state = std.heap.ArenaAllocator.init(alloc);
+    _ = try resolver.liveMode(warm_arena_state.allocator(), "worker-child", null);
+    warm_arena_state.deinit();
+    const before = live_bytes.live;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver.liveMode(turn_arena, "worker-child", null));
+    try std.testing.expectEqual(before, live_bytes.live);
+    try std.testing.expectEqual(@as(usize, 0), turn_arena_state.queryCapacity());
+}
+
+test "liveMode and resolveWith read child screen mode before parent and skip parent when set" {
+    const OrderHost = struct {
+        parent_mode: ?types.PermissionMode = .yolo,
+        child_mode: ?types.PermissionMode = .ask,
+        reset_on_first_read: bool = false,
+        child_calls: usize = 0,
+        parent_calls: usize = 0,
+        order: [4]u8 = undefined,
+        order_len: usize = 0,
+
+        fn record(self: *@This(), tag: u8) void {
+            if (self.order_len < self.order.len) {
+                self.order[self.order_len] = tag;
+                self.order_len += 1;
+            }
+        }
+
+        fn maybeReset(self: *@This()) void {
+            if (!self.reset_on_first_read) return;
+            self.reset_on_first_read = false;
+            self.parent_mode = .ask;
+            self.child_mode = null;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.child_calls += 1;
+            self.record('c');
+            const mode = self.child_mode;
+            self.maybeReset();
+            return mode;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.parent_calls += 1;
+            self.record('p');
+            const mode = self.parent_mode;
+            self.maybeReset();
+            return mode;
+        }
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn resolver(self: *@This(), children: *child_state.V2Children, root_id: []const u8) Resolver {
+            return .{
+                .children = children,
+                .root_id = root_id,
+                .host = .{
+                    .context = self,
+                    .resolve_fn = resolve,
+                    .child_permission_mode_fn = childMode,
+                    .parent_permission_mode_fn = parentMode,
+                },
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "work"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "worker-child", work);
+    try store.save(alloc, registry);
+
+    // Concurrent reset between child and parent reads must not yield stale parent yolo in liveMode.
+    var host_live: OrderHost = .{ .parent_mode = .yolo, .child_mode = .ask, .reset_on_first_read = true };
+    var resolver_live = host_live.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.ask, try resolver_live.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqual(@as(usize, 1), host_live.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_live.parent_calls);
+    try std.testing.expectEqualStrings("c", host_live.order[0..host_live.order_len]);
+
+    // Same interleaving in resolveWith (via resolve) must also stay ask and skip parent.
+    var host_res: OrderHost = .{ .parent_mode = .yolo, .child_mode = .ask, .reset_on_first_read = true };
+    var resolver_res = host_res.resolver(&parent.children, parent.parent.id());
+    var snap = try resolver_res.resolve(alloc, "worker-child");
+    defer snap.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.ask, snap.permission_mode);
+    try std.testing.expectEqual(@as(usize, 1), host_res.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_res.parent_calls);
+    try std.testing.expectEqualStrings("c", host_res.order[0..host_res.order_len]);
+
+    // When child override is absent, both liveMode and resolve read child strictly before parent.
+    var host_inherit_live: OrderHost = .{ .parent_mode = .auto, .child_mode = null };
+    var resolver_inherit_live = host_inherit_live.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.auto, try resolver_inherit_live.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqualStrings("cp", host_inherit_live.order[0..host_inherit_live.order_len]);
+
+    var host_inherit_res: OrderHost = .{ .parent_mode = .auto, .child_mode = null };
+    var resolver_inherit_res = host_inherit_res.resolver(&parent.children, parent.parent.id());
+    var snap_inherit = try resolver_inherit_res.resolve(alloc, "worker-child");
+    defer snap_inherit.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, snap_inherit.permission_mode);
+    try std.testing.expectEqualStrings("cp", host_inherit_res.order[0..host_inherit_res.order_len]);
+
+    // Explicit looser child override still wins without reading parent.
+    var host_yolo: OrderHost = .{ .parent_mode = .ask, .child_mode = .yolo };
+    var resolver_yolo = host_yolo.resolver(&parent.children, parent.parent.id());
+    try std.testing.expectEqual(types.PermissionMode.yolo, try resolver_yolo.liveMode(alloc, "worker-child", null));
+    try std.testing.expectEqual(@as(usize, 1), host_yolo.child_calls);
+    try std.testing.expectEqual(@as(usize, 0), host_yolo.parent_calls);
 }

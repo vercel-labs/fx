@@ -1,6 +1,6 @@
 //! Pure refresh and token-response rules for Google DPoP-bound plan logins.
 //!
-//! No I/O, no clock, and no allocation (`RULES.md` R1.5). The caller takes the
+//! No I/O, no clock, and no allocation (`RULES.md` A2). The caller takes the
 //! cross-process lock, reads the saved login inside the lock, asks `decide`,
 //! and runs the plan (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`).
 
@@ -9,9 +9,9 @@ const std = @import("std");
 /// Refresh when 300 seconds or fewer remain on the access token.
 pub const refresh_margin_s: i64 = 300;
 /// Cap `use_dpop_nonce` retries at one per refresh (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NonceRetryAtMostOnce).
-pub const max_nonce_retries: u8 = 1;
+const max_nonce_retries: u8 = 1;
 /// Cap `invalid_dpop_proof` clock-sync retries at one per refresh.
-pub const max_clock_retries: u8 = 1;
+const max_clock_retries: u8 = 1;
 
 pub const SavedAccess = struct {
     access_token: []const u8,
@@ -23,11 +23,49 @@ pub const Decision = union(enum) {
     adopt,
     refresh,
     sign_in_required,
+    /// The active account is not the one the caller holds: refuse before
+    /// any `/token` request.
+    account_changed,
 };
+
+/// Decides inside the refresh lock for a caller that holds the login of
+/// `expected_subject`, on the active account read inside that lock, so fx
+/// never redeems another account's refresh token for this caller
+/// (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem). A null
+/// `expected_subject` takes the active account.
+pub fn decideForAccount(
+    active_subject: []const u8,
+    active: SavedAccess,
+    expected_subject: ?[]const u8,
+    rejected_access_token: ?[]const u8,
+    now_s: i64,
+) Decision {
+    if (expected_subject) |expected| {
+        if (!std.mem.eql(u8, active_subject, expected)) return .account_changed;
+    }
+    return decide(active, rejected_access_token, now_s);
+}
+
+/// Which account is active after a sign-out, decided inside google-auth.lock.
+const ActiveAfterSignOut = enum {
+    /// The active account stays active.
+    keep,
+    /// No account is active until the person picks one by signing in.
+    none,
+};
+
+/// A sign-out of the active account leaves no account active, and a sign-out
+/// of any other account keeps the active one: a sign-out never makes another
+/// account active (`tests/tla/gemini_auth/GoogleAccountRefresh.tla`
+/// ActiveOnlyByPick).
+pub fn activeAfterSignOut(active_subject: ?[]const u8, signed_out_subject: []const u8) ActiveAfterSignOut {
+    const active = active_subject orelse return .none;
+    return if (std.mem.eql(u8, active, signed_out_subject)) .none else .keep;
+}
 
 /// Decides inside the refresh lock whether to adopt a live saved access token,
 /// refresh it, or ask the person to sign in again.
-pub fn decide(saved: ?SavedAccess, rejected_access_token: ?[]const u8, now_s: i64) Decision {
+fn decide(saved: ?SavedAccess, rejected_access_token: ?[]const u8, now_s: i64) Decision {
     const current = saved orelse return .sign_in_required;
     // Do not adopt or refresh after the 7-day grant ends (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NoUseAfterExpiry).
     if (current.refresh_token_expires_at_s <= now_s) return .sign_in_required;
@@ -61,7 +99,7 @@ pub const Attempt = struct {
     }
 };
 
-pub const HttpResponse = struct {
+const HttpResponse = struct {
     status: u16,
     error_code: ?[]const u8 = null,
     dpop_nonce: ?[]const u8 = null,
@@ -137,6 +175,25 @@ fn nonEmpty(value: ?[]const u8) ?[]const u8 {
 }
 
 const testing = std.testing;
+
+test "a refresh for one account refuses another active account before any decision on its tokens" {
+    const due: SavedAccess = .{ .access_token = "ya29.due", .access_token_expires_at_s = 900, .refresh_token_expires_at_s = 100_000 };
+    const live: SavedAccess = .{ .access_token = "ya29.live", .access_token_expires_at_s = 50_000, .refresh_token_expires_at_s = 100_000 };
+    const grant_over: SavedAccess = .{ .access_token = "ya29.over", .access_token_expires_at_s = 50_000, .refresh_token_expires_at_s = 500 };
+    for ([_]SavedAccess{ due, live, grant_over }) |active| {
+        try testing.expectEqual(Decision.account_changed, decideForAccount("sub-b", active, "sub-a", null, 1_000));
+        try testing.expectEqual(Decision.account_changed, decideForAccount("sub-b", active, "sub-a", active.access_token, 1_000));
+        try testing.expectEqual(decide(active, null, 1_000), decideForAccount("sub-a", active, "sub-a", null, 1_000));
+        try testing.expectEqual(decide(active, null, 1_000), decideForAccount("sub-b", active, null, null, 1_000));
+    }
+    try testing.expectEqual(Decision.refresh, decideForAccount("sub-a", due, "sub-a", null, 1_000));
+}
+
+test "a sign-out never makes another account active" {
+    try testing.expectEqual(ActiveAfterSignOut.none, activeAfterSignOut("sub-a", "sub-a"));
+    try testing.expectEqual(ActiveAfterSignOut.keep, activeAfterSignOut("sub-b", "sub-a"));
+    try testing.expectEqual(ActiveAfterSignOut.none, activeAfterSignOut(null, "sub-a"));
+}
 
 test "decide requires sign-in when no login is saved" {
     try testing.expectEqual(Decision.sign_in_required, decide(null, null, 1_000));

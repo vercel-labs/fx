@@ -6,30 +6,70 @@
 //! clear, so a session of cleared commands can't push out the one that was
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
+const builtin = @import("builtin");
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const chat_totals = @import("../shared/chat_totals.zig");
+const tool_call_metrics = @import("tool_call_metrics.zig");
 
-pub const recent_capacity: usize = 64;
-pub const held_capacity: usize = 32;
-pub const max_call_id_len: usize = 96;
-pub const max_tool_name_len: usize = 64;
-pub const max_action_kind_len: usize = 16;
-pub const max_reason_len: usize = 48;
+pub const recent_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 64;
+pub const held_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 32;
+const max_tool_name_len: usize = 64;
+const max_action_kind_len: usize = 16;
+const max_reason_len: usize = 48;
 /// Bytes kept of the reviewed command, file path, or tool arguments.
-pub const max_action_len: usize = 240;
+const max_action_len: usize = 240;
 /// Bytes kept of the reviewer's rationale.
-pub const max_rationale_len: usize = 1024;
+const max_rationale_len: usize = 1024;
 
-/// Sends kept for one review: a review and its confirming second review,
-/// each with one transport retry and one format retry.
-pub const max_attempts: usize = 6;
+/// Sends kept for one review, as the review's own log keeps them
+/// (`auto_classifier.AttemptLog.capacity`): two minutes of tries can send
+/// more, so the last kept send is the newest, and `attempts_omitted` counts
+/// the rest.
+pub const max_attempts: usize = 16;
+/// Bytes kept of a failed send's error name, such as `ConnectionRefused`.
+const max_error_name_len: usize = 40;
+/// Bytes kept of AI Gateway's reason for a refused send, as the review's
+/// own log keeps it (`review_retry.max_gateway_reason_bytes`).
+const max_gateway_reason_len: usize = 160;
 
 /// What one send to the reviewer returned.
-pub const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
 
-/// One send to the reviewer: its result and how long it took.
-pub const Attempt = struct { result: AttemptResult, elapsed_ms: u32 };
+/// One send to the reviewer: its result, how long it took, and for a failed
+/// send what failed.
+pub const Attempt = struct {
+    result: AttemptResult,
+    elapsed_ms: u32,
+    /// Unix time in milliseconds when this send started; 0 when unknown.
+    started_at_ms: i64 = 0,
+    error_name_buf: [max_error_name_len]u8 = @splat(0),
+    error_name_len: u8 = 0,
+    /// The reviewer's HTTP status, or 0 when none came.
+    http_status: u16 = 0,
+    gateway_reason_buf: [max_gateway_reason_len]u8 = @splat(0),
+    gateway_reason_len: u8 = 0,
+
+    /// `gateway_reason` comes masked and terminal-safe from the reviewer.
+    pub fn init(result: AttemptResult, elapsed_ms: u32, error_name: []const u8, http_status: u16, gateway_reason: []const u8) Attempt {
+        var attempt: Attempt = .{ .result = result, .elapsed_ms = elapsed_ms, .http_status = http_status };
+        attempt.error_name_len = @intCast(copyInto(&attempt.error_name_buf, error_name));
+        attempt.gateway_reason_len = @intCast(copySecretSafe(&attempt.gateway_reason_buf, gateway_reason));
+        return attempt;
+    }
+
+    /// The error or condition that failed the send; empty otherwise.
+    pub fn errorName(self: *const Attempt) []const u8 {
+        return self.error_name_buf[0..self.error_name_len];
+    }
+
+    /// AI Gateway's reason for a refused send; empty otherwise.
+    pub fn gatewayReason(self: *const Attempt) []const u8 {
+        return self.gateway_reason_buf[0..self.gateway_reason_len];
+    }
+};
 
 pub const Outcome = enum(u8) {
     /// The reviewer cleared the action, and fx ran it.
@@ -58,8 +98,10 @@ pub const Review = struct {
     origin: Origin = .root,
     /// A hold fx reused from an earlier review in the same turn.
     reused: bool = false,
-    call_id_buf: [max_call_id_len]u8 = @splat(0),
-    call_id_len: u8 = 0,
+    /// See `Record.chat`.
+    chat: u64 = 0,
+    /// Kept as a tool call row keeps it, so the review matches that row.
+    call_id: tool_call_metrics.KeptCallId = .{},
     tool_name_buf: [max_tool_name_len]u8 = @splat(0),
     tool_name_len: u8 = 0,
     action_kind_buf: [max_action_kind_len]u8 = @splat(0),
@@ -74,9 +116,11 @@ pub const Review = struct {
     rationale_total_bytes: u32 = 0,
     attempts_buf: [max_attempts]Attempt = @splat(.{ .result = .answered, .elapsed_ms = 0 }),
     attempts_len: u8 = 0,
+    /// Sends the review made that `attempts` does not keep.
+    attempts_omitted: u16 = 0,
 
     pub fn callId(self: *const Review) []const u8 {
-        return self.call_id_buf[0..self.call_id_len];
+        return self.call_id.prefix();
     }
 
     pub fn toolName(self: *const Review) []const u8 {
@@ -114,6 +158,9 @@ pub const Record = struct {
     risk: Risk = .none,
     origin: Origin = .root,
     reused: bool = false,
+    /// The chat whose action was reviewed (`diagnostics.openChat`); 0 when
+    /// the caller named none.
+    chat: u64 = 0,
     elapsed_ms: u32 = 0,
     call_id: []const u8,
     tool_name: []const u8,
@@ -122,6 +169,7 @@ pub const Record = struct {
     reason: []const u8 = "",
     rationale: []const u8 = "",
     attempts: []const Attempt = &.{},
+    attempts_omitted: u16 = 0,
     at_ms: i64,
 };
 
@@ -169,6 +217,8 @@ var mutex: std.Io.Mutex = .init;
 var recent: Ring(recent_capacity) = .{};
 var held: Ring(held_capacity) = .{};
 var counts: Counts = .{};
+/// The same counts for each open chat, so a chat's trace counts only its own reviews.
+var chat_counts: chat_totals.ChatTotals(Counts) = .{};
 
 fn copyInto(buf: []u8, value: []const u8) usize {
     const kept = text_utils.utf8PrefixByBytes(value, buf.len);
@@ -186,7 +236,7 @@ fn copySecretSafe(buf: []u8, value: []const u8) usize {
     return n;
 }
 
-fn fill(slot: *Review, input: Record) void {
+fn fill(slot: *Review, input: Record, call_id: *const tool_call_metrics.KeptCallId) void {
     slot.* = .{
         .at_ms = input.at_ms,
         .elapsed_ms = input.elapsed_ms,
@@ -194,10 +244,11 @@ fn fill(slot: *Review, input: Record) void {
         .risk = input.risk,
         .origin = input.origin,
         .reused = input.reused,
+        .chat = input.chat,
+        .call_id = call_id.*,
         .action_total_bytes = @intCast(@min(input.action.len, std.math.maxInt(u32))),
         .rationale_total_bytes = @intCast(@min(input.rationale.len, std.math.maxInt(u32))),
     };
-    slot.call_id_len = @intCast(copyInto(&slot.call_id_buf, input.call_id));
     slot.tool_name_len = @intCast(copyInto(&slot.tool_name_buf, input.tool_name));
     slot.action_kind_len = @intCast(copyInto(&slot.action_kind_buf, input.action_kind));
     slot.reason_len = @intCast(copyInto(&slot.reason_buf, input.reason));
@@ -206,27 +257,34 @@ fn fill(slot: *Review, input: Record) void {
     const kept = @min(input.attempts.len, max_attempts);
     @memcpy(slot.attempts_buf[0..kept], input.attempts[0..kept]);
     slot.attempts_len = @intCast(kept);
+    slot.attempts_omitted = input.attempts_omitted +| @as(u16, @intCast(@min(input.attempts.len - kept, std.math.maxInt(u16))));
 }
 
 /// Records one review. A review that did not clear also goes to the held
 /// ring, which cleared reviews never reach.
 pub fn record(input: Record) void {
+    const call_id: tool_call_metrics.KeptCallId = .of(input.call_id);
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
-    fill(recent.next(), input);
-    if (input.outcome != .clear) fill(held.next(), input);
+    fill(recent.next(), input, &call_id);
+    if (input.outcome != .clear) fill(held.next(), input, &call_id);
+    count(&counts, input);
+    chat_counts.add(input.chat, count, input);
+}
+
+fn count(into: *Counts, input: Record) void {
     if (input.reused) {
-        counts.reused += 1;
+        into.reused += 1;
         return;
     }
-    counts.reviews += 1;
+    into.reviews += 1;
     switch (input.outcome) {
-        .clear => counts.clear += 1,
-        .caution => counts.caution += 1,
-        .unavailable => counts.unavailable += 1,
-        .held => counts.held += 1,
-        .@"error" => counts.@"error" += 1,
+        .clear => into.clear += 1,
+        .caution => into.caution += 1,
+        .unavailable => into.unavailable += 1,
+        .held => into.held += 1,
+        .@"error" => into.@"error" += 1,
     }
 }
 
@@ -253,7 +311,33 @@ pub fn totals() Counts {
     return counts;
 }
 
-pub fn reset() void {
+/// Starts counting the reviews of `chat` from zero.
+pub fn openChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_counts.open(chat);
+}
+
+/// Stops counting the reviews of `chat`.
+pub fn closeChat(chat: u64) void {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    chat_counts.close(chat);
+}
+
+/// `chat`'s counts since it opened, or null when it keeps none
+/// (`chat_totals.capacity`).
+pub fn chatTotals(chat: u64) ?Counts {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    return chat_counts.get(chat);
+}
+
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -262,13 +346,14 @@ pub fn reset() void {
     held.head = 0;
     held.stored = 0;
     counts = .{};
+    chat_counts.chats = @splat(0);
 }
 
 const testing = std.testing;
 
 fn recordForTest(index: usize, outcome: Outcome) void {
     var id_buf: [32]u8 = undefined;
-    const id = std.mem.print(&id_buf, "call-{d}", .{index}) catch unreachable;
+    const id = fmt_rt.bufPrint(&id_buf, "call-{d}", .{index}) catch unreachable;
     record(.{
         .outcome = outcome,
         .risk = if (outcome == .caution) .high else .low,
@@ -296,8 +381,8 @@ fn freeForTest(snapshots: anytype) void {
 }
 
 test "a review keeps its call, action, rationale, and decision" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     record(.{
         .outcome = .caution,
@@ -329,8 +414,8 @@ test "a review keeps its call, action, rationale, and decision" {
 }
 
 test "cleared reviews never reach the held ring" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordForTest(0, .unavailable);
     var index: usize = 1;
@@ -346,8 +431,8 @@ test "cleared reviews never reach the held ring" {
 }
 
 test "the held ring keeps the newest holds" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var index: usize = 0;
     while (index < held_capacity + 1) : (index += 1) recordForTest(index, .caution);
@@ -361,8 +446,8 @@ test "the held ring keeps the newest holds" {
 }
 
 test "a reused hold counts apart from the reviews" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     record(.{ .outcome = .caution, .risk = .high, .call_id = "first", .tool_name = "shell", .at_ms = 1 });
     record(.{ .outcome = .caution, .risk = .high, .reused = true, .call_id = "again", .tool_name = "shell", .at_ms = 2 });
@@ -375,8 +460,8 @@ test "a reused hold counts apart from the reviews" {
 }
 
 test "long values are cut on a UTF-8 boundary and keep their full size" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     // One ASCII byte first, so each cut falls inside a character.
     const rationale = "a" ++ text_utils.repeat("\xc3\xa9", max_rationale_len);
@@ -393,6 +478,30 @@ test "long values are cut on a UTF-8 boundary and keep their full size" {
     try testing.expect(std.unicode.utf8ValidateSlice(review.action()));
 }
 
+test "a cut call ID keeps its first bytes, its length, and a key of the whole ID" {
+    resetForTest();
+    defer resetForTest();
+
+    const id_a = "call_" ++ text_utils.repeat("x", 123) ++ "A1";
+    const id_b = "call_" ++ text_utils.repeat("x", 123) ++ "B2";
+    record(.{ .outcome = .caution, .call_id = id_a, .tool_name = "shell", .at_ms = 1 });
+    record(.{ .outcome = .clear, .call_id = id_b, .tool_name = "shell", .at_ms = 2 });
+    const snapshots = try snapshotsForTest();
+    defer freeForTest(snapshots);
+    try testing.expectEqual(@as(usize, 2), snapshots.recent.len);
+    try testing.expectEqual(@as(usize, 1), snapshots.held.len);
+    try testing.expect(snapshots.held[0].call_id.same(&tool_call_metrics.KeptCallId.of(id_a)));
+    for (snapshots.recent, [_][]const u8{ id_a, id_b }) |*review, id| {
+        try testing.expectEqualStrings(id[0..tool_call_metrics.max_call_id_len], review.callId());
+        try testing.expectEqual(@as(u32, 130), review.call_id.total_bytes);
+        try testing.expect(review.call_id.isCut());
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+        try testing.expectEqualSlices(u8, digest[0..tool_call_metrics.call_id_key_len], &review.call_id.key);
+    }
+    try testing.expect(!snapshots.recent[0].call_id.same(&snapshots.recent[1].call_id));
+}
+
 test "a review keeps no part of a secret the action or rationale cut splits" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -405,14 +514,14 @@ test "a review keeps no part of a secret the action or rationale cut splits" {
 
     var shift: usize = 0;
     while (shift < token.len) : (shift += 1) {
-        reset();
+        resetForTest();
         const action = fillCutValue(&value_buf, token, max_action_len - token.len + shift);
         record(.{ .outcome = .caution, .call_id = "c", .tool_name = "shell", .action = action, .at_ms = 1 });
         try testing.expectEqual(@as(usize, 1), snapshotRecent(out));
         try testing.expectEqual(@as(u32, @intCast(action.len)), out[0].action_total_bytes);
         try testing.expect(std.mem.find(u8, try text_utils.maskSecrets(arena, out[0].action()), "AAAAAA") == null);
 
-        reset();
+        resetForTest();
         const rationale = fillCutValue(&value_buf, token, max_rationale_len - token.len + shift);
         record(.{ .outcome = .caution, .call_id = "c", .tool_name = "shell", .rationale = rationale, .at_ms = 1 });
         try testing.expectEqual(@as(usize, 1), snapshotRecent(out));
@@ -434,12 +543,12 @@ fn fillCutValue(value_buf: []u8, planted: []const u8, planted_start: usize) []co
 }
 
 test "a reset clears both rings and the counts" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordForTest(0, .caution);
     recordForTest(1, .clear);
-    reset();
+    resetForTest();
     const snapshots = try snapshotsForTest();
     defer freeForTest(snapshots);
     try testing.expectEqual(@as(usize, 0), snapshots.recent.len);
@@ -448,8 +557,8 @@ test "a reset clears both rings and the counts" {
 }
 
 test "both review rings match a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var reference: std.ArrayList(struct { id: usize, outcome: Outcome }) = .empty;
     defer reference.deinit(testing.allocator);
@@ -464,14 +573,14 @@ test "both review rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         reference.clearRetainingCapacity();
         var next_id: usize = 0;
         const steps = random.uintAtMost(u32, 300);
         var step: u32 = 0;
         while (step < steps) : (step += 1) {
             if (random.uintLessThan(u8, 100) == 0) {
-                reset();
+                resetForTest();
                 reference.clearRetainingCapacity();
                 continue;
             }
@@ -519,8 +628,8 @@ test "both review rings match a reference list on seeded random sequences" {
 }
 
 test "reviews recorded from many threads stay bounded, whole, and counted" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const thread_count = 16;
     const per_thread = 10_000;
@@ -542,32 +651,47 @@ test "reviews recorded from many threads stay bounded, whole, and counted" {
             }
         }
     };
+    // Each snapshot has one slot past its ring, so a ring that held more than
+    // its capacity shows it.
     const Reader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), out: []Review) void {
             while (!done.load(.acquire)) {
                 const n = snapshotRecent(out);
                 if (n > recent_capacity) _ = errors.fetchAdd(1, .monotonic);
-                for (out[0..n]) |*review| {
+                for (out[0..@min(n, recent_capacity)]) |*review| {
                     if (!reviewIsWhole(review)) _ = errors.fetchAdd(1, .monotonic);
                 }
-                const h = snapshotHeld(out[0..held_capacity]);
-                for (out[0..h]) |*review| {
+                const h = snapshotHeld(out[0 .. held_capacity + 1]);
+                if (h > held_capacity) _ = errors.fetchAdd(1, .monotonic);
+                for (out[0..@min(h, held_capacity)]) |*review| {
                     if (!reviewIsWhole(review) or review.outcome == .clear) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const out = try testing.allocator.alloc(Review, recent_capacity);
+    const out = try testing.allocator.alloc(Review, @max(recent_capacity, held_capacity) + 1);
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, a failed spawn included,
+    // so none outlives the values it points at. The reader's defer runs after
+    // the workers' because it is registered first, and it sets `done` before
+    // it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const total = totals();
@@ -594,8 +718,8 @@ fn reviewIsWhole(review: *const Review) bool {
 }
 
 test "a review keeps its sends in order, up to the limit" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var sends: [max_attempts + 2]Attempt = undefined;
     for (&sends, 0..) |*send, index| send.* = .{

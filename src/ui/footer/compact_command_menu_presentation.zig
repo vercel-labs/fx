@@ -24,7 +24,10 @@ const ChoiceView = struct {
     selected: bool,
 };
 
-pub fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
+/// Rows the menu asks for. A menu with no columns draws nothing
+/// (`composeCompactCommandMenuRow`), so it needs no rows.
+fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
+    if (width == 0) return 0;
     const count: usize = switch (projection) {
         .statusline => settings_row_offset + settings_catalog.statuslineChoiceCount(),
         .info_panel => |panel| info_panel_presentation.desiredRowCount(panel, width),
@@ -435,20 +438,6 @@ fn statuslineValueColumn(width: u16) usize {
     return @min(indent + widest_label + column_gap, width);
 }
 
-fn formatDuration(buf: anytype, duration_ms: u64) []const u8 {
-    const total_seconds = duration_ms / 1000;
-    const hours = total_seconds / 3600;
-    const minutes = (total_seconds % 3600) / 60;
-    const seconds = total_seconds % 60;
-    if (hours > 0) {
-        return std.mem.print(buf, "{d}h {d}m {d}s", .{ hours, minutes, seconds }) catch "Unavailable";
-    }
-    if (minutes > 0) {
-        return std.mem.print(buf, "{d}m {d}s", .{ minutes, seconds }) catch "Unavailable";
-    }
-    return std.mem.print(buf, "{d}s", .{seconds}) catch "Unavailable";
-}
-
 test "compact status line menu renders toggled items without choose copy" {
     const projection: CompactCommandMenuProjection = .{ .statusline = .{
         .active = true,
@@ -633,4 +622,15 @@ test "compact command menu rows stay single-line and width safe" {
         try std.testing.expect(std.mem.findScalar(u8, row.items, '\n') == null);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
     }
+}
+
+test "a compact command menu with no columns needs no rows" {
+    const projection: CompactCommandMenuProjection = .{ .statusline = .{
+        .active = true,
+        .selected_index = 0,
+        .snapshot = .{ .statusline_context = false, .statusline_session = true, .statusline_workspace = false },
+    } };
+    try std.testing.expect(desiredRowCount(projection, 40) > 0);
+    try std.testing.expectEqual(@as(u16, 0), desiredRowCount(projection, 0));
+    try std.testing.expectEqual(@as(u16, 0), footerRowCount(projection, 0, 40));
 }

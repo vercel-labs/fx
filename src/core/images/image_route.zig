@@ -128,6 +128,11 @@ pub const Event = union(enum) {
     request_ready: Request,
     /// The reply to `resolve_capabilities`.
     capabilities_resolved: Support,
+    /// The turn goes on with another model, which the person picked for a
+    /// request the old model refused. Every later request reads the new
+    /// model's support, which the turn has not asked the catalog about yet.
+    /// The catalog-down notice stays spent: the person heard it this turn.
+    model_changed: Support,
 };
 
 /// One request's image handling, all read from one support value.
@@ -166,6 +171,7 @@ pub fn step(state: State, event: Event) Output {
         .turn_started => |support| .{ .state = .{ .support = support } },
         .request_ready => |request| onRequest(state, request),
         .capabilities_resolved => |support| onResolved(state, support),
+        .model_changed => |support| .{ .state = .{ .support = support, .notified = state.notified } },
     };
 }
 
@@ -369,6 +375,51 @@ test "the catalog-down notice reaches the user once per turn" {
     try std.testing.expect(!next_turn.state.notified and !next_turn.state.resolved);
 }
 
+test "a model picked during a turn routes the next request by its own support" {
+    const waiting: Request = .{ .user_images = true, .earlier_images = false, .pending_images = true, .tool_images = false, .fallback = true, .catalog_down = false };
+    // A vision model was refused, and the pick takes no images: the image
+    // waits for the vision tool instead of going inline.
+    const to_plain = step(step(.{}, .{ .turn_started = .native }).state, .{ .model_changed = .non_native });
+    try std.testing.expectEqual(@as(usize, 0), to_plain.len);
+    const on_plain = step(to_plain.state, .{ .request_ready = waiting });
+    try std.testing.expectEqual(Effect{ .send = .{ .route = .fallback, .mode = .required, .tool_images = .none, .earlier_images = .none } }, on_plain.effects()[0]);
+    // Without the vision tool, the image has no route, and the turn says so.
+    var no_tool = waiting;
+    no_tool.fallback = false;
+    try std.testing.expectEqual(Effect{ .fail = .no_native_image }, step(to_plain.state, .{ .request_ready = no_tool }).effects()[0]);
+    // A model without vision was refused, and the pick has vision: the image
+    // goes inline, without the vision tool.
+    const to_vision = step(step(.{}, .{ .turn_started = .non_native }).state, .{ .model_changed = .native });
+    const on_vision = step(to_vision.state, .{ .request_ready = waiting });
+    try std.testing.expectEqual(Effect{ .send = .{ .route = .native, .mode = .unavailable, .tool_images = .none, .earlier_images = .none } }, on_vision.effects()[0]);
+}
+
+test "a model picked during a turn is asked about once, and the catalog notice stays spent" {
+    const request: Request = .{ .user_images = false, .earlier_images = false, .pending_images = false, .tool_images = true, .fallback = true, .catalog_down = true };
+    const asked = step(step(.{}, .{ .turn_started = .unknown }).state, .{ .request_ready = request });
+    try std.testing.expectEqual(Effect.resolve_capabilities, asked.effects()[0]);
+    const first = step(asked.state, .{ .capabilities_resolved = .unknown });
+    try std.testing.expectEqual(Effect.notify_catalog_down, first.effects()[0]);
+    const picked = step(first.state, .{ .model_changed = .unknown });
+    try std.testing.expect(!picked.state.resolved and picked.state.notified);
+    // The turn has not asked about the picked model, so it asks once.
+    const asked_again = step(picked.state, .{ .request_ready = request });
+    try std.testing.expectEqual(Effect.resolve_capabilities, asked_again.effects()[0]);
+    const second = step(asked_again.state, .{ .capabilities_resolved = .unknown });
+    try std.testing.expectEqual(@as(usize, 1), second.len);
+    try std.testing.expect(second.effects()[0] == .send);
+    const third = step(second.state, .{ .request_ready = request });
+    try std.testing.expectEqual(@as(usize, 1), third.len);
+    try std.testing.expect(third.effects()[0] == .send);
+    // A pick while a reply is owed drops it, and the late reply changes nothing.
+    const owed = step(picked.state, .{ .request_ready = request });
+    const dropped = step(owed.state, .{ .model_changed = .native });
+    try std.testing.expect(dropped.state.pending == null);
+    const late = step(dropped.state, .{ .capabilities_resolved = .unknown });
+    try std.testing.expectEqual(@as(usize, 0), late.len);
+    try std.testing.expectEqual(Support.native, late.state.support);
+}
+
 test "user images without a route fail the request and never send" {
     for (all_support) |support| {
         const request: Request = .{ .user_images = true, .earlier_images = true, .pending_images = true, .tool_images = true, .fallback = false, .catalog_down = false };
@@ -427,7 +478,7 @@ test "an earlier image never blocks a turn" {
 /// answered.
 fn decidedRequest(before: State, event: Event) ?Request {
     return switch (event) {
-        .turn_started => null,
+        .turn_started, .model_changed => null,
         .request_ready => |request| if (before.pending == null) request else null,
         .capabilities_resolved => before.pending,
     };
@@ -502,6 +553,12 @@ fn expectLaws(before: State, event: Event, out: Output) !void {
     switch (event) {
         // TurnResets.
         .turn_started => try std.testing.expect(effects.len == 0 and !after.resolved and !after.notified and after.pending == null),
+        // VisionImpliesNative and ModelChangeResets.
+        .model_changed => |support| {
+            try std.testing.expect(effects.len == 0 and !after.resolved and after.pending == null);
+            try std.testing.expectEqual(support, after.support);
+            try std.testing.expectEqual(before.notified, after.notified);
+        },
         // DuplicateRequestIsQuiet, and every other request is asked about or answered.
         .request_ready => try std.testing.expectEqual(before.pending != null, effects.len == 0),
         // StaleReplyIsQuiet.
@@ -545,8 +602,9 @@ fn driveCore(draws: anytype) !void {
     var state: State = .{};
     const steps = 1 + draws.below(64, 1);
     for (0..steps) |_| {
-        const event: Event = switch (draws.below(4, 2)) {
+        const event: Event = switch (draws.below(5, 2)) {
             0 => .{ .turn_started = all_support[draws.below(all_support.len, 3)] },
+            3 => .{ .model_changed = all_support[draws.below(all_support.len, 11)] },
             1 => ready: {
                 const user_images = draws.flag(4);
                 const earlier_images = draws.flag(5);
@@ -578,28 +636,18 @@ fn fuzzCore(_: void, smith: *std.testing.Smith) !void {
     try driveCore(FuzzDraws{ .smith = smith });
 }
 
-/// A fuzz corpus entry: the draws `driveCore` reads, one little-endian u64
-/// each, as the fuzzer's input format holds them.
-fn corpusOf(comptime values: []const u64) []const u8 {
-    comptime {
-        var bytes: [values.len * 8]u8 = undefined;
-        for (values, 0..) |value, index| std.mem.writeInt(u64, bytes[index * 8 ..][0..8], value, .little);
-        const final = bytes;
-        return &final;
-    }
-}
-
 test "the core keeps the model's laws on arbitrary event sequences" {
-    try std.testing.fuzz({}, fuzzCore, .{
-        .corpus = &(.{
-            // The reported session: a turn starts with support unknown, its
-            // request holds only an earlier image while the catalog is down, and
-            // the catalog check answers unknown.
-            comptime corpusOf(&.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
-            // An image attached now while the catalog is down still fails.
-            comptime corpusOf(&.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
-        } ++ @import("fuzz_corpus").image_route.*),
-    });
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = [_][]const u8{
+        // The draws `driveCore` reads, in order. The reported session: a turn starts with support
+        // unknown, its request holds only an earlier image while the catalog is down, and the catalog
+        // check answers unknown.
+        comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 0, 1, 0, 1, 1, 2, 0 }),
+        // An image attached now while the catalog is down still fails.
+        comptime fuzz_seed.sequence(.{ 2, 0, 0, 1, 1, 1, 1, 0, 1, 1, 2, 0 }),
+    };
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzCore, &seeds);
+    try std.testing.fuzz({}, fuzzCore, .{ .corpus = &(seeds ++ @import("fuzz_corpus").image_route.*) });
 }
 
 test "the core keeps the model's laws on seeded random event sequences" {

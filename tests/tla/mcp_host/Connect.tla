@@ -1,6 +1,6 @@
 ---- MODULE Connect ----
 \* One TCP connect of fx's process `std.Io`, under cancel signals, as
-\* src/core/shared/net_connect.zig makes it on macOS and Linux (#1687). The
+\* src/core/shared/net_connect.zig makes it on macOS and Linux. The
 \* std code it replaces is Io/Threaded.zig `posixConnect`, `Syscall.checkCancel`
 \* and Io/net/HostName.zig `connect`.
 \*

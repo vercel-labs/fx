@@ -1,0 +1,11 @@
+{
+  "ticket": "FXC-4083",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "runner self-test with planted fixtures",
+      "argv": ["python3", "ci/arch-v2/run.py", "--self-test"],
+      "passes": true
+    }
+  ]
+}

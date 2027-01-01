@@ -1,26 +1,32 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
+const paste_framing = @import("../../core/input/paste_framing.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const native_clear_probe_runtime = @import("native_clear_probe.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
+const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
+const launch_cursor = @import("../terminal/launch_cursor.zig");
+const owed_replies = @import("../terminal/owed_replies.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
+const ui_terminal = @import("../terminal/terminal.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
 const horizontal_navigation = @import("../../core/input/horizontal_navigation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
+const picker_columns = @import("../../core/input/picker_columns.zig");
 const composer_history = @import("../../core/input/composer_history.zig");
 const composer_insertion = @import("../../core/input/composer_insertion.zig");
 const kill_ring = @import("../../core/input/kill_ring.zig");
 const entity_spans = @import("../../core/shared/entity_spans.zig");
 const input_action = @import("../../core/input/input_action.zig");
-const vertical_navigation = @import("../../core/input/vertical_navigation.zig");
 const visual_layout = @import("visual_layout.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
@@ -33,12 +39,13 @@ const InputRuntime = core_input_runtime.Runtime;
 const Allocator = std.mem.Allocator;
 const InsertResult = composer_insertion.InsertResult;
 
-pub const DeferredTerminalInputSource = enum {
+const DeferredTerminalInputSource = enum {
     theme_monitor,
     cursor_probe,
+    launch_cursor,
 };
 
-pub const TerminalInputOwner = enum {
+const TerminalInputOwner = enum {
     theme_monitor,
     paste,
     fx_input,
@@ -57,12 +64,12 @@ pub fn terminalInputOwner(
 const InputEscapeAction = input_action.Action;
 const MouseInput = escape_parser.MouseInput;
 
-pub const shortcutFromControlByte = shortcuts.fromControlByte;
-
 pub fn approvalActionFromByte(byte: u8) ?approval_decision.Action {
     return switch (byte) {
         3 => .deny,
-        '\r', '\n' => .submit,
+        // Enter is 0x0d in the raw terminal. 0x0a is Ctrl+J (raw, and Kitty's
+        // remapped to it), an edit key that decides nothing.
+        '\r' => .submit,
         '\t' => .tab,
         0x7F, 0x08 => .backspace,
         '1'...'3' => .{ .number = byte - '1' },
@@ -73,9 +80,10 @@ pub fn approvalActionFromByte(byte: u8) ?approval_decision.Action {
     };
 }
 
-fn approvalDraftActionFromShortcut(
+fn draftEditActionFromShortcut(
+    comptime Action: type,
     action: input_action.ShortcutAction,
-) ?approval_decision.DraftAction {
+) ?Action {
     return switch (action) {
         .move => |intent| switch (intent.kind) {
             .character_left => .cursor_left,
@@ -98,7 +106,7 @@ fn approvalDraftActionFromShortcut(
 
 fn approvalDraftActionFromControlByte(byte: u8) ?approval_decision.DraftAction {
     const action = shortcuts.fromFocusedEditorControlByte(byte) orelse return null;
-    return approvalDraftActionFromShortcut(action);
+    return draftEditActionFromShortcut(approval_decision.DraftAction, action);
 }
 
 fn approvalActionFromRawByte(byte: u8) ?approval_decision.Action {
@@ -124,16 +132,20 @@ fn withApprovalInput(
         .raw => |raw| input_action.TerminalInputEvent{ .raw = .{
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
-            .approval_action = approvalActionFromRawByte(raw.byte),
+            .approval_action = if (raw.from_control_string_replay) null else approvalActionFromRawByte(raw.byte),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
             .composer_shortcut = decoded.composer_shortcut,
-            .approval_focused_edit = if (decoded.composer_shortcut) |shortcut|
-                approvalDraftActionFromShortcut(shortcut)
+            .approval_focused_edit = if (decoded.from_control_string_replay)
+                null
+            else if (decoded.composer_shortcut) |shortcut|
+                draftEditActionFromShortcut(approval_decision.DraftAction, shortcut)
             else
                 null,
             .cancel_pending = decoded.cancel_pending,
+            .from_control_string_replay = decoded.from_control_string_replay,
         } },
         .paste_byte => event,
     };
@@ -146,7 +158,8 @@ fn questionActionFromByte(
 ) ?question_prompt.Action {
     return switch (byte) {
         3 => .cancel,
-        '\r', '\n' => .submit,
+        // Only Enter (0x0d) submits; Ctrl+J (0x0a) answers nothing.
+        '\r' => .submit,
         '\t' => .next_entry,
         0x7F, 0x08 => if (freeform_selected) .backspace else null,
         '1'...'9' => if (freeform_selected)
@@ -157,29 +170,6 @@ fn questionActionFromByte(
             .{ .insert_ascii = byte }
         else
             null,
-    };
-}
-
-fn questionFreeformActionFromShortcut(
-    action: input_action.ShortcutAction,
-) ?question_prompt.FreeformAction {
-    return switch (action) {
-        .move => |intent| switch (intent.kind) {
-            .character_left => .cursor_left,
-            .character_right => .cursor_right,
-            .line_start, .draft_start => .cursor_home,
-            .line_end, .draft_end => .cursor_end,
-            .word_left => .cursor_word_left,
-            .word_right => .cursor_word_right,
-            else => null,
-        },
-        .delete_forward => .delete_next,
-        .delete_word_left => .delete_word_left,
-        .delete_whitespace_word_left => .delete_whitespace_word_left,
-        .delete_word_right => .delete_word_right,
-        .delete_to_line_start => .delete_to_line_start,
-        .delete_to_line_end => .delete_to_line_end,
-        else => null,
     };
 }
 
@@ -200,7 +190,7 @@ fn questionActionFromShortcut(
         else => {},
     }
     if (!freeform_selected) return null;
-    const edit = questionFreeformActionFromShortcut(action) orelse return null;
+    const edit = draftEditActionFromShortcut(question_prompt.FreeformAction, action) orelse return null;
     return .{ .edit_freeform = edit };
 }
 
@@ -245,21 +235,26 @@ fn withQuestionInput(
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
             .approval_action = raw.approval_action,
-            .question_action = questionActionFromRawByte(
+            .question_action = if (raw.from_control_string_replay) null else questionActionFromRawByte(
                 raw.byte,
                 freeform_selected,
             ),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
             .composer_shortcut = decoded.composer_shortcut,
             .approval_focused_edit = decoded.approval_focused_edit,
-            .question_action = questionActionFromDecoded(
-                decoded.action,
-                decoded.composer_shortcut,
-                freeform_selected,
-            ),
+            .question_action = if (decoded.from_control_string_replay)
+                null
+            else
+                questionActionFromDecoded(
+                    decoded.action,
+                    decoded.composer_shortcut,
+                    freeform_selected,
+                ),
             .cancel_pending = decoded.cancel_pending,
+            .from_control_string_replay = decoded.from_control_string_replay,
         } },
         .paste_byte => event,
     };
@@ -275,6 +270,10 @@ test "question bytes translate to typed prompt actions" {
         question_prompt.Action.submit,
         questionActionFromByte('\r', false).?,
     );
+    // Only Enter submits: Ctrl+J (raw 0x0a, and Kitty's, which arrives as
+    // the same byte) is no Enter, so it answers nothing.
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', false));
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', true));
     try std.testing.expectEqual(
         question_prompt.Action.next_entry,
         questionActionFromByte('\t', false).?,
@@ -384,6 +383,8 @@ test "terminal reply ownership precedes active paste transport" {
 test "approval bytes translate to typed decision actions" {
     try std.testing.expectEqual(approval_decision.Action.deny, approvalActionFromByte(3).?);
     try std.testing.expectEqual(approval_decision.Action.submit, approvalActionFromByte('\r').?);
+    // Ctrl+J is no Enter, so it decides nothing.
+    try std.testing.expectEqual(@as(?approval_decision.Action, null), approvalActionFromByte('\n'));
     try std.testing.expectEqual(approval_decision.Action.tab, approvalActionFromByte('\t').?);
     try std.testing.expectEqual(approval_decision.Action.backspace, approvalActionFromByte(0x7F).?);
     try std.testing.expectEqual(
@@ -437,7 +438,6 @@ test "backspace and forward delete remove input selection first" {
     try std.testing.expect(backward.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abf", backward.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), backward.edit_state.cursor);
@@ -450,7 +450,6 @@ test "backspace and forward delete remove input selection first" {
     try std.testing.expect(forward.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abf", forward.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), forward.edit_state.cursor);
@@ -483,7 +482,6 @@ test "word and line deletion families remove forward and reverse selections firs
                 .word_left => runtime.deletionState(null).delete(
                     alloc,
                     .word_left,
-                    .clear,
                 ),
                 .whitespace_word_left => try runtime.killRingState(null).delete(
                     alloc,
@@ -492,7 +490,6 @@ test "word and line deletion families remove forward and reverse selections firs
                 .word_right => runtime.deletionState(null).delete(
                     alloc,
                     .word_right,
-                    .clear,
                 ),
                 .line_start => try runtime.killRingState(null).delete(alloc, .line_start),
                 .line_end => try runtime.killRingState(null).delete(alloc, .line_end),
@@ -522,7 +519,6 @@ test "history allocation failure preserves deletion and replacement edits" {
     try std.testing.expect(runtime.deletionState(null).delete(
         delete_failing.allocator(),
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("b", runtime.edit_state.input.items);
 
@@ -568,8 +564,8 @@ test "text edits undo and redo without snapshotting structured state" {
     var runtime: InputRuntime = .{};
     defer runtime.deinit(alloc);
 
-    try runtime.insertionState().insertByte(alloc, 'a', .clear);
-    try runtime.insertionState().insertByte(alloc, 'b', .clear);
+    try runtime.insertionState().insertSlice(alloc, "a");
+    try runtime.insertionState().insertSlice(alloc, "b");
     try std.testing.expect(try runtime.undoState().undo(alloc));
     try std.testing.expectEqualStrings("a", runtime.edit_state.input.items);
     try std.testing.expect(try runtime.undoState().redo(alloc));
@@ -582,30 +578,378 @@ test "text edits undo and redo without snapshotting structured state" {
     try std.testing.expectEqualStrings("ab", runtime.edit_state.input.items);
 }
 
-pub const DeferredSessionInput = union(enum) {
+const DeferredSessionInput = union(enum) {
     byte: u8,
     delivery_epoch,
 };
 
+const PendingClipboardTextTarget = struct {
+    owner: paste_framing.Owner,
+    buffer_limit: usize,
+    max_input_len: usize,
+};
+
+pub const PendingClipboardRead = union(enum) {
+    none,
+    ctrl_v_image,
+    paste_event_image,
+    paste_event_text: PendingClipboardTextTarget,
+};
+
+const ComposerCprDrain = struct {
+    pub const max_bytes = 16;
+
+    const Replay = struct {
+        storage: [max_bytes]u8 = undefined,
+        len: u8 = 0,
+
+        pub fn slice(self: *const Replay) []const u8 {
+            return self.storage[0..self.len];
+        }
+    };
+
+    const FeedResult = union(enum) {
+        pass,
+        pending,
+        consumed,
+        replay: Replay,
+    };
+
+    const State = enum {
+        expect_bracket,
+        after_bracket,
+        row_digits_first,
+        row_digits,
+        col_digits_first,
+        col_digits,
+    };
+
+    active: bool = false,
+    deadline_ms: i64 = 0,
+    buf: [max_bytes]u8 = undefined,
+    len: u8 = 0,
+    state: State = .expect_bracket,
+    digits: u8 = 0,
+
+    pub fn arm(self: *ComposerCprDrain, now_ms: i64) void {
+        self.* = .{
+            .active = true,
+            .deadline_ms = io_mod.addMillis(now_ms, cursor_probe.native_clear_idle_timeout_ms),
+        };
+    }
+
+    pub fn clear(self: *ComposerCprDrain) void {
+        self.* = .{};
+    }
+
+    fn hasBufferedBytes(self: *const ComposerCprDrain) bool {
+        return self.active and self.len > 0;
+    }
+
+    fn flushDue(self: *const ComposerCprDrain, now_ms: i64) bool {
+        return self.active and now_ms >= self.deadline_ms;
+    }
+
+    pub fn flushExpired(self: *ComposerCprDrain, now_ms: i64) ?Replay {
+        if (!self.flushDue(now_ms)) return null;
+        if (self.len == 0) {
+            self.clear();
+            return null;
+        }
+        const out = self.takeReplay();
+        self.clear();
+        return out;
+    }
+
+    /// Absorbs ONLY a complete orphaned CPR tail starting with `[` (`[row;colR`
+    /// or `[?row;colR`) within the <= 400 ms post-cancel window (`RULES.md`
+    /// D9, RULES S1). Any byte that does not continue that exact grammar (such as
+    /// a bare digit `3`, a letter, or Enter) ends the drain immediately and
+    /// replays any held prefix so real user typing is never swallowed.
+    pub fn feed(self: *ComposerCprDrain, byte: u8, now_ms: i64) FeedResult {
+        if (!self.active) return .pass;
+        if (now_ms >= self.deadline_ms) {
+            if (self.len > 0) {
+                const out = self.takeReplay();
+                self.clear();
+                return .{ .replay = out };
+            }
+            self.clear();
+            return .pass;
+        }
+
+        switch (self.state) {
+            .expect_bracket => {
+                if (byte == '[') {
+                    self.push(byte);
+                    self.state = .after_bracket;
+                    return .pending;
+                }
+                self.clear();
+                return .pass;
+            },
+            .after_bracket => {
+                if (byte == '?') {
+                    self.push(byte);
+                    self.state = .row_digits_first;
+                    return .pending;
+                }
+                if (byte >= '0' and byte <= '9') {
+                    self.push(byte);
+                    self.state = .row_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .row_digits_first => {
+                if (byte >= '0' and byte <= '9') {
+                    self.push(byte);
+                    self.state = .row_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .row_digits => {
+                if (byte >= '0' and byte <= '9' and self.digits < 5 and self.len < max_bytes) {
+                    self.push(byte);
+                    self.digits += 1;
+                    return .pending;
+                }
+                if (byte == ';' and self.len < max_bytes) {
+                    self.push(byte);
+                    self.state = .col_digits_first;
+                    self.digits = 0;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .col_digits_first => {
+                if (byte >= '0' and byte <= '9' and self.len < max_bytes) {
+                    self.push(byte);
+                    self.state = .col_digits;
+                    self.digits = 1;
+                    return .pending;
+                }
+                return self.abortAndReplay();
+            },
+            .col_digits => {
+                if (byte >= '0' and byte <= '9' and self.digits < 5 and self.len < max_bytes) {
+                    self.push(byte);
+                    self.digits += 1;
+                    return .pending;
+                }
+                if (byte == 'R') {
+                    self.clear();
+                    return .consumed;
+                }
+                return self.abortAndReplay();
+            },
+        }
+    }
+
+    fn push(self: *ComposerCprDrain, byte: u8) void {
+        std.debug.assert(self.len < max_bytes);
+        self.buf[self.len] = byte;
+        self.len += 1;
+    }
+
+    fn takeReplay(self: *const ComposerCprDrain) Replay {
+        var out = Replay{};
+        @memcpy(out.storage[0..self.len], self.buf[0..self.len]);
+        out.len = self.len;
+        return out;
+    }
+
+    fn abortAndReplay(self: *ComposerCprDrain) FeedResult {
+        const out = self.takeReplay();
+        self.clear();
+        return .{ .replay = out };
+    }
+};
+
 pub const Runtime = struct {
     terminal_cursor_probe: cursor_probe.Parser = .{},
+    /// The launch cursor answer, and the bytes read at launch that were not
+    /// part of it (`launch_cursor.zig`).
+    terminal_launch_cursor: launch_cursor.LaunchCursor = .{},
+    /// Strips late/unsolicited terminal protocol replies arriving mid-paste.
+    paste_reply_filter: owed_replies.PasteReplyFilter = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
     /// When fx next turns bracketed paste (DEC mode 2004) on again. Without
     /// it, the terminal sends a paste as typed keys, and each line break in
     /// the paste presses Enter.
     bracketed_paste_rearm: mode_rearm.Schedule = .{},
+    /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
+    /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
+    paste_events_enabled: bool = true,
+    /// Temporary suppression of DEC mode 5522 committed to the terminal while a
+    /// decision or auth surface is visible (RULES S1, RULES A4).
+    paste_events_suppressed_for_decision: bool = false,
+    /// Desired DEC mode 5522 suppression state for the next committed frame.
+    decision_paste_events_desired_suppressed: bool = false,
+    /// True while the footer shows the orphan control-string recovery hint on a
+    /// decision or auth surface so bytes are never dropped silently (RULES D9).
+    orphan_discard_hint_shown: bool = false,
+    /// True once the currently visible decision/auth surface has committed its
+    /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
+    decision_cpr_fence_committed: bool = false,
+    /// True after a CPR byte was dropped by the active CPR drain fence on a
+    /// decision/auth surface; cleared on arrow key, DA1 fence completion, or
+    /// surface close (`RULES.md` D9, RULES S1).
+    cpr_fence_hint_active: bool = false,
+    /// Sticky dropped-input guard set when a decision surface discards a byte
+    /// via orphan CSI, abrupt orphan control string (`BEL`/`CAN`/`SUB`), bare
+    /// C1, or non-fence replay give-back (`RULES.md` D9, RULES S1). Blocks
+    /// affirmative submissions and displays the recovery hint; cleared ONLY on
+    /// explicit trusted arrow navigation or decision-surface closure, never on
+    /// DA1 response-fence completion or orphan exit.
+    decision_dropped_input_guard: bool = false,
+    /// Transient affirmative guard while an expected OSC 11 reply is actively
+    /// holding bytes on a focused decision/auth surface. Clears cleanly if a
+    /// complete, uncorrupted equal-channel OSC 11 reply finishes with zero
+    /// blocked user actions; promotes permanently to `decision_dropped_input_guard`
+    /// if any affirmative submit is blocked or the reply stalls/corrupts.
+    osc11_active_decision_guard: bool = false,
+    /// Bounded exact-grammar (`[row;colR`) composer drain armed after an
+    /// untrusted `Esc` cancels a decision surface while a probe/fence reply is
+    /// outstanding (`RULES.md` D9, RULES S1).
+    composer_cpr_drain: ComposerCprDrain = .{},
+    /// Set once the terminal has sent a paste-event listing, which proves it
+    /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
+    /// for an image only after this is set.
+    paste_events_seen: bool = false,
+    /// Origin and target of the open OSC 5522 read, owned with the reader.
+    pending_clipboard_read: PendingClipboardRead = .none,
+    /// How many key fields had opened when fx asked for the open read, so
+    /// its reply can learn that one opened since
+    /// (`provider_picker_runtime.Runtime.lateComposerWrite`).
+    pending_clipboard_key_entries: u32 = 0,
+    /// Reads a clipboard image from the terminal when fx cannot read the
+    /// clipboard itself, such as over SSH.
+    terminal_clipboard_reader: clipboard_protocol.Reader = .{},
     deferred_terminal_input_source: ?DeferredTerminalInputSource = null,
     deferred_session_input: std.ArrayList(DeferredSessionInput) = .empty,
     deferred_session_input_index: usize = 0,
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
+    /// Set while dispatching bytes released from an expected-reply hold
+    /// (`cursor_probe`, `theme_monitor`) so `decodeTerminalByte` /
+    /// `decodeReplayedTerminalByte` mark `context.from_reply_hold = true`
+    /// and released bytes can never authorize a decision or auth surface
+    /// (`RULES.md` A4, RULES S1).
+    reply_hold_replay_active: bool = false,
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
+    /// One-shot flag set when a quiet escape timeout flushes a user action
+    /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
+    /// frame immediately (`0 ms`) instead of sleeping another `active_ms` tick.
+    quiet_input_frame_due: bool = false,
+
+    pub fn initInto(self: *Runtime) void {
+        const runtime_info = @typeInfo(Runtime).@"struct";
+        inline for (runtime_info.field_names, runtime_info.field_types, runtime_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "terminal_launch_cursor")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.terminal_launch_cursor.initInto();
+    }
+
+    /// True while the terminal has shown paste-event support and fx has not
+    /// turned paste events off after a denial.
+    pub fn pasteEventsProven(self: *const Runtime) bool {
+        return self.paste_events_seen and self.paste_events_enabled;
+    }
+
+    /// True when DEC mode 5522 should currently be active on the terminal:
+    /// enabled for the session and not suppressed for a visible decision/auth
+    /// surface (RULES A4).
+    pub fn pasteEventsActiveOnTerminal(self: *const Runtime) bool {
+        return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
+    }
+
+    pub fn cursorProbePendingSinceFence(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.hasUnfencedCursorProbes(self.terminal_cursor_probe.probes_started);
+    }
+
+    pub fn syncAfterResponseFence(self: *Runtime) void {
+        if (!self.terminal_theme_monitor.cprFencePending()) {
+            self.cpr_fence_hint_active = false;
+            if (!self.terminal_theme_monitor.composerCprDrainPending()) {
+                self.composer_cpr_drain.clear();
+                self.terminal_action_decoder.late_marker.origin_untrusted = false;
+            }
+        }
+    }
+
+    /// Computes the frame-attached DEC mode 5522 / DA1 decision-fence
+    /// transition needed to reconcile the terminal's committed state with the
+    /// desired decision/auth suppression state (RULES A4, RULES S1).
+    pub fn pendingPasteEventsTransition(
+        self: *const Runtime,
+        tmux: ?[]const u8,
+    ) ui_terminal.PasteEventsTransition {
+        if (comptime builtin.target.os.tag == .wasi) return .none;
+        if (tmux == null and self.paste_events_enabled) {
+            if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
+                return .disable;
+            }
+            if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
+                return .enable;
+            }
+            return .none;
+        }
+        // Under tmux or when DEC mode 5522 is not enabled, attach a lightweight
+        // standalone DA1 (`CSI c`) CPR drain fence to the decision surface's
+        // first frame whenever a cursor probe was issued (`RULES.md` S1).
+        if (self.decision_paste_events_desired_suppressed and
+            !self.decision_cpr_fence_committed and
+            self.cursorProbePendingSinceFence())
+        {
+            return .fence_only;
+        }
+        return .none;
+    }
+
+    /// Records that the frame carrying `transition` committed on the wire.
+    pub fn commitPasteEventsTransition(
+        self: *Runtime,
+        transition: ui_terminal.PasteEventsTransition,
+    ) void {
+        switch (transition) {
+            .none => {},
+            .disable => {
+                self.paste_events_suppressed_for_decision = true;
+                self.decision_cpr_fence_committed = true;
+                const probes = self.terminal_cursor_probe.probes_started;
+                const needs_cpr_fence = self.cursorProbePendingSinceFence();
+                self.terminal_theme_monitor.beginDecisionFenceWithProbes(probes);
+                if (needs_cpr_fence) {
+                    self.terminal_theme_monitor.armCprFenceAtCurrentDa1();
+                }
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
+            },
+            .fence_only => {
+                self.decision_cpr_fence_committed = true;
+                self.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(self.terminal_cursor_probe.probes_started);
+            },
+            .enable => {
+                self.paste_events_suppressed_for_decision = false;
+                self.decision_cpr_fence_committed = false;
+                self.cpr_fence_hint_active = false;
+                self.decision_dropped_input_guard = false;
+                self.terminal_theme_monitor.clearDecisionFence();
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
+            },
+        }
+    }
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         const dropped = self.discardDeferredSessionInput();
         if (dropped > 0) debug_trace.logf("input", "deferred session input dropped bytes={d} reason=shutdown", .{dropped});
         self.deferred_session_input.deinit(alloc);
-        self.native_clear_probe.deinit(alloc);
+        self.terminal_clipboard_reader.deinit(alloc);
+        self.terminal_theme_monitor.deinit();
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {
@@ -663,14 +1007,25 @@ pub const Runtime = struct {
         self.terminal_action_decoder.reset();
     }
 
+    pub fn forgetPendingEscapeCancel(self: *Runtime) void {
+        self.terminal_action_decoder.forgetPendingCancel();
+    }
+
     pub fn hasPendingTerminalAction(self: *const Runtime) bool {
         return self.terminal_action_decoder.hasPending();
+    }
+
+    /// Whether the unfinished sequence is the start of a bracketed paste's
+    /// start marker.
+    pub fn pendingTerminalActionMayStartPaste(self: *const Runtime) bool {
+        return self.terminal_action_decoder.pendingMayStartPaste();
     }
 
     pub fn hasPendingTerminalInput(self: *const Runtime) bool {
         return self.hasPendingTerminalAction() or
             self.terminal_theme_monitor.hasPendingInput() or
-            self.terminal_cursor_probe.hasPendingInput();
+            self.terminal_cursor_probe.hasPendingInput() or
+            self.terminal_launch_cursor.hasPendingCandidate();
     }
 
     pub fn decodeTerminalByte(
@@ -679,28 +1034,170 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, context), context);
+        var effective_context = context;
+        if (self.reply_hold_replay_active) effective_context.from_reply_hold = true;
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.feed(byte, effective_context),
+            effective_context,
+        );
     }
 
     /// Decodes a byte that core replays after routing a `remapped_byte`. It takes
     /// the same approval and question enrichment as `decodeTerminalByte`, and it
     /// names no chord, because the report that produced the byte already did.
+    /// Callers pass each replayed byte's own `context.from_reply_hold` bit so
+    /// per-byte provenance is preserved without tainting earlier trusted bytes.
     pub fn decodeReplayedTerminalByte(
         self: *Runtime,
         byte: u8,
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.feedReplay(byte, context),
+            context,
+        );
     }
 
-    pub fn flushTerminalAction(
+    pub fn nextTerminalActionWakeMs(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) ?i32 {
+        const decoder_wake = self.terminal_action_decoder.nextFlushWakeMsWithPolicy(
+            now_ms,
+            timeout_ms,
+            paste_marker_no_idle_timeout,
+        );
+        const theme_wake = self.terminal_theme_monitor.nextInputWakeMs(now_ms);
+        var wake: ?i32 = if (decoder_wake) |dw|
+            if (theme_wake) |tw| @min(dw, tw) else dw
+        else
+            theme_wake;
+        if (self.composer_cpr_drain.hasBufferedBytes()) {
+            const drain_remaining = @max(@as(i64, 0), self.composer_cpr_drain.deadline_ms - now_ms);
+            const drain_wake: i32 = @intCast(@min(drain_remaining, std.math.maxInt(i32)));
+            wake = if (wake) |w| @min(w, drain_wake) else drain_wake;
+        }
+        return wake;
+    }
+
+    pub fn terminalActionFlushDue(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) bool {
+        return self.terminal_action_decoder.flushDueWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+    }
+
+    pub fn clearPasteMarkerNoIdleTimeout(self: *Runtime) void {
+        self.terminal_action_decoder.clearPasteMarkerNoIdleTimeout();
+    }
+
+    pub fn noteQuietInputFlushed(self: *Runtime) void {
+        self.quiet_input_frame_due = true;
+    }
+
+    pub fn takeQuietInputFrameDue(self: *Runtime) bool {
+        const due = self.quiet_input_frame_due;
+        self.quiet_input_frame_due = false;
+        return due;
+    }
+
+    pub fn flushTerminalActionWithOrphanCsi(
         self: *Runtime,
         now_ms: i64,
         timeout_ms: i64,
         paste_active: bool,
+        enter_orphan_control_string: bool,
+        enter_orphan_csi: bool,
+        cpr_fence_active: bool,
+        paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
-        return self.terminal_action_decoder.flush(now_ms, timeout_ms, paste_active);
+        return self.terminal_action_decoder.flushWithOrphans(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan_control_string,
+            enter_orphan_csi,
+            cpr_fence_active,
+            paste_marker_no_idle_timeout,
+        );
+    }
+
+    /// Whether fx has an outstanding terminal query whose reply arrives as a
+    /// control string (an active OSC 11 background query or OSC 5522 clipboard
+    /// read). When false, unclosed control strings settle at read end with no
+    /// hold so Alt+introducer typing has zero added latency.
+    pub fn expectsControlStringReply(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.expectsControlStringReply() or
+            self.terminal_clipboard_reader.pending();
+    }
+
+    pub fn enterOrphanForIntroducer(self: *Runtime, allow_bel: bool, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanForIntroducer(allow_bel, now_ms);
+    }
+
+    pub fn enterOrphanIfInControlString(self: *Runtime, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanIfInControlString(now_ms);
+    }
+
+    /// One-line recovery hints shown on a decision or auth surface so input is
+    /// never dropped silently (`RULES.md` A4, RULES D9). Distinguishes active
+    /// orphan terminal-sequence discard from the sticky dropped-input guard so
+    /// the footer does not blame "terminal data" when a user key was ignored
+    /// while terminal input was settling.
+    const orphan_control_string_hint = "Ignoring terminal data. Press an arrow key to continue.";
+    const dropped_input_guard_hint = "Input ignored while settling. Press an arrow key to continue.";
+
+    pub fn orphanDiscardHintText(self: *const Runtime) []const u8 {
+        if (self.terminal_action_decoder.orphanDiscardHintActive()) return orphan_control_string_hint;
+        if (self.cpr_fence_hint_active or self.decision_dropped_input_guard) return dropped_input_guard_hint;
+        return "";
+    }
+
+    pub fn clearOrphanControlString(self: *Runtime, reason: []const u8) bool {
+        return self.terminal_action_decoder.clearOrphanControlString(reason);
+    }
+
+    pub fn orphanDiscardHintActive(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.cpr_fence_hint_active or
+            self.decision_dropped_input_guard;
+    }
+
+    /// Sticky affirmative-submission gate for decision surfaces (`RULES.md`
+    /// S1). Intentionally excludes the DA1-clearable `cpr_fence_hint_active`:
+    /// any dropped byte on a decision surface (CPR fence, orphan CSI, abrupt
+    /// orphan control string, bare C1, or replay give-back) latches
+    /// `decision_dropped_input_guard`, which clears ONLY on explicit trusted
+    /// arrow navigation or decision-surface closure. Also blocks affirmative
+    /// submission while an expected OSC 11 reply is actively holding bytes
+    /// (`osc11_active_decision_guard`).
+    pub fn decisionAffirmativeInputBlocked(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive() or
+            self.decision_dropped_input_guard or
+            self.osc11_active_decision_guard;
+    }
+
+    pub fn flushPendingControlString(
+        self: *Runtime,
+        now_ms: i64,
+        question_freeform_selected: bool,
+        enter_orphan_control_string: bool,
+    ) input_action.TerminalInputIngress {
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.flushPendingControlString(now_ms, enter_orphan_control_string),
+            .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .question_freeform_selected = question_freeform_selected,
+                .orphan_control_string = enter_orphan_control_string,
+            },
+        );
     }
 
     pub fn takeDeferredTerminalInputByte(self: *Runtime) ?u8 {
@@ -709,7 +1206,34 @@ pub const Runtime = struct {
             self.deferred_terminal_input_source = .cursor_probe;
             return byte;
         }
+        // A byte held from a launch read always arrived before any partial
+        // candidate still sitting in the launch probe; drain it first so wire
+        // order (including split bracketed-paste markers) is never inverted.
+        if (self.terminal_launch_cursor.takeHeldByte()) |byte| return byte;
+        if (self.terminal_launch_cursor.takeDeferredEventLoopByte()) |byte| {
+            self.deferred_terminal_input_source = .launch_cursor;
+            return byte;
+        }
         return null;
+    }
+
+    /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
+    /// launch byte that ended a delivery, once: the input loop then settles
+    /// that delivery before the next byte, as after a read.
+    pub fn takeLaunchDeliveryEnd(self: *Runtime) bool {
+        return self.terminal_launch_cursor.takeDeliveryEnd();
+    }
+
+    /// The input loop settled a delivery. Once it read every byte held at
+    /// launch, the delivery that a full launch hold left open is over, so no
+    /// reply that the terminal owed fx's launch queries can follow a paste's
+    /// end in it any more (`owed_replies.zig`).
+    pub fn noteDeliverySettled(self: *Runtime) void {
+        if (self.terminal_launch_cursor.heldBytes().len == 0) self.terminal_launch_cursor.owed.end();
+        self.terminal_theme_monitor.noteDeliveryEnd();
+        self.terminal_launch_cursor.noteDeliveryEnd();
+        self.terminal_cursor_probe.noteDeliveryEnd();
+        self.terminal_action_decoder.noteDeliveryEnd();
     }
 
     pub fn takeDeferredThemeMonitorByte(self: *Runtime) ?u8 {
@@ -732,6 +1256,10 @@ pub const Runtime = struct {
             .cursor_probe => blk: {
                 std.debug.assert(self.terminal_cursor_probe.consumeDeferredInputDispatch());
                 break :blk .cursor_probe;
+            },
+            .launch_cursor => blk: {
+                std.debug.assert(self.terminal_launch_cursor.consumeDeferredEventLoopDispatch());
+                break :blk .launch_cursor;
             },
         };
     }
@@ -786,6 +1314,24 @@ test "replayed bytes keep live enrichment and event, and name no chord" {
     try std.testing.expectEqualDeep(direct.event, replayed.event);
     try std.testing.expect(direct.chord != null);
     try std.testing.expect(replayed.chord == null);
+}
+
+test "the replies the terminal owed fx's launch queries end with the first delivery settled after the held bytes" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    const launch = &runtime.terminal_launch_cursor;
+    launch.noteAsked(0);
+    launch.feed('k');
+    launch.giveUp(.hold_full);
+    launch.continuesInTerminal();
+    // A delivery that settles while a held byte waits is not the one the hold left open.
+    runtime.noteDeliverySettled();
+    try std.testing.expect(launch.owed.answer);
+    try std.testing.expectEqual(@as(?u8, 'k'), runtime.takeDeferredTerminalInputByte());
+    try std.testing.expect(!runtime.takeLaunchDeliveryEnd());
+    try std.testing.expect(launch.owed.answer);
+    runtime.noteDeliverySettled();
+    try std.testing.expect(!launch.owed.any());
 }
 
 test "deferred session input preserves delivery epochs and enforces a byte limit" {
@@ -944,86 +1490,71 @@ fn primeComposerHistoryDraftForTest(
     try navigateComposerHistoryForTest(runtime, alloc, -1);
 }
 
-pub const MouseReportDiscardResult = escape_parser.MouseReportDiscardResult;
-pub const isLegacyX10PayloadStage = escape_parser.isLegacyX10PayloadStage;
-pub const isMouseReportPayloadStage = escape_parser.isMouseReportPayloadStage;
-pub const isMouseReportDiscardStage = escape_parser.isMouseReportDiscardStage;
-pub const isControlSequenceDiscardStage = escape_parser.isControlSequenceDiscardStage;
-pub const beginMouseReportDiscard = escape_parser.beginMouseReportDiscard;
-pub const consumeMouseReportDiscardByte = escape_parser.consumeMouseReportDiscardByte;
-pub const consumeInputEscapeByte = escape_parser.consumeInputEscapeByte;
-pub const consumeInputEscapeByteWithMouse = escape_parser.consumeInputEscapeByteWithMouse;
-pub const controlByteFeatureAction = escape_parser.controlByteFeatureAction;
-
-test "model picker flow stores pending model and selections" {
-    var runtime = InputRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 4, true, false, .effort);
-
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 4), runtime.picker.selectedModelPickerEffortIndex());
-    try std.testing.expect(runtime.picker.selectedModelPickerFast());
+fn consumeInputEscapeByte(stage: *u8, param: *u16, param2: *u16, byte: u8) ?InputEscapeAction {
+    if (comptime !builtin.is_test) @compileError("consumeInputEscapeByte is test-only");
+    var mouse = MouseInput{};
+    var chord: ?@import("../../core/shortcuts/shortcuts.zig").Chord = null;
+    return escape_parser.consumeKeyReport(stage, param, param2, &mouse, byte, &chord);
 }
 
-test "model picker flow accepts aliased pending model slice" {
+test "an edit keeps the model picker highlights until the text is no longer the command" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "anthropic/claude-opus-4.6", 2, false, false, .effort);
-    const aliased_model = runtime.picker.model_picker_pending_model.items;
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, aliased_model, 3, true, false, .fast);
-
-    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", runtime.picker.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.selectedModelPickerEffortIndex());
-    try std.testing.expect(runtime.picker.selectedModelPickerFast());
-}
-
-test "editing input clears model picker flow" {
-    var runtime = InputRuntime{};
-    defer runtime.deinit(std.testing.allocator);
-
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 3, false, false, .fast);
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'x', .clear);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "x");
+    try std.testing.expect(runtime.picker.draft.effort_highlight != null);
+    try std.testing.expect(runtime.picker.draft.speed_highlight != null);
 
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, runtime.picker.model_picker_stage);
-    try std.testing.expect(!runtime.picker.hasPendingModelPickerSelection());
+    _ = runtime.edit_state.setCursor(0);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "x");
+    try std.testing.expect(runtime.picker.draft.effort_highlight == null);
+    try std.testing.expect(runtime.picker.draft.speed_highlight == null);
 }
 
-test "preserving picker edit keeps effort flow" {
+/// The column of the `/model` command in `runtime`, for a catalog that names
+/// every model and level, so only the words decide.
+fn modelPlaceForTest(runtime: *const InputRuntime) picker_columns.ModelPlace {
+    const command = runtime.picker.activeModelCommand(&runtime.edit_state).?;
+    var words: [picker_columns.model_word_count]picker_columns.Word = undefined;
+    const count = picker_columns.leadingWords(runtime.edit_state.input.items, command.args_start, &words);
+    return picker_columns.modelPlace(command.args_start, words[0..count], .{
+        .model_known = true,
+        .has_effort = true,
+        .has_speed = true,
+        .effort_known = true,
+    });
+}
+
+test "typing after a picked model stays in the effort column" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model openai/gpt-5 ");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "openai/gpt-5", 2, false, false, .effort);
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'h', .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "h");
 
-    const query = runtime.picker.activeModelPickerQuery(&runtime.edit_state).?;
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, query.stage);
-    try std.testing.expectEqualStrings("h", query.query);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
+    const place = modelPlaceForTest(&runtime);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, place.stage);
+    try std.testing.expectEqualStrings("h", runtime.edit_state.input.items[place.query_start..]);
 }
 
-test "active model picker query tracks fast token start" {
+test "model picker speed column starts after the picked level" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model anthropic/claude-opus-4.6 high f");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    try runtime.picker.beginModelPickerFlow(std.testing.allocator, "anthropic/claude-opus-4.6", 3, true, false, .fast);
 
-    const query = runtime.picker.activeModelPickerQuery(&runtime.edit_state).?;
-    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, query.stage);
-    try std.testing.expectEqualStrings("f", query.query);
-    try std.testing.expectEqual("/model anthropic/claude-opus-4.6 high ".len, query.token_start);
+    const place = modelPlaceForTest(&runtime);
+    try std.testing.expectEqual(picker_state.ModelPickerStage.fast, place.stage);
+    try std.testing.expectEqualStrings("f", runtime.edit_state.input.items[place.query_start..]);
+    try std.testing.expectEqual("/model anthropic/claude-opus-4.6 high ".len, place.query_start);
 }
 
 test "bare model command at cursor is detected before submission" {
@@ -1057,7 +1588,7 @@ test "model command with trailing picker space is not bare" {
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
     try std.testing.expect(!picker_state.isBareModelCommandAtCursor(&runtime.edit_state));
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) != null);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
     try std.testing.expect(runtime.picker.isModelShapedInput(&runtime.edit_state));
 }
 
@@ -1199,7 +1730,7 @@ test "active file picker query defers to model picker when active" {
     try runtime.edit_state.input.appendSlice(std.testing.allocator, "/model @foo");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
 
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) != null);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
     try std.testing.expectEqual(@as(?picker_state.FilePickerQuery, null), runtime.picker.activeFilePickerQuery(&runtime.edit_state));
 }
 
@@ -1234,12 +1765,40 @@ test "active inline skill query accepts root empty and embedded tokens" {
     defer terminated.deinit(std.testing.allocator);
     try terminated.textReplacementState().replace(std.testing.allocator, "explain $man ");
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), terminated.picker.activeInlineSkillQuery(&terminated.edit_state));
+}
 
-    var mid_cursor = InputRuntime{};
-    defer mid_cursor.deinit(std.testing.allocator);
-    try mid_cursor.textReplacementState().replace(std.testing.allocator, "explain $managed later");
-    mid_cursor.edit_state.cursor = "explain $man".len;
-    try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), mid_cursor.picker.activeInlineSkillQuery(&mid_cursor.edit_state));
+test "active inline skill query reads the $ word at the cursor, as the @ query does" {
+    const Case = struct { text: []const u8, cursor: usize, query: []const u8, dollar_offset: usize };
+    const cases = [_]Case{
+        .{ .text = "$z fix this", .cursor = "$z".len, .query = "z", .dollar_offset = 0 },
+        .{ .text = "$ fix this", .cursor = "$".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "explain $managed later", .cursor = "explain $man".len, .query = "man", .dollar_offset = "explain ".len },
+        .{ .text = "a $one b $two", .cursor = "a $one".len, .query = "one", .dollar_offset = "a ".len },
+    };
+    for (cases) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        const query = runtime.picker.activeInlineSkillQuery(&runtime.edit_state) orelse return error.TestExpectedSkillQuery;
+        try std.testing.expectEqualStrings(case.query, query.query);
+        try std.testing.expectEqual(case.dollar_offset, query.dollar_offset);
+        try std.testing.expectEqual(picker_state.InlinePickerKind.skill, runtime.picker.inlinePickerTriggerKind(&runtime.edit_state).?);
+    }
+
+    // The cursor after the word's space, or before its `$`, is not in it.
+    const outside = [_]Case{
+        .{ .text = "$zig fix", .cursor = "$zig ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "fix $zig", .cursor = "fix ".len, .query = "", .dollar_offset = 0 },
+        .{ .text = "@src/$x later", .cursor = "@src/$x".len, .query = "", .dollar_offset = 0 },
+    };
+    for (outside) |case| {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(std.testing.allocator);
+        try runtime.textReplacementState().replace(std.testing.allocator, case.text);
+        runtime.edit_state.cursor = case.cursor;
+        try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
+    }
 }
 
 test "active inline slash query recognizes a later whitespace-delimited prefix" {
@@ -1284,18 +1843,18 @@ test "active inline slash query preserves leading menu and rejects incomplete to
     try std.testing.expectEqual(@as(?picker_state.InlineSlashQuery, null), mid_cursor.picker.activeInlineSlashQuery(&mid_cursor.edit_state));
 }
 
-test "inline skill dismissal persists for its token episode and resets after whitespace" {
+test "an inline skill list that Esc hid shows again on the next edit of its word" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
     try runtime.textReplacementState().replace(std.testing.allocator, "explain $man");
 
-    runtime.picker.dismissInlinePicker(.skill);
-    try runtime.insertionState().insertByte(std.testing.allocator, 'a', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.skill));
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .skill);
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
     try std.testing.expectEqual(@as(?picker_state.InlineSkillQuery, null), runtime.picker.activeInlineSkillQuery(&runtime.edit_state));
 
-    try runtime.insertionState().insertByte(std.testing.allocator, ' ', .clear);
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.skill));
+    try runtime.insertionState().insertSlice(std.testing.allocator, "a");
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("mana", runtime.picker.activeInlineSkillQuery(&runtime.edit_state).?.query);
 }
 
 test "filter completion labels matches query case-insensitively" {
@@ -1718,7 +2277,7 @@ test "prompt history restores the saved draft after editing a recalled entry" {
     try runtime.edit_state.input.appendSlice(alloc, "unsent draft");
 
     try navigateComposerHistoryForTest(&runtime, alloc, -1);
-    try runtime.insertionState().insertSlice(alloc, "_edited", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "_edited");
     try std.testing.expectEqualStrings("historical prompt_edited", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("unsent draft", runtime.composer_history.draftText().?);
@@ -2006,7 +2565,6 @@ test "backspace removes full utf8 rune from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         std.testing.allocator,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("a", runtime.edit_state.input.items);
 }
@@ -2017,25 +2575,24 @@ test "composer movement and deletion keep terminal characters atomic" {
     {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "Ae\u{301}B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "Ae\u{301}B");
         _ = moveHorizontalForTest(&runtime, .character_left);
         _ = moveHorizontalForTest(&runtime, .character_left);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
-        try runtime.insertionState().insertSlice(alloc, "X", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "X");
         try std.testing.expectEqualStrings("AXe\u{301}B", runtime.edit_state.input.items);
     }
 
     for ([_][]const u8{ "🇺🇸", "👍🏽", "👨‍👩‍👧‍👦" }) |character| {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "A", .preserve);
-        try runtime.insertionState().insertSlice(alloc, character, .preserve);
-        try runtime.insertionState().insertSlice(alloc, "B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "A");
+        try runtime.insertionState().insertSlice(alloc, character);
+        try runtime.insertionState().insertSlice(alloc, "B");
         _ = moveHorizontalForTest(&runtime, .character_left);
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_left,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
@@ -2044,12 +2601,11 @@ test "composer movement and deletion keep terminal characters atomic" {
     {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.insertionState().insertSlice(alloc, "A👨‍👩‍👧‍👦B", .preserve);
+        try runtime.insertionState().insertSlice(alloc, "A👨‍👩‍👧‍👦B");
         runtime.edit_state.cursor = 1;
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), runtime.edit_state.cursor);
@@ -2096,7 +2652,6 @@ test "backspace removes image placeholder atomically and frees its attachment" {
     try std.testing.expect(runtime.deletionState(&blocks).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("abcd", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), runtime.edit_state.cursor);
@@ -2142,7 +2697,6 @@ test "backspace image placeholder removal preserves sorted attachment ids" {
     try std.testing.expect(runtime.deletionState(&blocks).delete(
         alloc,
         .character_left,
-        .clear,
     ));
     try std.testing.expectEqual(@as(usize, 2), blocks.items.len);
     try std.testing.expect(image_attachments.imageAttachmentsSortedById(blocks.items));
@@ -2304,6 +2858,83 @@ test "input escape parser keeps keypad Enter, navigation, and Delete contracts" 
     try expectEscapeAction("[57416u", .ignore);
     try expectEscapeAction("[57425u", .ignore);
     try expectEscapeAction("[57427u", .ignore);
+}
+
+test "input escape parser ignores Caps Lock and Num Lock bits on tilde and navigation keys" {
+    // Delete (ESC[3;...~) with Caps Lock (64 -> 65), Num Lock (128 -> 129), and both (192 -> 193).
+    try expectEscapeAction("[3;65~", .delete_next);
+    try expectEscapeAction("[3;129~", .delete_next);
+    try expectEscapeAction("[3;193~", .delete_next);
+    try expectEscapeAction("[3;129:1~", .delete_next);
+    try expectEscapeAction("[3;129:2~", .delete_next);
+    try expectEscapeAction("[3;129:3~", .ignore);
+    try expectEscapeAction("[3;131~", .delete_word_right);
+    try expectEscapeAction("[3;133~", .delete_word_right);
+    try expectEscapeAction("[3;137~", .delete_to_line_end);
+    try expectEscapeAction("[3;2~", .ignore);
+    try expectEscapeAction("[3;130~", .ignore);
+
+    // PgUp / PgDn with lock bits and event types.
+    try expectEscapeAction("[5;65~", .page_up);
+    try expectEscapeAction("[5;129~", .page_up);
+    try expectEscapeAction("[5;193~", .page_up);
+    try expectEscapeAction("[5;129:1~", .page_up);
+    try expectEscapeAction("[5;129:3~", .ignore);
+    try expectEscapeAction("[57421;129u", .page_up);
+    try expectEscapeAction("[6;65~", .page_down);
+    try expectEscapeAction("[6;129~", .page_down);
+    try expectEscapeAction("[6;193~", .page_down);
+    try expectEscapeAction("[6;129:1~", .page_down);
+    try expectEscapeAction("[6;129:3~", .ignore);
+    try expectEscapeAction("[57422;129u", .page_down);
+    // Real modifiers still produce composer selection/movement shortcuts.
+    try expectEscapeAction("[5;2~", moveEscape(.page_up, true));
+    try expectEscapeAction("[5;130~", moveEscape(.page_up, true));
+    try expectEscapeAction("[6;2~", moveEscape(.page_down, true));
+
+    // Home / End across CSI, SS3, tilde, Kitty lock-bit, keypad, and event-type encodings.
+    const home_seqs = [_][]const u8{
+        "[H",        "OH",        "[1~",        "[7~",
+        "[1;1H",     "[1;65H",    "[1;129H",    "[1;193H",
+        "[1;1~",     "[1;65~",    "[1;129~",    "[1;193~",
+        "[7;1~",     "[7;65~",    "[7;129~",    "[7;193~",
+        "[1;129:1H", "[1;129:1~", "[57423;65u", "[57423;129u",
+    };
+    for (home_seqs) |seq| try expectEscapeAction(seq, .home);
+    try expectEscapeAction("[1;129:3H", .ignore);
+    try expectEscapeAction("[1;129:3~", .ignore);
+    try expectEscapeAction("[1;5~", moveEscape(.draft_start, false));
+
+    const end_seqs = [_][]const u8{
+        "[F",        "OF",        "[4~",        "[8~",
+        "[1;1F",     "[1;65F",    "[1;129F",    "[1;193F",
+        "[4;1~",     "[4;65~",    "[4;129~",    "[4;193~",
+        "[8;1~",     "[8;65~",    "[8;129~",    "[8;193~",
+        "[1;129:1F", "[4;129:1~", "[57424;65u", "[57424;129u",
+    };
+    for (end_seqs) |seq| try expectEscapeAction(seq, .end);
+    try expectEscapeAction("[1;129:3F", .ignore);
+    try expectEscapeAction("[4;129:3~", .ignore);
+    try expectEscapeAction("[4;5~", moveEscape(.draft_end, false));
+
+    // Up / Down with lock bits and event types.
+    try expectEscapeAction("[1;65A", .cursor_up);
+    try expectEscapeAction("[1;129A", .cursor_up);
+    try expectEscapeAction("[1;193A", .cursor_up);
+    try expectEscapeAction("[1;129:1A", .cursor_up);
+    try expectEscapeAction("[1;129:3A", .ignore);
+    try expectEscapeAction("[1;65B", .cursor_down);
+    try expectEscapeAction("[1;129B", .cursor_down);
+    try expectEscapeAction("[1;193B", .cursor_down);
+    try expectEscapeAction("[1;129:1B", .cursor_down);
+    try expectEscapeAction("[1;129:3B", .ignore);
+
+    // Ctrl+O with lock bits.
+    try expectEscapeAction("[111;69u", .toggle_full_transcript);
+    try expectEscapeAction("[111;133u", .toggle_full_transcript);
+    try expectEscapeAction("[111;197u", .toggle_full_transcript);
+    try expectEscapeAction("[27;69;111~", .toggle_full_transcript);
+    try expectEscapeAction("[27;133;111~", .toggle_full_transcript);
 }
 
 test "input escape parser resolves keypad keys reported with an event type" {
@@ -2715,14 +3346,16 @@ test "input escape parser handles SGR mouse wheel events" {
     var param: u16 = 0;
     var param2: u16 = 0;
     var mouse = MouseInput{};
+    var chord: @FieldType(input_action.TerminalInputIngress, "chord") = null;
     const up = "\x1b[<64;12;7M";
     for (up[1..up.len], 0..) |byte, index| {
-        const action = consumeInputEscapeByteWithMouse(
+        const action = escape_parser.consumeKeyReport(
             &stage,
             &param,
             &param2,
             &mouse,
             byte,
+            &chord,
         );
         if (index + 1 == up.len - 1) {
             try std.testing.expectEqual(
@@ -2738,12 +3371,13 @@ test "input escape parser handles SGR mouse wheel events" {
     stage = 1;
     const down = "\x1b[<65;12;7M";
     for (down[1..down.len], 0..) |byte, index| {
-        const action = consumeInputEscapeByteWithMouse(
+        const action = escape_parser.consumeKeyReport(
             &stage,
             &param,
             &param2,
             &mouse,
             byte,
+            &chord,
         );
         if (index + 1 == down.len - 1) {
             try std.testing.expectEqual(
@@ -2794,14 +3428,16 @@ test "input escape parser preserves SGR left pointer actions" {
         var param: u16 = 0;
         var param2: u16 = 0;
         var mouse = MouseInput{};
+        var chord: @FieldType(input_action.TerminalInputIngress, "chord") = null;
         var action: ?InputEscapeAction = null;
         for (case.sequence[1..]) |byte| {
-            action = consumeInputEscapeByteWithMouse(
+            action = escape_parser.consumeKeyReport(
                 &stage,
                 &param,
                 &param2,
                 &mouse,
                 byte,
+                &chord,
             );
         }
         try std.testing.expectEqual(@as(?InputEscapeAction, case.expected), action);
@@ -2825,13 +3461,15 @@ test "input escape parser handles legacy X10 mouse reports" {
         var param: u16 = 0;
         var param2: u16 = 0;
         var mouse = MouseInput{};
+        var chord: @FieldType(input_action.TerminalInputIngress, "chord") = null;
         for (case.bytes, 0..) |byte, index| {
-            const action = consumeInputEscapeByteWithMouse(
+            const action = escape_parser.consumeKeyReport(
                 &stage,
                 &param,
                 &param2,
                 &mouse,
                 byte,
+                &chord,
             );
             if (index + 1 == case.bytes.len) {
                 try std.testing.expectEqual(@as(?InputEscapeAction, case.expected), action);
@@ -2848,25 +3486,26 @@ test "input escape parser bounds expired SGR and X10 mouse report tails" {
     var param: u16 = 0;
     var param2: u16 = 0;
     var mouse = MouseInput{};
+    var chord: @FieldType(input_action.TerminalInputIngress, "chord") = null;
 
     for ("[<64;79") |byte| {
         try std.testing.expectEqual(
             @as(?InputEscapeAction, null),
-            consumeInputEscapeByteWithMouse(&stage, &param, &param2, &mouse, byte),
+            escape_parser.consumeKeyReport(&stage, &param, &param2, &mouse, byte, &chord),
         );
     }
-    try std.testing.expect(beginMouseReportDiscard(&stage, &param, &param2, &mouse));
-    try std.testing.expect(isMouseReportDiscardStage(stage));
+    try std.testing.expect(escape_parser.beginMouseReportDiscard(&stage, &param, &param2, &mouse));
+    try std.testing.expect(escape_parser.isMouseReportDiscardStage(stage));
     for (";12", 0..) |byte, index| {
         _ = index;
         try std.testing.expectEqual(
-            MouseReportDiscardResult.pending,
-            consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, byte),
+            escape_parser.MouseReportDiscardResult.pending,
+            escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, byte),
         );
     }
     try std.testing.expectEqual(
-        MouseReportDiscardResult.report_end,
-        consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 'M'),
+        escape_parser.MouseReportDiscardResult.report_end,
+        escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 'M'),
     );
     try std.testing.expectEqual(@as(u8, 0), stage);
 
@@ -2877,19 +3516,19 @@ test "input escape parser bounds expired SGR and X10 mouse report tails" {
     for ("[<") |byte| {
         try std.testing.expectEqual(
             @as(?InputEscapeAction, null),
-            consumeInputEscapeByteWithMouse(&stage, &param, &param2, &mouse, byte),
+            escape_parser.consumeKeyReport(&stage, &param, &param2, &mouse, byte, &chord),
         );
     }
-    try std.testing.expect(beginMouseReportDiscard(&stage, &param, &param2, &mouse));
+    try std.testing.expect(escape_parser.beginMouseReportDiscard(&stage, &param, &param2, &mouse));
     const max_sgr_mouse_report_tail_bytes: usize = 18;
     for (0..max_sgr_mouse_report_tail_bytes) |index| {
-        const expected: MouseReportDiscardResult = if (index + 1 == max_sgr_mouse_report_tail_bytes)
+        const expected: escape_parser.MouseReportDiscardResult = if (index + 1 == max_sgr_mouse_report_tail_bytes)
             .bound
         else
             .pending;
         try std.testing.expectEqual(
             expected,
-            consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 'x'),
+            escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 'x'),
         );
     }
     try std.testing.expectEqual(@as(u8, 0), stage);
@@ -2901,20 +3540,20 @@ test "input escape parser bounds expired SGR and X10 mouse report tails" {
     for ("[M") |byte| {
         try std.testing.expectEqual(
             @as(?InputEscapeAction, null),
-            consumeInputEscapeByteWithMouse(&stage, &param, &param2, &mouse, byte),
+            escape_parser.consumeKeyReport(&stage, &param, &param2, &mouse, byte, &chord),
         );
     }
-    try std.testing.expect(beginMouseReportDiscard(&stage, &param, &param2, &mouse));
+    try std.testing.expect(escape_parser.beginMouseReportDiscard(&stage, &param, &param2, &mouse));
     for ("\x60\x2a", 0..) |byte, index| {
         _ = index;
         try std.testing.expectEqual(
-            MouseReportDiscardResult.pending,
-            consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, byte),
+            escape_parser.MouseReportDiscardResult.pending,
+            escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, byte),
         );
     }
     try std.testing.expectEqual(
-        MouseReportDiscardResult.bound,
-        consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, '\x25'),
+        escape_parser.MouseReportDiscardResult.bound,
+        escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, '\x25'),
     );
     try std.testing.expectEqual(@as(u8, 0), stage);
 }
@@ -2926,7 +3565,7 @@ test "input escape parser keeps private CSI digits in the escape sequence" {
     for ("[?12") |byte| {
         try std.testing.expectEqual(@as(?InputEscapeAction, null), consumeInputEscapeByte(&stage, &param, &param2, byte));
     }
-    try std.testing.expect(isControlSequenceDiscardStage(stage));
+    try std.testing.expect(escape_parser.isControlSequenceDiscardStage(stage));
     try std.testing.expectEqual(@as(?InputEscapeAction, .ignore), consumeInputEscapeByte(&stage, &param, &param2, 'h'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 }
@@ -2948,7 +3587,7 @@ test "input escape parser keeps an unknown control sequence pending until its fi
             consumeInputEscapeByte(&stage, &param, &param2, byte),
         );
     }
-    try std.testing.expect(isControlSequenceDiscardStage(stage));
+    try std.testing.expect(escape_parser.isControlSequenceDiscardStage(stage));
     try std.testing.expectEqual(
         @as(?InputEscapeAction, .ignore),
         consumeInputEscapeByte(&stage, &param, &param2, 'q'),
@@ -2961,17 +3600,18 @@ test "input escape parser restarts from an expired mouse report on Escape" {
     var param: u16 = 0;
     var param2: u16 = 0;
     var mouse = MouseInput{};
+    var chord: @FieldType(input_action.TerminalInputIngress, "chord") = null;
 
     for ("[<64") |byte| {
         try std.testing.expectEqual(
             @as(?InputEscapeAction, null),
-            consumeInputEscapeByteWithMouse(&stage, &param, &param2, &mouse, byte),
+            escape_parser.consumeKeyReport(&stage, &param, &param2, &mouse, byte, &chord),
         );
     }
-    try std.testing.expect(beginMouseReportDiscard(&stage, &param, &param2, &mouse));
+    try std.testing.expect(escape_parser.beginMouseReportDiscard(&stage, &param, &param2, &mouse));
     try std.testing.expectEqual(
-        MouseReportDiscardResult.restart,
-        consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 0x1b),
+        escape_parser.MouseReportDiscardResult.restart,
+        escape_parser.consumeMouseReportDiscardByte(&stage, &param, &param2, &mouse, 0x1b),
     );
     try std.testing.expectEqual(@as(u8, 1), stage);
     try std.testing.expectEqual(@as(u16, 0), param);
@@ -3249,31 +3889,31 @@ test "input escape parser handles ctrl+v csi u sequence" {
 test "input escape parser admits raw ctrl+o control byte" {
     try std.testing.expectEqual(
         @as(?InputEscapeAction, .toggle_full_transcript),
-        controlByteFeatureAction(15),
+        escape_parser.controlByteFeatureAction(15),
     );
-    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(3));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), escape_parser.controlByteFeatureAction(3));
 }
 
 test "input escape parser admits raw ctrl+p control byte" {
     try std.testing.expectEqual(
         @as(?InputEscapeAction, .open_model_catalog),
-        controlByteFeatureAction(16),
+        escape_parser.controlByteFeatureAction(16),
     );
-    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(14));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), escape_parser.controlByteFeatureAction(14));
 }
 
 test "input escape parser admits ctrl+t, raw or reported as a key, as the effort cycle" {
-    try std.testing.expectEqual(@as(?InputEscapeAction, .cycle_effort), controlByteFeatureAction(20));
-    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(19));
-    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(21));
+    try std.testing.expectEqual(@as(?InputEscapeAction, .cycle_effort), escape_parser.controlByteFeatureAction(20));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), escape_parser.controlByteFeatureAction(19));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), escape_parser.controlByteFeatureAction(21));
     // The kitty keyboard protocol reports Ctrl+T as a key, which replays as
     // the raw byte above.
     try expectEscapeAction("[116;5u", .{ .remapped_byte = 20 });
 }
 
 test "input escape parser admits ctrl+x, raw or reported as a key, as the agent list" {
-    try std.testing.expectEqual(@as(?InputEscapeAction, .open_agent_list), controlByteFeatureAction(24));
-    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(25));
+    try std.testing.expectEqual(@as(?InputEscapeAction, .open_agent_list), escape_parser.controlByteFeatureAction(24));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), escape_parser.controlByteFeatureAction(25));
     // The kitty keyboard protocol reports Ctrl+X as a key, which replays as
     // the raw byte above.
     try expectEscapeAction("[120;5u", .{ .remapped_byte = 24 });
@@ -3333,63 +3973,62 @@ test "input cursor movement edits inside line" {
     try std.testing.expectEqualStrings("ab😀c", runtime.edit_state.input.items);
     try std.testing.expect(runtime.edit_state.cursor < runtime.edit_state.input.items.len);
 
-    try runtime.insertionState().insertByte(std.testing.allocator, 'X', .clear);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "X");
     try std.testing.expectEqualStrings("ab😀Xc", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         std.testing.allocator,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("ab😀X", runtime.edit_state.input.items);
 }
 
-test "slash completion dismissal survives edits until the slash trigger is removed" {
+test "a slash list that Esc hid stays hidden while the cursor moves and shows again on the next edit" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
     try runtime.edit_state.input.appendSlice(alloc, "/mo");
     runtime.edit_state.cursor = runtime.edit_state.input.items.len;
-    runtime.picker.slash_completion_index = 2;
-    runtime.picker.slash_completion_window_start = 1;
-    runtime.picker.dismissInlinePicker(.slash);
+    runtime.picker.draft.slash_completion_index = 2;
+    runtime.picker.draft.slash_completion_window_start = 1;
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .slash);
 
     _ = moveHorizontalForTest(&runtime, .character_left);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 
-    try runtime.insertionState().insertByte(alloc, 'd', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.slash));
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.slash_completion_window_start);
+    try runtime.insertionState().insertSlice(alloc, "d");
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.slash_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.slash_completion_window_start);
 
     runtime.inputResetState().clearCurrent(alloc);
-    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
 }
 
-test "inline picker dismissal follows the active trigger kind" {
+test "Esc hides the model and file lists until the next edit that keeps their kind" {
     const alloc = std.testing.allocator;
     var runtime = InputRuntime{};
     defer runtime.deinit(alloc);
 
     try runtime.textReplacementState().replace(alloc, "/model gpt");
-    runtime.picker.dismissInlinePicker(.model);
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) == null);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .model);
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) == null);
 
-    try runtime.insertionState().insertByte(alloc, '-', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.model));
-    try std.testing.expect(runtime.picker.activeModelPickerQuery(&runtime.edit_state) == null);
+    try runtime.insertionState().insertSlice(alloc, "-");
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expect(runtime.picker.activeModelCommand(&runtime.edit_state) != null);
 
     try runtime.textReplacementState().replace(alloc, "@src");
-    runtime.picker.dismissInlinePicker(.file);
+    runtime.picker.dismissInlinePicker(&runtime.edit_state, .file);
     try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
 
-    try runtime.insertionState().insertByte(alloc, '/', .clear);
-    try std.testing.expect(runtime.picker.isInlinePickerDismissed(.file));
-    try std.testing.expect(runtime.picker.activeFilePickerQuery(&runtime.edit_state) == null);
+    try std.testing.expect(runtime.deletionState(null).delete(alloc, .character_left));
+    try std.testing.expect(!runtime.picker.isInlinePickerDismissed(&runtime.edit_state));
+    try std.testing.expectEqualStrings("sr", runtime.picker.activeFilePickerQuery(&runtime.edit_state).?.query);
 
     runtime.inputResetState().clearCurrent(alloc);
-    try runtime.insertionState().insertSlice(alloc, "/", .preserve);
-    try std.testing.expect(runtime.picker.inline_picker_suppression == null);
+    try runtime.insertionState().insertSlice(alloc, "/");
+    try std.testing.expect(!runtime.picker.isInlinePickerHidden(&runtime.edit_state));
 }
 
 test "registered paste skill and image spans are atomic editor boundaries" {
@@ -3417,7 +4056,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_left,
-            .clear,
         ));
         try std.testing.expectEqualStrings("AB", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), runtime.entities.pasted_blocks.items.len);
@@ -3437,7 +4075,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(null).delete(
             alloc,
             .character_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings(" hello", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), runtime.entities.skill_tokens.items.len);
@@ -3455,14 +4092,12 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_right,
-            .clear,
         ));
-        try std.testing.expectEqualStrings("[Image #1] TAIL", runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings(" [Image #1] TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), images.items.len);
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_right,
-            .clear,
         ));
         try std.testing.expectEqualStrings(" TAIL", runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), images.items.len);
@@ -3480,7 +4115,6 @@ test "registered paste skill and image spans are atomic editor boundaries" {
         try std.testing.expect(runtime.deletionState(&images).delete(
             alloc,
             .word_left,
-            .clear,
         ));
         try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.input.items.len);
         try std.testing.expectEqual(@as(usize, 0), images.items.len);
@@ -3500,7 +4134,7 @@ test "forward delete removes a skill token with its owned separator" {
         "/tmp/review/SKILL.md",
         null,
     );
-    try runtime.insertionState().insertSlice(alloc, "hello", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "hello");
 
     try std.testing.expectEqualStrings("$review hello", runtime.edit_state.input.items);
     try std.testing.expect(runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3508,7 +4142,6 @@ test "forward delete removes a skill token with its owned separator" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello", runtime.edit_state.input.items);
 }
@@ -3526,13 +4159,12 @@ test "forward word delete removes a skill token with its owned separator" {
         "/tmp/review/SKILL.md",
         null,
     );
-    try runtime.insertionState().insertSlice(alloc, "hello", .preserve);
+    try runtime.insertionState().insertSlice(alloc, "hello");
 
     runtime.edit_state.cursor = 0;
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello", runtime.edit_state.input.items);
 }
@@ -3553,7 +4185,7 @@ test "typing a separator claims the skill token gap as user input" {
 
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try runtime.insertionState().insertByteBounded(alloc, ' ', 4096, .clear),
+        try runtime.insertionState().insertSliceBounded(alloc, " ", 4096),
     );
     try std.testing.expectEqualStrings("$review ", runtime.edit_state.input.items);
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3561,7 +4193,6 @@ test "typing a separator claims the skill token gap as user input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3582,7 +4213,7 @@ test "typing a text scalar claims the skill token gap as user input" {
 
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try runtime.insertionState().insertSliceBounded(alloc, " ", 4096, .preserve),
+        try runtime.insertionState().insertSliceBounded(alloc, " ", 4096),
     );
     try std.testing.expectEqualStrings("$review ", runtime.edit_state.input.items);
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
@@ -3590,7 +4221,6 @@ test "typing a text scalar claims the skill token gap as user input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3612,15 +4242,13 @@ test "replacing a removed skill gap makes the new separator user owned" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
-    try runtime.insertionState().insertByte(alloc, ' ', .clear);
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expect(!runtime.entities.skill_tokens.items[0].owns_trailing_separator);
     runtime.edit_state.cursor = 0;
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings(" ", runtime.edit_state.input.items);
 }
@@ -3639,15 +4267,14 @@ test "typing a separator claims the file completion gap without duplication" {
 
     try std.testing.expectEqual(
         InsertResult.inserted,
-        try runtime.insertionState().insertByteBounded(
+        try runtime.insertionState().insertSliceBounded(
             alloc,
-            ' ',
+            " ",
             runtime.edit_state.input.items.len,
-            .clear,
         ),
     );
     try std.testing.expectEqualStrings("@AGENTS.md ", runtime.edit_state.input.items);
-    try runtime.insertionState().insertByte(alloc, '@', .clear);
+    try runtime.insertionState().insertSlice(alloc, "@");
     try std.testing.expectEqualStrings("@AGENTS.md @", runtime.edit_state.input.items);
 }
 
@@ -3663,13 +4290,12 @@ test "unrelated file input clears the pending separator claim" {
         runtime.edit_state.input.items.len - 1,
     );
 
-    try runtime.insertionState().insertByte(alloc, 'x', .clear);
+    try runtime.insertionState().insertSlice(alloc, "x");
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .character_left,
-        .clear,
     ));
-    try runtime.insertionState().insertByte(alloc, ' ', .clear);
+    try runtime.insertionState().insertSlice(alloc, " ");
     try std.testing.expectEqualStrings("@AGENTS.md  ", runtime.edit_state.input.items);
 }
 
@@ -3784,7 +4410,6 @@ test "deleteWordLeft removes preceding word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello world ", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "hello world ".len), runtime.edit_state.cursor);
@@ -3792,21 +4417,18 @@ test "deleteWordLeft removes preceding word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("hello ", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
 
     try std.testing.expect(!runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
 }
 
@@ -3845,17 +4467,17 @@ test "bounded composer inserts and yank reject without changing owner state" {
 
     try runtime.textReplacementState().replace(alloc, "abcd");
     runtime.edit_state.cursor = 2;
-    runtime.picker.file_completion_index = 3;
-    runtime.picker.file_completion_window_start = 1;
+    runtime.picker.draft.file_completion_index = 3;
+    runtime.picker.draft.file_completion_window_start = 1;
     try runtime.kill_ring.text.appendSlice(alloc, "XY");
 
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try runtime.insertionState().insertByteBounded(alloc, '!', 4, .clear),
+        try runtime.insertionState().insertSliceBounded(alloc, "!", 4),
     );
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try runtime.insertionState().insertSliceBounded(alloc, "XY", 5, .preserve),
+        try runtime.insertionState().insertSliceBounded(alloc, "XY", 5),
     );
     try std.testing.expectEqual(
         kill_ring.YankResult{ .limit_exceeded = 2 },
@@ -3863,8 +4485,8 @@ test "bounded composer inserts and yank reject without changing owner state" {
     );
     try std.testing.expectEqualStrings("abcd", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), runtime.edit_state.cursor);
-    try std.testing.expectEqual(@as(usize, 3), runtime.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), runtime.picker.file_completion_window_start);
+    try std.testing.expectEqual(@as(usize, 3), runtime.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), runtime.picker.draft.file_completion_window_start);
     try std.testing.expectEqualStrings("XY", runtime.kill_ring.text.items);
 }
 
@@ -3884,11 +4506,10 @@ test "bounded composer edits count registered paste backing text" {
     );
     try std.testing.expectEqual(
         InsertResult.limit_exceeded,
-        try insertion.insertionState().insertByteBounded(
+        try insertion.insertionState().insertSliceBounded(
             alloc,
-            '!',
+            "!",
             "expanded".len,
-            .clear,
         ),
     );
     try std.testing.expectEqualStrings(placeholder, insertion.edit_state.input.items);
@@ -3941,7 +4562,6 @@ test "deleteWordLeft preserves punctuation boundaries" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_left,
-        .clear,
     ));
     try std.testing.expectEqualStrings("foo-", runtime.edit_state.input.items);
 }
@@ -3957,29 +4577,25 @@ test "deleteWordRight removes the next word from input" {
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
-    try std.testing.expectEqualStrings("world foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" world foo", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), runtime.edit_state.cursor);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
-    try std.testing.expectEqualStrings("foo", runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(" foo", runtime.edit_state.input.items);
 
     try std.testing.expect(runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
     try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
 
     try std.testing.expect(!runtime.deletionState(null).delete(
         alloc,
         .word_right,
-        .clear,
     ));
 }
 
@@ -4414,7 +5030,6 @@ test "deleteToLineStart removes only the current logical line prefix" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nleftMIDright\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nleftMID".len;
 
@@ -4434,7 +5049,6 @@ test "deleteToLineEnd removes only the current logical line suffix" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nleftMIDright\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nleftMID".len;
 
@@ -4451,7 +5065,7 @@ test "line deletion boundary no-ops preserve the kill ring" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta");
     try runtime.kill_ring.text.appendSlice(std.testing.allocator, "existing kill");
 
     runtime.edit_state.cursor = 0;
@@ -4476,7 +5090,6 @@ test "deleteToLineEnd at non-final eol joins the next logical line" {
     try runtime.insertionState().insertSlice(
         std.testing.allocator,
         "alpha\nbeta\ngamma",
-        .preserve,
     );
     runtime.edit_state.cursor = "alpha\nbeta".len;
 
@@ -4560,20 +5173,20 @@ test "line deletion no-op preserves input state and metadata" {
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
-    try runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 3, true, false, .effort);
-    runtime.picker.slash_completion_index = 4;
-    runtime.picker.model_completion_index = 5;
-    runtime.picker.file_completion_index = 6;
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
+    runtime.picker.draft.slash_completion_index = 4;
+    try runtime.picker.highlightModel(alloc, "a/model");
+    runtime.picker.draft.file_completion_index = 6;
     try std.testing.expect(!try runtime.killRingState(&images).delete(alloc, .line_start));
     try std.testing.expectEqualStrings("alpha\n[Pasted text #7, 1 line]\n[Image #8]", runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
     try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 1), images.items.len);
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, runtime.picker.model_picker_stage);
-    try std.testing.expectEqualStrings("openai/gpt-5", runtime.picker.model_picker_pending_model.items);
-    try std.testing.expectEqual(@as(usize, 4), runtime.picker.slash_completion_index);
-    try std.testing.expectEqual(@as(usize, 5), runtime.picker.model_completion_index);
-    try std.testing.expectEqual(@as(usize, 6), runtime.picker.file_completion_index);
+    try std.testing.expect(runtime.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 4), runtime.picker.draft.slash_completion_index);
+    try std.testing.expect(runtime.picker.modelHighlight() != null);
+    try std.testing.expectEqual(@as(usize, 6), runtime.picker.draft.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
@@ -4622,12 +5235,12 @@ test "successful line deletion resets picker state and preserves history draft" 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\nleftMIDright\ngamma");
     runtime.edit_state.cursor = "alpha\nleftMID".len;
-    try runtime.picker.beginModelPickerFlow(alloc, "openai/gpt-5", 3, true, false, .fast);
-    runtime.picker.file_completion_index = 6;
+    runtime.picker.draft.effort_highlight = .auto;
+    runtime.picker.draft.speed_highlight = "fast";
+    runtime.picker.draft.file_completion_index = 6;
     try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
-    try std.testing.expectEqual(picker_state.ModelPickerStage.model, runtime.picker.model_picker_stage);
-    try std.testing.expect(!runtime.picker.hasPendingModelPickerSelection());
-    try std.testing.expectEqual(@as(usize, 0), runtime.picker.file_completion_index);
+    try std.testing.expect(runtime.picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 0), runtime.picker.draft.file_completion_index);
     try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.activeIndex());
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
@@ -4957,12 +5570,12 @@ test "composer insertion inserts at cursor and advances" {
     var runtime = InputRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
-    try runtime.insertionState().insertSlice(std.testing.allocator, "abc", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "abc");
     try std.testing.expectEqualStrings("abc", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), runtime.edit_state.cursor);
 
     runtime.edit_state.cursor = 2;
-    try runtime.insertionState().insertSlice(std.testing.allocator, "xy", .preserve);
+    try runtime.insertionState().insertSlice(std.testing.allocator, "xy");
     try std.testing.expectEqualStrings("abxyc", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), runtime.edit_state.cursor);
 }
@@ -5116,4 +5729,294 @@ test "resetEscapeDecoder zeroes only terminal decoder state" {
     try std.testing.expect(!terminal.hasPendingTerminalInput());
     try std.testing.expect(input.gestures.ctrlCExitArmed());
     try std.testing.expect(input.gestures.escapeClearArmed());
+}
+
+test "per-byte decoder provenance property: untrusted bytes never produce approval or question actions while trusted keys and pastes stay intact" {
+    const drainAndCheck = struct {
+        fn run(
+            rt: *Runtime,
+            first: input_action.TerminalInputIngress,
+            now_ms: i64,
+            freeform: bool,
+            require_all_untrusted: bool,
+        ) !void {
+            var ingress = first;
+            var steps: usize = 0;
+            while (true) {
+                steps += 1;
+                try std.testing.expect(steps <= 512);
+                var next_byte: ?u8 = ingress.replay_byte_after_routing;
+                var next_untrusted: bool = ingress.replay_byte_untrusted;
+                if (ingress.event) |event| {
+                    switch (event) {
+                        .raw => |raw| {
+                            if (require_all_untrusted) {
+                                try std.testing.expect(raw.from_control_string_replay);
+                            }
+                            if (raw.from_control_string_replay) {
+                                try std.testing.expect(raw.approval_action == null);
+                                try std.testing.expect(raw.question_action == null);
+                                try std.testing.expect(ingress.chord == null);
+                            }
+                        },
+                        .action => |decoded| {
+                            if (require_all_untrusted and decoded.action != .ignore) {
+                                try std.testing.expect(decoded.from_control_string_replay);
+                            }
+                            if (decoded.from_control_string_replay) {
+                                try std.testing.expect(decoded.approval_focused_edit == null);
+                                try std.testing.expect(decoded.question_action == null);
+                                try std.testing.expect(ingress.chord == null);
+                            }
+                            if (decoded.action == .remapped_byte) {
+                                std.debug.assert(next_byte == null);
+                                next_byte = decoded.action.remapped_byte;
+                                next_untrusted = decoded.from_control_string_replay;
+                            }
+                        },
+                        .paste_byte => {},
+                    }
+                }
+                const replay_byte = next_byte orelse return;
+                ingress = rt.decodeReplayedTerminalByte(replay_byte, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = next_untrusted,
+                });
+            }
+        }
+    }.run;
+
+    const untrusted_chunks = [_][]const u8{
+        "\x1b[",
+        "21;1R",
+        "201;1R",
+        "200;1R",
+        "1",
+        "2",
+        "3",
+        "y",
+        "n",
+        "\r",
+        "\x1b[49u",
+        "\x1b[13u",
+        "\x1b[121u",
+        "\x1b]11;123",
+        "\x1bP123",
+        "\x1b\x1b",
+        "\x1b[M \x1b1",
+        "\x1b[B",
+        ";1R",
+        "\x9b14;1R",
+        "\x9b14;2R",
+        "\x9b21;1R",
+        "\x9b",
+        "\x9d11;123",
+        "\x90123",
+    };
+    const trusted_chunks = [_][]const u8{
+        "1",
+        "2",
+        "3",
+        "y",
+        "n",
+        "\r",
+        "a",
+        "0",
+        "~",
+        "\x1b",
+        "\x1b[49u",
+        "\x1b[200~",
+        "\x1b[201~",
+        "\x1b[B",
+    };
+    const time_steps = [_]i64{ 0, 5, 15, 35, 120, 450, 2_000 };
+
+    // 1. Pure untrusted fuzz sweep: 256 seeded random sequences with random splits
+    //    and quiet timeouts across LateMarker, AltStringReplay, CSI/Kitty/X10/double-Esc.
+    var prng = std.Random.DefaultPrng.init(0x00319_7267_4242);
+    const rand = prng.random();
+    for (0..256) |trial| {
+        var rt: Runtime = .{};
+        var now_ms: i64 = 1_000;
+        const freeform = (trial & 1) != 0;
+        for (0..32) |_| {
+            now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
+            if (rand.uintLessThan(u8, 4) == 0) {
+                const flushed = rt.flushTerminalActionWithOrphanCsi(now_ms, 30, false, false, false, false, false);
+                try drainAndCheck(&rt, flushed, now_ms, freeform, true);
+            }
+            if (rand.uintLessThan(u8, 6) == 0) {
+                const settled = rt.flushPendingControlString(now_ms, freeform, false);
+                try drainAndCheck(&rt, settled, now_ms, freeform, true);
+            }
+            if (rand.uintLessThan(u8, 5) == 0) {
+                const b = rand.uintLessThan(u8, 0x80);
+                const ing = rt.decodeTerminalByte(b, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = true,
+                });
+                try drainAndCheck(&rt, ing, now_ms, freeform, true);
+            } else {
+                const chunk = untrusted_chunks[rand.uintLessThan(usize, untrusted_chunks.len)];
+                for (chunk) |b| {
+                    const ing = rt.decodeTerminalByte(b, .{
+                        .now_ms = now_ms,
+                        .paste_active = false,
+                        .cancel_pending = false,
+                        .question_freeform_selected = freeform,
+                        .from_reply_hold = true,
+                    });
+                    try drainAndCheck(&rt, ing, now_ms, freeform, true);
+                }
+            }
+        }
+        now_ms += 2_000;
+        try drainAndCheck(&rt, rt.flushTerminalActionWithOrphanCsi(now_ms, 30, false, false, false, false, false), now_ms, freeform, true);
+    }
+
+    // 2. Interleaved trusted + untrusted fuzz sweep: 256 trials checking that no
+    //    untrusted emission ever gets approval/question enrichment or a chord.
+    for (0..256) |trial| {
+        var rt: Runtime = .{};
+        var now_ms: i64 = 10_000;
+        const freeform = (trial & 1) != 0;
+        for (0..32) |_| {
+            now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
+            if (rand.uintLessThan(u8, 4) == 0) {
+                try drainAndCheck(&rt, rt.flushTerminalActionWithOrphanCsi(now_ms, 30, false, false, false, false, false), now_ms, freeform, false);
+            }
+            const is_untrusted = rand.boolean();
+            const chunk = if (is_untrusted)
+                untrusted_chunks[rand.uintLessThan(usize, untrusted_chunks.len)]
+            else
+                trusted_chunks[rand.uintLessThan(usize, trusted_chunks.len)];
+            for (chunk) |b| {
+                const ing = rt.decodeTerminalByte(b, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                    .question_freeform_selected = freeform,
+                    .from_reply_hold = is_untrusted,
+                });
+                try drainAndCheck(&rt, ing, now_ms, freeform, false);
+            }
+        }
+        now_ms += 2_000;
+        try drainAndCheck(&rt, rt.flushTerminalActionWithOrphanCsi(now_ms, 30, false, false, false, false, false), now_ms, freeform, false);
+    }
+
+    // 3. Exact per-byte LateMarker interleaving:
+    //    (a) untrusted '2' + trusted '1' -> '2' untrusted (no approval), '1' trusted (approves).
+    //    (b) trusted '2' + untrusted '1' -> '2' trusted, '1' untrusted (no approval).
+    {
+        var rt: Runtime = .{};
+        for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        _ = rt.flushTerminalActionWithOrphanCsi(135, 30, false, false, false, false, false);
+        const hold_2 = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expect(hold_2.event == null);
+        const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        try std.testing.expectEqual(@as(u8, '2'), give_2.event.?.raw.byte);
+        try std.testing.expect(give_2.event.?.raw.from_control_string_replay);
+        try std.testing.expect(give_2.event.?.raw.approval_action == null);
+        try std.testing.expectEqual(@as(?u8, '1'), give_2.replay_byte_after_routing);
+        try std.testing.expect(!give_2.replay_byte_untrusted);
+        const replayed_1 = rt.decodeReplayedTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = give_2.replay_byte_untrusted });
+        try std.testing.expectEqual(@as(u8, '1'), replayed_1.event.?.raw.byte);
+        try std.testing.expect(!replayed_1.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed_1.event.?.raw.approval_action != null);
+    }
+    {
+        var rt: Runtime = .{};
+        for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
+        _ = rt.flushTerminalActionWithOrphanCsi(135, 30, false, false, false, false, false);
+        _ = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expectEqual(@as(u8, '2'), give_2.event.?.raw.byte);
+        try std.testing.expect(!give_2.event.?.raw.from_control_string_replay);
+        try std.testing.expect(give_2.event.?.raw.approval_action != null);
+        try std.testing.expectEqual(@as(?u8, '1'), give_2.replay_byte_after_routing);
+        try std.testing.expect(give_2.replay_byte_untrusted);
+        const replayed_1 = rt.decodeReplayedTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = give_2.replay_byte_untrusted });
+        try std.testing.expectEqual(@as(u8, '1'), replayed_1.event.?.raw.byte);
+        try std.testing.expect(replayed_1.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed_1.event.?.raw.approval_action == null);
+    }
+
+    // 4. Trusted single keys & bracketed paste invariance:
+    //    every single trusted ASCII byte still maps identically, Kitty CSI-u
+    //    remapped '1' still produces approval/question actions, and bracketed
+    //    paste (`ESC[200~`) still produces `.paste_start` even when `ESC[200`
+    //    was held/released by a cursor probe.
+    for (0..0x80) |raw_u| {
+        const b: u8 = @intCast(raw_u);
+        if (b == 0x1b) continue;
+        var rt: Runtime = .{};
+        const ing = rt.decodeTerminalByte(b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+        if (ing.event) |ev| switch (ev) {
+            .raw => |raw| {
+                try std.testing.expect(!raw.from_control_string_replay);
+                try std.testing.expectEqual(approvalActionFromRawByte(b), raw.approval_action);
+                try std.testing.expectEqual(questionActionFromRawByte(b, false), raw.question_action);
+            },
+            .action => |dec| try std.testing.expect(!dec.from_control_string_replay),
+            .paste_byte => {},
+        };
+    }
+    {
+        var rt: Runtime = .{};
+        var last: input_action.TerminalInputIngress = .{};
+        // Kitty CSI-u Ctrl+C (`ESC[99;5u`) decodes to `.remapped_byte = 3`.
+        for ("\x1b[99;5u") |b| last = rt.decodeTerminalByte(b, .{ .now_ms = 600, .paste_active = false, .cancel_pending = false });
+        try std.testing.expectEqual(input_action.Action{ .remapped_byte = 3 }, last.event.?.action.action);
+        try std.testing.expect(!last.event.?.action.from_control_string_replay);
+        try std.testing.expect(last.event.?.action.question_action != null);
+
+        // Same Kitty CSI-u from an untrusted source must carry untrusted provenance
+        // and strip question_action (and approval_action on recursive replay).
+        for ("\x1b[99;5u") |b| last = rt.decodeTerminalByte(b, .{ .now_ms = 605, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        try std.testing.expectEqual(input_action.Action{ .remapped_byte = 3 }, last.event.?.action.action);
+        try std.testing.expect(last.event.?.action.from_control_string_replay);
+        try std.testing.expect(last.event.?.action.question_action == null);
+        const replayed = rt.decodeReplayedTerminalByte(3, .{ .now_ms = 605, .paste_active = false, .cancel_pending = false, .from_reply_hold = last.event.?.action.from_control_string_replay });
+        try std.testing.expect(replayed.event.?.raw.from_control_string_replay);
+        try std.testing.expect(replayed.event.?.raw.approval_action == null);
+        try std.testing.expect(replayed.event.?.raw.question_action == null);
+
+        // Bracketed paste whose `ESC[200` came through a cursor probe still decodes `.paste_start`.
+        for ("\x1b[200") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
+        const paste = rt.decodeTerminalByte('~', .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
+        try std.testing.expectEqual(input_action.Action.paste_start, paste.event.?.action.action);
+
+        // Bare 8-bit C1 CSI (`0x9B 14;2R`) on a decision surface enters orphan_csi
+        // and drops every parameter + final byte even when `from_reply_hold = false`,
+        // while valid UTF-8 with `0x80..0x9F` continuations (`中国ěé—😀`) stays trusted.
+        var c1_rt: Runtime = .{};
+        for ("\x9b14;2R") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 700,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expect(ing.event != null);
+            try std.testing.expectEqual(input_action.Action.ignore, ing.event.?.action.action);
+            try std.testing.expect(ing.event.?.action.from_control_string_replay);
+        }
+        for ("中国ěé—😀") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 705,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expectEqual(b, ing.event.?.raw.byte);
+            try std.testing.expect(!ing.event.?.raw.from_control_string_replay);
+        }
+    }
 }

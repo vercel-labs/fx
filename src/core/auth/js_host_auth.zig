@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const oauth_transport = @import("oauth_transport.zig");
@@ -95,7 +96,7 @@ pub fn executeBearerGet(
     url: []const u8,
     access_token: []const u8,
 ) !oauth_transport.Response {
-    const authorization = try alloc.print("Bearer {s}", .{access_token});
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{access_token});
     defer secret.zeroAndFree(alloc, authorization);
     return executeRequest(alloc, "GET", url, &.{.{
         .name = "authorization",
@@ -110,9 +111,10 @@ fn executeRequest(
     headers: anytype,
     body: []const u8,
 ) !oauth_transport.Response {
-    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret.Wiping = .init(alloc);
+    var headers_json: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     const response_buffer = try alloc.alloc(u8, max_response_bytes);
     defer secret.zeroAndFree(alloc, response_buffer);
@@ -137,6 +139,7 @@ fn executeRequest(
     return .{
         .disposition = if (status == 200) .accepted else .rejected,
         .body = try alloc.dupe(u8, response_buffer[0..@intCast(response_len)]),
+        .status = status,
     };
 }
 

@@ -1,0 +1,381 @@
+name: Release build
+
+# Reusable unsigned release-build workflow shared by release-dry-run.yml and
+# (in a follow-up) release.yml. Builds the three split-opt targets natively
+# and cross-builds x86_64-macos from macOS, verifies each binary, and guards
+# all four artifacts without signing, notarization, tagging, or publishing.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or commit SHA to check out (defaults to caller's ref)."
+        type: string
+        default: ""
+      channel:
+        description: "Update channel passed to split_opt_build.py (stable or dev)."
+        type: string
+        default: stable
+      require_oauth_secret:
+        description: "Require and embed FX_GOOGLE_OAUTH_CLIENT_SECRET during the fx build."
+        type: boolean
+        default: false
+      enforce_artifact:
+        description: "Enforce split_opt_artifact_baseline.json checks and release_guard baseline caps."
+        type: boolean
+        default: true
+      verify_intel_macos:
+        description: "Smoke-test the unsigned x86_64-macos binary on macos-15-intel."
+        type: boolean
+        default: true
+      retention_days:
+        description: "Artifact retention in days."
+        type: number
+        default: 7
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET:
+        description: "Google OAuth client secret embedded only when require_oauth_secret is true."
+        required: false
+    outputs:
+      intel-sha256:
+        description: "SHA-256 of the unsigned x86_64-macos binary."
+        value: ${{ jobs.build-macos-x86_64.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+jobs:
+  build-split-opt:
+    name: Build ${{ matrix.target }} (split-opt)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-macos
+            runner: macos-15
+            os: macos
+            arch: arm64
+            is_linux: false
+          - target: aarch64-linux
+            runner: ubuntu-24.04-arm
+            os: linux
+            arch: aarch64
+            is_linux: true
+          - target: x86_64-linux
+            runner: ubuntu-24.04
+            os: linux
+            arch: x86_64
+            is_linux: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Require native host
+        run: test "$(uname -m)" = "${{ matrix.arch }}"
+
+      # No Zig cache: a cache from an earlier run must not reach a release binary.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Build with split_opt_build
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.require_oauth_secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
+          REQUIRE_OAUTH_SECRET: ${{ inputs.require_oauth_secret }}
+          ENFORCE_ARTIFACT: ${{ inputs.enforce_artifact }}
+          TARGET: ${{ matrix.target }}
+          CHANNEL: ${{ inputs.channel }}
+          LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" != stable ] && [ "$CHANNEL" != dev ]; then
+            echo "::error::channel must be 'stable' or 'dev', got ${CHANNEL}"
+            exit 1
+          fi
+          work="$RUNNER_TEMP/split-opt"
+          out="$RUNNER_TEMP/release-out"
+          rm -rf "$work" "$out"
+          mkdir -p "$work" "$out"
+          args=(
+            --target "$TARGET"
+            --artifact fx
+            --update-channel "$CHANNEL"
+            --llvm-bin "$LLVM_BIN"
+            --work-dir "$work"
+            --output "$out/fx"
+            --keep-pre-strip
+          )
+          if [ "$REQUIRE_OAUTH_SECRET" = true ]; then
+            args+=(--require-oauth-secret)
+          fi
+          if [ "$ENFORCE_ARTIFACT" != true ]; then
+            args+=(--no-enforce-artifact)
+          fi
+          python3 -B -m scripts.split_opt_build "${args[@]}"
+          cp "$work/summary.json" "$out/summary.json"
+
+      - name: Verify built binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CHANNEL: ${{ inputs.channel }}
+          ENFORCE_ARTIFACT: ${{ inputs.enforce_artifact }}
+          IS_LINUX: ${{ matrix.is_linux }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-out"
+          pre="$RUNNER_TEMP/split-opt/fx.pre-strip"
+          chmod +x "$out/fx"
+          if [ "$CHANNEL" = stable ]; then
+            python3 -B -m scripts.check_stable --run "$out/fx"
+          fi
+          if [ "$IS_LINUX" = true ]; then
+            python3 -B -m scripts.check_static_tls "$out/fx"
+            python3 -B -m scripts.check_forbidden_symbols \
+              --binary "$pre" \
+              --check-binary-symbols \
+              --require-symbols \
+              --min-simple-panic 20 \
+              --allow-musl-malloc-smp
+          else
+            test "$(xcrun lipo -archs "$out/fx")" = arm64
+            codesign --verify --strict --verbose=2 "$out/fx"
+            python3 -B -m scripts.check_forbidden_symbols \
+              --binary "$pre" \
+              --check-binary-symbols \
+              --require-symbols \
+              --min-simple-panic 20 \
+              --link-map "$RUNNER_TEMP/split-opt/fx.link.map"
+          fi
+          "$out/fx" --version
+          "$out/fx" help >/dev/null
+          if [ "$IS_LINUX" = true ]; then
+            (cd "$out" && sha256sum fx > fx.sha256)
+          else
+            (cd "$out" && shasum -a 256 fx > fx.sha256)
+          fi
+          guard_args=(
+            check-candidate
+            --mode split-opt
+            --manifest "$out/summary.json"
+            --binary "$out/fx"
+            --target "$TARGET"
+            --commit "$(git rev-parse HEAD)"
+            --version-file src/version.zig
+          )
+          if [ "$ENFORCE_ARTIFACT" != true ]; then
+            guard_args+=(--no-check-baseline)
+          fi
+          python3 -B -m scripts.release_guard "${guard_args[@]}"
+          sha=$(cut -d' ' -f1 "$out/fx.sha256")
+          python3 -B -c 'import pathlib, sys; n = pathlib.Path(sys.argv[2]).stat().st_size; print(f"{sys.argv[1]} split-opt executable: {n:,} bytes ({n / 1048576:.6f} MiB), sha256={sys.argv[3]}")' "$TARGET" "$out/fx" "$sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: split-opt-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/release-out/fx
+            ${{ runner.temp }}/release-out/fx.sha256
+            ${{ runner.temp }}/release-out/summary.json
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+  build-macos-x86_64:
+    name: Build macos-x86_64 (unsigned)
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.binary.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      # No Zig cache: a cache from an earlier run must not reach a release binary.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Build
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ inputs.require_oauth_secret && secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET || '' }}
+          REQUIRE_OAUTH_SECRET: ${{ inputs.require_oauth_secret }}
+          ENFORCE_ARTIFACT: ${{ inputs.enforce_artifact }}
+          TARGET: x86_64-macos
+          CHANNEL: ${{ inputs.channel }}
+          LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          if [ "$CHANNEL" != stable ] && [ "$CHANNEL" != dev ]; then
+            echo "::error::channel must be 'stable' or 'dev', got ${CHANNEL}"
+            exit 1
+          fi
+          work="$RUNNER_TEMP/split-opt"
+          out="$RUNNER_TEMP/release-out"
+          rm -rf "$work" "$out"
+          mkdir -p "$work" "$out"
+          args=(
+            --target "$TARGET"
+            --artifact fx
+            --update-channel "$CHANNEL"
+            --llvm-bin "$LLVM_BIN"
+            --work-dir "$work"
+            --output "$out/fx"
+            --keep-pre-strip
+          )
+          if [ "$REQUIRE_OAUTH_SECRET" = true ]; then
+            args+=(--require-oauth-secret)
+          fi
+          if [ "$ENFORCE_ARTIFACT" != true ]; then
+            args+=(--no-enforce-artifact)
+          fi
+          python3 -B -m scripts.split_opt_build "${args[@]}"
+
+      - name: Check the unsigned Intel binary
+        id: binary
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release-out"
+          pre="$RUNNER_TEMP/split-opt/fx.pre-strip"
+          chmod +x "$out/fx"
+          if [ "$CHANNEL" = stable ]; then
+            python3 -B -m scripts.check_stable "$out/fx"
+          fi
+          test "$(xcrun lipo -archs "$out/fx")" = x86_64
+          codesign --verify --strict --verbose=2 "$out/fx"
+          python3 -B -m scripts.check_forbidden_symbols \
+            --binary "$pre" \
+            --check-binary-symbols \
+            --require-symbols \
+            --min-simple-panic 20 \
+            --link-map "$RUNNER_TEMP/split-opt/fx.link.map"
+          (cd "$out" && shasum -a 256 fx > fx.sha256)
+          echo "sha256=$(cut -d' ' -f1 "$out/fx.sha256")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the unsigned Intel binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: |
+            ${{ runner.temp }}/release-out/fx
+            ${{ runner.temp }}/release-out/fx.sha256
+          retention-days: ${{ inputs.retention_days }}
+          if-no-files-found: error
+
+  smoke-macos-x86_64:
+    needs: build-macos-x86_64
+    if: ${{ inputs.verify_intel_macos }}
+    name: Smoke-test macos-x86_64 (unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Require native Intel host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Download the unsigned Intel binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Check stable feature set
+        if: inputs.channel == 'stable'
+        run: python3 -B -m scripts.check_stable --run zig-out/bin/fx
+
+      - name: Smoke-test the unsigned Intel binary
+        run: |
+          ./zig-out/bin/fx --version
+          ./zig-out/bin/fx help >/dev/null
+          python3 -B -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"macOS Intel unsigned executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
+
+  release-guard:
+    needs: [build-split-opt, build-macos-x86_64]
+    name: Guard all 4 release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Download aarch64-linux artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: split-opt-aarch64-linux
+          path: ${{ runner.temp }}/artifacts/aarch64-linux
+
+      - name: Download x86_64-linux artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: split-opt-x86_64-linux
+          path: ${{ runner.temp }}/artifacts/x86_64-linux
+
+      - name: Download aarch64-macos artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: split-opt-aarch64-macos
+          path: ${{ runner.temp }}/artifacts/aarch64-macos
+
+      - name: Download x86_64-macos artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: ${{ runner.temp }}/artifacts/x86_64-macos
+
+      - name: Verify all 4 split-opt release artifacts
+        env:
+          ENFORCE_ARTIFACT: ${{ inputs.enforce_artifact }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          args=(
+            check-split-opt-release
+            --artifacts-dir "$RUNNER_TEMP/artifacts"
+            --commit "$(git rev-parse HEAD)"
+            --version-file src/version.zig
+            --unsigned-macos
+          )
+          if [ "$ENFORCE_ARTIFACT" != true ]; then
+            args+=(--no-check-baseline)
+          fi
+          python3 -B -m scripts.release_guard "${args[@]}"

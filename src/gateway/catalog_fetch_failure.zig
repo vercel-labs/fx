@@ -4,6 +4,7 @@
 //! transport failure.
 const std = @import("std");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
+const http_decompress = @import("../core/shared/http_decompress.zig");
 
 /// An answer cut off before its end. A retry can get the whole answer.
 const cut_off_answer_errors = [_]anyerror{
@@ -36,10 +37,10 @@ const decoder_errors_not_broken = [_][]const u8{
     "InputBufferUndersize",
 };
 
-/// The error sets of the std gzip, deflate, and zstd decoders.
+/// The error sets of the gzip, deflate, and zstd decoders.
 const decoder_error_sets = .{
     std.compress.flate.Decompress.Error,
-    std.compress.zstd.Decompress.Error,
+    http_decompress.ZstdError,
 };
 
 pub fn classify(err: anyerror) model_catalog.Failure {

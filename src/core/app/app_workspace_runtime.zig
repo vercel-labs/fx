@@ -2,20 +2,43 @@ const std = @import("std");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const file_index = @import("../workspace/file_index.zig");
 const path_completion = @import("../workspace/path_completion.zig");
+const recent_files = @import("../input/recent_files.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const directory_completion_job = @import("../workspace/directory_completion_job.zig");
 const io_mod = @import("../shared/io.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Access = workspace_access.WorkspaceAccess;
 pub const AccessScope = workspace_access.AccessScope;
 pub const Error = workspace_access.Error;
+const UpgradeLaunchError = workspace_access.UpgradeLaunchError;
 pub const FileCompletionError = file_index.SearchError || path_completion.Error;
 
 pub const State = struct {
+    /// Safe to copy by value only while unlocked and unshared (before worker threads start).
+    mutex: std.Io.Mutex = .init,
+    swap_gen: u32 = 0,
     access: Access = .{},
     scope_epoch: u64 = 0,
     directory_completion: directory_completion_job.Job = .{},
+    /// True once a `--add-dir` entry from startup is removed or cleared at runtime,
+    /// so an update restart does not replay the removed launch flag.
+    launch_dir_removed: bool = false,
 };
+
+noinline fn replaceAccess(state: *State, alloc: std.mem.Allocator, value: Access, changed: bool) void {
+    const io = io_mod.getIo();
+    state.mutex.lockUncancelable(io);
+    var previous = state.access;
+    state.access = value;
+    state.swap_gen +%= 1;
+    const gen = state.swap_gen;
+    state.mutex.unlock(io);
+    const had_old = previous.entries.len > 0 or previous.saved_sources.len > 0;
+    debug_trace.eventf("workspace", "workspace.swap", .{}, "v=1 gen={d} synced=true changed={}", .{ gen, changed });
+    previous.deinit(alloc);
+    if (had_old) debug_trace.eventf("workspace", "workspace.free", .{}, "v=1 gen={d} after_swap=true", .{gen});
+}
 
 pub fn Runtime(comptime App: type) type {
     return struct {
@@ -23,8 +46,19 @@ pub fn Runtime(comptime App: type) type {
             return &app.workspace.access;
         }
 
-        pub fn scope(app: *const App) AccessScope {
+        fn scope(app: *const App) AccessScope {
             return app.workspace.access.scope(app.workspace_root);
+        }
+
+        /// Returns a deep copy of the live scope. `alloc` owns the returned slices.
+        pub noinline fn scopeCopy(app: *App, alloc: std.mem.Allocator) std.mem.Allocator.Error!AccessScope {
+            const io = io_mod.getIo();
+            app.workspace.mutex.lockUncancelable(io);
+            const res = app.workspace.access.scope(app.workspace_root).clone(alloc);
+            app.workspace.mutex.unlock(io);
+            const copy = try res;
+            debug_trace.eventf("workspace", "workspace.snapshot", .{}, "v=1 locked=true owned=true", .{});
+            return copy;
         }
 
         pub fn fileCompletions(
@@ -45,24 +79,26 @@ pub fn Runtime(comptime App: type) type {
             match_spans: []file_index.MatchSpan,
             _: []u8,
         ) FileCompletionError!usize {
-            if (path_completion.queryMode(query) != .workspace_index or revision.scope_epoch != app.workspace.scope_epoch) return error.PathUnavailable;
-            return app.file_index.searchAtRevision(revision, query, out, match_spans);
+            if (revision.scope_epoch != app.workspace.scope_epoch) return error.PathUnavailable;
+            var recent_storage: [recent_files.max_recent_files][]const u8 = undefined;
+            const recent = if (comptime @hasField(App, "input_runtime")) app.input_runtime.picker.recentFilePaths(&recent_storage) else &.{};
+            return app.file_index.searchAtRevision(revision, query, recent, out, match_spans);
         }
 
         pub fn reconcileDirectoryCompletion(app: *App, eligible: bool) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            app.workspace.directory_completion.reconcile(std.heap.c_allocator, &app.input_runtime.picker.file_completion, eligible);
+            app.workspace.directory_completion.reconcile(std.heap.c_allocator, &app.input_runtime.picker.draft.file_completion, eligible);
         }
 
         pub fn prepareDirectoryCompletion(app: *App) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            app.workspace.directory_completion.schedule(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.file_completion, app.workspace_root, io_mod.homeDir());
+            app.workspace.directory_completion.schedule(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.draft.file_completion, app.workspace_root, io_mod.homeDir());
             app.shell.render_requests.request(.footer);
         }
 
         pub fn harvestDirectoryCompletion(app: *App, eligible: bool) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            if (app.workspace.directory_completion.harvest(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.file_completion, eligible)) {
+            if (app.workspace.directory_completion.harvest(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.draft.file_completion, eligible)) {
                 app.shell.render_requests.request(.footer);
             }
         }
@@ -83,30 +119,28 @@ pub fn Runtime(comptime App: type) type {
             return path_completion.queryMode(query) == .workspace_index;
         }
 
+        /// `indexed` says which lookup listed the row: the file index or a folder.
         pub fn isCurrentFileCompletion(
             app: *const App,
-            query: []const u8,
+            indexed: bool,
             path: []const u8,
             kind: file_index.CandidateKind,
         ) bool {
-            return switch (path_completion.queryMode(query)) {
-                .workspace_index => app.file_index.isCurrentCandidateKind(path, kind),
-                .explicit_path => path_completion.isCurrentCandidateKind(app.workspace_root, path, kind),
-            };
+            if (indexed) return app.file_index.isCurrentCandidateKind(path, kind);
+            return path_completion.isCurrentCandidateKind(app.workspace_root, path, kind);
         }
 
         fn invalidateScope(app: *App) void {
             app.workspace.scope_epoch +%= 1;
             requestStop(app);
             if (comptime @hasField(App, "input_runtime")) {
-                app.input_runtime.picker.file_completion.invalidate();
+                app.input_runtime.picker.draft.file_completion.invalidate();
             }
         }
 
         pub fn adopt(app: *App, value: Access) void {
             invalidateScope(app);
-            app.workspace.access.deinit(app.alloc);
-            app.workspace.access = value;
+            replaceAccess(&app.workspace, app.alloc, value, true);
         }
 
         pub fn applyLaunch(
@@ -123,22 +157,32 @@ pub fn Runtime(comptime App: type) type {
             invalidateScope(app);
         }
 
+        pub fn applyUpgradeLaunch(
+            app: *App,
+            command_line_directories: []const []const u8,
+            saved_suppressed: bool,
+        ) UpgradeLaunchError!void {
+            try app.workspace.access.applyUpgradeLaunch(
+                app.alloc,
+                app.workspace_root,
+                command_line_directories,
+                saved_suppressed,
+            );
+            invalidateScope(app);
+        }
+
         /// Installs `replacement` and clears it after taking ownership.
         pub fn install(app: *App, replacement: *Access) bool {
-            if (comptime !runtime_profile.allows(App, .file_index)) {
-                app.workspace.access.deinit(app.alloc);
-                app.workspace.access = replacement.*;
-                replacement.* = .{};
-                return true;
-            }
-            const runtime_changed = !app.workspace.access.eql(replacement);
-            app.workspace.access.deinit(app.alloc);
-            app.workspace.access = replacement.*;
+            if (app.workspace.access.commandLineSourceRemoved(replacement)) app.workspace.launch_dir_removed = true;
+            const tracks_index = comptime runtime_profile.allows(App, .file_index);
+            const runtime_changed = if (tracks_index) !app.workspace.access.eql(replacement) else true;
+            const next = replacement.*;
             replacement.* = .{};
-            if (runtime_changed) {
+            replaceAccess(&app.workspace, app.alloc, next, runtime_changed);
+            if (comptime tracks_index) if (runtime_changed) {
                 invalidateScope(app);
                 refreshFileIndex(app);
-            }
+            };
             return runtime_changed;
         }
 
@@ -198,7 +242,7 @@ test "file picker scope retry uses installed epoch and rejects old served rows" 
     };
     var app: App = .{};
     defer app.file_index.deinit(alloc);
-    try app.file_index.buildFromRaw(alloc, "old.txt\x00");
+    try app.file_index.buildFromCandidates(alloc, &.{.{ .path = "old.txt", .kind = .file }});
     const revision = app.file_index.readableRevision();
     var results: [1]file_index.SearchResult = undefined;
     var spans: [8]file_index.MatchSpan = undefined;
@@ -254,11 +298,51 @@ test "interactive workspace runtime owns scope and index lifecycle" {
     try std.testing.expect(try TestRuntime.refreshAvailability(&app));
     try std.testing.expect(TestRuntime.scope(&app).additional_directories[0].active);
     try std.testing.expectEqual(@as(usize, 2), app.file_index.refreshed_count);
+    try std.testing.expect(!app.workspace.launch_dir_removed);
 
     var replacement = TestRuntime.access(&app).stageClear();
     const changed = TestRuntime.install(&app, &replacement);
     try std.testing.expect(changed);
+    try std.testing.expect(app.workspace.launch_dir_removed);
     try std.testing.expectEqual(@as(usize, 3), app.file_index.refreshed_count);
     try std.testing.expectEqual(@as(usize, 0), app.file_index.last_additional_count);
     try std.testing.expectEqual(@as(usize, 0), replacement.entries.len);
+}
+
+test "interactive workspace runtime rejects retargeted upgrade add-dir without advancing scope" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "primary", .default_dir);
+    try tmp.dir.createDir(io, "approved", .default_dir);
+    try tmp.dir.createDir(io, "victim", .default_dir);
+
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const approved = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "approved");
+    defer alloc.free(approved);
+
+    try tmp.dir.deleteDir(io, "approved");
+    tmp.dir.symLink(io, "victim", "approved", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const TestApp = struct {
+        alloc: std.mem.Allocator,
+        workspace_root: []const u8,
+        workspace: State = .{},
+        file_index: TestFileIndex = .{},
+    };
+    const TestRuntime = Runtime(TestApp);
+    var app = TestApp{ .alloc = alloc, .workspace_root = primary };
+    defer TestRuntime.deinit(&app);
+
+    try std.testing.expectError(
+        error.RetargetedAdditionalDirectory,
+        TestRuntime.applyUpgradeLaunch(&app, &.{approved}, false),
+    );
+    try std.testing.expectEqual(@as(u64, 0), app.workspace.scope_epoch);
+    try std.testing.expectEqual(@as(usize, 0), TestRuntime.scope(&app).additional_directories.len);
 }

@@ -23,7 +23,8 @@
 #   ./check.sh open-cancel open-cancel-mutation-not-atomic
 #   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
 set -eu
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_verdicts "$@" <<'VERDICTS'
 OpenCancel open-cancel -
@@ -32,4 +33,7 @@ OpenCancel open-cancel-mutation-no-close temporal
 OpenCancel open-cancel-mutation-not-atomic temporal
 OpenCancel open-cancel-mutation-no-stop-connect temporal
 OpenCancel open-cancel-mutation-free-on-return NoFreeUnderJob
+OpenRace open-race -
+OpenRace open-race-mutation-no-stop-losers temporal
+OpenRace open-race-mutation-take-after-stop NoSendAfterStop
 VERDICTS

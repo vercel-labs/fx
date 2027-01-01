@@ -1,0 +1,108 @@
+name: Release dry run
+
+# Calls _release-build.yml nightly at 02:07 UTC on main's newest green commit
+# (scripts/green_main.py, falling back to main's head) or manually on any
+# branch, without signing, notarization, the Google OAuth client secret, a tag,
+# a GitHub release, or the CDN.
+#
+# A run on main opens, updates, or closes the issue "Nightly release dry run
+# failed" via scripts/release_dry_run.py. A dispatch on a branch reports nothing.
+
+on:
+  schedule:
+    - cron: "7 2 * * *"
+  workflow_dispatch:
+    inputs:
+      enforce_artifact:
+        description: "Enforce split_opt_artifact_baseline.json checks and caps (set false only for an initial dry-run before a baseline-sync PR)."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+# A run waits for the one before it instead of cancelling it, so a dispatch on
+# main never turns a running night into a cancelled one.
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    name: Select the commit to build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick main's newest green commit
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" != refs/heads/main ]; then
+            echo "A run on ${REF} builds its own commit ${HEAD_SHA}."
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! GREEN_SHA=$(python3 -m scripts.green_main newest --repo "$GITHUB_REPOSITORY"); then
+            echo "::warning::could not look up main's newest green commit; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          elif [ -z "$GREEN_SHA" ]; then
+            echo "::warning::no recent commit on main passed CI on push; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          else
+            echo "Building ${GREEN_SHA}, main's newest commit that passed CI on push."
+          fi
+          echo "sha=${GREEN_SHA}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: select
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/_release-build.yml
+    with:
+      ref: ${{ needs.select.outputs.sha }}
+      channel: stable
+      enforce_artifact: ${{ github.event_name != 'workflow_dispatch' || inputs.enforce_artifact }}
+      verify_intel_macos: true
+      retention_days: 7
+
+  report:
+    needs:
+      - select
+      - build
+    name: Report the result
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the dry run issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ needs.select.outputs.sha || github.sha }}
+        run: |
+          python3 -m scripts.release_dry_run report \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-url "$RUN_URL" \
+            --commit "$COMMIT"

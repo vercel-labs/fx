@@ -97,11 +97,39 @@ export class PtySession {
       { cwd: opts.cwd, env: { PATH: "/usr/bin:/bin" }, terminal },
     );
     const deadline = Date.now() + 5_000;
-    while (!existsSync(ttyFile) || readFileSync(ttyFile, "utf8").trim() === "") {
-      if (Date.now() > deadline) throw new Error("the PTY wrapper never wrote its terminal name");
-      await Bun.sleep(5);
+    let ttyPath = "";
+    try {
+      for (;;) {
+        if (existsSync(ttyFile)) {
+          const raw = readFileSync(ttyFile, "utf8");
+          if (raw.endsWith("\n") && raw.trim() !== "") {
+            ttyPath = raw.trim();
+            break;
+          }
+        }
+        if (proc.exitCode !== null) {
+          throw new Error(`the PTY wrapper exited with status ${proc.exitCode} before writing its terminal name`);
+        }
+        if (Date.now() > deadline) throw new Error("the PTY wrapper never wrote its terminal name");
+        await Bun.sleep(5);
+      }
+    } catch (err) {
+      if (proc.exitCode === null) {
+        try {
+          process.kill(proc.pid, "SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+        await proc.exited;
+      }
+      try {
+        terminal.close();
+      } catch {
+        // Terminal already closed.
+      }
+      throw err;
     }
-    session = new PtySession(terminal, proc, readFileSync(ttyFile, "utf8").trim(), stderrPath);
+    session = new PtySession(terminal, proc, ttyPath, stderrPath);
     session.text = pending.join("");
     return session;
   }
@@ -141,6 +169,12 @@ export class PtySession {
     this.terminal.write(text);
   }
 
+  /// Gives the terminal a new size, as a window resize does: the program
+  /// in front gets SIGWINCH.
+  resize(cols: number, rows: number): void {
+    this.terminal.resize(cols, rows);
+  }
+
   /// revoke(2) on the slave: every open descriptor for it stops working.
   revoke(): void {
     revokeTerminal(this.ttyPath);
@@ -158,9 +192,17 @@ export class PtySession {
   /// fx's user and system CPU time so far, in seconds, or null once it is gone.
   cpuSeconds(): number | null {
     try {
-      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8" }).trim();
+      const text = execFileSync("ps", ["-o", "time=", "-p", String(this.pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       return text.split(":").reduce((total, part) => total * 60 + Number(part), 0);
-    } catch {
+    } catch (error) {
+      // ps exits 1 once fx is gone; any other failure, such as a ps that
+      // timed out, also one that exited 1 on its deadline's SIGTERM, says
+      // nothing about fx, so it throws.
+      const { status, code, signal } = (error ?? {}) as { status?: number | null; code?: string; signal?: string | null };
+      if (status !== 1 || code !== undefined || signal) {
+        const reason = code === "ETIMEDOUT" ? "did not answer: ETIMEDOUT" : signal ? `did not answer: ended by ${signal}` : `failed: ${code ?? `exit status ${status}`}`;
+        throw new Error(`ps -o time= -p ${this.pid} ${reason}`, { cause: error });
+      }
       return null;
     }
   }

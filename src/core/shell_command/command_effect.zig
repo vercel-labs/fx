@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -8,388 +9,72 @@ const max_git_pathspecs = 64;
 const max_line_count = 10_000;
 const max_git_log_count = 1_000;
 pub const max_direct_pipeline_stages = 8;
+pub const git_config_null_byte_warning = safe_git.repo_config_null_byte_warning;
+pub const repoConfigHasNullByte = safe_git.repoConfigHasNullByte;
 
-/// Returns true only for a small parsed set of ordinary development commands
-/// whose effects are expected and recoverable in auto mode. Unknown syntax,
-/// dynamic shell expansion, publication, deletion, and wrappers remain on the
-/// normal review path.
-pub fn knownReversibleAutoCommand(
-    alloc: std.mem.Allocator,
-    command: []const u8,
-    background: bool,
-) std.mem.Allocator.Error!bool {
-    if (background) return false;
-    const trimmed = std.mem.trim(u8, command, " \t");
-    if (trimmed.len == 0 or trimmed.len > max_command_bytes or
-        std.mem.findScalar(u8, trimmed, '\n') != null or
-        std.mem.findScalar(u8, trimmed, '\r') != null)
-    {
-        return false;
-    }
+var git_prepared_for_test: if (@import("builtin").is_test) ?safe_git.Prepared else void = if (@import("builtin").is_test) null else {};
 
-    var argv = command_lex.tokenize_argv(alloc, trimmed) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+pub fn setGitPreparedForTest(prepared: ?safe_git.Prepared) void {
+    comptime std.debug.assert(@import("builtin").is_test);
+    git_prepared_for_test = prepared;
+}
+
+/// Whether a `safe_git.prepare` refusal comes from the repository itself rather
+/// than the host git binary or a deadline/cancel check. Exhaustive so any new
+/// `safe_git.Refusal` variant must be classified explicitly.
+pub fn isRepoUnsafeRefusal(reason: safe_git.Refusal) bool {
+    return switch (reason) {
+        .repo_config_unavailable,
+        .unsupported_filter_name,
+        .repository_mismatch,
+        .hook_config_unavailable,
+        .unsupported_hook_name,
+        => true,
+        .git_missing,
+        .git_version_unknown,
+        .git_too_old,
+        .timed_out,
+        .cancelled,
+        => false,
     };
-    defer argv.deinit(alloc);
-    if (argv.tokens.len == 0) return false;
-
-    var stage_start: usize = 0;
-    var index: usize = 0;
-    while (index <= argv.tokens.len) : (index += 1) {
-        const at_end = index == argv.tokens.len;
-        if (!at_end and !isStageSeparator(argv.tokens[index])) {
-            if (isUnsupportedAutoControlOperator(argv.tokens[index])) return false;
-            continue;
-        }
-        if (!reversibleAutoStage(argv.tokens[stage_start..index])) return false;
-        stage_start = index + 1;
-    }
-    return true;
 }
 
-/// The `&&` between two stages. Only a bare `&&` separates commands: the
-/// shell passes a quoted or escaped one, such as `'&&'` or `\&\&`, to the
-/// command as an argument, so it is one here too.
-fn isStageSeparator(token: command_lex.ArgvToken) bool {
-    return std.mem.eql(u8, token.raw, "&&");
-}
-
-fn isUnsupportedAutoOperator(token: command_lex.ArgvToken) bool {
-    return isUnsupportedAutoControlOperator(token) or
-        (!token.quoted and command_lex.redirection_kind(token.value) != null);
-}
-
-fn isUnsupportedAutoControlOperator(token: command_lex.ArgvToken) bool {
-    if (token.quoted) return false;
-    if (std.mem.eql(u8, token.value, "&&")) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, ";") or
-        std.mem.eql(u8, token.value, "(") or
-        std.mem.eql(u8, token.value, ")") or
-        std.mem.eql(u8, token.value, "{") or
-        std.mem.eql(u8, token.value, "}");
-}
-
-/// `tokens` without a trailing unquoted `2>&1`, the one redirection a
-/// review-free stage may end with. The shell reads `2` as a file descriptor
-/// only when it is written bare and touches `>&`: `\2>&1` and `2 >&1` pass
-/// `2` to the command and redirect standard output instead.
-fn withoutStderrToStdout(tokens: []const command_lex.ArgvToken) []const command_lex.ArgvToken {
-    if (tokens.len < 3) return tokens;
-    const descriptor = tokens[tokens.len - 3];
-    const operator = tokens[tokens.len - 2];
-    const target = tokens[tokens.len - 1];
-    if (std.mem.eql(u8, descriptor.raw, "2") and
-        descriptor.end == operator.start and
-        !operator.quoted and
-        !target.quoted and
-        std.mem.eql(u8, operator.value, ">&") and
-        std.mem.eql(u8, target.value, "1"))
-    {
-        return tokens[0 .. tokens.len - 3];
-    }
-    return tokens;
-}
-
-fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
-    const tokens = withoutStderrToStdout(raw_tokens);
-    if (tokens.len == 0) return false;
-    for (tokens) |token| {
-        if (isUnsupportedAutoOperator(token) or
-            tokenHasDynamicShellSyntax(token.raw))
-        {
-            return false;
-        }
-    }
-
-    const executable = tokens[0].value;
-    const words = tokens[1..];
-    if (std.mem.eql(u8, executable, "node")) {
-        return words.len == 1 and isVersionFlag(words[0].value);
-    }
-    if (std.mem.eql(u8, executable, "which")) {
-        return words.len > 0 and allOperands(words);
-    }
-    if (std.mem.eql(u8, executable, "git")) return reversibleGit(words);
-    if (std.mem.eql(u8, executable, "npm")) return reversibleNpm(words);
-    if (std.mem.eql(u8, executable, "bun")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "pnpm")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "yarn")) return reversiblePackageRunner(words);
-    if (std.mem.eql(u8, executable, "zig")) {
-        return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
-    }
-    return false;
-}
-
-// `^` and `#` are globs in zsh with `extendedglob`, which fx replays from the
-// user's startup files: `^x` matches every file not named `x`, and `x#`
-// matches any run of `x`, so a workspace file could supply the word. A word
-// that starts with an unquoted `#` also starts a comment in every shell.
-fn tokenHasDynamicShellSyntax(raw: []const u8) bool {
-    for (raw) |byte| switch (byte) {
-        '$', '`', '*', '?', '[', '~', '^', '#', '\n', '\r', ';', '(', ')', '{', '}' => return true,
-        else => {},
+fn isPreparedRepoSafe(prepared: safe_git.Prepared) bool {
+    return switch (prepared) {
+        .ready => true,
+        .refused => |reason| !isRepoUnsafeRefusal(reason),
     };
-    return false;
 }
 
-fn isVersionFlag(value: []const u8) bool {
-    return std.mem.eql(u8, value, "-v") or
-        std.mem.eql(u8, value, "--version");
+fn prepareGit(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!safe_git.Prepared {
+    if (@import("builtin").is_test) {
+        if (git_prepared_for_test) |fixed| return fixed;
+    }
+    return safe_git.prepare(arena, cwd);
 }
 
-fn allOperands(tokens: []const command_lex.ArgvToken) bool {
-    for (tokens) |token| {
-        if (token.value.len == 0 or token.value[0] == '-') return false;
-    }
-    return true;
+/// Whether `cwd` may proceed without a repository-refusal hold (true outside
+/// macOS and Linux, and on non-repository refusals such as missing/old git or
+/// timeout, which route to normal review).
+pub fn isGitRepoSafe(arena: std.mem.Allocator, cwd: []const u8) std.mem.Allocator.Error!bool {
+    const os = @import("builtin").target.os.tag;
+    return (os != .macos and os != .linux) or isPreparedRepoSafe(try prepareGit(arena, cwd));
 }
 
-fn reversibleGit(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "status")) return true;
-    if (std.mem.eql(u8, subcommand, "remote")) {
-        return words.len == 2 and std.mem.eql(u8, words[1].value, "-v");
-    }
-    if (std.mem.eql(u8, subcommand, "worktree")) {
-        return words.len >= 2 and std.mem.eql(u8, words[1].value, "list");
-    }
-    if (std.mem.eql(u8, subcommand, "fetch")) return reversibleGitFetch(words[1..]);
-    return false;
+/// Whether `command` begins with the bare word `git`.
+pub fn startsWithGit(command: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, command, " \t");
+    if (!std.mem.startsWith(u8, trimmed, "git")) return false;
+    return trimmed.len == 3 or std.mem.findScalar(u8, " \t\r\n;|&", trimmed[3]) != null;
 }
-
-/// Options `git fetch` may use without review. git accepts any unambiguous
-/// prefix of a long option, so an option spelled any other way goes to
-/// review. That keeps out `--upload-pack`, which names a command for git to
-/// run, and the prune options, which delete remote-tracking branches.
-const reversible_git_fetch_flags = [_][]const u8{
-    "--all",                    "--tags",               "-t",
-    "--no-tags",                "-n",                   "--quiet",
-    "-q",                       "--verbose",            "-v",
-    "--dry-run",                "--force",              "-f",
-    "--unshallow",              "--update-shallow",     "--progress",
-    "--multiple",               "--atomic",             "--append",
-    "-a",                       "--porcelain",          "--show-forced-updates",
-    "--no-show-forced-updates", "--write-fetch-head",   "--no-write-fetch-head",
-    "--set-upstream",           "--refetch",            "--prefetch",
-    "--ipv4",                   "-4",                   "--ipv6",
-    "-6",                       "--recurse-submodules", "--no-recurse-submodules",
-};
-
-/// Options that take a value, accepted only as `--name=value`. `--filter`
-/// is left out: it turns a full clone into a partial clone for good.
-const reversible_git_fetch_value_options = [_][]const u8{
-    "--depth=", "--deepen=",             "--shallow-since=", "--shallow-exclude=",
-    "--jobs=",  "--recurse-submodules=",
-};
-
-fn reversibleGitFetch(words: []const command_lex.ArgvToken) bool {
-    var options_ended = false;
-    for (words) |word| {
-        const value = word.value;
-        if (!options_ended and std.mem.eql(u8, value, "--")) {
-            // Everything after `--` names a repository or a refspec.
-            options_ended = true;
-            continue;
-        }
-        if (!options_ended and value.len > 0 and value[0] == '-') {
-            if (!isReversibleGitFetchOption(value)) return false;
-            continue;
-        }
-        if (namesGitRemoteHelper(value)) return false;
-    }
-    return true;
-}
-
-/// Transports git runs itself, case-insensitively. git sends any other
-/// `<scheme>://` URL to a `git-remote-<scheme>` program, and `http` and
-/// `https` to the ones in its own exec path, which it searches before `PATH`.
-const builtin_git_url_schemes = [_][]const u8{ "file", "git", "ssh", "git+ssh", "ssh+git", "http", "https" };
-
-/// Whether git hands this repository to a remote helper it may find on
-/// `PATH`: `<helper>::<address>`, or a URL whose scheme is not a built-in
-/// transport. git reads the helper's name the way `transport_get` does.
-fn namesGitRemoteHelper(value: []const u8) bool {
-    var end: usize = 0;
-    while (end < value.len) : (end += 1) {
-        const byte = value[end];
-        const special = byte == '+' or byte == '-' or byte == '.';
-        if (!std.ascii.isAlphanumeric(byte) and (end == 0 or !special)) break;
-    }
-    if (end == 0) return false;
-    const rest = value[end..];
-    if (std.mem.startsWith(u8, rest, "::")) return true;
-    if (!std.mem.startsWith(u8, rest, "://")) return false;
-    for (builtin_git_url_schemes) |scheme| {
-        if (std.ascii.eqlIgnoreCase(value[0..end], scheme)) return false;
-    }
-    return true;
-}
-
-fn isReversibleGitFetchOption(value: []const u8) bool {
-    for (reversible_git_fetch_flags) |flag| {
-        if (std.mem.eql(u8, value, flag)) return true;
-    }
-    for (reversible_git_fetch_value_options) |prefix| {
-        if (std.mem.startsWith(u8, value, prefix)) return true;
-    }
-    return false;
-}
-
-fn reversibleNpm(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 1 and isVersionFlag(words[0].value)) return true;
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "install") or
-        std.mem.eql(u8, subcommand, "i") or
-        std.mem.eql(u8, subcommand, "ci") or
-        std.mem.eql(u8, subcommand, "test"))
-    {
-        return !hasGlobalPackageFlag(words[1..]);
-    }
-    return std.mem.eql(u8, subcommand, "run") and words.len >= 2;
-}
-
-fn reversiblePackageRunner(words: []const command_lex.ArgvToken) bool {
-    if (words.len == 1 and isVersionFlag(words[0].value)) return true;
-    if (words.len == 0) return false;
-    const subcommand = words[0].value;
-    if (std.mem.eql(u8, subcommand, "install") or
-        std.mem.eql(u8, subcommand, "test"))
-    {
-        return !hasGlobalPackageFlag(words[1..]);
-    }
-    return std.mem.eql(u8, subcommand, "run") and words.len >= 2;
-}
-
-fn hasGlobalPackageFlag(words: []const command_lex.ArgvToken) bool {
-    for (words) |word| {
-        if (std.mem.eql(u8, word.value, "-g") or
-            std.mem.eql(u8, word.value, "--global") or
-            std.mem.eql(u8, word.value, "--location") or
-            std.mem.eql(u8, word.value, "--location=global") or
-            std.mem.eql(u8, word.value, "--prefix") or
-            std.mem.startsWith(u8, word.value, "--prefix=")) return true;
-    }
-    return false;
-}
-
-const PrintfFormatLanguage = enum {
-    portable_literal_newline_percent_string,
-};
 
 const PrintfPolicy = struct {
     executable: []const u8,
-    format_language: PrintfFormatLanguage = .portable_literal_newline_percent_string,
-};
-
-test "known reversible auto commands exclude destructive and hidden effects" {
-    for ([_][]const u8{
-        "node -v",
-        "node -v && npm -v",
-        "which node npm && node -v",
-        "git status --short --branch",
-        "git remote -v",
-        "git worktree list --porcelain",
-        "git fetch origin main",
-        "git fetch --all --tags",
-        "git fetch --depth=1 origin main",
-        "git fetch --no-tags origin +main:main",
-        "git fetch origin -- --not-an-option",
-        "git fetch https://github.com/vercel-labs/fx main",
-        "git fetch HTTPS://github.com/vercel-labs/fx",
-        "git fetch ssh://git@github.com/vercel-labs/fx.git",
-        "git fetch git@github.com:vercel-labs/fx.git",
-        "git fetch file:///tmp/repository",
-        "git fetch ../other main",
-        "npm install 2>&1",
-        "npm run dev",
-        "zig build test",
-        "bun test",
-    }) |command| {
-        try std.testing.expect(try knownReversibleAutoCommand(
-            std.testing.allocator,
-            command,
-            false,
-        ));
-    }
-    for ([_][]const u8{
-        "rm -rf .",
-        "git rm -r netlify",
-        "git push origin HEAD",
-        "cat ~/.ssh/id_rsa",
-        "sh -c 'npm install'",
-        "npm exec -- rm -rf .",
-        "npm install --prefix=/tmp/global",
-        "npm install --location global",
-        "git fetch --prune origin",
-        // A quoted or escaped `&&` is an argument, so `--prune` here reaches
-        // `git fetch`.
-        "git fetch '&&' git status --prune",
-        "git fetch \\&\\& git status --prune",
-        // Every shell drops `#note` as a comment.
-        "git status #note",
-        "git fetch -p",
-        // `--upload-pack` names a command for git to run, and git accepts
-        // any unambiguous prefix of it.
-        "git fetch --upload-pack=x .",
-        "git fetch --upload-pack x origin",
-        "git fetch --upl=x .",
-        "git fetch origin --upload-pack=x",
-        "git fetch '--upload-pack=x' .",
-        // A filter turns a full clone into a partial clone.
-        "git fetch --filter=blob:none origin",
-        // git runs a `git-remote-<helper>` program, which it may find on
-        // `PATH`, for these repositories, also after `--`.
-        "git fetch probe::x",
-        "git fetch ext::sh",
-        "git fetch 'probe.v2+x::y' main",
-        "git fetch -- probe::x",
-        "git fetch origin -- probe::x",
-        "git fetch --multiple origin probe::x",
-        "git fetch probe://host/repository",
-        "git fetch PROBE://host/repository",
-        "git fetch ftp://host/repository",
-        // zsh's `extendedglob` expands these to workspace file names.
-        "git fetch ^nomatch .",
-        "git fetch --prun#e",
-        "npm install react@^18",
-        // Quoting does not help: the check reads the word as written.
-        "npm install 'react@^18'",
-        "npm test x##",
-        // The shell reads `2` as a file descriptor only when it is bare and
-        // touches `>&`. Each of these passes `2` to git as an argument and
-        // redirects standard output.
-        "git status \\2>&1",
-        "git status\t\\2>&1",
-        "git status 2 >&1",
-        "git status '2'>&1",
-    }) |command| {
-        try std.testing.expect(!try knownReversibleAutoCommand(
-            std.testing.allocator,
-            command,
-            false,
-        ));
-    }
-    try std.testing.expect(!try knownReversibleAutoCommand(
-        std.testing.allocator,
-        "npm run dev",
-        true,
-    ));
-}
-
-const LsSymlinkSemantics = enum {
-    platform_default,
 };
 
 const LsPolicy = struct {
     executable: []const u8,
     forced_argv: []const []const u8,
-    symlink_semantics: LsSymlinkSemantics = .platform_default,
 };
 
 pub const ApprovalReason = enum {
@@ -424,6 +109,7 @@ pub const DirectReadOnlyPlan = struct {
     command: []const u8,
     cwd: []const u8,
     stages: []const DirectStage,
+    has_git_filter: bool = false,
 
     pub fn deinit(self: *DirectReadOnlyPlan, alloc: std.mem.Allocator) void {
         for (self.stages) |stage| {
@@ -457,7 +143,11 @@ pub fn plan(
     background: bool,
     target_os: std.Target.Os.Tag,
 ) std.mem.Allocator.Error!Admission {
-    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare);
+    return planWithGit(alloc, command, resolved_cwd, background, target_os, .prepare, null);
+}
+
+pub fn planWithCheckedGit(alloc: std.mem.Allocator, command: []const u8, resolved_cwd: []const u8, checked_git_cwd: ?*bool, target_os: std.Target.Os.Tag) std.mem.Allocator.Error!Admission {
+    return planWithGit(alloc, command, resolved_cwd, false, target_os, .prepare, checked_git_cwd);
 }
 
 /// How git stages learn whether safe git can run: prepared in the command's
@@ -476,7 +166,7 @@ const GitResolver = struct {
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
         if (self.prepared) |prepared| return prepared;
         const prepared = switch (self.source) {
-            .prepare => try safe_git.prepare(arena, self.cwd),
+            .prepare => try prepareGit(arena, self.cwd),
             .fixed => |fixed| fixed,
         };
         self.prepared = prepared;
@@ -491,13 +181,15 @@ fn planWithGit(
     background: bool,
     target_os: std.Target.Os.Tag,
     git_source: GitSource,
+    checked_git_cwd: ?*bool,
 ) std.mem.Allocator.Error!Admission {
+    if (checked_git_cwd) |flag| flag.* = false;
     if (background) return .{ .approval_required = .background_process };
     if (target_os != .macos and target_os != .linux) {
         return .{ .approval_required = .unsupported_platform };
     }
 
-    const trimmed = std.mem.trim(u8, command, " \t\n");
+    const trimmed = std.mem.trim(u8, command, command_lex.whitespace);
     if (trimmed.len == 0) return .{ .approval_required = .unknown_command };
     if (trimmed.len > max_command_bytes) return .{ .approval_required = .unsupported_argument };
     if (validateShellShape(trimmed)) |reason| {
@@ -518,6 +210,9 @@ fn planWithGit(
     }
 
     var git: GitResolver = .{ .source = git_source, .cwd = resolved_cwd };
+    defer {
+        if (checked_git_cwd) |flag| flag.* = git.prepared != null and isPreparedRepoSafe(git.prepared.?);
+    }
     var planned: std.ArrayList(TemporaryStage) = .empty;
     for (segments) |segment| {
         if (segment.text.len == 0) return .{ .approval_required = .unsupported_shell };
@@ -533,7 +228,9 @@ fn planWithGit(
         }
     }
 
-    return ownPlan(alloc, command, resolved_cwd, planned.items);
+    var admission = try ownPlan(alloc, command, resolved_cwd, planned.items);
+    admission.direct_read_only.has_git_filter = git.prepared != null and git.prepared.? == .ready and git.prepared.?.ready.has_filter;
+    return admission;
 }
 
 const TemporaryStage = struct {
@@ -639,12 +336,8 @@ fn parseStage(
 
 fn isOperatorToken(token: command_lex.ArgvToken) bool {
     if (token.quoted) return false;
-    return std.mem.eql(u8, token.value, "|") or
-        std.mem.eql(u8, token.value, "||") or
-        std.mem.eql(u8, token.value, "&") or
-        std.mem.eql(u8, token.value, "&&") or
-        std.mem.eql(u8, token.value, ";") or
-        command_lex.redirection_kind(token.value) != null;
+    return command_lex.isListOperator(token.value) or
+        command_lex.redirection_kind(token.value);
 }
 
 fn planFamily(
@@ -962,23 +655,46 @@ fn planGitStatus(
 ) std.mem.Allocator.Error!StageAdmission {
     var argv: std.ArrayList([]const u8) = .empty;
     try safe_git.appendCommand(alloc, &argv, ready, .status);
+    var operands: std.ArrayList([]const u8) = .empty;
+    var parsing_options = true;
+    var explicit_separator = false;
     for (arguments) |argument| {
-        const canonical = if (std.mem.eql(u8, argument, "-s"))
-            "--short"
-        else if (std.mem.eql(u8, argument, "-b"))
-            "--branch"
-        else if (std.mem.eql(u8, argument, "--short") or
-            std.mem.eql(u8, argument, "--branch") or
-            std.mem.eql(u8, argument, "--porcelain") or
-            std.mem.eql(u8, argument, "--porcelain=v1") or
-            std.mem.eql(u8, argument, "--untracked-files=no") or
-            std.mem.eql(u8, argument, "--untracked-files=normal") or
-            std.mem.eql(u8, argument, "--untracked-files=all"))
-            argument
-        else
+        if (parsing_options and std.mem.eql(u8, argument, "--")) {
+            parsing_options = false;
+            explicit_separator = true;
+            continue;
+        }
+        if (parsing_options and argument.len > 0 and argument[0] == '-') {
+            if (std.mem.eql(u8, argument, "-sb")) {
+                try argv.appendSlice(alloc, &.{ "--short", "--branch" });
+                continue;
+            }
+            const canonical = if (std.mem.eql(u8, argument, "-s"))
+                "--short"
+            else if (std.mem.eql(u8, argument, "-b"))
+                "--branch"
+            else if (std.mem.eql(u8, argument, "--short") or
+                std.mem.eql(u8, argument, "--branch") or
+                std.mem.eql(u8, argument, "--porcelain") or
+                std.mem.eql(u8, argument, "--porcelain=v1") or
+                std.mem.eql(u8, argument, "--untracked-files=no") or
+                std.mem.eql(u8, argument, "--untracked-files=normal") or
+                std.mem.eql(u8, argument, "--untracked-files=all"))
+                argument
+            else
+                return .{ .approval_required = .unsupported_argument };
+            try argv.append(alloc, canonical);
+            continue;
+        }
+        parsing_options = false;
+        if (argument.len == 0 or argument[0] == ':' or (!explicit_separator and argument[0] == '-') or operands.items.len >= max_git_pathspecs) {
             return .{ .approval_required = .unsupported_argument };
-        try argv.append(alloc, canonical);
+        }
+        try operands.append(alloc, argument);
     }
+    if (explicit_separator and operands.items.len == 0) return .{ .approval_required = .unsupported_argument };
+    try argv.append(alloc, "--");
+    try argv.appendSlice(alloc, operands.items);
     return directGit(ready, try argv.toOwnedSlice(alloc));
 }
 
@@ -1024,7 +740,7 @@ fn planGitLog(
 ) std.mem.Allocator.Error!StageAdmission {
     var argv: std.ArrayList([]const u8) = .empty;
     try safe_git.appendCommand(alloc, &argv, ready, .log);
-    try argv.appendSlice(alloc, &.{ "--color=never", "--max-count=100" });
+    try argv.append(alloc, "--color=never");
 
     var index: usize = 0;
     while (index < arguments.len and !std.mem.eql(u8, arguments[index], "--")) : (index += 1) {
@@ -1194,6 +910,7 @@ fn expectDirect(command: []const u8, target_os: std.Target.Os.Tag) !Admission {
         false,
         target_os,
         test_git,
+        null,
     );
     if (admission == .approval_required) {
         std.debug.print(
@@ -1230,6 +947,7 @@ fn expectApprovalWithGit(
         background,
         target_os,
         git_source,
+        null,
     );
     defer admission.deinit(std.testing.allocator);
 
@@ -1416,7 +1134,7 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "git -C other status", .reason = .command_owned_input },
         .{ .command = "git push origin HEAD", .reason = .command_owned_input },
         .{ .command = "git status --ignored", .reason = .unsupported_argument },
-        .{ .command = "git status --short -- src", .reason = .unsupported_argument },
+        .{ .command = "git status --", .reason = .unsupported_argument },
         .{ .command = "git diff --ext-diff", .reason = .unsupported_argument },
         .{ .command = "git diff HEAD", .reason = .unsupported_argument },
         .{ .command = "git log -p", .reason = .unsupported_argument },
@@ -1559,6 +1277,16 @@ test "planner pins read-only git inspection to hardened argv and environment" {
         "core.hooksPath=/dev/null",
         "-c",
         "log.showSignature=false",
+        "-c",
+        "format.pretty=medium",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "gpg.openpgp.program=false",
+        "-c",
+        "gpg.ssh.program=false",
+        "-c",
+        "gpg.x509.program=false",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -1573,10 +1301,10 @@ test "planner pins read-only git inspection to hardened argv and environment" {
 
 test "planner blanks repository filters and falls back to review when safe git refuses" {
     const with_filter: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{"evil"} } } };
-    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter);
+    var admission = try planWithGit(std.testing.allocator, "git status --short", "/workspace", false, .linux, with_filter, null);
     defer admission.deinit(std.testing.allocator);
     const argv = admission.direct_read_only.stages[0].argv;
-    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=" }) |override| {
+    for ([_][]const u8{ "filter.evil.clean=", "filter.evil.smudge=", "filter.evil.process=", "filter.evil.required=false" }) |override| {
         for (argv, 0..) |arg, index| {
             if (std.mem.eql(u8, arg, override)) {
                 try std.testing.expectEqualStrings("-c", argv[index - 1]);
@@ -1592,6 +1320,24 @@ test "planner blanks repository filters and falls back to review when safe git r
     // Subcommands that are never auto-run keep their own reason.
     try expectApprovalWithGit("git push origin HEAD", false, .linux, .command_owned_input, refused);
     try expectApprovalWithGit("git status --ignored", false, .linux, .unsupported_argument, test_git);
+}
+
+test "git config null byte helper detects startsWithGit and keeps unavailable refusal unsafe_git" {
+    const unavail: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    for ([_][]const u8{ "git status", "git diff --stat", "git log --oneline -n 5", "git status --short | wc -l" }) |command| {
+        try expectApprovalWithGit(command, false, .linux, .unsafe_git, unavail);
+    }
+
+    try std.testing.expect(startsWithGit("git"));
+    try std.testing.expect(startsWithGit("git status"));
+    try std.testing.expect(startsWithGit("  \tgit\tdiff"));
+    try std.testing.expect(startsWithGit("git|cat"));
+    try std.testing.expect(startsWithGit("git;echo"));
+    try std.testing.expect(!startsWithGit(""));
+    try std.testing.expect(!startsWithGit("git-lfs"));
+    try std.testing.expect(!startsWithGit("github"));
+    try std.testing.expect(!startsWithGit("echo git"));
+    try std.testing.expect(!startsWithGit("git/foo"));
 }
 
 test "planner limits bounded readers to pipeline input" {
@@ -1617,15 +1363,10 @@ test "planner target policies use reviewed absolute executables and argv" {
     for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
         const printf_policy = printfPolicy(target_os);
         try std.testing.expectEqualStrings("/usr/bin/printf", printf_policy.executable);
-        try std.testing.expectEqual(
-            PrintfFormatLanguage.portable_literal_newline_percent_string,
-            printf_policy.format_language,
-        );
 
         const ls_policy = lsPolicy(target_os);
         try std.testing.expectEqualStrings("/bin/ls", ls_policy.executable);
         try std.testing.expectEqualSlices([]const u8, &.{"-q"}, ls_policy.forced_argv);
-        try std.testing.expectEqual(LsSymlinkSemantics.platform_default, ls_policy.symlink_semantics);
 
         const commands = [_][]const u8{
             "printf x",
@@ -2065,6 +1806,7 @@ test "planner bounds ls operands at sixty four" {
 const parity_programs = [_][]const u8{
     "printf", "pwd",  "ls",    "wc",  "cat", "head", "tail", "grep",
     "git",    "node", "which", "npm", "bun", "pnpm", "yarn", "zig",
+    "fx",
 };
 
 /// Builtins that a function can replace in every shell here, including bash
@@ -2087,19 +1829,13 @@ const ParityShell = struct {
     flags: []const []const u8,
     guards_special_builtins: bool,
     /// Runs before anything else in the script. fx turns off zsh's `equals`
-    /// option before every command (`zsh_command_prelude` in
+    /// and `nomatch` options before every command (`zsh_command_prelude` in
     /// `src/core/terminal/shell_resolver.zig`), so zsh here does too.
     prelude: []const u8 = "",
-    /// Whether this shell stands in for options a user's startup files can
-    /// turn on. fx runs direct read-only commands without a shell, so only
-    /// the commands it hands to a shell are compared with this one.
-    user_options: bool = false,
 };
 
 /// `/bin/sh` is dash on Debian and Ubuntu and bash in POSIX mode on macOS,
-/// so dash is listed on its own as well. fx replays a user's zsh glob
-/// options, and `extendedglob` makes `^` and `#` glob operators, so zsh also
-/// runs with it on.
+/// so dash is listed on its own as well.
 const parity_shells = [_]ParityShell{
     .{ .name = "sh", .paths = &.{"/bin/sh"}, .flags = &.{"-c"}, .guards_special_builtins = false },
     .{ .name = "dash", .paths = &.{ "/bin/dash", "/usr/bin/dash" }, .flags = &.{"-c"}, .guards_special_builtins = false },
@@ -2114,34 +1850,16 @@ const parity_shells = [_]ParityShell{
         .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
         .flags = &.{ "-f", "-c" },
         .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n",
-    },
-    .{
-        .name = "zsh with extendedglob",
-        .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
-        .flags = &.{ "-f", "-c" },
-        .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n\\builtin setopt extendedglob\n",
-        .user_options = true,
+        .prelude = "\\builtin unsetopt equals nomatch\n",
     },
 };
 
 const parity_recorder = "#!/bin/sh\nprintf '%s\\0' \"$#\" \"$@\" >> \"$FX_PARITY_LOG\"\n";
 
-const ParityOrder = enum {
-    /// `&&` stages run one after another.
-    sequence,
-    /// Pipeline stages run at the same time, so their records can interleave.
-    any_order,
-};
-
 const ParityExpectation = struct {
-    /// Each stage's words, program first.
+    /// Each stage's words, program first. Pipeline stages run at the same time,
+    /// so their records can interleave.
     stages: []const []const []const u8,
-    order: ParityOrder,
-    /// Whether fx hands the command to a shell, rather than running it
-    /// itself.
-    runs_in_shell: bool,
 };
 
 const ParityRun = struct {
@@ -2155,32 +1873,20 @@ const ParityRun = struct {
 
 const ParityMode = enum { must_run_without_review, if_run_without_review };
 
-/// What fx parsed for each review-free path that accepts `command`. Empty
-/// when both send it to review. Allocates from `arena`.
+/// What fx parsed when the direct planner accepts `command`. Empty when it
+/// sends `command` to review. Allocates from `arena`.
 fn parityExpectations(arena: std.mem.Allocator, command: []const u8) ![]const ParityExpectation {
     var expectations: std.ArrayList(ParityExpectation) = .empty;
-    if (try knownReversibleAutoCommand(arena, command, false)) {
-        // Splits the way `knownReversibleAutoCommand` does.
-        const argv = try command_lex.tokenize_argv(arena, std.mem.trim(u8, command, " \t"));
-        var stages: std.ArrayList([]const []const u8) = .empty;
-        var start: usize = 0;
-        for (0..argv.tokens.len + 1) |index| {
-            if (index < argv.tokens.len and !isStageSeparator(argv.tokens[index])) continue;
-            try stages.append(arena, try parityWords(arena, withoutStderrToStdout(argv.tokens[start..index])));
-            start = index + 1;
-        }
-        try expectations.append(arena, .{ .stages = stages.items, .order = .sequence, .runs_in_shell = true });
-    }
-    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git);
+    const admission = try planWithGit(arena, command, "/workspace", false, @import("builtin").target.os.tag, test_git, null);
     if (admission == .direct_read_only) {
         // Splits the way `planWithGit` does: one stage per pipeline segment.
-        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, " \t\n"));
+        const segments = try command_lex.pipe_segments(arena, std.mem.trim(u8, command, command_lex.whitespace));
         var stages: std.ArrayList([]const []const u8) = .empty;
         for (segments) |segment| {
             const argv = try command_lex.tokenize_argv(arena, segment.text);
             try stages.append(arena, try parityWords(arena, argv.tokens));
         }
-        try expectations.append(arena, .{ .stages = stages.items, .order = .any_order, .runs_in_shell = false });
+        try expectations.append(arena, .{ .stages = stages.items });
     }
     return expectations.items;
 }
@@ -2210,7 +1916,6 @@ fn checkShellParity(command: []const u8, mode: ParityMode) !void {
         const path = try parityShellPath(shell) orelse continue;
         const run = try runParityShell(arena, path, shell, command);
         for (expectations) |expectation| {
-            if (shell.user_options and !expectation.runs_in_shell) continue;
             try expectParity(arena, expectation, run, shell.name, command);
         }
     }
@@ -2226,12 +1931,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(
@@ -2336,12 +2058,8 @@ fn expectParity(
     shell_name: []const u8,
     command: []const u8,
 ) !void {
-    var expected = expectation.stages;
-    var actual = run.records;
-    if (expectation.order == .any_order) {
-        expected = try sortedParityRecords(arena, expected);
-        actual = try sortedParityRecords(arena, actual);
-    }
+    const expected = try sortedParityRecords(arena, expectation.stages);
+    const actual = try sortedParityRecords(arena, run.records);
     const exited_cleanly = switch (run.term) {
         .exited => |code| code == 0,
         else => false,
@@ -2420,51 +2138,15 @@ fn sameParityRecords(expected: []const []const []const u8, actual: []const []con
 /// Every form of command that fx runs without review. Each must still be
 /// review-free and must run in every shell exactly as fx parsed it.
 const parity_review_free_commands = [_][]const u8{
-    "node -v",
-    "node --version",
-    "npm -v",
-    "which node",
-    "which node npm bun",
     "git status",
+    "git status -s",
+    "git status -sb",
+    "git status --short",
     "git status --short --branch",
-    "git remote -v",
-    "git worktree list",
-    "git worktree list --porcelain",
-    "git fetch",
-    "git fetch origin main",
-    "git fetch --all --tags",
-    "git fetch --depth=1 origin main",
-    "git fetch -q origin -- main",
-    "git fetch https://example.com/repository main",
-    "npm install",
-    "npm i",
-    "npm ci",
-    "npm test",
-    "npm install --save-dev typescript",
-    "npm run build",
-    "npm run lint -- --fix",
-    "bun -v",
-    "bun install",
-    "bun test",
-    "bun run dev",
-    "pnpm install",
-    "pnpm test",
-    "pnpm run build",
-    "yarn install",
-    "yarn test",
-    "yarn run lint",
-    "zig build",
-    "zig build test",
-    "zig build -Doptimize=ReleaseSafe",
-    "node -v && npm -v",
-    "git status && npm test",
-    "npm test 2>&1",
-    "git fetch 2>&1 && git status",
-    "npm run 'build:prod'",
-    "npm run \"build:prod\"",
-    "npm run 'with space'",
+    "git status --porcelain",
+    "git status --short src",
+    "git status --short -- src",
     "git   status",
-    "npm\ttest",
     "pwd",
     "pwd -P",
     "ls",
@@ -2488,6 +2170,24 @@ const parity_review_free_commands = [_][]const u8{
 /// Near misses that fx may or may not run without review. When it does,
 /// they must still run as fx parsed them.
 const parity_probe_commands = [_][]const u8{
+    "node -v",
+    "npm test",
+    "zig build",
+    "which sh",
+    "fx session current",
+    "ls && pwd",
+    "git status 2>&1",
+    "git remote -v",
+    "git worktree list",
+    "git worktree list --porcelain",
+    "git fetch",
+    "git fetch origin main",
+    "git fetch --all --tags",
+    "git fetch --depth=1 origin main",
+    "git fetch -q origin -- main",
+    "git fetch https://example.com/repository main",
+    "git status && npm test",
+    "git fetch 2>&1 && git status",
     "git fetch '&&' git status",
     "git fetch \\&\\& git status --prune",
     "npm test \\&\\& npm run build",
@@ -2548,11 +2248,11 @@ test "shell parity: fx runs every review-free command form as sh, dash, bash, an
 /// Program words that start a generated stage, weighted toward commands fx
 /// runs without review.
 const parity_stage_starts = [_][]const u8{
-    "node -v",  "which",   "git status",   "git remote -v", "git worktree list", "git fetch",
-    "git diff", "git log", "npm install",  "npm test",      "npm run",           "npm ci",
-    "bun test", "bun run", "pnpm install", "pnpm run",      "yarn run",          "zig build",
-    "pwd",      "ls",      "wc -l",        "cat",           "head -n 3",         "tail",
-    "grep",     "printf",
+    "node -v",  "which",   "git status",         "git remote -v", "git worktree list", "git fetch",
+    "git diff", "git log", "npm install",        "npm test",      "npm run",           "npm ci",
+    "bun test", "bun run", "pnpm install",       "pnpm run",      "yarn run",          "zig build",
+    "pwd",      "ls",      "wc -l",              "cat",           "head -n 3",         "tail",
+    "grep",     "printf",  "fx session current",
 };
 
 /// Pieces of generated words. None contains `/` or a builtin's name, so a
@@ -2565,7 +2265,8 @@ const parity_fragments = [_][]const u8{
     "<",       ">>",    "2>",     ";",     "$x",    "${x}", "`x`",  "$(x)",
     "*",       "?",     "[a]",    "~",     "{a,b}", "(x)",  "!",    "!x",
     "%",       "^",     ",",      ":",     "@",     "+",    "\t",   "\u{e9}",
-    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",
+    "\u{a0}",  "\x1b",  "\\&\\&", "\\&",   "^x",    "x#",   "x##",  "--json",
+    "--tail=", "3",     "--tail",
 };
 
 fn writeParityCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2609,4 +2310,222 @@ test "shell parity holds for generated commands" {
     try std.testing.fuzz({}, fuzzShellParity, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").shell_parity.*),
     });
+}
+
+test "harden auto git routing: planGitStatus admits -sb and pathspecs and rejects unsafe forms" {
+    for ([_][]const u8{
+        "git status",
+        "git status --short",
+        "git status -s",
+        "git status -sb",
+        "git status --porcelain",
+        "git status --short f.txt",
+        "git status --short -- f.txt",
+    }) |command| {
+        var admission = try expectDirect(command, .linux);
+        defer admission.deinit(std.testing.allocator);
+    }
+    var sb = try expectDirect("git status -sb f.txt", .linux);
+    defer sb.deinit(std.testing.allocator);
+    const argv = sb.direct_read_only.stages[0].argv;
+    try std.testing.expectEqualStrings("--short", argv[argv.len - 4]);
+    try std.testing.expectEqualStrings("--branch", argv[argv.len - 3]);
+    try std.testing.expectEqualStrings("--", argv[argv.len - 2]);
+    try std.testing.expectEqualStrings("f.txt", argv[argv.len - 1]);
+
+    for ([_][]const u8{
+        "git status -bs",
+        "git status -u",
+        "git status --porcelain=v2",
+        "git status --ignored",
+        "git status --",
+        "git status -v",
+        "git status -vv",
+        "git status --verbose",
+        "git status --short f.txt -v",
+        "git status -",
+        "git status f.txt -",
+        "git status ''",
+        "git status -- ''",
+        "git status ':(glob)*.txt'",
+        "git status -- ':(top)f.txt'",
+        "git status :!f.txt",
+    }) |command| {
+        try expectApproval(command, false, .linux, .unsupported_argument);
+    }
+}
+
+test "harden auto git routing: planGitStatus enforces 64-path cap and checked_git_cwd" {
+    const alloc = std.testing.allocator;
+    var ok_cmd: std.Io.Writer.Allocating = .init(alloc);
+    defer ok_cmd.deinit();
+    try ok_cmd.writer.writeAll("git status --short");
+    for (0..max_git_pathspecs) |idx| try ok_cmd.writer.print(" f{d}.txt", .{idx});
+    var ok_adm = try expectDirect(ok_cmd.written(), .linux);
+    defer ok_adm.deinit(alloc);
+    try std.testing.expectEqualStrings("f63.txt", ok_adm.direct_read_only.stages[0].argv[ok_adm.direct_read_only.stages[0].argv.len - 1]);
+    try std.testing.expect(!ok_adm.direct_read_only.has_git_filter);
+
+    try ok_cmd.writer.writeAll(" f64.txt");
+    try expectApproval(ok_cmd.written(), false, .linux, .unsupported_argument);
+
+    // checked_git_cwd is true only when safe_git actually returned ready.
+    var checked = false;
+    var v_adm = try planWithGit(alloc, "git status -v", "/workspace", false, .linux, test_git, &checked);
+    v_adm.deinit(alloc);
+    try std.testing.expect(checked);
+
+    var pipe_adm = try planWithGit(alloc, "wc file | git status", "/workspace", false, .linux, test_git, &checked);
+    pipe_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+
+    const refused: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    var ref_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, refused, &checked);
+    ref_adm.deinit(alloc);
+    try std.testing.expect(!checked);
+
+    const filtered: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = true } } };
+    var flt_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, filtered, &checked);
+    defer flt_adm.deinit(alloc);
+    try std.testing.expect(checked);
+    try std.testing.expect(flt_adm.direct_read_only.has_git_filter);
+}
+
+test "harden auto git routing: isRepoUnsafeRefusal classifies every safe_git.Refusal exhaustively" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    defer setGitPreparedForTest(null);
+
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected_unsafe = switch (reason) {
+            .repo_config_unavailable,
+            .unsupported_filter_name,
+            .repository_mismatch,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected_unsafe, isRepoUnsafeRefusal(reason));
+        setGitPreparedForTest(.{ .refused = reason });
+        try std.testing.expectEqual(!expected_unsafe, try isGitRepoSafe(arena, "/ws"));
+
+        var checked = false;
+        const source: GitSource = .{ .fixed = .{ .refused = reason } };
+        var status_adm = try planWithGit(alloc, "git status", "/ws", false, .linux, source, &checked);
+        defer status_adm.deinit(alloc);
+        try std.testing.expectEqual(ApprovalReason.unsafe_git, status_adm.approval_required);
+        try std.testing.expectEqual(!expected_unsafe, checked);
+
+        var commit_adm = try planWithGit(alloc, "git commit -m hi", "/ws", false, .linux, source, &checked);
+        defer commit_adm.deinit(alloc);
+        try std.testing.expectEqual(ApprovalReason.command_owned_input, commit_adm.approval_required);
+    }
+}
+
+test "planGitLog omits default max-count and preserves explicit user counts across fuzzed flags" {
+    const alloc = std.testing.allocator;
+    const bare_commands = [_][]const u8{
+        "git log",
+        "git log --oneline",
+        "git log --stat",
+        "git log --shortstat",
+        "git log --name-only",
+        "git log --name-status",
+        "git log --no-merges",
+        "git log --decorate",
+        "git log --decorate=short",
+        "git log --decorate=no",
+        "git log --oneline -- .",
+        "git log -- a.txt b.txt",
+    };
+    for (bare_commands) |command| {
+        var admission = try expectDirect(command, .linux);
+        defer admission.deinit(alloc);
+        for (admission.direct_read_only.stages[0].argv) |arg| {
+            try std.testing.expect(!std.mem.eql(u8, arg, "-n"));
+            try std.testing.expect(!std.mem.startsWith(u8, arg, "--max-count"));
+        }
+    }
+
+    const flags = [_][]const u8{
+        "--oneline",
+        "--stat",
+        "--shortstat",
+        "--name-only",
+        "--name-status",
+        "--no-merges",
+        "--decorate",
+        "--decorate=short",
+        "--decorate=no",
+    };
+    var prng = std.Random.DefaultPrng.init(0x6769_746c_6f67_3031);
+    const rng = prng.random();
+    var cmd_buf: std.ArrayList(u8) = .empty;
+    defer cmd_buf.deinit(alloc);
+    var num_buf: [32]u8 = undefined;
+
+    for (0..2_000) |_| {
+        cmd_buf.clearRetainingCapacity();
+        try cmd_buf.appendSlice(alloc, "git log");
+        const count_flags = rng.intRangeAtMost(usize, 0, 4);
+        for (0..count_flags) |_| {
+            try cmd_buf.append(alloc, ' ');
+            try cmd_buf.appendSlice(alloc, flags[rng.uintLessThan(usize, flags.len)]);
+        }
+        const mode = rng.uintLessThan(u8, 4);
+        var expected_n: ?[]const u8 = null;
+        var expected_max: ?[]const u8 = null;
+        if (mode == 1) {
+            const k = rng.intRangeAtMost(usize, 0, max_git_log_count);
+            expected_n = std.mem.print(&num_buf, "{d}", .{k}) catch unreachable;
+            try cmd_buf.appendSlice(alloc, " -n ");
+            try cmd_buf.appendSlice(alloc, expected_n.?);
+        } else if (mode == 2) {
+            const k = rng.intRangeAtMost(usize, 0, max_git_log_count);
+            expected_max = std.mem.print(&num_buf, "--max-count={d}", .{k}) catch unreachable;
+            try cmd_buf.append(alloc, ' ');
+            try cmd_buf.appendSlice(alloc, expected_max.?);
+        } else if (mode == 3) {
+            const k = max_git_log_count + 1 + rng.uintLessThan(usize, 5_000);
+            const over = std.mem.print(&num_buf, " --max-count={d}", .{k}) catch unreachable;
+            try cmd_buf.appendSlice(alloc, over);
+            try expectApproval(cmd_buf.items, false, .linux, .unsupported_argument);
+            continue;
+        }
+        if (rng.boolean()) try cmd_buf.appendSlice(alloc, " -- .");
+
+        var admission = try expectDirect(cmd_buf.items, .macos);
+        defer admission.deinit(alloc);
+        const argv = admission.direct_read_only.stages[0].argv;
+        var saw_n: usize = 0;
+        var saw_max: usize = 0;
+        var saw_no_ext_diff = false;
+        var saw_color_never = false;
+        var i: usize = 0;
+        while (i < argv.len) : (i += 1) {
+            const arg = argv[i];
+            if (std.mem.eql(u8, arg, "--no-ext-diff")) saw_no_ext_diff = true;
+            if (std.mem.eql(u8, arg, "--color=never")) saw_color_never = true;
+            if (std.mem.eql(u8, arg, "-n")) {
+                saw_n += 1;
+                try std.testing.expect(i + 1 < argv.len);
+                try std.testing.expectEqualStrings(expected_n.?, argv[i + 1]);
+            } else if (std.mem.startsWith(u8, arg, "--max-count")) {
+                saw_max += 1;
+                try std.testing.expectEqualStrings(expected_max.?, arg);
+            }
+        }
+        try std.testing.expect(saw_no_ext_diff and saw_color_never);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected_n != null)), saw_n);
+        try std.testing.expectEqual(@as(usize, @intFromBool(expected_max != null)), saw_max);
+    }
 }

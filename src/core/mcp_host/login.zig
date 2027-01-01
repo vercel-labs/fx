@@ -21,7 +21,9 @@ const Allocator = std.mem.Allocator;
 var never_canceled: std.atomic.Value(bool) = .init(false);
 
 pub const Listener = struct {
-    server: std.Io.net.Server,
+    /// Null once the listener closed: its owner closed it, or `accept` took
+    /// the sign-in's return.
+    server: ?std.Io.net.Server,
     port: u16,
     /// The redirect says `localhost`, as Slack's app needs, not `127.0.0.1`.
     localhost: bool = false,
@@ -40,8 +42,13 @@ pub const Listener = struct {
         return .{ .port = server.socket.address.getPort(), .server = server };
     }
 
+    /// Safe to call again once `accept` closed the listener, but not while
+    /// `accept` waits on another thread: its owner cancels that wait first.
     pub fn close(l: *Listener, io: std.Io) void {
-        l.server.deinit(io);
+        if (l.server) |*server| {
+            server.deinit(io);
+            l.server = null;
+        }
     }
 
     /// The redirect URI to sign in with, in `buffer`.
@@ -80,16 +87,23 @@ pub const Listener = struct {
         return l.state.len != 0 and std.mem.eql(u8, state, l.state.buf[0..l.state.len]);
     }
 
-    /// Waits for the browser's return of this sign-in and returns the full
-    /// address it came to, owned by `alloc`. A cancellation point: cancelling
-    /// the task ends the wait with error.Canceled within one poll.
+    /// Waits for the browser's return of this sign-in, closes the listener,
+    /// and returns the full address the browser came to, owned by `alloc`. A
+    /// cancellation point: cancelling the task ends the wait with
+    /// error.Canceled within one poll.
     pub fn accept(l: *Listener, io: std.Io, alloc: Allocator) ![]u8 {
+        const server = if (l.server) |*server| server else return error.ListenerClosed;
         var waiting: Waiting = .{ .listener = l, .io = io };
         while (true) {
             try io.checkCancel();
-            const taken = try browser_callback.await(Return, takeReturn, alloc, &l.server, &waiting, &never_canceled, null);
+            const taken = try browser_callback.await(Return, takeReturn, alloc, server, &waiting, &never_canceled, null);
             var got = taken orelse continue;
             defer got.deinit();
+            // A fixed `callback_port` is free for the next sign-in while this
+            // one redeems its code and checks its token; the accepted
+            // connection still gets its page
+            // (`tests/tla/mcp_host/SignIn.tla` NoListenerAfterReturn).
+            l.close(io);
             got.respond(if (got.callback.refused) .failed else .ok) catch {};
             return got.callback.url;
         }
@@ -138,19 +152,14 @@ fn connect(port: u16) !std.Io.net.Stream {
 /// a byte: a listener that stopped taking returns fails the test instead of
 /// hanging it.
 fn readReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
+    if (out.len == 0) return out[0..0];
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
     var in: [512]u8 = undefined;
     var reader = stream.reader(testing.io, &in);
-    var n: usize = 0;
-    while (n < out.len) {
-        if (reader.interface.bufferedLen() == 0) {
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if ((std.posix.poll(&fds, 5000) catch 0) == 0) break;
-        }
-        const got = reader.interface.readSliceShort(out[n..]) catch break;
-        if (got == 0) break;
-        n += got;
-    }
-    return out[0..n];
+    // `readSliceShort` reads until `out` is full or the stream ends, on a socket too.
+    const got = reader.interface.readSliceShort(out) catch 0;
+    return out[0..got];
 }
 
 /// Sends one GET and returns the reply, as much of it as fits in `out`.
@@ -201,6 +210,41 @@ test "the return of this sign-in is the callback address; other requests and ret
     try testing.expect(std.mem.find(u8, browser.reply[3], "Authorization complete") != null);
 }
 
+test "the listener stops listening once it takes the sign-in's return, so a new sign-in can listen on the same port" {
+    // A fixed port, as a server's `callback_port` gives: only such a listener
+    // can listen again on a port whose closed connections wait out TIME_WAIT.
+    var free = try Listener.open(testing.io, null);
+    const fixed_port = free.port;
+    free.close(testing.io);
+    var listener = try Listener.open(testing.io, fixed_port);
+    defer listener.close(testing.io);
+    listener.expect(testing.io, authorize_s1);
+    const Browser = struct {
+        page: [4096]u8 = undefined,
+        reply: []const u8 = "",
+        fn run(b: *@This(), port: u16) void {
+            b.reply = get(port, "/callback?code=c1&state=s1", &b.page) catch "";
+        }
+    };
+    var browser: Browser = .{};
+    const thread = try std.Thread.spawn(.{}, Browser.run, .{ &browser, listener.port });
+    const url = listener.accept(testing.io, testing.allocator) catch |err| {
+        thread.join();
+        return err;
+    };
+    thread.join();
+    testing.allocator.free(url);
+    try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
+
+    if (connect(listener.port)) |stream| {
+        stream.close(testing.io);
+        return error.TestExpectedListenerClosed;
+    } else |err| try testing.expectEqual(error.ConnectionRefused, err);
+    // As a fixed `callback_port` sign-in started next does.
+    var next = try Listener.open(testing.io, listener.port);
+    next.close(testing.io);
+}
+
 test "a return before the sign-in's state is known is a 404" {
     var listener = try Listener.open(testing.io, null);
     defer listener.close(testing.io);
@@ -236,32 +280,42 @@ test "a silent connection, like a browser's spare one, doesn't hold up the retur
     const Browser = struct {
         page: [4096]u8 = undefined,
         reply: []const u8 = "",
-        fn spare(port: u16) void {
+        connected: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        spare_closed: std.atomic.Value(bool) = .init(false),
+        fn spare(b: *@This(), port: u16) void {
+            defer b.spare_closed.store(true, .release);
+            defer b.connected.set(testing.io);
             const address = std.Io.net.IpAddress.parseIp4("127.0.0.1", port) catch return;
             const stream = address.connect(testing.io, .{ .mode = .stream }) catch return;
             defer stream.close(testing.io);
-            std.Io.sleep(testing.io, .fromMilliseconds(2000), .awake) catch {};
+            b.connected.set(testing.io);
+            // Hold the spare socket open until the test finishes accepting the
+            // callback (or the fallback cap elapses on failure).
+            b.release.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
         }
         fn run(b: *@This(), port: u16) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+            // Wait until the spare connection is queued in the listener before
+            // sending the real callback, so the listener sees it first.
+            b.connected.waitTimeout(testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch return;
             b.reply = get(port, "/callback?code=c1&state=s1", &b.page) catch "";
         }
     };
     var browser: Browser = .{};
-    const started_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    const spare = try std.Thread.spawn(.{}, Browser.spare, .{listener.port});
+    const spare = try std.Thread.spawn(.{}, Browser.spare, .{ &browser, listener.port });
     defer spare.join();
+    defer browser.release.set(testing.io);
     const thread = try std.Thread.spawn(.{}, Browser.run, .{ &browser, listener.port });
-    const url = listener.accept(testing.io, testing.allocator) catch |err| {
-        thread.join();
-        return err;
-    };
-    const took_ms = std.Io.Clock.awake.now(testing.io).toMilliseconds() - started_ms;
-    thread.join();
-    testing.allocator.free(url);
-    try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
+    const url = try listener.accept(testing.io, testing.allocator);
+    defer testing.allocator.free(url);
     // Taken while the spare connection is still open, not after it closes.
-    try testing.expect(took_ms < 1000);
+    try testing.expect(!browser.spare_closed.load(.acquire));
+    browser.release.set(testing.io);
+    thread.join();
+    thread_joined = true;
+    try testing.expect(std.mem.startsWith(u8, browser.reply, "HTTP/1.1 200 OK"));
 }
 
 test "a localhost listener, as for Slack's app, says localhost in the redirect and in the address it hands on" {
@@ -328,9 +382,9 @@ test "the redirect URI spells out every port in full" {
         .{ 8080, "http://127.0.0.1:8080/callback" },
         .{ 65535, "http://127.0.0.1:65535/callback" },
     }) |case| {
-        const listener: Listener = .{ .server = undefined, .port = case[0] };
+        const listener: Listener = .{ .server = null, .port = case[0] };
         try testing.expectEqualStrings(case[1], listener.redirectUri(&buffer));
     }
-    const slack_app: Listener = .{ .server = undefined, .port = 65535, .localhost = true };
+    const slack_app: Listener = .{ .server = null, .port = 65535, .localhost = true };
     try testing.expectEqualStrings("http://localhost:65535/callback", slack_app.redirectUri(&buffer));
 }

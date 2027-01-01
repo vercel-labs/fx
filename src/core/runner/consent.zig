@@ -1,8 +1,9 @@
 //! Per-repository consent record for copying a repository to a Vercel destination
 //! (`{fx_home}/sandbox/state/{repo_key}/consent.json`). Strict decoder with fuzz
-//! target (R3.2, R3.5); written atomically only after an explicit yes (R3.4).
+//! target (RULES H8, RULES H2); written atomically only after an explicit yes (RULES H1).
 
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const config_write = @import("config_write.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -12,7 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const format_version: i64 = 1;
 pub const max_id_bytes: usize = 256;
-pub const max_timestamp_bytes: usize = 64;
+const max_timestamp_bytes: usize = 64;
 pub const max_bytes: usize = 4 * 1024;
 pub const file_name = "consent.json";
 const temp_prefix = ".consent.json.tmp.";
@@ -30,11 +31,11 @@ pub const WriteError = Allocator.Error || error{WriteFailed};
 /// The keyed folder name (spec L5): the first 16 hex digits of the SHA-256 of the
 /// user id, a newline, and the canonical workspace root.
 pub fn repoKey(arena: Allocator, user_id: []const u8, canonical_root: []const u8) Allocator.Error![]const u8 {
-    const digest = sha256.hexDigest(try arena.print("{s}\n{s}", .{ user_id, canonical_root }));
+    const digest = sha256.hexDigest(try fmt_rt.allocPrint(arena, "{s}\n{s}", .{ user_id, canonical_root }));
     return arena.dupe(u8, digest[0..16]);
 }
 
-pub fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
+fn parse(arena: Allocator, bytes: []const u8) ParseError!Record {
     if (bytes.len > max_bytes) return error.InvalidConsent;
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -74,7 +75,7 @@ fn copyRequiredText(arena: Allocator, value: ?std.json.Value, max: usize) ParseE
     return arena.dupe(u8, text);
 }
 
-pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
+fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     std.json.Stringify.value(.{
         .version = record.version,
@@ -86,7 +87,7 @@ pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     return out.written();
 }
 
-pub fn matchesDestination(record: Record, team_id: []const u8, project_id: []const u8) bool {
+fn matchesDestination(record: Record, team_id: []const u8, project_id: []const u8) bool {
     return record.version == format_version and
         std.mem.eql(u8, record.team_id, team_id) and
         std.mem.eql(u8, record.project_id, project_id);
@@ -101,36 +102,36 @@ pub fn hasForDestination(
 ) Allocator.Error!bool {
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent check skipped: {s}", .{@errorName(err)});
+        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent check skipped: {t}", .{err});
         return false;
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox_dir = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        debug_trace.logf("remote setup", "consent sandbox dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent sandbox dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer sandbox_dir.close();
     var state_dir = (io_mod.openRealDirIfPresent(&sandbox_dir, "state") catch |err| {
-        debug_trace.logf("remote setup", "consent state dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent state dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer state_dir.close();
     var repo_dir = (io_mod.openRealDirIfPresent(&state_dir, key) catch |err| {
-        debug_trace.logf("remote setup", "consent repo dir unreadable: {s}", .{@errorName(err)});
+        debug_trace.logf("remote setup", "consent repo dir unreadable: {t}", .{err});
         return false;
     }) orelse return false;
     defer repo_dir.close();
 
     var file = io_mod.openExistingReadOnlyRegularFile(repo_dir.dir, file_name, .no_follow) catch |err| {
-        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent file unreadable: {s}", .{@errorName(err)});
+        if (err != error.FileNotFound) debug_trace.logf("remote setup", "consent file unreadable: {t}", .{err});
         return false;
     };
     defer file.close(zio);
     const bytes = io_mod.readFileToEnd(arena, &file, max_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("remote setup", "consent file read failed: {s}", .{@errorName(err)});
+            debug_trace.logf("remote setup", "consent file read failed: {t}", .{err});
             return false;
         },
     };
@@ -275,11 +276,15 @@ fn oracleText(value: ?std.json.Value, max: usize) ?[]const u8 {
     return found.string;
 }
 
+/// The most bytes of an input that `fuzzConsentRecord` reads. A saved input past it
+/// reads as empty.
+const vercel_consent_record_buffer_bytes = max_bytes + 1;
+
 fn fuzzConsentRecord(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const raw = try arena.alloc(u8, max_bytes + 1);
+    const raw = try arena.alloc(u8, vercel_consent_record_buffer_bytes);
     const bytes = raw[0..smith.slice(raw)];
 
     const expected = oracleValid(arena, bytes);
@@ -313,4 +318,8 @@ test "a consent record parses or is refused on fuzzed bytes, and what parses wri
             "",
         }) ++ @import("fuzz_corpus").vercel_consent_record.*),
     });
+}
+
+test "every saved input of the vercel_consent_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").vercel_consent_record, vercel_consent_record_buffer_bytes);
 }

@@ -14,6 +14,8 @@ for its target:
   which add to the control build and keep what the later links reuse;
 - `STARTUP_SCENARIOS`, the corpus scenarios whose cold functions profile use
   must not compile for size, or `()` for none;
+- `STARTUP_EXCLUDE_SCENARIOS`, the startup scenarios whose executed functions
+  are excluded from cold-function merging and cold-rodata compression;
 - `ZIG_CC_LINK_FLAGS`, the dead-code removal flags for `zig cc` links, and
   `external_control_strip_argv(toolchain, binary)`, the command that strips
   such a link afterward, or `()` when the link already strips it;
@@ -27,6 +29,8 @@ for its target:
 - `candidate_object_flags(paths)`, extra code-generation flags for the
   candidate object, and `link_candidate_binary(toolchain, paths)`, which links
   that object into the final executable;
+- `candidate_link_accepts_branch_addends(paths)`, whether that link accepts
+  the direct branches to `symbol+offset` that outliner suffix sharing writes;
 - `inspect_candidate(toolchain, paths, control)`, which checks the candidate's
   layout against the control and returns its metadata, and
   `candidate_evidence(metadata)`, the evidence fields for that metadata.

@@ -1,4 +1,7 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const recovery = @import("../recovery/recovery.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const edit_contract = @import("../input/editor_state.zig");
@@ -8,7 +11,7 @@ const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const ChoiceDirection = enum {
+const ChoiceDirection = enum {
     previous,
     next,
 };
@@ -57,13 +60,22 @@ pub const FreeformInsertResult = edit_contract.InsertResult;
 /// The model never sees or chooses this slot.
 pub const freeform_option_label = "Other";
 
+/// Whether `shown`, a copy `syncFromOptions` made terminal-safe, is the one it
+/// makes of `raw`, so a batch asked again keeps the person's place.
+fn shownAs(alloc: Allocator, shown: []const u8, raw: []const u8) !bool {
+    if (text_utils.isTerminalSafeText(raw)) return std.mem.eql(u8, shown, raw);
+    const safe = try text_utils.dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(safe);
+    return std.mem.eql(u8, shown, safe);
+}
+
 pub const OwnedQuestionOption = struct {
     label: []const u8,
     description: ?[]const u8 = null,
     is_freeform_slot: bool = false,
 };
 
-pub const OwnedQuestionEntry = struct {
+const OwnedQuestionEntry = struct {
     question: []const u8,
     /// The question and descriptions are Markdown; see
     /// `types.QuestionBatchEntry.markdown`.
@@ -118,13 +130,83 @@ pub const Projection = struct {
     }
 };
 
+/// Actions a subagent's live recovery wait offers inside `QuestionPrompt`.
+pub const WaitChoice = enum { retry, sign_in, change_model, open_screen, stop, cancel };
+
+pub const WaitKind = enum {
+    sign_in,
+    quota,
+    daily_limit,
+    rejected,
+    too_long,
+    content_filter,
+
+    pub fn of(need: ?recovery.Status.Need) WaitKind {
+        return switch (need orelse return .rejected) {
+            .sign_in => .sign_in,
+            .quota => .quota,
+            .daily_limit => .daily_limit,
+            .rejected => .rejected,
+            .too_long => .too_long,
+            .content_filter => .content_filter,
+        };
+    }
+};
+
+const WaitState = struct {
+    asked: u64,
+    kind: WaitKind,
+    model_missing: bool,
+};
+
+const wait_retry_and_sign_in = [_]WaitChoice{ .retry, .sign_in, .change_model, .open_screen, .stop };
+const wait_retry_and_model = [_]WaitChoice{ .retry, .change_model, .open_screen, .stop };
+const wait_retry_only = [_]WaitChoice{ .retry, .open_screen, .stop };
+const wait_model_only = [_]WaitChoice{ .change_model, .open_screen, .stop };
+
+fn waitChoices(kind: WaitKind, model_missing: bool) []const WaitChoice {
+    return switch (kind) {
+        .rejected => if (model_missing) &wait_model_only else &wait_retry_and_sign_in,
+        .sign_in => &wait_retry_and_sign_in,
+        .quota, .too_long => &wait_retry_and_model,
+        .content_filter => &wait_retry_only,
+        .daily_limit => &wait_model_only,
+    };
+}
+
+fn waitChoiceLabel(choice: WaitChoice, name: []const u8, buf: []u8) []const u8 {
+    return switch (choice) {
+        .retry => "Retry",
+        .sign_in => "Sign in",
+        .change_model => "Change model",
+        .open_screen => fmt_rt.bufPrint(buf, "Open {s}'s screen", .{name}) catch "Open its screen",
+        .stop => fmt_rt.bufPrint(buf, "Stop {s}", .{name}) catch "Stop the subagent",
+        .cancel => "Cancel this turn",
+    };
+}
+
+fn composeWaitTitle(buf: []u8, reason: []const u8) []const u8 {
+    const trimmed = std.mem.trimEnd(u8, reason, ". \t\r\n");
+    if (trimmed.len == 0) return "What should fx do?";
+    return fmt_rt.bufPrint(buf, "{s}. What should fx do?", .{trimmed}) catch "What should fx do?";
+}
+
 pub const QuestionPrompt = struct {
     active: bool = false,
     entries: std.ArrayList(OwnedQuestionEntry) = .empty,
     current_index: u8 = 0,
     /// The subagent that asked, while main's screen shows its question;
-    /// empty for the agent's own. Borrowed from the subagent.
+    /// empty for the agent's own. Borrowed unless `asker_owned != null`.
     asker: []const u8 = "",
+    asker_owned: ?[]u8 = null,
+    /// Non-null while this prompt carries a subagent's live recovery wait.
+    wait: ?WaitState = null,
+    /// Monotonic stamp assigned while lent; 0 for an instance's own prompt.
+    stamp: u64 = 0,
+    /// True for closed route-recovery pickers (e.g. out of credits); when lent,
+    /// `has_open_screen` tracks the trailing `"Open <name>'s screen"` option.
+    is_route_recovery: bool = false,
+    has_open_screen: bool = false,
 
     pub fn deinit(self: *QuestionPrompt, alloc: Allocator) void {
         self.discard(alloc, "deinit");
@@ -133,6 +215,38 @@ pub const QuestionPrompt = struct {
 
     pub fn isActive(self: QuestionPrompt) bool {
         return self.active;
+    }
+
+    pub fn isWait(self: *const QuestionPrompt) bool {
+        return self.active and self.wait != null;
+    }
+
+    pub fn waitChoiceAt(self: *const QuestionPrompt, index: usize) ?WaitChoice {
+        const w = self.wait orelse return null;
+        const list = waitChoices(w.kind, w.model_missing);
+        return if (index < list.len) list[index] else null;
+    }
+
+    pub fn appendOpenScreenOption(self: *QuestionPrompt, alloc: Allocator, name: []const u8) !void {
+        if (!self.is_route_recovery or self.has_open_screen or self.entries.items.len != 1) return;
+        var buf: [160]u8 = undefined;
+        try self.entries.items[0].options.append(alloc, .{ .label = try text_utils.dupeTerminalSafeText(alloc, waitChoiceLabel(.open_screen, name, &buf)), .description = null });
+        self.has_open_screen = true;
+    }
+
+    pub fn popOpenScreenOption(self: *QuestionPrompt, alloc: Allocator) void {
+        if (!self.has_open_screen or self.entries.items.len != 1) return;
+        self.has_open_screen = false;
+        const e = &self.entries.items[0];
+        if (e.options.pop()) |opt| alloc.free(opt.label);
+        if (e.choice_index >= e.options.items.len and e.options.items.len > 0) e.choice_index = @intCast(e.options.items.len - 1);
+        e.confirmed_choice_index = null;
+        self.current_index = 0;
+    }
+
+    pub fn selectedIsOpenScreen(self: *const QuestionPrompt) bool {
+        if (!self.active or !self.has_open_screen or self.entries.items.len != 1) return false;
+        return (self.entries.items[0].confirmed_choice_index orelse self.entries.items[0].choice_index) + 1 == self.entries.items[0].options.items.len;
     }
 
     /// Returns a borrowed immutable view of the active prompt. Every slice in
@@ -162,6 +276,15 @@ pub const QuestionPrompt = struct {
     pub fn discard(self: *QuestionPrompt, alloc: Allocator, reason: []const u8) void {
         self.active = false;
         self.current_index = 0;
+        self.wait = null;
+        self.stamp = 0;
+        self.is_route_recovery = false;
+        self.has_open_screen = false;
+        if (self.asker_owned) |owned| {
+            alloc.free(owned);
+            self.asker_owned = null;
+            self.asker = "";
+        }
         for (self.entries.items, 0..) |*entry, entry_index| {
             traceDraftDiscard(entry, entry_index, reason);
             entry.deinit(alloc);
@@ -172,6 +295,9 @@ pub const QuestionPrompt = struct {
     pub fn resetAfterSubmission(self: *QuestionPrompt, alloc: Allocator) void {
         self.active = false;
         self.current_index = 0;
+        self.stamp = 0;
+        self.is_route_recovery = false;
+        self.has_open_screen = false;
         for (self.entries.items, 0..) |*entry, entry_index| {
             const confirmed_freeform = if (entry.confirmed_choice_index) |choice_index|
                 choice_index < entry.options.items.len and
@@ -208,32 +334,84 @@ pub const QuestionPrompt = struct {
         return self.syncFromOptions(alloc, entries, true);
     }
 
-    /// Rebuild the prompt without the synthetic freeform slot.
-    pub fn syncChoicesFrom(
+    /// Syncs a subagent's live recovery wait into this prompt using the
+    /// approved `<reason>. What should fx do?` layout. Preserves the selected
+    /// option across countdown ticks and resets to 0 when the choice set
+    /// changes. Returns whether any visible field or `asked` changed.
+    pub noinline fn syncFromWait(
         self: *QuestionPrompt,
         alloc: Allocator,
-        entries: []const types.QuestionBatchEntry,
-    ) !void {
-        return self.syncFromOptions(alloc, entries, false);
+        asked: u64,
+        status: types.RouteRecoveryStatus,
+        name: []const u8,
+    ) !bool {
+        const text = status.text.slice();
+        const sep = " \u{b7} ";
+        const cut = std.mem.find(u8, text, sep) orelse text.len;
+        const kind = WaitKind.of(status.need);
+        const detail = if (kind == .sign_in and cut < text.len) text[@min(text.len, cut + sep.len)..] else "";
+        const missing = if (kind == .rejected) status.model_missing.slice() else "";
+        const model_missing = missing.len > 0;
+        var reason_buf: [320]u8 = undefined;
+        const reason = if (model_missing)
+            fmt_rt.bufPrint(&reason_buf, "Model '{s}' not found", .{missing}) catch "Model not found"
+        else
+            text[0..cut];
+        var title_buf: [352]u8 = undefined;
+        const title = composeWaitTitle(&title_buf, reason);
+        const safe_name = text_utils.utf8PrefixByBytes(name, 64);
+        const list = waitChoices(kind, model_missing);
+        var label_bufs: [5][128]u8 = undefined;
+        var opts: [5]types.QuestionOption = undefined;
+        for (list, 0..) |choice, i| {
+            opts[i] = .{
+                .label = waitChoiceLabel(choice, safe_name, &label_bufs[i]),
+                .description = if (choice == .retry and detail.len > 0) detail else null,
+            };
+        }
+        const entry: types.QuestionBatchEntry = .{ .question = title, .options = opts[0..list.len] };
+        const prev_wait = self.wait;
+        const prev_active = self.active;
+        const prev_choice: u8 = if (self.entries.items.len > 0) self.entries.items[0].choice_index else 0;
+        const same_kind = if (prev_wait) |w| w.kind == kind and w.model_missing == model_missing else false;
+        const same_entries = prev_active and try self.matches(alloc, &.{entry}, false);
+        const same_asker = prev_active and self.asker_owned != null and try shownAs(alloc, self.asker, safe_name);
+        const same_asked = if (prev_wait) |w| w.asked == asked else false;
+        if (same_entries and same_asker and same_kind and same_asked) return false;
+        const asker_copy = try text_utils.dupeTerminalSafeText(alloc, safe_name);
+        errdefer alloc.free(asker_copy);
+        if (!same_entries) try self.syncFromOptions(alloc, &.{entry}, false);
+        if (self.asker_owned) |old| alloc.free(old);
+        self.asker_owned = asker_copy;
+        self.asker = asker_copy;
+        self.wait = .{ .asked = asked, .kind = kind, .model_missing = model_missing };
+        if (self.entries.items.len > 0) {
+            self.entries.items[0].choice_index = if (prev_active and same_kind and prev_choice < list.len) prev_choice else 0;
+        }
+        return true;
     }
 
-    fn syncFromOptions(
+    pub fn syncFromOptions(
         self: *QuestionPrompt,
         alloc: Allocator,
         entries: []const types.QuestionBatchEntry,
         append_freeform: bool,
     ) !void {
-        if (self.active and self.matches(entries, append_freeform)) return;
+        if (self.active and try self.matches(alloc, entries, append_freeform)) return;
 
         self.discard(alloc, "prompt_replaced");
         try self.entries.ensureTotalCapacity(alloc, entries.len);
+        // The panel draws these copies, so each is terminal-safe as streamed
+        // text is (RULES S8): an asker other than `ask_user_question`, such as
+        // fx's own daily-limit question with its model name, can hold outside
+        // text. A label is also the answer, so the asker gets it as shown.
         for (entries) |incoming| {
             const has_freeform = switch (incoming.submission) {
                 .none => append_freeform,
                 .input => true,
                 .choice => false,
             };
-            const q_copy = try alloc.dupe(u8, incoming.question);
+            const q_copy = try text_utils.dupeTerminalSafeText(alloc, incoming.question);
             errdefer alloc.free(q_copy);
 
             var opts: std.ArrayList(OwnedQuestionOption) = .empty;
@@ -247,10 +425,10 @@ pub const QuestionPrompt = struct {
 
             try opts.ensureTotalCapacity(alloc, incoming.options.len + @intFromBool(has_freeform));
             for (incoming.options) |opt| {
-                const label_copy = try alloc.dupe(u8, opt.label);
+                const label_copy = try text_utils.dupeTerminalSafeText(alloc, opt.label);
                 errdefer alloc.free(label_copy);
                 const desc_copy: ?[]u8 = if (opt.description) |d|
-                    try alloc.dupe(u8, d)
+                    try text_utils.dupeTerminalSafeText(alloc, d)
                 else
                     null;
                 opts.appendAssumeCapacity(.{
@@ -276,10 +454,12 @@ pub const QuestionPrompt = struct {
                 .choice_index = if (incoming.submission == .input) @intCast(incoming.options.len) else 0,
             });
         }
+        self.is_route_recovery = !append_freeform;
         self.active = true;
     }
 
-    fn matches(self: QuestionPrompt, entries: []const types.QuestionBatchEntry, append_freeform: bool) bool {
+    fn matches(self: QuestionPrompt, alloc: Allocator, entries: []const types.QuestionBatchEntry, append_freeform: bool) !bool {
+        if (self.is_route_recovery != !append_freeform) return false;
         if (self.entries.items.len != entries.len) return false;
         for (self.entries.items, entries) |owned, incoming| {
             if (owned.submission != incoming.submission) return false;
@@ -289,15 +469,13 @@ pub const QuestionPrompt = struct {
                 .input => true,
                 .choice => false,
             };
-            if (!std.mem.eql(u8, owned.question, incoming.question)) return false;
+            if (!try shownAs(alloc, owned.question, incoming.question)) return false;
             const expected_len = incoming.options.len + @intFromBool(has_freeform);
             if (owned.options.items.len != expected_len) return false;
             for (incoming.options, 0..) |n, i| {
                 const o = owned.options.items[i];
-                if (!std.mem.eql(u8, o.label, n.label)) return false;
-                const od: []const u8 = o.description orelse "";
-                const nd: []const u8 = n.description orelse "";
-                if (!std.mem.eql(u8, od, nd)) return false;
+                if (!try shownAs(alloc, o.label, n.label)) return false;
+                if (!try shownAs(alloc, o.description orelse "", n.description orelse "")) return false;
             }
             if (has_freeform) {
                 const slot = owned.options.items[owned.options.items.len - 1];
@@ -305,16 +483,6 @@ pub const QuestionPrompt = struct {
             }
         }
         return true;
-    }
-
-    /// Label the user currently has highlighted in the active entry.
-    pub fn selectedLabel(self: QuestionPrompt) ?[]const u8 {
-        if (!self.active or self.entries.items.len == 0) return null;
-        if (self.current_index >= self.entries.items.len) return null;
-        const entry = self.entries.items[self.current_index];
-        if (entry.options.items.len == 0) return null;
-        const idx: usize = @min(entry.choice_index, entry.options.items.len - 1);
-        return entry.options.items[idx].label;
     }
 
     pub fn apply(self: *QuestionPrompt, alloc: Allocator, action: Action) !QuestionInputEvent {
@@ -456,7 +624,7 @@ pub const QuestionPrompt = struct {
         }
     }
 
-    pub fn freeformCursorRight(self: *QuestionPrompt) void {
+    fn freeformCursorRight(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -465,7 +633,7 @@ pub const QuestionPrompt = struct {
         }
     }
 
-    pub fn freeformCursorHome(self: *QuestionPrompt) void {
+    fn freeformCursorHome(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -479,21 +647,21 @@ pub const QuestionPrompt = struct {
         entry.freeform_cursor = entry.freeform_buffer.items.len;
     }
 
-    pub fn freeformCursorWordLeft(self: *QuestionPrompt) void {
+    fn freeformCursorWordLeft(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
         entry.freeform_cursor = text_boundaries.previousWordStart(entry.freeform_buffer.items, entry.freeform_cursor);
     }
 
-    pub fn freeformCursorWordRight(self: *QuestionPrompt) void {
+    fn freeformCursorWordRight(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
         entry.freeform_cursor = text_boundaries.nextWordEnd(entry.freeform_buffer.items, entry.freeform_cursor);
     }
 
-    pub const FreeformCursorView = struct {
+    const FreeformCursorView = struct {
         buffer: []const u8,
         cursor: usize,
         preferred_column: ?usize,
@@ -524,7 +692,7 @@ pub const QuestionPrompt = struct {
         entry.freeform_preferred_column = preferred_column;
     }
 
-    pub fn freeformDeleteNext(self: *QuestionPrompt) void {
+    fn freeformDeleteNext(self: *QuestionPrompt) void {
         if (self.current_index >= self.entries.items.len) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -533,7 +701,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
-    pub fn freeformDeleteWordLeft(self: *QuestionPrompt) void {
+    fn freeformDeleteWordLeft(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -541,7 +709,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteWhitespaceDelimitedWordLeft(self: *QuestionPrompt) void {
+    fn freeformDeleteWhitespaceDelimitedWordLeft(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -554,15 +722,15 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteWordRight(self: *QuestionPrompt) void {
+    fn freeformDeleteWordRight(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
-        const end = text_boundaries.nextWordDeleteEnd(entry.freeform_buffer.items, entry.freeform_cursor);
+        const end = text_boundaries.nextWordEnd(entry.freeform_buffer.items, entry.freeform_cursor);
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, entry.freeform_cursor, end);
     }
 
-    pub fn freeformDeleteToLineStart(self: *QuestionPrompt) void {
+    fn freeformDeleteToLineStart(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -574,7 +742,7 @@ pub const QuestionPrompt = struct {
         _ = edit_contract.deleteRange(&entry.freeform_buffer, &entry.freeform_cursor, start, entry.freeform_cursor);
     }
 
-    pub fn freeformDeleteToLineEnd(self: *QuestionPrompt) void {
+    fn freeformDeleteToLineEnd(self: *QuestionPrompt) void {
         if (!self.isFreeformSelected()) return;
         var entry = &self.entries.items[self.current_index];
         entry.freeform_preferred_column = null;
@@ -653,9 +821,9 @@ pub const QuestionPrompt = struct {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
             if (opt.is_freeform_slot) {
-                std.json.Stringify.value(.{ .value = entry.freeform_buffer.items }, .{}, &out.writer) catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(.{ .value = entry.freeform_buffer.items }, &out.writer) catch return error.OutOfMemory;
             } else {
-                std.json.Stringify.value(.{ .option = idx }, .{}, &out.writer) catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(.{ .option = idx }, &out.writer) catch return error.OutOfMemory;
             }
             break :blk try out.toOwnedSlice();
         } else null;
@@ -1134,7 +1302,7 @@ test "question prompt submit on single-entry batch returns all_decided" {
     try syncTestQuestion(&prompt);
 
     prompt.moveChoice(1);
-    try std.testing.expectEqualStrings("No", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("No", prompt.entries.items[0].options.items[prompt.entries.items[0].choice_index].label);
     try std.testing.expectEqual(QuestionInputEvent.all_decided, try prompt.apply(std.testing.allocator, .submit));
     try std.testing.expectEqualStrings("No", prompt.entries.items[0].answer.?);
 }
@@ -1166,7 +1334,7 @@ test "question prompt submit advances through a multi-entry batch" {
 
     // Submitting B2 as the last entry completes the batch.
     prompt.moveChoice(1);
-    try std.testing.expectEqualStrings("B2", prompt.selectedLabel().?);
+    try std.testing.expectEqualStrings("B2", prompt.entries.items[1].options.items[prompt.entries.items[1].choice_index].label);
     try std.testing.expectEqual(QuestionInputEvent.all_decided, try prompt.apply(std.testing.allocator, .submit));
 
     try std.testing.expectEqualStrings("A1", prompt.entries.items[0].answer.?);
@@ -1464,16 +1632,16 @@ test "question freeform applies word and logical line deletions" {
     );
     prompt.freeformCursorHome();
     prompt.freeformDeleteWordRight();
-    try std.testing.expectEqualStrings("two\nthree four", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\nthree four", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.freeformCursorEnd();
     prompt.freeformCursorWordLeft();
     prompt.freeformDeleteToLineStart();
-    try std.testing.expectEqualStrings("two\nfour", prompt.entries.items[0].freeform_buffer.items);
-    try std.testing.expectEqual(@as(usize, "two\n".len), prompt.entries.items[0].freeform_cursor);
+    try std.testing.expectEqualStrings(" two\nfour", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(@as(usize, " two\n".len), prompt.entries.items[0].freeform_cursor);
 
     prompt.freeformDeleteToLineEnd();
-    try std.testing.expectEqualStrings("two\n", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings(" two\n", prompt.entries.items[0].freeform_buffer.items);
 
     prompt.clearFreeformDraft("test_cleanup");
     try std.testing.expectEqual(
@@ -1506,10 +1674,14 @@ test "question freeform word deletion keeps preceding characters intact" {
 
     try std.testing.expectEqual(
         FreeformInsertResult.inserted,
-        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan 🙂", 64),
+        try prompt.insertFreeformSlice(std.testing.allocator, "one e\u{301}lan", 64),
     );
     prompt.freeformDeleteWordLeft();
-    try std.testing.expectEqualStrings("one e\u{301}lan ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
+    try std.testing.expectEqual(
+        FreeformInsertResult.inserted,
+        try prompt.insertFreeformSlice(std.testing.allocator, "e\u{301}lan 🙂", 64),
+    );
     prompt.freeformDeleteWordLeft();
     try std.testing.expectEqualStrings("one ", prompt.entries.items[0].freeform_buffer.items);
 }
@@ -1599,6 +1771,9 @@ test "question freeform edits graphemes with cursor actions" {
         try prompt.insertFreeformSlice(std.testing.allocator, "alpha beta 👨‍👩‍👧‍👦", 128),
     );
     prompt.freeformCursorWordLeft();
+    try std.testing.expectEqual(@as(usize, "alpha ".len), prompt.entries.items[0].freeform_cursor);
+    prompt.freeformCursorEnd();
+    prompt.freeformCursorLeft();
     try std.testing.expectEqual(@as(usize, "alpha beta ".len), prompt.entries.items[0].freeform_cursor);
     prompt.freeformDeleteNext();
     try std.testing.expectEqualStrings("alpha beta ", prompt.entries.items[0].freeform_buffer.items);
@@ -1932,4 +2107,155 @@ test "question prompt keeps a full ask batch consistent under seeded random inpu
         prompt.resetAfterSubmission(alloc);
         try std.testing.expect(!prompt.isActive());
     }
+}
+
+test "a batch with control bytes asked again keeps the choice, and its labels are terminal-safe" {
+    // The prompt keeps terminal-safe copies, so the check for
+    // a batch asked again compares them with the safe form of its text.
+    const alloc = std.testing.allocator;
+    var prompt = QuestionPrompt{};
+    defer prompt.deinit(alloc);
+    const options = [_]types.QuestionOption{
+        .{ .label = "one \x1b[31m", .description = "first \x1b]8;;https://example.com\x1b\\" },
+        .{ .label = "two \xc2\x9b" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick \x1b[2J", .options = &options }};
+    try prompt.syncFrom(alloc, &entries);
+    prompt.moveChoice(1);
+    try prompt.syncFrom(alloc, &entries);
+
+    try std.testing.expectEqual(@as(u8, 1), prompt.entries.items[0].choice_index);
+    try std.testing.expectEqualStrings("Pick \\x1b[2J", prompt.entries.items[0].question);
+    try std.testing.expectEqualStrings("two \\u{009b}", prompt.entries.items[0].options.items[1].label);
+    try std.testing.expectEqualStrings("first \\x1b]8;;https://example.com\\x1b\\", prompt.entries.items[0].options.items[0].description.?);
+}
+
+test "syncFromWait preserves selection on countdown tick, resets on choice change, omits Other, and escapes hostile names" {
+    const alloc = std.testing.allocator;
+    var p: QuestionPrompt = .{};
+    defer p.deinit(alloc);
+
+    var s1: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+    const t1 = "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s";
+    @memcpy(s1.text.bytes[0..t1.len], t1);
+    s1.text.len = t1.len;
+    try std.testing.expect(try p.syncFromWait(alloc, 1, s1, "w\x1b[31m"));
+    try std.testing.expect(p.isWait());
+    try std.testing.expectEqual(@as(usize, 5), p.entries.items[0].options.items.len);
+    for (p.entries.items[0].options.items) |opt| try std.testing.expect(!opt.is_freeform_slot);
+    try std.testing.expect(std.mem.findScalar(u8, p.asker, 0x1b) == null);
+    try std.testing.expectEqualStrings("Sign-in expired. What should fx do?", p.entries.items[0].question);
+    try std.testing.expectEqualStrings("waiting 0s \u{b7} next try in 3m 00s", p.entries.items[0].options.items[0].description.?);
+    p.moveChoice(2); // Change model
+    try std.testing.expectEqual(@as(u8, 2), p.entries.items[0].choice_index);
+
+    // Countdown tick preserves selection.
+    var s2: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+    const t2 = "Sign-in expired \u{b7} waiting 1s \u{b7} next try in 2m 59s";
+    @memcpy(s2.text.bytes[0..t2.len], t2);
+    s2.text.len = t2.len;
+    try std.testing.expect(try p.syncFromWait(alloc, 1, s2, "w\x1b[31m"));
+    try std.testing.expectEqual(@as(u8, 2), p.entries.items[0].choice_index);
+    try std.testing.expect(!(try p.syncFromWait(alloc, 1, s2, "w\x1b[31m")));
+
+    // Choice-set change (missing model 404) resets selection to 0 and clears stamp.
+    var s3: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .rejected };
+    const mid = "google/gemini-4-neon-unknown";
+    @memcpy(s3.model_missing.bytes[0..mid.len], mid);
+    s3.model_missing.len = mid.len;
+    try std.testing.expect(try p.syncFromWait(alloc, 1, s3, "worker"));
+    try std.testing.expectEqual(@as(u8, 0), p.entries.items[0].choice_index);
+    try std.testing.expectEqual(@as(usize, 3), p.entries.items[0].options.items.len);
+    try std.testing.expectEqualStrings("Model 'google/gemini-4-neon-unknown' not found. What should fx do?", p.entries.items[0].question);
+}
+
+const question_wait_sync_buffer_bytes = 512;
+
+fn fuzzQuestionWaitSync(_: void, smith: *std.testing.Smith) !void {
+    var buf: [question_wait_sync_buffer_bytes]u8 = undefined;
+    const input = buf[0..smith.slice(&buf)];
+    const alloc = std.testing.allocator;
+    var p: QuestionPrompt = .{};
+    defer p.deinit(alloc);
+    const needs = [_]?recovery.Status.Need{ null, .sign_in, .quota, .daily_limit, .rejected, .too_long, .content_filter };
+    var pos: usize = 0;
+    while (pos < input.len) {
+        const tag = input[pos];
+        pos += 1;
+        if (tag & 0x80 != 0) {
+            if (p.isWait()) p.moveChoice(if (tag & 1 != 0) 1 else -1);
+            continue;
+        }
+        if (pos + 2 > input.len) break;
+        const tlen: usize = @min(@as(usize, input[pos]), input.len - pos - 2);
+        const mlen: usize = @min(@as(usize, input[pos + 1]), input.len - pos - 2 - tlen);
+        pos += 2;
+        const text = input[pos .. pos + tlen];
+        pos += tlen;
+        const mid = input[pos .. pos + mlen];
+        pos += mlen;
+        const nlen: usize = @min(@as(usize, (tag >> 3) & 0x0f), input.len - pos);
+        const name = input[pos .. pos + nlen];
+        pos += nlen;
+        var st: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = needs[tag % needs.len] };
+        const ct = @min(text.len, st.text.bytes.len);
+        @memcpy(st.text.bytes[0..ct], text[0..ct]);
+        st.text.len = @intCast(ct);
+        const cm = @min(mid.len, st.model_missing.bytes.len);
+        @memcpy(st.model_missing.bytes[0..cm], mid[0..cm]);
+        st.model_missing.len = @intCast(cm);
+        _ = try p.syncFromWait(alloc, @as(u64, (tag & 3) + 1), st, name);
+        try std.testing.expect(p.isWait());
+        try std.testing.expect(std.unicode.utf8ValidateSlice(p.asker));
+        try std.testing.expect(std.mem.findScalar(u8, p.asker, 0x1b) == null);
+        const e = p.entries.items[0];
+        try std.testing.expect(e.choice_index < e.options.items.len);
+        for (e.options.items) |opt| {
+            try std.testing.expect(!opt.is_freeform_slot);
+            try std.testing.expect(std.mem.findScalar(u8, opt.label, 0x1b) == null);
+        }
+    }
+}
+
+test "route-recovery prompt appends Open <name>'s screen only when lent and strips it on return" {
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "I added credits, retry" },
+        .{ .label = "Switch to another model" },
+        .{ .label = "Cancel this turn" },
+    };
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Out of credits. What should fx do?", .options = &opts }};
+    var qp: QuestionPrompt = .{};
+    defer qp.deinit(alloc);
+    try qp.syncFromOptions(alloc, &entries, false);
+    try std.testing.expectEqual(@as(usize, 3), qp.entries.items[0].options.items.len);
+    try std.testing.expect(!qp.selectedIsOpenScreen());
+    try qp.appendOpenScreenOption(alloc, "worker");
+    try std.testing.expectEqual(@as(usize, 4), qp.entries.items[0].options.items.len);
+    try std.testing.expectEqualStrings("Open worker's screen", qp.entries.items[0].options.items[3].label);
+    qp.entries.items[0].choice_index = 3;
+    try std.testing.expect(qp.selectedIsOpenScreen());
+    qp.popOpenScreenOption(alloc);
+    try std.testing.expectEqual(@as(usize, 3), qp.entries.items[0].options.items.len);
+    try std.testing.expectEqual(@as(usize, 2), qp.entries.items[0].choice_index);
+    try std.testing.expect(!qp.selectedIsOpenScreen());
+    // Plain user-facing question ignores appendOpenScreenOption.
+    try qp.syncFromOptions(alloc, &entries, true);
+    try qp.appendOpenScreenOption(alloc, "worker");
+    try std.testing.expect(!qp.has_open_screen);
+}
+
+test "question_wait_sync saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").question_wait_sync, question_wait_sync_buffer_bytes);
+}
+
+test "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking" {
+    try std.testing.fuzz({}, fuzzQuestionWaitSync, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x01\x06\x00hello!",
+            "\x04\x03\x05badm/id\x1b[31m",
+            "\x04\x00\x00\x81\x01\x0c\x00Sign-in \xc2\xb7 1s",
+        }) ++ @import("fuzz_corpus").question_wait_sync.*),
+    });
 }

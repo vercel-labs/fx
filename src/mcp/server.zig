@@ -201,10 +201,6 @@ pub const Event = union(enum) {
     refresh_due,
     /// That refresh ended, or a sign-in or sign-out replaced it.
     refresh_ended,
-    /// The tool list subscription is acknowledged: the server will send these.
-    listening: subscription.Filter,
-    /// It ended for good.
-    listen_ended: subscription.End,
     /// A 2025 server asks the user something: read `params` with
     /// `elicitation.parse` and answer with `answerElicitation`. `params` stays
     /// valid until the slot is used again. `required`: listed in a call's
@@ -223,7 +219,6 @@ pub const Event = union(enum) {
     /// The sign-in credential to keep changed; write it with
     /// `saveCredential`.
     credential,
-    timeout,
 };
 
 pub const Error = http.Error || process.Error || std.mem.Allocator.Error || wire.EncodeError || std.Io.Writer.Error || auth_client.Error ||
@@ -340,6 +335,10 @@ pub const Server = struct {
     /// Room for a session's end to withdraw every elicitation.
     events: [16 + 2 * elicit_core.max_pending]Event = undefined,
     event_count: usize = 0,
+    /// True once `.tools_stale` has been emitted for the current catalog state;
+    /// used to suppress duplicates only while already `.stale` with no listing
+    /// in flight, and reset on a first-page listing or `.tools` event.
+    tools_stale_notified: bool = false,
     /// The answer an event points into, kept until the next `next`.
     held_answer: ?tools.Call = null,
     /// Set while requests end lost because an answer was over the message
@@ -455,8 +454,9 @@ pub const Server = struct {
     pub fn deinit(r: *Server) void {
         if (r.instructions) |text| r.gpa.free(text);
         if (r.stdio) r.proc.deinit() else {
-            r.client.deinit();
+            // Its arenas free through the client's allocator.
             r.auth.deinit();
+            r.client.deinit();
         }
         for (r.outbox.items) |*k| k.arena.deinit();
         r.outbox.deinit(r.gpa);
@@ -473,6 +473,12 @@ pub const Server = struct {
 
     pub fn toolList(r: *const Server) *const tools.List {
         return &r.store.current;
+    }
+
+    /// fx accepted a tool list of this server at least once: `toolList` is one the server sent, kept across an idle
+    /// stop and a restart until the next one.
+    pub fn hasToolList(r: *const Server) bool {
+        return r.catalog.cache != .none;
     }
 
     /// How many tools of the list `toolList` returns fx left out, by reason; empty for a list that kept every tool and
@@ -510,7 +516,7 @@ pub const Server = struct {
     }
 
     /// Starts era detection. Over HTTP the endpoint is the "process".
-    pub fn detect(r: *Server) Error!void {
+    fn detect(r: *Server) Error!void {
         try r.stepEra(.process_started);
         try r.stepEra(.detect_requested);
     }
@@ -565,6 +571,12 @@ pub const Server = struct {
         return if (r.stdio) r.proc.spawn_error else null;
     }
 
+    /// Why the last HTTP request never went out because its trusted roots
+    /// did not load, if it did not. The engine shows it in the server's status.
+    pub fn rootsError(r: *Server) ?anyerror {
+        return if (r.stdio) null else r.client.rootsError();
+    }
+
     /// Drops the link and everything on it: the process stops, or the
     /// session ends with a DELETE nobody waits for and detection starts over.
     /// The tool list stays until the next one; a sign-in stays too.
@@ -586,7 +598,12 @@ pub const Server = struct {
         };
         if (r.listen_key) |key| try r.closeKey(key, .forgotten);
         r.listen_key = null;
-        r.timers.clearRetainingCapacity();
+        // A refresh belongs to the login, which outlives the link: its
+        // deadline stays, so it still ends (`request.Timeouts.refresh_ms`).
+        var i: usize = 0;
+        while (i < r.timers.items.len) {
+            if (r.timers.items[i].kind == .refresh) i += 1 else _ = r.timers.swapRemove(i);
+        }
         r.held_sends.clearRetainingCapacity();
         // An initialized notification still unanswered: its POST goes too.
         if (r.initialized_key) |key| try r.closeKey(key, .forgotten);
@@ -612,6 +629,16 @@ pub const Server = struct {
     pub fn revocationAnswer(r: *const Server) ?u16 {
         if (r.stdio) return null;
         return r.auth.revocationAnswer();
+    }
+
+    /// Why the login was lost, in the words an `auth_required` gives: the
+    /// refresh the token endpoint refused, else the 401 that refused the
+    /// token. Nothing for a stdio server, or a login dropped for no refusal,
+    /// as by a sign-out.
+    pub fn lostLogin(r: *const Server) @FieldType(Event, "auth_required") {
+        if (r.stdio) return .{ .step_up = false };
+        const refused = r.auth.lastRefusal();
+        return .{ .step_up = false, .refused = refused, .rejected = if (refused != null) null else r.auth.rejection() };
     }
 
     /// Writes the sign-in credential for the host to keep securely,
@@ -667,11 +694,6 @@ pub const Server = struct {
         if (l.chain.phase == .asking or l.chain.phase == .backoff) return r.stepChain(l, .cancel);
         if (l.id) |id| try r.stepRequest(.{ .cancel_requested = id });
         if (!r.stdio and r.legacy == null and l.used) try r.stepExchange(l, .cancel);
-    }
-
-    /// Stops listening for tool list changes: the listen's stream closes.
-    pub fn stopListening(r: *Server) Error!void {
-        try r.stepSubs(.{ .cancel = 0 });
     }
 
     /// Answers a call's input requests: one raw JSON value per request,
@@ -798,31 +820,6 @@ pub const Server = struct {
             .timeout => return,
             else => {},
         };
-    }
-
-    /// The next thing that happened, waiting at most `timeout_ms`.
-    pub fn next(r: *Server, timeout_ms: u32) Error!Event {
-        r.held_answer = null;
-        const deadline = r.now() + timeout_ms;
-        while (true) {
-            if (r.take()) |event| return event;
-            const wait: u32 = @intCast(@max(0, @min(deadline, r.dueMs() orelse deadline) - r.now()));
-            const timed_out = if (r.stdio) blk: {
-                const incoming = try r.proc.next(wait);
-                if (incoming == .timeout) break :blk true;
-                try r.onProcess(incoming);
-                break :blk false;
-            } else blk: {
-                const incoming = try r.client.next(wait);
-                if (incoming == .timeout) break :blk true;
-                try r.onHttp(incoming);
-                break :blk false;
-            };
-            if (timed_out) {
-                try r.fireTimers();
-                if (r.event_count == 0 and r.now() >= deadline) return .timeout;
-            }
-        }
     }
 
     /// The next thing that happened, without waiting; null for nothing. The
@@ -1085,7 +1082,15 @@ pub const Server = struct {
     }
 
     fn emit(r: *Server, event: Event) void {
+        // Keep emitting while a listing is in flight so a caller that joins an
+        // already-invalidated listing still observes a subsequent invalidation.
+        if (event == .tools_stale and r.tools_stale_notified and r.catalog.cache == .stale and !r.catalog.listing) return;
         if (r.event_count == r.events.len) return; // the host stopped reading; the newest are dropped
+        if (event == .tools_stale) {
+            r.tools_stale_notified = true;
+        } else if (event == .tools) {
+            r.tools_stale_notified = false;
+        }
         r.events[r.event_count] = event;
         r.event_count += 1;
     }
@@ -1964,7 +1969,7 @@ pub const Server = struct {
                         else => .result,
                     } else .result,
                     .lost => .lost,
-                    .failed, .none => if (l.needs_auth) .needs_auth else if (l.unrenewed) .auth_unavailable else if (l.malformed) .malformed else .http_failure,
+                    .failed => if (l.needs_auth) .needs_auth else if (l.unrenewed) .auth_unavailable else if (l.malformed) .malformed else .http_failure,
                     .cancelled => if (l.malformed) .malformed else .cancelled,
                 },
                 // Only a lost stream leaves the call maybe run, and a server that answered
@@ -2086,6 +2091,7 @@ pub const Server = struct {
             errdefer arena.deinit();
             const a = arena.allocator();
             const copies = try a.alloc(std.http.Header, headers.len + 1);
+            // check_alloc_literals: `a` is `arena.allocator()`, the `std.heap.ArenaAllocator` declared above.
             for (headers, copies[0..headers.len]) |h, *c| c.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
             try r.outbox.append(r.gpa, .{ .key = key, .method = method, .body = if (body) |b| try a.dupe(u8, b) else null, .headers = copies, .arena = arena });
         }
@@ -2380,7 +2386,8 @@ pub const Server = struct {
         const changed = r.catalog.generation != generation and (r.catalog.cache != .none or r.catalog.listing);
         if (changed or (was_fresh and r.catalog.cache != .fresh)) r.emit(.tools_stale);
         for (out.effects()) |effect| switch (effect) {
-            .send_page => {
+            .send_page => |which| {
+                if (which == .first) r.tools_stale_notified = false;
                 const l = try r.newLogical(.list, .idempotent);
                 try r.start(l);
             },
@@ -2438,8 +2445,7 @@ pub const Server = struct {
         for (out.effects()) |effect| switch (effect) {
             // The tool list is refreshed when the host next needs it.
             .deliver => |d| if (d.kind == .tools) try r.stepCatalog(.invalidated),
-            .acknowledged => |a| r.emit(.{ .listening = a.filter }),
-            .ended => |e| r.emit(.{ .listen_ended = e.end }),
+            .acknowledged, .ended => {},
             // On 2026 HTTP the stream closes; on stdio
             // notifications/cancelled goes out.
             .cancel_listen => |id| if (r.logicalFor(id)) |l| {
@@ -2801,6 +2807,29 @@ fn pageTestServer(r: *Server) !void {
     });
 }
 
+test "a dropped link keeps the deadline of a refresh already on its way" {
+    var r: Server = undefined;
+    // No request goes out: the refresh waits for a place, and there is none.
+    try r.init(std.testing.io, std.testing.allocator, .{
+        .link = .{ .http = .{ .url = "http://127.0.0.1:1/mcp", .max_in_flight = 0 } },
+        .client = .{ .info = .{ .name = "test", .version = "0" } },
+        .auth = .{ .saved = "{\"access\":\"at1\",\"refresh\":\"rt1\",\"expires_at_ms\":1,\"skew_ms\":30000,\"token_endpoint\":\"http://127.0.0.1:1/token\"," ++
+            "\"revocation_endpoint\":null,\"resource\":\"http://127.0.0.1:1/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}" },
+    });
+    defer r.deinit();
+    // A request with an expired token waits for a refresh, which goes out with its deadline.
+    try r.auth.beforeSend(aux_base - 1);
+    try r.runAuth(null);
+    const sent = r.auth.refresh_key;
+    try std.testing.expect(sent != 0);
+    try r.reset();
+    // The refresh is the login's, not the link's: it still ends by its deadline (`request.Timeouts.refresh_ms`).
+    try std.testing.expectEqual(sent, r.auth.refresh_key);
+    var armed = false;
+    for (r.timers.items) |t| armed = armed or (t.kind == .refresh and t.kind.refresh == sent);
+    try std.testing.expect(armed);
+}
+
 fn failurePage(code: i64) @FieldType(wire.Response, "body") {
     return .{ .failure = .{ .code = code, .message = "\"no\"", .data = null } };
 }
@@ -3043,4 +3072,65 @@ test "a listing that fails drops what its pages left out, and the published coun
     try std.testing.expectEqual(@as(u32, 0), r.gathering_dropped.total());
     try std.testing.expectEqual(@as(u32, 2), r.droppedTools().total());
     try std.testing.expectEqual(@as(usize, 1), r.toolList().len());
+}
+
+test "stepCatalog deduplicates repeated tools_stale events until a fresh listing or tools event" {
+    var r: Server = undefined;
+    try stdioTestServer(&r);
+    defer r.deinit();
+
+    var out: catalog.Output = .{};
+    try r.catalog.step(.{ .process_started = .modern }, &out);
+    out = .{};
+    try r.catalog.step(.need, &out);
+    try r.stepCatalog(.{ .page_received = .{ .more = false, .ttl_ms = 60_000, .now_ms = 0 } });
+    while (r.pending()) |_| {}
+
+    for (0..100) |_| try r.stepCatalog(.invalidated);
+    var stale_count: usize = 0;
+    while (r.pending()) |event| {
+        if (event == .tools_stale) stale_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale_count);
+    try std.testing.expectEqual(catalog.Cache.stale, r.catalog.cache);
+
+    // While a listing is in flight, repeated invalidations are not suppressed
+    // so a caller joining mid-listing still sees a later epoch bump.
+    out = .{};
+    try r.catalog.step(.need, &out);
+    try std.testing.expect(r.catalog.listing);
+    try r.stepCatalog(.invalidated);
+    try r.stepCatalog(.invalidated);
+    stale_count = 0;
+    while (r.pending()) |event| {
+        if (event == .tools_stale) stale_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), stale_count);
+
+    // Completing that listing with a zero-TTL publish emits `.tools` with `fresh = false`;
+    // once idle and stale again, the next burst notifies once.
+    try r.stepCatalog(.{ .page_received = .{ .more = false, .ttl_ms = 0, .now_ms = 0 } });
+    while (r.pending()) |_| {}
+    for (0..10) |_| try r.stepCatalog(.invalidated);
+    stale_count = 0;
+    while (r.pending()) |event| {
+        if (event == .tools_stale) stale_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), stale_count);
+
+    // `serve_last` emits `.tools` followed by `.tools_stale`, and suppresses duplicates until the next listing.
+    out = .{};
+    try r.catalog.step(.need, &out);
+    try r.stepCatalog(.page_failed);
+    var tools_count: usize = 0;
+    stale_count = 0;
+    while (r.pending()) |event| switch (event) {
+        .tools => tools_count += 1,
+        .tools_stale => stale_count += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 1), tools_count);
+    try std.testing.expectEqual(@as(usize, 1), stale_count);
+    for (0..10) |_| try r.stepCatalog(.invalidated);
+    try std.testing.expect(r.pending() == null);
 }

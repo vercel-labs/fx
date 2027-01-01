@@ -5,6 +5,7 @@
 //! honors a one-shot file latch used by the tmux scenario runner.
 
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const record_tape = @import("../../core/workspace/record_tape.zig");
@@ -30,7 +31,6 @@ const ArmKind = enum {
 const ActivityKind = enum {
     none,
     turn_thinking,
-    tool_slot,
 };
 
 const Arm = struct {
@@ -50,7 +50,7 @@ const Arm = struct {
     }
 };
 
-pub const NormalFrameInput = struct {
+const NormalFrameInput = struct {
     surface: *const frame_surface.FrameSurface,
     plan: *const paint_plan.PaintPlan,
     row_provenance: []const transcript_blocks.RowProvenance,
@@ -59,7 +59,7 @@ pub const NormalFrameInput = struct {
     completed_assistant_presentation_tail: bool,
 };
 
-pub const AlternateScreenInput = struct {
+const AlternateScreenInput = struct {
     request_id: u64,
     rows: u16,
     cols: u16,
@@ -145,8 +145,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled mkdir err={s}",
-                .{@errorName(err)},
+                "disabled mkdir err={t}",
+                .{err},
             );
             return;
         };
@@ -154,8 +154,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled frames_path err={s}",
-                .{@errorName(err)},
+                "disabled frames_path err={t}",
+                .{err},
             );
             return;
         };
@@ -168,8 +168,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled frames_open err={s}",
-                .{@errorName(err)},
+                "disabled frames_open err={t}",
+                .{err},
             );
             return;
         };
@@ -178,8 +178,8 @@ pub const UiObserver = struct {
             self.state = .disabled;
             debug_trace.logf(
                 "ui_observer",
-                "disabled root_alloc err={s}",
-                .{@errorName(err)},
+                "disabled root_alloc err={t}",
+                .{err},
             );
             return;
         };
@@ -198,8 +198,8 @@ pub const UiObserver = struct {
     ) void {
         debug_trace.logf(
             "ui_observer",
-            "disabled operation={s} err={s}",
-            .{ operation, @errorName(err) },
+            "disabled operation={s} err={t}",
+            .{ operation, err },
         );
         self.deinit(alloc);
         self.state = .disabled;
@@ -242,13 +242,12 @@ pub const UiObserver = struct {
         while (try rows.next()) |observed| {
             if (observed.row > 1) try out.writer.writeByte(',');
             try out.writer.print("{{\"row\":{d},\"owner\":", .{observed.row});
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 @tagName(observed.owner),
-                .{},
                 &out.writer,
             );
             try out.writer.writeAll(",\"text\":");
-            try std.json.Stringify.value(observed.text, .{}, &out.writer);
+            try text_utils.writeJsonCompact(observed.text, &out.writer);
             try out.writer.writeAll(",\"provenance\":");
             try writeProvenanceJson(&out.writer, observed.provenance);
             try out.writer.writeByte('}');
@@ -404,14 +403,14 @@ pub const UiObserver = struct {
             "{{\"scenario\":",
             .{},
         );
-        try std.json.Stringify.value(arm.scenario, .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(arm.scenario, &checkpoint.writer);
         try checkpoint.writer.writeAll(",\"checkpoint\":");
-        try std.json.Stringify.value(arm.checkpoint, .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(arm.checkpoint, &checkpoint.writer);
         try checkpoint.writer.print(
             ",\"sequence\":{d},\"kind\":",
             .{sequence},
         );
-        try std.json.Stringify.value(@tagName(arm.kind), .{}, &checkpoint.writer);
+        try text_utils.writeJsonCompact(@tagName(arm.kind), &checkpoint.writer);
         try checkpoint.writer.writeAll("}\n");
         try self.writeArtifact(alloc, "checkpoint.json", checkpoint.written());
 
@@ -521,7 +520,6 @@ fn activityMatches(
     const actual_kind: ActivityKind = switch (activity) {
         .none => .none,
         .turn_thinking => .turn_thinking,
-        .tool_slot => .tool_slot,
     };
     return actual_kind == expected_kind;
 }
@@ -550,7 +548,6 @@ const ObservedOwner = enum {
     preserved_shell,
     transcript,
     activity,
-    activity_overlay,
     footer,
     gap,
     diagnostic_clear,
@@ -598,7 +595,7 @@ const ObservedRowIterator = struct {
         self.row_text.clearRetainingCapacity();
         try self.target.rowTextTrimmed(row, &self.row_text);
         const raw_provenance = provenanceForRow(self.row_provenance, row);
-        const owner = observedOwner(self.surface, row, raw_provenance != null);
+        const owner = observedOwner(self.surface, row);
         return .{
             .row = row,
             .text = self.row_text.items,
@@ -614,7 +611,6 @@ const ObservedRowIterator = struct {
 fn observedOwner(
     surface: *const frame_surface.FrameSurface,
     row: u16,
-    has_transcript_provenance: bool,
 ) ObservedOwner {
     var has_transcript = false;
     var has_activity = false;
@@ -635,7 +631,7 @@ fn observedOwner(
     }
     if (has_diagnostic) return .diagnostic_clear;
     if (has_footer) return .footer;
-    if (has_activity) return if (has_transcript_provenance) .activity_overlay else .activity;
+    if (has_activity) return .activity;
     if (has_gap) return .gap;
     if (has_transcript) return .transcript;
     return .preserved_shell;
@@ -659,23 +655,7 @@ fn writeActivityJson(
         .none => try writer.writeAll("{\"kind\":\"none\"}"),
         .turn_thinking => |thinking| {
             try writer.writeAll("{\"kind\":\"turn_thinking\",\"label\":");
-            try std.json.Stringify.value(thinking.label, .{}, writer);
-            try writer.writeByte('}');
-        },
-        .tool_slot => |tool| {
-            try writer.print("{{\"kind\":\"tool_slot\",\"entry_id\":{d},\"active\":{s},\"tool_kind\":", .{
-                tool.entry_id,
-                if (tool.active) "true" else "false",
-            });
-            try std.json.Stringify.value(@tagName(tool.kind), .{}, writer);
-            try writer.writeAll(",\"fallback_label\":");
-            try std.json.Stringify.value(tool.fallback_label, .{}, writer);
-            try writer.writeAll(",\"thinking_label\":");
-            if (tool.thinking_label) |label| {
-                try std.json.Stringify.value(label, .{}, writer);
-            } else {
-                try writer.writeAll("null");
-            }
+            try text_utils.writeJsonCompact(thinking.label, writer);
             try writer.writeByte('}');
         },
     }
@@ -692,17 +672,16 @@ fn writeProvenanceJson(
     switch (source) {
         .entry => |entry| {
             try writer.print("{{\"kind\":\"entry\",\"entry_id\":{d},\"entry_class\":", .{entry.entry_id});
-            try std.json.Stringify.value(@tagName(entry.entry_class), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.entry_class), writer);
             try writer.writeAll("}");
         },
         .block_separator,
-        .boundary_blank,
         .capped_continuation,
         .unattributed,
         .empty_transcript,
         => {
             try writer.writeAll("{\"kind\":");
-            try std.json.Stringify.value(@tagName(source), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(source), writer);
             try writer.writeAll("}");
         },
         .folded_command_output => |output| {
@@ -713,7 +692,7 @@ fn writeProvenanceJson(
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"stream\":");
-            try std.json.Stringify.value(@tagName(output.stream), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(output.stream), writer);
             try writer.writeAll("}");
         },
     }
@@ -752,22 +731,5 @@ test "activity selector matches normal frame activity" {
         .turn_thinking,
         .{ .turn_thinking = .{ .label = "thinking" } },
     ));
-    try std.testing.expect(activityMatches(
-        .tool_slot,
-        .{ .tool_slot = .{
-            .entry_id = 1,
-            .fallback_label = "Running sleep 5",
-            .active = true,
-            .kind = .command,
-        } },
-    ));
-    try std.testing.expect(!activityMatches(
-        .turn_thinking,
-        .{ .tool_slot = .{
-            .entry_id = 1,
-            .fallback_label = "Running sleep 5",
-            .active = true,
-            .kind = .command,
-        } },
-    ));
+    try std.testing.expect(!activityMatches(.turn_thinking, .none));
 }
