@@ -2247,9 +2247,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       const turn = activeTurn;
       // cancel() already aborted tools and host effects; finish shutting down.
-      const wasFailed = turn?.cancelFailed;
       try { turn?.cancel(); } catch {}
-      if (turn?.cancelFailed && !closing) { closing = true; if (wasFailed) { try { runtime.abortHostEffects(); } catch {} } runtime.closeStdin(); }
+      if (turn?.cancelFailed && !closing) { closing = true; runtime.closeStdin(); }
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
