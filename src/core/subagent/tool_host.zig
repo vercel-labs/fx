@@ -17843,6 +17843,7 @@ test "modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on 
 
 const SingleShotFailAllocator = struct {
     backing: Allocator,
+    mutex: std.Io.Mutex = .init,
     fail_from: ?usize = null,
     fail_count: usize = 0,
     calls: usize = 0,
@@ -17852,17 +17853,23 @@ const SingleShotFailAllocator = struct {
     }
 
     fn armRange(self: *SingleShotFailAllocator, from: usize, count: usize) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         self.calls = 0;
         self.fail_from = from;
         self.fail_count = count;
     }
 
     fn disarm(self: *SingleShotFailAllocator) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         self.fail_from = null;
         self.fail_count = 0;
     }
 
     fn shouldFail(self: *SingleShotFailAllocator) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         const index = self.calls;
         self.calls += 1;
         const from = self.fail_from orelse return false;

@@ -146,9 +146,11 @@ test "OneShotFailure refuses its one allocation and forwards the rest" {
 }
 
 /// Counts the bytes `child` holds for its user, now and at most, for tests
-/// that bound what code keeps while it works and after.
+/// that bound what code keeps while it works and after. Threads that share one
+/// allocator can share it; read or reset `live` and `peak` only after they join.
 pub const LiveBytes = struct {
     child: std.mem.Allocator,
+    lock: std.atomic.Value(bool) = .init(false),
     live: usize = 0,
     peak: usize = 0,
 
@@ -159,6 +161,8 @@ pub const LiveBytes = struct {
     const vtable: std.mem.Allocator.VTable = .{ .alloc = liveAlloc, .resize = liveResize, .remap = liveRemap, .free = liveFree };
 
     fn change(self: *LiveBytes, from: usize, to: usize) void {
+        while (self.lock.swap(true, .acquire)) std.atomic.spinLoopHint();
+        defer self.lock.store(false, .release);
         self.live = self.live - from + to;
         self.peak = @max(self.peak, self.live);
     }
@@ -208,6 +212,35 @@ test "LiveBytes counts what its child holds now and at most" {
     try std.testing.expectEqual(@as(usize, 40), counted.peak);
     counting.free(second);
     try std.testing.expectEqual(@as(usize, 0), counted.live);
+}
+
+test "LiveBytes counts concurrently allocated and freed bytes without racing" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    var counted: LiveBytes = .{ .child = std.testing.allocator };
+    var failed: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        fn run(a: std.mem.Allocator, out_failed: *std.atomic.Value(bool)) void {
+            for (0..256) |_| {
+                const buf = a.alloc(u8, 64) catch {
+                    out_failed.store(true, .release);
+                    return;
+                };
+                a.free(buf);
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    {
+        defer for (threads[0..spawned]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Worker.run, .{ counted.allocator(), &failed });
+            spawned += 1;
+        }
+    }
+    try std.testing.expect(!failed.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), counted.live);
+    try std.testing.expect(counted.peak >= 64);
 }
 
 /// `std.testing.allocator` that looks at each block as it is given back and
