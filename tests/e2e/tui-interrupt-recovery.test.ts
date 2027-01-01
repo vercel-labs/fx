@@ -2161,6 +2161,153 @@ while :; do sleep 1; done
     }
   }, TIMEOUT * 4);
 
+  test(
+    "immediate follow-up after C-c keeps cancelled turn and turn_aborted across 20 fixed-seed delay trials",
+    async () => {
+      const SEED = 0x7d2e_4b91;
+      const TRIALS = 20;
+      let state = SEED >>> 0;
+      const nextRand = () => {
+        state = (state + 0x6d2b_79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+      };
+      const cases = Array.from({ length: TRIALS }, (_, idx) => {
+        const hasPriorTurn = idx >= 16;
+        const immediateBurst = idx < 2 || idx === 16;
+        const delayMs = immediateBurst ? 0 : Math.floor(nextRand() * 16);
+        return { idx, hasPriorTurn, immediateBurst, delayMs };
+      });
+
+      const runOne = async (c: (typeof cases)[number]) => {
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cancel-followup-sweep-${c.idx}-`)));
+        let gw: GatewayHandle | undefined;
+        let s: TmuxSession | undefined;
+        try {
+          const home = join(dir, "home");
+          const fxHome = join(home, ".fx");
+          const workspace = join(dir, "workspace");
+          const stderrPath = join(dir, "stderr.log");
+          const tracePath = join(dir, "trace.log");
+          mkdirSync(fxHome, { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ session_titles: false }));
+
+          const held: HoldState = { started: false, cancelled: false, cancelCount: 0, released: false };
+          const replies = c.hasPriorTurn
+            ? [
+                fakeGatewayFinalText("EARLIER_OK"),
+                () => heldUntilReleasedResponse(held, ""),
+                fakeGatewayFinalText(`DONE_${c.idx}`),
+              ]
+            : [
+                () => heldUntilReleasedResponse(held, ""),
+                fakeGatewayFinalText(`DONE_${c.idx}`),
+              ];
+          gw = startFakeGateway(replies);
+          s = await TmuxSession.create({
+            cwd: workspace,
+            stderrPath,
+            width: 103,
+            height: 29,
+            isolated: true,
+            env: {
+              HOME: home,
+              FX_HOME: fxHome,
+              AI_GATEWAY_API_KEY: "fake-cancel-followup-sweep-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_AUTO_UPGRADE: "0",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gw.baseUrl,
+              FX_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_TRACE_SCOPES: `${TRACE_SCOPES},input`,
+              FX_TRACE_LOG: tracePath,
+            },
+          });
+
+          await s.waitForComposer(TIMEOUT);
+          const earlierPrompt = `Earlier turn ${c.idx}.`;
+          const holdPrompt = `Hold this response ${c.idx}.`;
+          const doneMarker = `DONE_${c.idx}`;
+
+          if (c.hasPriorTurn) {
+            await s.sendText(earlierPrompt);
+            await s.waitForReplyAndTurnEnd("EARLIER_OK", TIMEOUT);
+            await waitForCondition(
+              () =>
+                countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 1 &&
+                countOccurrences(readTrace(tracePath), "finish processing queued=") >= 1,
+              `trial ${c.idx} prior turn finished`,
+            );
+          }
+
+          await s.sendText(holdPrompt);
+          await waitForCondition(() => held.started, `trial ${c.idx} held request start`);
+          await s.waitForText("Working", TIMEOUT);
+
+          if (c.immediateBurst) {
+            s.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
+          } else {
+            // Pace input without sendKeys' built-in 100 ms sleep so the 0..15 ms window is exercised.
+            s.sendKeysImmediate(["C-c"]);
+            if (c.delayMs > 0) await Bun.sleep(c.delayMs);
+            s.sendKeysImmediate(["o", "k", "Enter"]);
+          }
+
+          await s.waitForReplyAndTurnEnd(doneMarker, TIMEOUT);
+          const expectedFinishes = c.hasPriorTurn ? 3 : 2;
+          await waitForCondition(
+            () =>
+              countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= expectedFinishes &&
+              countOccurrences(readTrace(tracePath), "finish processing queued=") >= expectedFinishes,
+            `trial ${c.idx} follow-up finished`,
+          );
+
+          const expectedReqIndex = c.hasPriorTurn ? 2 : 1;
+          const body = gw.requests[expectedReqIndex]?.body ?? "";
+          const earlierAt = c.hasPriorTurn ? body.indexOf(earlierPrompt) : -1;
+          const holdAt = body.indexOf(holdPrompt);
+          const abortedAt = holdAt >= 0 ? body.indexOf("<turn_aborted>", holdAt + holdPrompt.length) : -1;
+          const hasSteering = body.includes("<user_steering>");
+          const orderOk = c.hasPriorTurn
+            ? earlierAt >= 0 && holdAt > earlierAt && abortedAt > holdAt
+            : holdAt >= 0 && abortedAt > holdAt;
+
+          if (gw.requests.length !== expectedReqIndex + 1 || held.cancelCount !== 1 || !orderOk || hasSteering) {
+            const trace = readTrace(tracePath);
+            throw new Error(
+              `seed=0x${SEED.toString(16)} trial=${c.idx} ${JSON.stringify(c)} ` +
+                `reqCount=${gw.requests.length} cancelCount=${held.cancelCount} ` +
+                `earlierAt=${earlierAt} holdAt=${holdAt} abortedAt=${abortedAt} hasSteering=${hasSteering}\n` +
+                `TRACE:\n${trace}`,
+            );
+          }
+
+          const scrollback = await s.captureFullScrollback();
+          expect(scrollback).toContain(doneMarker);
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          expect(s.isPaneAlive()).toBe(true);
+        } finally {
+          if (s) await s.kill().catch(() => {});
+          if (gw) {
+            try {
+              gw.stop();
+            } catch {}
+          }
+          rmSync(dir, { recursive: true, force: true });
+        }
+      };
+
+      for (let i = 0; i < cases.length; i += 4) {
+        await Promise.all(cases.slice(i, i + 4).map(runOne));
+      }
+    },
+    180_000,
+  );
+
 });
 
 function cancelMarkLines(text: string): string[] {

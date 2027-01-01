@@ -14,6 +14,12 @@
 #
 # Run the real queue along the design: bun tests/tla/drivers/worker_queue/walk.ts
 #
+# CommitGateHistory checks the history-snapshot and commit-gate protocol between
+# the worker thread and the UI main loop: commit-gate-history-fixed.cfg must
+# pass, the six commit-gate-history-bug-*.cfg configs must each be caught by
+# their target invariant, and commit-gate-history-witness.cfg must violate
+# NoBothGapsWitness to prove non-vacuity.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
@@ -32,4 +38,12 @@ WorkerQueue mutant-append-back InOrder
 WorkerQueue mutant-first-stop-drops-scan BoundedScan
 WorkerQueue simulate-ideal simulate $sim
 WorkerQueue simulate-nonideal simulate $sim
+CommitGateHistory commit-gate-history-fixed -
+CommitGateHistory commit-gate-history-bug-a-gap NoMissingHistory
+CommitGateHistory commit-gate-history-bug-queue-emptied-gap NoMissingHistory
+CommitGateHistory commit-gate-history-bug-b-steer-after-close NoMissingHistory
+CommitGateHistory commit-gate-history-bug-no-close-on-propagate NoMissingHistory
+CommitGateHistory commit-gate-history-bug-double-propagate NoDuplicateHistory
+CommitGateHistory commit-gate-history-bug-ordinary-bypass HistoryInOrder
+CommitGateHistory commit-gate-history-witness NoBothGapsWitness
 EOT

@@ -2033,6 +2033,12 @@
       "module": "fx",
       "test": "shell_result_legacy_json: toLegacyJson and writeAllowlistDigest decode or refuse cleanly and emit valid JSON on UTF-8 bodies for fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "commit_gate_history",
+      "module": "fx",
+      "test": "commit_gate_history keeps history and owed invariants across fuzzed turn interleavings",
+      "iterations": 20000
     }
   ]
 }
