@@ -4310,6 +4310,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
+        self.activatePicker();
         self.team_selection = selection.take();
         self.picker_include_skip = false;
         self.picker_stage = .change_team;
@@ -4889,7 +4890,10 @@ pub const Runtime = struct {
 
         if (stage == .sign_in) {
             const returns_to_root = self.sign_in_returns_to_root;
-            self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
+            const cancelled = self.cancelSignIn(alloc);
+            const sign_in_state = self.sign_in_flow.snapshot().state;
+            if (!cancelled and (sign_in_state == .saving or sign_in_state == .succeeded)) return false;
+            self.dropTeamSignIn(alloc, cancelled);
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
             if (!returns_to_root) {
@@ -10635,4 +10639,157 @@ test "an issuer outage during an fx login account check is a failure to retry, n
     const again = classifyCredentialFailure(.fx_login, prepared);
     try std.testing.expectEqual(CredentialFailureReason.temporary_unavailable, again.reason);
     try std.testing.expect(again.account_check_unavailable);
+}
+
+test "openSignedInTeamPicker activates an inactive picker and change_team still pops cleanly" {
+    const alloc = std.testing.allocator;
+    const OpeningSpy = struct {
+        count: usize = 0,
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+        }
+    };
+    var spy: OpeningSpy = .{};
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.picker_opening = .{ .context = &spy, .run = OpeningSpy.run };
+
+    var selection: login_flow.TeamSelection = .{};
+    defer selection.deinit(alloc);
+    try appendTestTeam(&selection, alloc, "team_123", "vercel-labs", "Vercel Labs");
+    try std.testing.expect(!runtime.picker_active);
+
+    runtime.openSignedInTeamPicker(alloc, &selection);
+    try std.testing.expect(runtime.picker_active);
+    try std.testing.expectEqual(PickerStage.change_team, runtime.picker_stage);
+    try std.testing.expect(runtime.signedInTeamPickerActive());
+    try std.testing.expectEqual(@as(usize, 1), spy.count);
+
+    // Popping change_team returns to root and a second pop closes the picker.
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expectEqual(PickerStage.root, runtime.picker_stage);
+    try std.testing.expect(!runtime.signedInTeamPickerActive());
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.picker_active);
+}
+
+test "popPickerStage refuses too-late cancel while saving or succeeded, and still cancels polling" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const save_gate = @import("save_gate.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const GateHold = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn poll(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            return .{ .success = .{
+                .access_token = try a.dupe(u8, "gate-access"),
+                .refresh_token = try a.dupe(u8, "gate-refresh"),
+                .expires_in = 3600,
+                .scope = try a.dupe(u8, "openid"),
+                .token_type = try a.dupe(u8, "Bearer"),
+            } };
+        }
+        fn complete(_: ?*anyopaque, a: Allocator, _: oauth_transport.Provider, _: []const u8, _: []const u8, _: *oauth.TokenSet) !login_flow.SignInCompletion {
+            var sel: login_flow.TeamSelection = .{};
+            try appendTestTeam(&sel, a, "team_123", "vercel-labs", "Vercel Labs");
+            return .{ .vercel = sel };
+        }
+        fn save(raw: ?*anyopaque, _: Allocator, _: login_flow.SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!gate.enter()) return error.Cancelled;
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
+        }
+    };
+
+    var hold: GateHold = .{};
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    defer hold.release.set(io);
+    try std.testing.expect(try runtime.sign_in_flow.startPrepared(alloc, try makeManualCodeTestLogin(alloc), .{
+        .ctx = &hold,
+        .poll = .{ .ctx = &hold, .poll_device_token = GateHold.poll },
+        .complete = GateHold.complete,
+        .save = GateHold.save,
+    }));
+    runtime.picker_active = true;
+    runtime.picker_stage = .sign_in;
+    runtime.sign_in_source = .fx_login;
+    runtime.team_sign_in = try TeamSignInRequest.init(alloc, .{
+        .id = @constCast("team_123"),
+        .slug = @constCast("vercel-labs"),
+        .name = @constCast("Vercel Labs"),
+    }, &.{});
+
+    try std.testing.expect(testing_event.setInTime(&hold.entered));
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .saving);
+    // Too late while saving: stays open and keeps team_sign_in intact.
+    try std.testing.expect(!runtime.popPickerStage(alloc));
+    try std.testing.expect(runtime.signInEntryActive());
+    try std.testing.expect(runtime.team_sign_in != null);
+
+    // Too late while succeeded (before pollSignInTransition): stays open too.
+    hold.release.set(io);
+    try runtime.sign_in_flow.awaitEndForTest(2_000);
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .succeeded);
+    try std.testing.expect(!runtime.popPickerStage(alloc));
+    try std.testing.expect(runtime.signInEntryActive());
+    try std.testing.expect(runtime.team_sign_in != null);
+
+    if (runtime.takeTeamSignIn()) |req| {
+        var owned_req = req;
+        owned_req.deinit(alloc);
+    }
+    var transition = runtime.pollSignInTransition(alloc);
+    switch (transition) {
+        .succeeded => |*completion| completion.deinit(alloc),
+        else => return error.TestExpectedSucceededSignIn,
+    }
+    // Once polled (state is idle), popPickerStage closes cleanly.
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.picker_active);
+
+    // While polling, popPickerStage still cancels and closes.
+    try enterPendingTestSignIn(&runtime, alloc, false);
+    try std.testing.expect(runtime.sign_in_flow.snapshot().state == .polling);
+    try std.testing.expect(runtime.popPickerStage(alloc));
+    try std.testing.expect(!runtime.signInEntryActive());
+}
+
+test "auth_runtime sign-in picker interleaving fuzz preserves team picker visibility and cancel safety" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x9a7e_f00d_4242_1337);
+    const rng = prng.random();
+    for (0..100) |_| {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        const start_active = rng.boolean();
+        const close_before_open = rng.boolean();
+        const pop_while_open = rng.boolean();
+        const pop_again = rng.boolean();
+        if (start_active) {
+            try enterPendingTestSignIn(&runtime, alloc, false);
+            if (close_before_open) runtime.closePicker(alloc);
+        }
+        var selection: login_flow.TeamSelection = .{};
+        defer selection.deinit(alloc);
+        try appendTestTeam(&selection, alloc, "team_1", "one", "One");
+        runtime.openSignedInTeamPicker(alloc, &selection);
+        try std.testing.expect(runtime.signedInTeamPickerActive());
+        try std.testing.expect(runtime.picker_active);
+        try std.testing.expectEqual(PickerStage.change_team, runtime.picker_stage);
+        if (pop_while_open) {
+            try std.testing.expect(runtime.popPickerStage(alloc));
+            try std.testing.expect(!runtime.signedInTeamPickerActive());
+            try std.testing.expectEqual(PickerStage.root, runtime.picker_stage);
+            if (pop_again) {
+                try std.testing.expect(runtime.popPickerStage(alloc));
+                try std.testing.expect(!runtime.picker_active);
+            }
+        }
+    }
 }

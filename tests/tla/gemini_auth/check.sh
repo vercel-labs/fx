@@ -57,6 +57,10 @@ GoogleSignInCancel sign-in-mutant-cancel-error-only RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cancelled-save-fails RevokeWhatIsDropped
 GoogleSignInCancel sign-in-mutant-cli-ignores-cancel ToldMatchesSaved
 GoogleSignInCancel sign-in-mutant-await-save-returns-early ToldMatchesSaved
+GoogleSignInCancel sign-in-mutant-digest-after-write OwnSaveRecognized
+GoogleSignInCancel sign-in-mutant-digest-kept-on-fail DigestClearedOnFailure
+GoogleSignInCancel sign-in-mutant-too-late-cancel-closes NoFalseForeignClose
+GoogleSignInCancel sign-in-mutant-team-picker-inactive TeamPickerVisible
 GoogleAccountRefresh account-design -
 GoogleAccountRefresh account-today NoForeignRedeem
 GoogleAccountRefresh account-mutant-refresh-expected ActiveOnlyByPick

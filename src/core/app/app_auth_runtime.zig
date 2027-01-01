@@ -1484,8 +1484,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn cancelAndPopPickerStage(app: *App, agent: *AppAgent) void {
-            cancelPromptRetryAfterAuth(app, agent);
-            _ = app.auth.popPickerStage(app.alloc);
+            if (app.auth.popPickerStage(app.alloc)) cancelPromptRetryAfterAuth(app, agent);
         }
 
         pub fn collectSignInFacts(app: *App, agent: *AppAgent) !void {
@@ -1561,6 +1560,7 @@ pub fn Runtime(comptime App: type) type {
                             }
                             try app.auth.refreshSourceInventory(app.alloc);
                             app.auth.openSignedInTeamPicker(app.alloc, selection);
+                            app.shell.render_requests.request(.footer);
                             try writeAuthNotice(app, .{
                                 .topic = "auth",
                                 .tone = .neutral,
@@ -4156,8 +4156,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) {
                 if (app.auth.pickerView().sign_in_source != source) return;
             }
+            if (!app.auth.popPickerStage(app.alloc)) return;
             debug_trace.logf("auth", "sign-in closed: the waiting request took the login another fx saved, and this sign-in's device code is dropped", .{});
-            _ = app.auth.popPickerStage(app.alloc);
             try writeAuthNotice(app, .{
                 .topic = "auth",
                 .tone = .neutral,
@@ -6217,9 +6217,11 @@ const TestGatewayCredential = struct {
 
 const TestRenderRequests = struct {
     footer_requested: bool = false,
+    footer_reason_requested: bool = false,
 
-    fn request(self: *TestRenderRequests, _: anytype) void {
+    fn request(self: *TestRenderRequests, reason: anytype) void {
         self.footer_requested = true;
+        if (reason == .footer) self.footer_reason_requested = true;
     }
 };
 
@@ -9475,4 +9477,97 @@ test "cache warming stop: adoptProviderSwitch and finishProviderSwitch cancel wa
     auto_app.auth.logout_reconcile_error = error.OutOfMemory;
     try std.testing.expectError(error.OutOfMemory, Runtime(TestApp).applyLogoutResult(&auto_app, .{ .session_deleted = true }));
     try std.testing.expectEqual(@as(usize, 2), auto_app.main_agent.session.cancels);
+}
+
+test "closeRecoverySignInForStoredLogin ignores too-late pop and collectSignInFacts activates team picker" {
+    const alloc = std.testing.allocator;
+    const GateTestApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: struct {
+            submission: submission_state.State = .{},
+            stream: struct { active: bool = false } = .{},
+            worker: struct {
+                pub fn requestRecoveryContinue(_: *@This()) void {}
+            } = .{},
+        } = .{},
+        auth: struct {
+            entry_active: bool = true,
+            source: credentials.Source = .fx_login,
+            allow_pop: bool = true,
+            pop_count: usize = 0,
+
+            pub fn signInEntryActive(self: *const @This()) bool {
+                return self.entry_active;
+            }
+            pub fn pickerView(self: *const @This()) auth_runtime.PickerView {
+                return .{
+                    .active = self.entry_active,
+                    .available_sources = .empty,
+                    .selected_choice = null,
+                    .active_source = null,
+                    .include_skip = false,
+                    .sign_in_source = self.source,
+                };
+            }
+            pub fn popPickerStage(self: *@This(), _: std.mem.Allocator) bool {
+                self.pop_count += 1;
+                if (!self.allow_pop) return false;
+                self.entry_active = false;
+                return true;
+            }
+        } = .{},
+        shell: struct {
+            render_requests: struct {
+                footer: bool = false,
+                pub fn request(self: *@This(), reason: anytype) void {
+                    if (reason == .footer) self.footer = true;
+                }
+            } = .{},
+        } = .{},
+        transcript: std.ArrayList(u8) = .empty,
+
+        pub fn cancelPromptRetryAfterAuth(_: *@This(), prompt_agent: anytype) void {
+            prompt_agent.submission.retry_after_auth = false;
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.transcript.appendSlice(self.alloc, notice.body);
+            try self.transcript.append(self.alloc, '\n');
+        }
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+    };
+
+    var app: GateTestApp = .{ .alloc = alloc };
+    defer app.transcript.deinit(alloc);
+
+    // Too late to cancel (saving/succeeded): popPickerStage returns false, no foreign notice emitted.
+    app.auth.allow_pop = false;
+    try Runtime(GateTestApp).closeRecoverySignInForStoredLogin(&app, .fx_login);
+    try std.testing.expectEqual(@as(usize, 1), app.auth.pop_count);
+    try std.testing.expect(app.auth.entry_active);
+    try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
+
+    // Ctrl+C via cancelAndPopPickerStage keeps retry_after_auth when popPickerStage declines.
+    app.main_agent.submission.retry_after_auth = true;
+    Runtime(GateTestApp).cancelAndPopPickerStage(&app, &app.main_agent);
+    try std.testing.expect(app.main_agent.submission.retry_after_auth);
+
+    // Still polling: popPickerStage succeeds, closes picker, and emits the notice.
+    app.auth.allow_pop = true;
+    try Runtime(GateTestApp).closeRecoverySignInForStoredLogin(&app, .fx_login);
+    try std.testing.expect(!app.auth.entry_active);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Signed in from another fx session. Continuing with that login.") != null);
+    try std.testing.expect(app.shell.render_requests.footer);
+
+    // collectSignInFacts requests a footer redraw when opening the signed-in team picker.
+    var test_app: TestApp = .{};
+    defer test_app.deinit();
+    var teams: login_flow.TeamSelection = .{};
+    try teams.teams.append(alloc, .{
+        .id = try alloc.dupe(u8, "team_123"),
+        .slug = try alloc.dupe(u8, "vercel-labs"),
+        .name = try alloc.dupe(u8, "Vercel Labs"),
+    });
+    test_app.auth.sign_in_transition = .{ .succeeded = .{ .vercel = teams } };
+    try Runtime(TestApp).collectSignInFacts(&test_app, test_app.agent());
+    try std.testing.expect(test_app.shell.render_requests.footer_reason_requested);
 }

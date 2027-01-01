@@ -6666,6 +6666,47 @@ tmuxTest(
   60_000,
 );
 
+tmuxTest(
+  "a completed sign-in for two waiting instances holds both until the picked team is chosen",
+  async () => {
+    const held = await startTwoInstancesHeldForSignIn("fx-tui-two-wait-pick-team-");
+    await session.sendText("HELD_SECOND");
+    await held.arrived.HELD_SECOND;
+    held.release("HELD_SECOND");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    held.release("HELD_FIRST");
+    await session.waitForPane((pane) => pane.includes("fx 1 needs you"), TIMEOUT);
+
+    held.approve();
+    await session.waitForPane(
+      (pane) => pane.includes("Vercel team · Search:") && pane.includes("Choose a team to finish setup"),
+      TIMEOUT,
+    );
+    expect(completionRequestsWith("HELD_FIRST")).toHaveLength(1);
+    expect(completionRequestsWith("HELD_SECOND")).toHaveLength(1);
+    expect(await session.captureFullScrollback()).not.toContain("Signed in from another fx session.");
+
+    await session.sendLiteral("other");
+    await session.waitForText("› Other Team", TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("HELD_SECOND_DONE", TIMEOUT);
+    await waitUntil(() => completionRequestsWith("HELD_FIRST").length >= 2, "the first instance's second request");
+    expect(completionRequestsWith("HELD_FIRST").map((r) => r.headers.get("x-vercel-ai-gateway-team"))).toEqual([
+      "team_123",
+      "team_456",
+    ]);
+    expect(completionRequestsWith("HELD_SECOND").map((r) => r.headers.get("x-vercel-ai-gateway-team"))).toEqual([
+      "team_123",
+      "team_456",
+    ]);
+    expect(await session.captureFullScrollback()).not.toContain("Signed in from another fx session.");
+    expect(held.deviceCodesIssued()).toBe(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
 // With no sign-in open, a hidden instance's request that starts waiting opens
 // one on the screen of the instance on show, and the team chosen there
 // continues it.
