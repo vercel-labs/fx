@@ -317,6 +317,34 @@ pub fn freeMessage(alloc: Allocator, msg: *Message) void {
     msg.* = .{};
 }
 
+pub fn writeErrorObject(w: *std.Io.Writer, err: RpcError) !void {
+    try w.writeAll("{\"code\":");
+    try w.print("{d}", .{err.code});
+    try w.writeAll(",\"message\":");
+    try writeJsonStr(err.message, w);
+    if (err.data != null or err.holder_pid != null) {
+        try w.writeAll(",\"data\":{");
+        if (err.data) |data| {
+            try w.writeAll("\"code\":");
+            try writeJsonStr(data.code, w);
+            if (data.model) |model| {
+                try w.writeAll(",\"model\":");
+                try writeJsonStr(model, w);
+            }
+            if (data.capability) |capability| {
+                try w.writeAll(",\"capability\":");
+                try writeJsonStr(capability, w);
+            }
+        }
+        if (err.holder_pid) |pid| {
+            if (err.data != null) try w.writeByte(',');
+            try w.print("\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}", .{pid});
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte('}');
+}
+
 /// One frame fx sends: a response, an error, a notification or a request.
 pub const OutgoingFrame = union(enum) {
     response: struct {
@@ -349,31 +377,9 @@ pub const OutgoingFrame = union(enum) {
             .error_response => |response| {
                 try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
                 try writeId(w, response.id);
-                try w.writeAll(",\"error\":{\"code\":");
-                try w.print("{d}", .{response.err.code});
-                try w.writeAll(",\"message\":");
-                try writeJsonStr(response.err.message, w);
-                if (response.err.data != null or response.err.holder_pid != null) {
-                    try w.writeAll(",\"data\":{");
-                    if (response.err.data) |data| {
-                        try w.writeAll("\"code\":");
-                        try writeJsonStr(data.code, w);
-                        if (data.model) |model| {
-                            try w.writeAll(",\"model\":");
-                            try writeJsonStr(model, w);
-                        }
-                        if (data.capability) |capability| {
-                            try w.writeAll(",\"capability\":");
-                            try writeJsonStr(capability, w);
-                        }
-                    }
-                    if (response.err.holder_pid) |pid| {
-                        if (response.err.data != null) try w.writeByte(',');
-                        try w.print("\"_meta\":{{\"fx\":{{\"holderPid\":{d}}}}}", .{pid});
-                    }
-                    try w.writeByte('}');
-                }
-                try w.writeAll("}}\n");
+                try w.writeAll(",\"error\":");
+                try writeErrorObject(w, response.err);
+                try w.writeAll("}\n");
             },
             .notification => |notification| {
                 try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":");

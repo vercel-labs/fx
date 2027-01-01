@@ -14,6 +14,7 @@ test {
     _ = @import("acp/libfx_steering.zig");
     _ = @import("acp/mcp_call_lease.zig");
     _ = @import("acp/mcp_servers.zig");
+    _ = @import("acp/preview_wire.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("acp/prompt_test_controls.zig");
     _ = @import("acp/server.zig");

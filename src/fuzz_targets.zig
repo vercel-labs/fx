@@ -10,6 +10,7 @@ test {
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
+    _ = @import("acp/preview_wire.zig");
     _ = @import("acp/server.zig");
     _ = @import("builtins/context.zig");
     _ = @import("builtins/skills.zig");

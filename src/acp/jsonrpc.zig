@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 
 const codec = @import("protocol").jsonrpc_codec;
 
+pub const writeErrorObject = codec.writeErrorObject;
 pub const writeJsonStr = codec.writeJsonStr;
 pub const ErrorCode = codec.ErrorCode;
 pub const RequestId = codec.RequestId;
