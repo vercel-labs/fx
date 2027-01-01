@@ -1723,8 +1723,9 @@ pub const Monitor = struct {
         switch (candidate[1]) {
             ']' => self.abandoned_control_string = .osc,
             'P', '_', '^', 'X' => self.abandoned_control_string = .st,
-            else => {},
+            else => return,
         }
+        self.abandoned_saw_esc = false;
     }
 
     /// If the monitor currently buffers a non-certain control-string introducer
@@ -1983,11 +1984,12 @@ pub const Monitor = struct {
             self.deferred_started_ms = self.candidate_started_ms;
             // Any reply-shaped candidate (`candidate_len >= 3`, e.g. `\x1b[?`,
             // `\x1b]1`) that timed out in `theme_monitor` was held as a
-            // potential reply prefix (except a synthetic post-lone-ESC `]` at
-            // `synthetic_prefix_len == 1`); bare 2-byte `\x1b[` and lone user
-            // `ESC` (`candidate_len == 1`) remain trusted.
+            // potential reply prefix (except a lone synthetic post-lone-ESC `]`
+            // at `candidate_synthetic_prefix_len == 1` and `candidate_len == 2`);
+            // bare 2-byte `\x1b[` and lone user `ESC` (`candidate_len == 1`)
+            // remain trusted.
             self.deferred_from_reply_hold = (self.candidate_len >= 3 or self.candidate_held_for_expected_reply) and
-                self.candidate_synthetic_prefix_len != 1;
+                !(self.candidate_synthetic_prefix_len == 1 and self.candidate_len == 2);
         }
         self.clearCandidate();
     }
@@ -2021,7 +2023,9 @@ pub const Monitor = struct {
         const was_reply_prefix = (!is_expected_private_cpr and
             (self.candidate_held_for_expected_reply or is_private_csi_or_control_prefix)) or
             (self.candidate_held_across_gap and self.candidate_len >= 4 and self.candidate[0] == 0x1b);
-        forwarded.replay_prefix_len = if (was_reply_prefix and self.candidate_synthetic_prefix_len == 0 and len > 0)
+        forwarded.replay_prefix_len = if (was_reply_prefix and
+            !(self.candidate_synthetic_prefix_len == 1 and self.candidate_len == 3) and
+            len > 0)
             len - 1
         else
             0;
@@ -2059,7 +2063,8 @@ pub const Monitor = struct {
         forwarded.held_across_gap = true;
         const was_reply_prefix = self.candidate_held_for_expected_reply or
             (self.candidate_len >= 4 and self.candidate[0] == 0x1b);
-        forwarded.replay_prefix_len = if (was_reply_prefix and self.candidate_synthetic_prefix_len == 0)
+        forwarded.replay_prefix_len = if (was_reply_prefix and
+            !(self.candidate_synthetic_prefix_len == 1 and self.candidate_len == 3))
             prefix_len
         else
             0;
@@ -2088,8 +2093,6 @@ pub const Monitor = struct {
     fn forwardCandidateWith(self: *Monitor, byte: u8) FeedResult {
         const begin: u8 = @min(self.candidate_synthetic_prefix_len, self.candidate_len);
         const held_len = self.candidate_len - begin;
-        const was_held = (self.candidate_held_for_expected_reply or self.candidate_len >= 3) and
-            self.candidate_synthetic_prefix_len == 0;
         var forwarded = ForwardBytes{};
         @memcpy(forwarded.storage[0..held_len], self.candidate[begin..self.candidate_len]);
         forwarded.storage[held_len] = byte;
@@ -2098,7 +2101,15 @@ pub const Monitor = struct {
         forwarded.buffered_started_ms = self.candidate_started_ms;
         forwarded.held_prefix_len = held_len;
         forwarded.held_across_gap = self.candidate_held_across_gap;
-        forwarded.replay_prefix_len = if (was_held) held_len else 0;
+        forwarded.replay_prefix_len = held_len;
+        const candidate = self.candidate[0..self.candidate_len];
+        const is_osc = candidate.len >= 2 and candidate[0] == 0x1b and candidate[1] == ']';
+        const terminated = (is_osc and byte == 0x07) or
+            (candidate.len > 0 and candidate[candidate.len - 1] == 0x1b and byte == '\\');
+        if (!terminated and self.candidate_synthetic_prefix_len > 0) {
+            self.noteAbandonedControlString(candidate);
+            if (self.abandoned_control_string != null) self.abandoned_saw_esc = byte == 0x1b;
+        }
         self.clearCandidate();
         return .{ .forward = forwarded };
     }
@@ -4282,5 +4293,422 @@ test "expected DECXCPR forward preserves provenance for unsolicited, split, and 
         monitor.poll(400 + response_idle_timeout_ms);
         monitor.clearCursorProbeAbandonedPrivateCsi();
         try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+}
+
+test "synthetic-prefixed candidate keeps reply-hold provenance past lone bracket" {
+    const armAfterLoneEsc = struct {
+        fn run() !Monitor {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 0));
+            monitor.poll(response_idle_timeout_ms);
+            try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+            try std.testing.expect(!monitor.deferredInputFromReplyHold());
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+            try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+            return monitor;
+        }
+    }.run;
+
+    // 1. Lone synthetic bracket (`candidate_len == 2`) stays trusted.
+    {
+        var monitor = try armAfterLoneEsc();
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 100));
+        try std.testing.expectEqual(@as(u8, 1), monitor.candidate_synthetic_prefix_len);
+        try std.testing.expectEqual(@as(u8, 2), monitor.candidate_len);
+        monitor.poll(100 + osc11_synthetic_header_hold_ms);
+        try std.testing.expectEqual(@as(?u8, ']'), monitor.takeDeferredByte());
+        try std.testing.expect(!monitor.deferredInputFromReplyHold());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+
+    // 2. Multi-byte synthetic-prefixed headers (`len >= 3`) stay marked from reply hold.
+    for ([_][]const u8{ "]1", "]11", "]5" }) |seq| {
+        var monitor = try armAfterLoneEsc();
+        for (seq) |byte| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+        }
+        try std.testing.expectEqual(@as(u8, 1), monitor.candidate_synthetic_prefix_len);
+        try std.testing.expectEqual(@as(u8, @intCast(seq.len + 1)), monitor.candidate_len);
+        monitor.poll(100 + osc11_synthetic_header_hold_ms);
+        for (seq) |expected| {
+            try std.testing.expectEqual(@as(?u8, expected), monitor.takeDeferredByte());
+            try std.testing.expect(monitor.deferredInputFromReplyHold());
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        }
+        try std.testing.expectEqual(@as(?u8, null), monitor.takeDeferredByte());
+    }
+}
+
+test "synthetic-prefixed OSC 11 overflow preserves reply-hold provenance and orphan state" {
+    const fillToCapacity = struct {
+        fn run(synth_len: u8, trailing_esc: bool) !Monitor {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            if (synth_len == 1) {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 0));
+                monitor.poll(response_idle_timeout_ms);
+                try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+                try std.testing.expect(monitor.consumeDeferredInputDispatch());
+                for ("]11;rgb:") |byte| {
+                    try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+                }
+            } else {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 10));
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 10));
+                try std.testing.expect(monitor.feed('a', 10) == .forward);
+                for ("11;rgb:") |byte| {
+                    try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+                }
+            }
+            const body_len = max_candidate_bytes - osc11_prefix.len;
+            for (0..body_len) |i| {
+                const byte: u8 = if (trailing_esc and i + 1 == body_len) 0x1b else '1';
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
+            }
+            try std.testing.expectEqual(@as(u8, max_candidate_bytes), monitor.candidate_len);
+            try std.testing.expectEqual(synth_len, monitor.candidate_synthetic_prefix_len);
+            return monitor;
+        }
+    }.run;
+
+    for ([_]u8{ 1, 2 }) |synth_len| {
+        const held_len: u8 = max_candidate_bytes - synth_len;
+
+        // 1. Unterminated overflow byte marks held prefix and records orphan OSC state.
+        {
+            var monitor = try fillToCapacity(synth_len, false);
+            const fwd = switch (monitor.feed('1', 100)) {
+                .forward => |bytes| bytes,
+                else => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqual(held_len + 1, fwd.len);
+            try std.testing.expectEqual(held_len, fwd.replay_prefix_len);
+            try std.testing.expectEqual(@as(?AbandonedControlString, .osc), monitor.abandoned_control_string);
+            try std.testing.expect(!monitor.abandoned_saw_esc);
+        }
+
+        // 2. BEL-terminated byte-65 keeps replay provenance without stale orphan state.
+        {
+            var monitor = try fillToCapacity(synth_len, false);
+            const fwd = switch (monitor.feed(0x07, 100)) {
+                .forward => |bytes| bytes,
+                else => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqual(held_len, fwd.replay_prefix_len);
+            try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+            try std.testing.expect(!monitor.abandoned_saw_esc);
+        }
+
+        // 3. ST-terminated byte-65 keeps replay provenance without stale orphan state.
+        {
+            var monitor = try fillToCapacity(synth_len, true);
+            const fwd = switch (monitor.feed('\\', 100)) {
+                .forward => |bytes| bytes,
+                else => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqual(held_len, fwd.replay_prefix_len);
+            try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+            try std.testing.expect(!monitor.abandoned_saw_esc);
+        }
+
+        // 4. ESC on byte-65 records orphan OSC with pending escape cleared by following backslash.
+        {
+            var monitor = try fillToCapacity(synth_len, false);
+            const fwd = switch (monitor.feed(0x1b, 100)) {
+                .forward => |bytes| bytes,
+                else => return error.TestExpectedForward,
+            };
+            try std.testing.expectEqual(held_len, fwd.replay_prefix_len);
+            try std.testing.expectEqual(@as(?AbandonedControlString, .osc), monitor.abandoned_control_string);
+            try std.testing.expect(monitor.abandoned_saw_esc);
+            _ = monitor.feed('\\', 100);
+            try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+        }
+    }
+}
+
+test "synthetic-prefixed OSC 11 candidates preserve provenance across fixed-seed randomized splits" {
+    const body_alphabet = "0123456789abcdefABCDEF";
+    const finals = [_]u8{ '1', 0x07, 0x1b, '\\', 'a' };
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    var deferred_multi_checked: usize = 0;
+    var deferred_lone_checked: usize = 0;
+    var overflow_unterminated_checked: usize = 0;
+    var overflow_terminated_checked: usize = 0;
+
+    for (0..600) |iter| {
+        errdefer std.log.err("seed 0x2026_1229 iter={d}", .{iter});
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+
+        const use_synth1 = rng.boolean();
+        var now_ms: i64 = 0;
+        var payload_buf: [128]u8 = undefined;
+        var payload_len: usize = 0;
+        const append = struct {
+            fn slice(buf: *[128]u8, len: *usize, bytes: []const u8) void {
+                @memcpy(buf[len.*..][0..bytes.len], bytes);
+                len.* += bytes.len;
+            }
+        }.slice;
+
+        if (use_synth1) {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 0));
+            monitor.poll(response_idle_timeout_ms);
+            try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+            try std.testing.expect(monitor.consumeDeferredInputDispatch());
+            now_ms = response_idle_timeout_ms + rng.intRangeAtMost(i64, 0, osc11_post_lone_esc_window_ms - 10);
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', now_ms));
+        } else {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 10));
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 10));
+            try std.testing.expect(monitor.feed('a', 10) == .forward);
+            now_ms = 20 + rng.intRangeAtMost(i64, 0, 500);
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed('1', now_ms));
+        }
+
+        if (rng.boolean()) {
+            // Short header stall path.
+            const opts_s1 = [_][]const u8{ "", "1", "11", "5" };
+            const opts_s2 = [_][]const u8{ "", "1" };
+            const chosen = if (use_synth1)
+                opts_s1[rng.uintLessThan(usize, opts_s1.len)]
+            else
+                opts_s2[rng.uintLessThan(usize, opts_s2.len)];
+            append(&payload_buf, &payload_len, chosen);
+        } else {
+            // Full prefix plus 0..80 body bytes and a final byte.
+            append(&payload_buf, &payload_len, if (use_synth1) "11;rgb:" else "1;rgb:");
+            const place_st_esc = rng.uintLessThan(u8, 6) == 0;
+            const body_len = if (place_st_esc) 55 else rng.intRangeAtMost(usize, 0, 80);
+            for (0..body_len) |i| {
+                const byte: u8 = if (place_st_esc and i == 54)
+                    0x1b
+                else
+                    body_alphabet[rng.uintLessThan(usize, body_alphabet.len)];
+                payload_buf[payload_len] = byte;
+                payload_len += 1;
+            }
+            payload_buf[payload_len] = if (place_st_esc) '\\' else finals[rng.uintLessThan(usize, finals.len)];
+            payload_len += 1;
+        }
+
+        var pos: usize = 0;
+        var saw_overflow = false;
+        while (pos < payload_len) {
+            const chunk = @min(payload_len - pos, rng.intRangeAtMost(usize, 1, 6));
+            now_ms += rng.intRangeAtMost(i64, 0, 15);
+            for (payload_buf[pos .. pos + chunk]) |byte| {
+                const pre_len = monitor.candidate_len;
+                const pre_synth = monitor.candidate_synthetic_prefix_len;
+                const pre_last: u8 = if (pre_len > 0) monitor.candidate[pre_len - 1] else 0;
+                const pre_is_osc = pre_len >= 2 and monitor.candidate[0] == 0x1b and monitor.candidate[1] == ']';
+                const pre_abandoned = monitor.abandoned_control_string;
+                const res = monitor.feedWithSurface(byte, now_ms, false);
+                if (res == .forward and pre_len == max_candidate_bytes and pre_synth > 0 and monitor.candidate_len == 0) {
+                    const held_len = pre_len - pre_synth;
+                    try std.testing.expectEqual(held_len, res.forward.replay_prefix_len);
+                    const terminated = (pre_is_osc and byte == 0x07) or (pre_last == 0x1b and byte == '\\');
+                    if (!terminated) {
+                        try std.testing.expect(monitor.abandoned_control_string != null);
+                        try std.testing.expectEqual(byte == 0x1b, monitor.abandoned_saw_esc);
+                        overflow_unterminated_checked += 1;
+                    } else if (pre_abandoned == null) {
+                        try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+                        overflow_terminated_checked += 1;
+                    }
+                    saw_overflow = true;
+                    break;
+                }
+            }
+            if (saw_overflow) break;
+            monitor.noteDeliveryEnd();
+            pos += chunk;
+        }
+
+        if (!saw_overflow and monitor.candidate_len > 0) {
+            const pre_len = monitor.candidate_len;
+            const pre_synth = monitor.candidate_synthetic_prefix_len;
+            const poll_ms = @max(now_ms + osc11_synthetic_header_hold_ms + 1, monitor.candidate_deadline_ms);
+            monitor.poll(poll_ms);
+            while (monitor.takeDeferredByte()) |_| {
+                const from_hold = monitor.deferredInputFromReplyHold();
+                _ = monitor.consumeDeferredInputDispatch();
+                if (pre_synth > 0 and pre_len >= 3) {
+                    try std.testing.expect(from_hold);
+                    deferred_multi_checked += 1;
+                } else if (pre_synth == 1 and pre_len == 2) {
+                    try std.testing.expect(!from_hold);
+                    deferred_lone_checked += 1;
+                }
+            }
+        }
+    }
+    try std.testing.expect(deferred_multi_checked > 0);
+    try std.testing.expect(deferred_lone_checked > 0);
+    try std.testing.expect(overflow_unterminated_checked > 0);
+    try std.testing.expect(overflow_terminated_checked > 0);
+}
+
+test "synthetic-prefixed forwardCandidate paths keep replay provenance past lone bracket" {
+    const armSynth = struct {
+        fn run(synth_len: u8) !Monitor {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            if (synth_len == 1) {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 0));
+                monitor.poll(response_idle_timeout_ms);
+                try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+                try std.testing.expect(monitor.consumeDeferredInputDispatch());
+            } else {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 10));
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 10));
+                try std.testing.expect(monitor.feed('a', 10) == .forward);
+            }
+            return monitor;
+        }
+    }.run;
+
+    // 1. Lone synthetic bracket (`candidate_len == 3` after rejecting byte) stays trusted.
+    {
+        var monitor = try armSynth(1);
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 100));
+        const fwd = switch (monitor.feed('x', 100)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings("]x", fwd.slice());
+        try std.testing.expectEqual(@as(u8, 0), fwd.replay_prefix_len);
+    }
+    {
+        var monitor = try armSynth(1);
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed(']', 100));
+        const fwd = switch (monitor.feed(0x1b, 100)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings("]", fwd.slice());
+        try std.testing.expectEqual(@as(u8, 0), fwd.replay_prefix_len);
+    }
+
+    // 2. Multi-byte `]5` keeps replay provenance on both forwardCandidate and forwardCandidateRetainingEscape.
+    {
+        var monitor = try armSynth(1);
+        for ("]5") |b| try std.testing.expectEqual(FeedResult.pending, monitor.feed(b, 100));
+        const fwd = switch (monitor.feed('a', 100)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings("]5a", fwd.slice());
+        try std.testing.expectEqual(@as(u8, 2), fwd.replay_prefix_len);
+    }
+    {
+        var monitor = try armSynth(1);
+        for ("]5") |b| try std.testing.expectEqual(FeedResult.pending, monitor.feed(b, 100));
+        const fwd = switch (monitor.feed(0x1b, 100)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings("]5", fwd.slice());
+        try std.testing.expectEqual(@as(u8, 2), fwd.replay_prefix_len);
+    }
+
+    // 3. Synthetic `\x1b]11;r` rejected by ESC at or past `expected_osc11_cap_ms` keeps full prefix provenance.
+    for ([_]u8{ 1, 2 }) |synth_len| {
+        const tail = if (synth_len == 1) "]11;r" else "11;r";
+        var monitor = try armSynth(synth_len);
+        for (tail) |b| try std.testing.expectEqual(FeedResult.pending, monitor.feed(b, 100));
+        try std.testing.expectEqual(synth_len, monitor.candidate_synthetic_prefix_len);
+        const cap_ms = monitor.expected_osc11_cap_ms;
+        const fwd = switch (monitor.feed(0x1b, cap_ms)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings(tail, fwd.slice());
+        try std.testing.expectEqual(@as(u8, @intCast(tail.len)), fwd.replay_prefix_len);
+    }
+}
+
+test "real-introducer 66-byte ST overflow leaves abandoned state null and noteAbandonedControlString resets saw_esc" {
+    const fillRealToCapacity = struct {
+        fn run() !Monitor {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            for (osc11_prefix) |b| try std.testing.expectEqual(FeedResult.pending, monitor.feed(b, 100));
+            for (0..max_candidate_bytes - osc11_prefix.len) |_| {
+                try std.testing.expectEqual(FeedResult.pending, monitor.feed('1', 100));
+            }
+            try std.testing.expectEqual(@as(u8, max_candidate_bytes), monitor.candidate_len);
+            try std.testing.expectEqual(@as(u8, 0), monitor.candidate_synthetic_prefix_len);
+            return monitor;
+        }
+    }.run;
+
+    // 1. synth == 0 with 0x1b at byte 65 hands real ESC introducer through without setting abandoned state.
+    for ([_]bool{ false, true }) |decision_focused| {
+        var monitor = try fillRealToCapacity();
+        const fwd = switch (monitor.feedWithSurface(0x1b, 100, decision_focused)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqual(@as(u8, max_candidate_bytes + 1), fwd.len);
+        try std.testing.expectEqual(@as(u8, 0x1b), fwd.slice()[0]);
+        try std.testing.expectEqual(@as(u8, 0x1b), fwd.slice()[max_candidate_bytes]);
+        try std.testing.expectEqual(@as(u8, max_candidate_bytes), fwd.replay_prefix_len);
+        try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+        try std.testing.expect(!monitor.abandoned_saw_esc);
+
+        const st_end = switch (monitor.feedWithSurface('\\', 100, decision_focused)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqualStrings("\\", st_end.slice());
+        try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+    }
+
+    // 2. synth == 0 with '1' at byte 65 also preserves replay provenance without setting abandoned state.
+    {
+        var monitor = try fillRealToCapacity();
+        const fwd = switch (monitor.feed('1', 100)) {
+            .forward => |bytes| bytes,
+            else => return error.TestExpectedForward,
+        };
+        try std.testing.expectEqual(@as(u8, max_candidate_bytes), fwd.replay_prefix_len);
+        try std.testing.expectEqual(@as(?AbandonedControlString, null), monitor.abandoned_control_string);
+    }
+
+    // 3. Stale `abandoned_saw_esc == true` after `takeAbandonedControlString()` is reset by `noteAbandonedControlString`.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(false, 0);
+        try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 0));
+        monitor.poll(response_idle_timeout_ms);
+        try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        for ("]11;rgb:") |b| try std.testing.expectEqual(FeedResult.pending, monitor.feed(b, 100));
+        for (0..max_candidate_bytes - osc11_prefix.len) |_| {
+            try std.testing.expectEqual(FeedResult.pending, monitor.feed('1', 100));
+        }
+        try std.testing.expect(monitor.feed(0x1b, 100) == .forward);
+        try std.testing.expectEqual(@as(?AbandonedControlString, .osc), monitor.takeAbandonedControlString());
+        try std.testing.expect(monitor.abandoned_saw_esc);
+
+        monitor.noteAbandonedControlString("\x1b]11;");
+        try std.testing.expectEqual(@as(?AbandonedControlString, .osc), monitor.abandoned_control_string);
+        try std.testing.expect(!monitor.abandoned_saw_esc);
+
+        // A bare backslash must not clear the newly recorded abandoned control string.
+        _ = monitor.feedWithSurface('\\', 100, false);
+        try std.testing.expectEqual(@as(?AbandonedControlString, .osc), monitor.abandoned_control_string);
     }
 }

@@ -7285,3 +7285,330 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     90_000,
   );
 });
+
+describe("theme monitor synthetic reply-hold provenance on a direct PTY", () => {
+  function nextPrng(state: { value: number }): number {
+    let x = state.value | 0;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    state.value = x >>> 0;
+    return state.value;
+  }
+
+  async function waitForTraceSlice(
+    tracePath: string,
+    offset: number,
+    needle: string,
+    timeoutMs = 10_000,
+  ): Promise<string> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const trace = readTrace(tracePath);
+      if (trace.slice(offset).includes(needle)) return trace;
+      await Bun.sleep(10);
+    }
+    throw new Error(`Timed out waiting for trace line "${needle}" (offset=${offset})\nTrace:\n${readTrace(tracePath)}`);
+  }
+
+  function directPtyEnv(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+  ) {
+    return definedStringEnv({
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      TERM: "xterm-ghostty",
+      TERM_PROGRAM: "ghostty",
+      TERM_PROGRAM_VERSION: "1.3.1",
+      FX_SOUND: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "input,permission,theme",
+      ...fakeGatewayEnv(root, gateway),
+    });
+  }
+
+  async function writeChunked(
+    pty: PtySession,
+    data: string,
+    chunkSize: number,
+    gapMs: number,
+  ) {
+    for (let pos = 0; pos < data.length; pos += chunkSize) {
+      pty.write(data.slice(pos, pos + chunkSize));
+      if (gapMs > 0 && pos + chunkSize < data.length) await Bun.sleep(gapMs);
+    }
+  }
+
+  async function runStalledSyntheticHeaderCase(opts: {
+    label: string;
+    suffix: string;
+    escWaitMs?: number;
+    chunkSize?: number;
+    gapMs?: number;
+  }) {
+    const root = createIsolatedRoot("ask");
+    const tracePath = join(root.root, `${opts.label}-trace.log`);
+    const gateway = startFakeGateway([
+      outerCommandCall(),
+      outerText(`${opts.label} handled`),
+    ]);
+    const ptyDir = join(root.root, `pty-${opts.label}`);
+    mkdirSync(ptyDir, { recursive: true });
+    const pty = await PtySession.launch({
+      bin: FX_BIN,
+      cwd: root.workspace,
+      dir: ptyDir,
+      cols: 120,
+      rows: 36,
+      env: directPtyEnv(root, gateway, tracePath),
+    });
+    try {
+      expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+      pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+      // Flush lone ESC on the idle composer so a following `]` enters the synthetic hold window.
+      pty.write("\x1b");
+      await Bun.sleep(opts.escWaitMs ?? 100);
+      const escFlushedAt = Date.now();
+
+      pty.write("Run the generic approval fixture.\r");
+      expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+      pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+      const traceAfterFence = await waitForTraceSlice(tracePath, 0, "decision_fence_cleared");
+      if (traceAfterFence.includes("cpr_fence_started")) {
+        await waitForTraceSlice(tracePath, 0, "cpr_fence_cleared");
+      }
+
+      const elapsedBeforeSuffix = Date.now() - escFlushedAt;
+      const traceMark = readTrace(tracePath).length;
+      await writeChunked(pty, opts.suffix, opts.chunkSize ?? opts.suffix.length, opts.gapMs ?? 0);
+      if (elapsedBeforeSuffix > 900) {
+        throw new Error(`Exceeded 1 s post-ESC window before sending ${JSON.stringify(opts.suffix)} (${elapsedBeforeSuffix} ms)`);
+      }
+      await waitForTraceSlice(
+        tracePath,
+        traceMark,
+        "latched decision_dropped_input_guard source=theme_monitor_osc11",
+        3_000,
+      );
+
+      // Trusted Down arrow clears the transient active guard while leaving an OSC 11 header buffered.
+      // `]5` is a clipboard prefix rather than OSC 11, so let it expire directly without sending ESC.
+      if (opts.suffix !== "]5") pty.write("\x1b[B");
+
+      const marker = join(root.workspace, "generic-preview-accepted.txt");
+      const outcomeDeadline = Date.now() + 5_000;
+      let sawDropped = false;
+      while (Date.now() < outcomeDeadline) {
+        if (existsSync(marker)) break;
+        const tail = readTrace(tracePath).slice(traceMark);
+        if (tail.includes("dropped replayed control-string byte")) {
+          sawDropped = true;
+          break;
+        }
+        await Bun.sleep(20);
+      }
+
+      const traceTail = readTrace(tracePath).slice(traceMark);
+      expect(existsSync(marker), `label=${opts.label} trace tail:\n${traceTail}`).toBe(false);
+      expect(sawDropped, `label=${opts.label} trace tail:\n${traceTail}`).toBe(true);
+      expect(pty.output()).not.toContain(`${opts.label} handled`);
+
+      // Finish any pending orphan OSC state with ST, then deny explicitly before quitting.
+      pty.write("\x1b\\");
+      await Bun.sleep(20);
+      pty.write(opts.suffix === "]5" ? "\x1b[B\x1b[B\r" : "\x1b[B\r");
+      expect(await pty.waitForOutput((out) => out.includes(`${opts.label} handled`), TIMEOUT)).toBe(true);
+      expect(existsSync(marker)).toBe(false);
+
+      pty.write("\x03/quit\r");
+      expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(pty.stderr()).toBe("");
+    } finally {
+      await pty.dispose();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  async function runSyntheticOverflowCase(opts: {
+    label: string;
+    chunkSize?: number;
+    gapMs?: number;
+    bodyChar?: string;
+    finalByte?: string;
+  }) {
+    const root = createIsolatedRoot("ask");
+    const tracePath = join(root.root, `${opts.label}-trace.log`);
+    let releaseSecond!: (res: Response) => void;
+    const secondReady = new Promise<Response>((resolve) => {
+      releaseSecond = resolve;
+    });
+    const firstCall = outerToolCalls([
+      {
+        id: "command_outer_step_1",
+        name: "shell",
+        input: {
+          request: {
+            action: "run",
+            command: "touch step-1-unused.txt",
+            yield_time_ms: 30_000,
+            timeout_ms: 600_000,
+          },
+        },
+      },
+    ]);
+    const gateway = startFakeGateway([
+      firstCall,
+      () => secondReady,
+      outerText(`${opts.label} handled`),
+    ]);
+    const ptyDir = join(root.root, `pty-${opts.label}`);
+    mkdirSync(ptyDir, { recursive: true });
+    const pty = await PtySession.launch({
+      bin: FX_BIN,
+      cwd: root.workspace,
+      dir: ptyDir,
+      cols: 120,
+      rows: 36,
+      env: directPtyEnv(root, gateway, tracePath),
+    });
+    try {
+      expect(await pty.waitForOutput((out) => out.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+      pty.write("\x1b[1;1R\x1b[1;2R\x1b[?62;22c");
+      expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+
+      // Record OSC 11 introducer seen while the launch OSC 11 query remains unanswered.
+      pty.write("\x1b]a\x7f");
+      pty.write("Run two steps.\r");
+      expect(await pty.waitForOutput((out) => out.includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+      pty.write("\x1b[?5522;2$y\x1b[?62;22c");
+      const firstTrace = await waitForTraceSlice(tracePath, 0, "decision_fence_cleared");
+      if (firstTrace.includes("cpr_fence_started")) {
+        await waitForTraceSlice(tracePath, 0, "cpr_fence_cleared");
+      }
+
+      const afterFirstMark = readTrace(tracePath).length;
+      const outMark = pty.output().length;
+      pty.write("\x1b[B\x1b[B\r");
+      expect(await waitForCondition(() => gateway.requests.length >= 2, TIMEOUT)).toBe(true);
+      await waitForTraceSlice(tracePath, afterFirstMark, "approval response submitted request_id=1 decision=deny");
+      expect(await pty.waitForQuietOutput(40, TIMEOUT)).toBe(true);
+
+      // Fill the 64-byte candidate via synthetic prefix length 2 (`\x1b]`) while composer owns focus.
+      const fill = `11;rgb:${(opts.bodyChar ?? "1").repeat(55)}`;
+      await writeChunked(pty, fill, opts.chunkSize ?? fill.length, opts.gapMs ?? 0);
+      await Bun.sleep(40);
+
+      const secondMark = readTrace(tracePath).length;
+      releaseSecond(outerCommandCall());
+      expect(await pty.waitForOutput((out) => out.slice(outMark).includes(APPROVAL_PROMPT), TIMEOUT)).toBe(true);
+      expect(await pty.waitForQuietOutput(40, TIMEOUT)).toBe(true);
+
+      // Trigger byte 65 overflow while the second approval is rendered.
+      pty.write(opts.finalByte ?? "1");
+
+      const marker = join(root.workspace, "generic-preview-accepted.txt");
+      const outcomeDeadline = Date.now() + 3_000;
+      let sawGuard = false;
+      while (Date.now() < outcomeDeadline) {
+        if (existsSync(marker)) break;
+        const tail = readTrace(tracePath).slice(secondMark);
+        if (
+          tail.includes("latched decision_dropped_input_guard source=reply_hold_release") &&
+          tail.includes("orphan control string entered")
+        ) {
+          sawGuard = true;
+          break;
+        }
+        await Bun.sleep(20);
+      }
+
+      const traceTail = readTrace(tracePath).slice(secondMark);
+      expect(existsSync(marker), `label=${opts.label} trace tail:\n${traceTail}`).toBe(false);
+      expect(sawGuard, `label=${opts.label} trace tail:\n${traceTail}`).toBe(true);
+      expect(pty.output()).not.toContain(`${opts.label} handled`);
+
+      // Finish orphan OSC state with ST, then deny explicitly before quitting.
+      pty.write("\x1b\\");
+      await Bun.sleep(20);
+      pty.write("\x1b[B\x1b[B\r");
+      expect(await pty.waitForOutput((out) => out.includes(`${opts.label} handled`), TIMEOUT)).toBe(true);
+      expect(existsSync(marker)).toBe(false);
+
+      pty.write("\x03/quit\r");
+      expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(pty.stderr()).toBe("");
+    } finally {
+      await pty.dispose();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test(
+    "stalled synthetic OSC 11 header does not approve after arrow navigation on a direct PTY",
+    async () => {
+      await runStalledSyntheticHeaderCase({ label: "stalled-bracket-one", suffix: "]1" });
+    },
+    60_000,
+  );
+
+  test(
+    "synthetic-prefixed OSC 11 65-byte overflow latches guard and orphan discard on a direct PTY",
+    async () => {
+      await runSyntheticOverflowCase({ label: "synthetic-overflow-65" });
+    },
+    60_000,
+  );
+
+  test(
+    "fixed-seed synthetic OSC 11 splits and overflows never approve on a direct PTY",
+    async () => {
+      const seeds = [
+        0x1001, 0x1002, 0x1003, 0x1004, 0x1005,
+        0x1006, 0x1007, 0x1008, 0x1009, 0x100a,
+        0x100b, 0x100c, 0x100d, 0x100e, 0x100f,
+        0x1010, 0x1011, 0x1012, 0x1013, 0x1014,
+      ] as const;
+      const suffixes = ["]1", "]11", "]5"] as const;
+      const bodyChars = ["0", "1", "a", "f"] as const;
+      const batchSize = 5;
+      for (let i = 0; i < seeds.length; i += batchSize) {
+        const batch = seeds.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (seed) => {
+            const state = { value: seed };
+            const kind = nextPrng(state) % 4;
+            if (kind < 3) {
+              const suffix = suffixes[kind]!;
+              const chunkSize = 1 + (nextPrng(state) % suffix.length);
+              const gapMs = nextPrng(state) % 12;
+              await runStalledSyntheticHeaderCase({
+                label: `fuzz-s${seed.toString(16)}`,
+                suffix,
+                escWaitMs: 95 + (nextPrng(state) % 25),
+                chunkSize,
+                gapMs,
+              });
+            } else {
+              const chunkSize = 1 + (nextPrng(state) % 16);
+              const gapMs = nextPrng(state) % 6;
+              const bodyChar = bodyChars[nextPrng(state) % bodyChars.length]!;
+              await runSyntheticOverflowCase({
+                label: `fuzz-o${seed.toString(16)}`,
+                chunkSize,
+                gapMs,
+                bodyChar,
+                finalByte: "1",
+              });
+            }
+          }),
+        );
+      }
+    },
+    180_000,
+  );
+});

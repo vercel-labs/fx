@@ -4902,7 +4902,7 @@ const App = struct {
 
     fn handleTerminalInputByteWithReplay(self: *App, byte: u8, from_reply_hold: bool) !void {
         const previous = self.terminal_input_runtime.reply_hold_replay_active;
-        self.terminal_input_runtime.reply_hold_replay_active = from_reply_hold;
+        if (from_reply_hold) self.terminal_input_runtime.reply_hold_replay_active = true;
         defer self.terminal_input_runtime.reply_hold_replay_active = previous;
         try self.handleTerminalInputByte(byte);
     }
@@ -12127,6 +12127,57 @@ test "older theme DA1 reply never marks a later cursor probe drained or suppress
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "reason=dropped_input_before_enter"));
     }
+}
+
+test "handleTerminalInputByteWithReplay preserves outer reply_hold_replay_active when from_reply_hold is false" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+    defer trace_log.deinit(alloc);
+
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal.stdin_fd = idle_stdin[0];
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+        .label = "shell.run echo guard",
+    }));
+    app.shell.render_requests.request(.modal);
+    try flushFrameForTest(&app);
+
+    // 1. With no outer reply-hold active, a trusted byte passes through without latching the guard.
+    try std.testing.expect(!app.terminal_input_runtime.reply_hold_replay_active);
+    try app.handleTerminalInputByteWithReplay(']', false);
+    try std.testing.expect(!app.terminal_input_runtime.reply_hold_replay_active);
+    try std.testing.expect(!app.terminal_input_runtime.decision_dropped_input_guard);
+
+    // 2. While an outer replay scope is active (e.g. theme_monitor draining deferred bytes while
+    //    native_clear_probe or cursor_probe forwards with held_prefix_len == 0), `from_reply_hold = false`
+    //    must preserve `reply_hold_replay_active == true` instead of wiping it to false.
+    app.terminal_input_runtime.reply_hold_replay_active = true;
+    defer app.terminal_input_runtime.reply_hold_replay_active = false;
+    try app.handleTerminalInputByteWithReplay(']', false);
+    try app.handleTerminalInputByteWithReplay('1', false);
+    try std.testing.expect(app.terminal_input_runtime.reply_hold_replay_active);
+    try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+
+    const trace = try trace_log.read(alloc);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "dropped replayed control-string byte surface=decision_prompt"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
 }
 
 test "launch cursor fence drains pending CPR before a bracketed paste in the same read" {
