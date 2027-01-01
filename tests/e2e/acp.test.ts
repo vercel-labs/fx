@@ -4840,16 +4840,12 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
-  // How long a session/new, session/load or session/resume reply may take
-  // while the model catalog is still on its way. The replies take a few ms,
-  // and the catalog below answers 1.5 s late, so a reply that waits for it
-  // misses this by far. A fx built with -Dsanitize-thread=true keeps
-  // ThreadSanitizer's symbols and runs several times slower.
-  let setupReplyBudget: number | undefined;
-  function setupReplyMs(): number {
-    setupReplyBudget ??= readFileSync(FX_BIN).includes("__tsan_init") ? 750 : 150;
-    return setupReplyBudget;
-  }
+  // The gateway trace line of a request that waits for a model catalog load
+  // still on its way, a first load or a refresh. A session/new, session/load
+  // or session/resume reply that waited for the catalog wrote it before the
+  // reply, however fast the machine, so its absence, not the reply's time,
+  // shows that the reply did not wait.
+  const CATALOG_WAIT_STARTED = /model catalog (first load|refresh) wait started/;
 
   const LATE_CATALOG_MODEL = "provider/late-catalog-model";
   const lateCatalog = [
@@ -4917,18 +4913,21 @@ describe("acp: model-independent", () => {
       async () => {
         const late = startLateCatalogGateway("ACP_LATE_CATALOG_UPDATE_OK");
         const root = createIsolatedRoot("fx-acp-catalog-update-");
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
         try {
           const sessionId = method === "session/new" ? undefined : await saveChatForCatalogTests(root, late);
           late.delayMs = 1_500;
           const modelRequestsBefore = late.gateway.modelRequests.length;
-          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, late.gateway) });
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, late.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+          });
           await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
           const params = sessionId === undefined ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
-          const sentAt = Date.now();
           const reply = await client.request(method, params, 2, 8_000) as any;
-          const replyMs = Date.now() - sentAt;
           expect([method, reply.error]).toEqual([method, undefined]);
-          expect([method, replyMs < setupReplyMs()]).toEqual([method, true]);
+          expect([method, CATALOG_WAIT_STARTED.test(trace())]).toEqual([method, false]);
           // The reply lists what fx has: the session's own model.
           const model = reply.result.configOptions.find((option: any) => option.id === "model");
           expect([method, model.currentValue, optionValues(reply.result.configOptions, "model")]).toEqual([method, FAKE_GATEWAY_MODEL, [FAKE_GATEWAY_MODEL]]);
@@ -5225,9 +5224,10 @@ describe("acp: model-independent", () => {
             client = await AcpClient.create({ cwd: root.workspace, env });
             await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1);
             const params = method === "session/new" ? { mcpServers: [] } : { sessionId, cwd: root.workspace, mcpServers: [] };
-            const sentAt = Date.now();
             const reply = await client.request(method, params, 2, 8_000) as any;
-            expect([method, Date.now() - sentAt < setupReplyMs()]).toEqual([method, true]);
+            // A refused connection fails the load at once, so the reply's time
+            // cannot tell a reply that waited for it from one that did not.
+            expect([method, CATALOG_WAIT_STARTED.test(trace())]).toEqual([method, false]);
             expect([method, reply.error, optionValues(reply.result.configOptions, "model")]).toEqual([method, undefined, [FAKE_GATEWAY_MODEL]]);
             // fx took the failure, so a request it reads after that is answered
             // after anything the failure would send.
@@ -5512,7 +5512,9 @@ describe("acp: model-independent", () => {
     async () => {
       const held = startHeldCatalogGateway("ACP_SAVED_CHAT_CATALOG_WAIT_OK");
       const root = createIsolatedRoot("fx-acp-saved-chat-catalog-eof-");
-      const env = fakeGatewayEnv(root, held.gateway);
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const env = { ...fakeGatewayEnv(root, held.gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" };
       try {
         held.held = false;
         client = await AcpClient.create({ cwd: root.workspace, env });
@@ -5528,13 +5530,15 @@ describe("acp: model-independent", () => {
           for (const way of ["EOF", "a session/cancel of the chat, then EOF"] as const) {
             const label = `${method}, ${way}`;
             held.held = true;
+            rmSync(tracePath, { force: true });
             const modelRequestsBefore = held.gateway.modelRequests.length;
             client = await AcpClient.create({ cwd: root.workspace, env });
             await client.request("initialize", CONFIG_UPDATES_INITIALIZE, 1, 8_000);
             await waitForCondition(`${label}: the catalog request`, () => held.gateway.modelRequests.length > modelRequestsBefore);
-            const sentAt = Date.now();
+            // The catalog stays held until after fx exits, so the reply came
+            // while it was on its way; the trace shows the reply did not wait.
             const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 8_000) as any;
-            expect([label, Date.now() - sentAt < setupReplyMs()]).toEqual([label, true]);
+            expect([label, CATALOG_WAIT_STARTED.test(trace())]).toEqual([label, false]);
             const model = reply.result?.configOptions?.find((option: any) => option.id === "model");
             expect([label, reply.error, model?.currentValue]).toEqual([label, undefined, FAKE_GATEWAY_MODEL]);
             // fx reads the input while it waits for the catalog's update.
