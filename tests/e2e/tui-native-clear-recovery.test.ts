@@ -1389,7 +1389,7 @@ test("PTY: randomized Ctrl+Z suspend trials flush trailing queued bytes across s
         });
 
         try {
-          if (withProbe && cprDelayMs >= 8) {
+          if (withProbe && cprDelayMs > 0) {
             // Calibrate last_rtt_ms to ~35 ms so leaveProbeDrainTimeoutMs() (~70 ms)
             // stays comfortably above cprDelayMs (<= 25 ms).
             mode = "calibrate";
@@ -1414,12 +1414,16 @@ test("PTY: randomized Ctrl+Z suspend trials flush trailing queued bytes across s
           }, 5_000);
           const visible = stripAnsiForPromptCheck(raw);
           const beforeDone = visible.slice(0, visible.indexOf(doneMarker));
+          // Exclude the suspend banner (`[1]+ Stopped ...` / `zsh: suspended ...`)
+          // so digits inside the resolved binary path cannot match `"20"`.
+          const promptIdx = beforeDone.indexOf("SH> ");
+          const afterPromptBeforeDone = promptIdx === -1 ? beforeDone : beforeDone.slice(promptIdx + 4);
           if (
             (withProbe && trialProbes < 1) ||
             visible.includes(marker) ||
             raw.includes(";1R") ||
             raw.includes(";2R") ||
-            (trailerKind === "partial_opener" && beforeDone.includes("20"))
+            (trailerKind === "partial_opener" && afterPromptBeforeDone.includes("20"))
           ) {
             throw new Error(
               `fuzz trial failed: ${label} trialProbes=${trialProbes} trace=${tracePath} tail=${JSON.stringify(raw.slice(-400))}`,

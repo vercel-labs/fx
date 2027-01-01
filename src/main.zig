@@ -10461,7 +10461,7 @@ test "suspendToJobControl fuzz never leaves unread PTY input across probe outcom
                     saw_clean += 1;
                     try Probe.armProbe(&app, seed, step, mode);
                     var wire_buf: [128]u8 = undefined;
-                    const wire = try std.fmt.bufPrint(&wire_buf, "\x1b[19;1R\x1b[19;2R{s}", .{trailer});
+                    const wire = try std.mem.print(&wire_buf, "\x1b[19;1R\x1b[19;2R{s}", .{trailer});
                     try Probe.writeAndWaitReadable(pty.master, pty.slave, wire);
                 },
                 1 => {
@@ -10474,7 +10474,7 @@ test "suspendToJobControl fuzz never leaves unread PTY input across probe outcom
                     saw_non_probe += 1;
                     try Probe.armProbe(&app, seed, step, mode);
                     var wire_buf: [128]u8 = undefined;
-                    const wire = try std.fmt.bufPrint(&wire_buf, "q{s}", .{trailer});
+                    const wire = try std.mem.print(&wire_buf, "q{s}", .{trailer});
                     try Probe.writeAndWaitReadable(pty.master, pty.slave, wire);
                 },
                 3 => {
