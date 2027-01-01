@@ -31,6 +31,7 @@ const io_mod = @import("../shared/io.zig");
 const local_time = @import("../shared/local_time.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const app_lifecycle = @import("app_lifecycle.zig");
 const trace_report = @import("trace_report.zig");
 const writeJsonStr = @import("../../acp/jsonrpc.zig").writeJsonStr;
 
@@ -238,6 +239,7 @@ fn pcOffsetFromBase(pc: ?usize, range: ?ImageRange) ?usize {
 /// Saves a crash record unless this process has already saved or noted a crash.
 /// Panics and segfaults both save through here, so one gate covers both.
 fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usize) void {
+    defer app_lifecycle.restoreTerminalForCrash();
     if (claimSave()) saveRecordWithPcOffset(error_name, msg, pc_offset);
 }
 
@@ -508,6 +510,8 @@ fn noteRefused(path: []const u8) void {
 /// file could not be opened, written, or renamed, or the record did not format. A
 /// save skipped on purpose never reaches here. A constant, so it needs no buffer.
 fn noteNotSaved() void {
+    // Restore before writing stderr so leaving the alternate screen keeps the notice.
+    app_lifecycle.restoreTerminalForCrash();
     _ = writeAll(2, "fx: crash report not saved\n");
 }
 
@@ -529,6 +533,8 @@ fn noticeText(buf: []u8, prefix: []const u8, path: []const u8, suffix: []const u
 /// Writes one notice to stderr. It allocates nothing, and a failed write is
 /// ignored: the panic that follows still prints and aborts.
 fn writeNotice(prefix: []const u8, path: []const u8, suffix: []const u8) void {
+    // Restore before writing stderr so leaving the alternate screen keeps the notice.
+    app_lifecycle.restoreTerminalForCrash();
     const line = noticeText(&notice_buf, prefix, path, suffix) orelse return;
     _ = writeAll(2, line);
 }
@@ -1257,4 +1263,213 @@ test "single_url_rule: panic stderr masks URL in message" {
     }
     try std.testing.expect(std.mem.find(u8, out.items, tok_prefix ++ tok_suffix) == null);
     try std.testing.expect(std.mem.find(u8, out.items, "[redacted]") != null);
+}
+
+test "crash_panic.handle restores terminal before crash notice when armed" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer handling.store(false, .seq_cst);
+    defer path_len = 0;
+    defer app_lifecycle.CrashRestoreTest.reset();
+
+    for ([_]bool{ false, true }) |use_simple_panic| {
+        handling.store(false, .seq_cst);
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+        defer std.testing.allocator.free(home);
+        prepare(home);
+
+        const setup = try app_lifecycle.CrashRestoreTest.openCookedAndRawPty();
+        defer setup.pty.close();
+        app_lifecycle.CrashRestoreTest.arm(setup.found, false, false);
+
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(setup.pty.master);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDERR_FILENO) < 0) std.c._exit(4);
+            _ = std.c.close(setup.pty.slave);
+            if (use_simple_panic) {
+                SimplePanic(handle).outOfBounds(1, 0);
+            } else {
+                handle("boom", null);
+            }
+        }
+
+        const res = try app_lifecycle.CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+        defer std.testing.allocator.free(res.out);
+        try std.testing.expect(std.c.W.IFSIGNALED(res.status));
+        try std.testing.expectEqual(std.posix.SIG.ABRT, std.c.W.TERMSIG(res.status));
+
+        const after = try io_mod.tcgetattr(setup.pty.slave);
+        try std.testing.expect(after.lflag.ICANON);
+        try std.testing.expect(after.lflag.ECHO);
+        try std.testing.expect(after.lflag.ISIG);
+
+        const seq = app_lifecycle.CrashRestoreTest.normal_sequence;
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, res.out, seq));
+        const seq_pos = std.mem.find(u8, res.out, seq).?;
+        const notice_pos = std.mem.find(u8, res.out, "fx: crash report saved to").?;
+        try std.testing.expect(seq_pos < notice_pos);
+
+        const report = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
+        defer std.testing.allocator.free(report);
+        try std.testing.expect(std.mem.find(u8, report, "\"error\":\"panic\"") != null);
+    }
+}
+
+test "crash_panic.handle still restores terminal after noteReportSaved" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer handling.store(false, .seq_cst);
+    defer path_len = 0;
+    defer app_lifecycle.CrashRestoreTest.reset();
+
+    handling.store(false, .seq_cst);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".fx/diagnostics");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".fx/diagnostics/last-crash.jsonl", .data = "full report\n" });
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    prepare(home);
+    noteReportSaved();
+
+    const setup = try app_lifecycle.CrashRestoreTest.openCookedAndRawPty();
+    defer setup.pty.close();
+    app_lifecycle.CrashRestoreTest.arm(setup.found, false, false);
+
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(setup.pty.master);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDERR_FILENO) < 0) std.c._exit(4);
+        _ = std.c.close(setup.pty.slave);
+        handle("second panic", null);
+    }
+
+    const res = try app_lifecycle.CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+    defer std.testing.allocator.free(res.out);
+    try std.testing.expect(std.c.W.IFSIGNALED(res.status));
+    try std.testing.expectEqual(std.posix.SIG.ABRT, std.c.W.TERMSIG(res.status));
+
+    const after = try io_mod.tcgetattr(setup.pty.slave);
+    try std.testing.expect(after.lflag.ICANON);
+    try std.testing.expect(after.lflag.ECHO);
+    try std.testing.expect(after.lflag.ISIG);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, res.out, app_lifecycle.CrashRestoreTest.normal_sequence));
+
+    const report = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(report);
+    try std.testing.expectEqualStrings("full report\n", report);
+}
+
+test "crash_panic.handle emits no restore escapes when disarmed" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    defer handling.store(false, .seq_cst);
+    defer path_len = 0;
+    defer app_lifecycle.CrashRestoreTest.reset();
+
+    handling.store(false, .seq_cst);
+    path_len = 0;
+    app_lifecycle.CrashRestoreTest.reset();
+
+    var out_pipe: [2]std.c.fd_t = undefined;
+    var err_pipe: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+    defer _ = std.c.close(out_pipe[0]);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&err_pipe));
+    defer _ = std.c.close(err_pipe[0]);
+
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(out_pipe[0]);
+        _ = std.c.close(err_pipe[0]);
+        if (std.c.dup2(out_pipe[1], std.posix.STDOUT_FILENO) < 0) std.c._exit(2);
+        if (std.c.dup2(err_pipe[1], std.posix.STDERR_FILENO) < 0) std.c._exit(3);
+        _ = std.c.close(out_pipe[1]);
+        _ = std.c.close(err_pipe[1]);
+        handle("cli panic", null);
+    }
+    _ = std.c.close(out_pipe[1]);
+    _ = std.c.close(err_pipe[1]);
+
+    var chunk: [1024]u8 = undefined;
+    var stdout_bytes: usize = 0;
+    while (true) {
+        const n = std.c.read(err_pipe[0], &chunk, chunk.len);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) break;
+    }
+    while (true) {
+        const n = std.c.read(out_pipe[0], &chunk, chunk.len);
+        if (n < 0 and std.posix.errno(n) == .INTR) continue;
+        if (n <= 0) break;
+        stdout_bytes += @intCast(n);
+    }
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1 or std.posix.errno(waited) != .INTR) break;
+    }
+    const raw_status: u32 = @bitCast(status);
+    try std.testing.expect(std.c.W.IFSIGNALED(raw_status));
+    try std.testing.expectEqual(std.posix.SIG.ABRT, std.c.W.TERMSIG(raw_status));
+    try std.testing.expectEqual(@as(usize, 0), stdout_bytes);
+}
+
+test "crash_panic.handleSegfault restores terminal before crash notice when armed" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer handling.store(false, .seq_cst);
+    defer path_len = 0;
+    defer app_lifecycle.CrashRestoreTest.reset();
+
+    handling.store(false, .seq_cst);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    prepare(home);
+
+    const setup = try app_lifecycle.CrashRestoreTest.openCookedAndRawPty();
+    defer setup.pty.close();
+    app_lifecycle.CrashRestoreTest.arm(setup.found, false, false);
+
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(setup.pty.master);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDERR_FILENO) < 0) std.c._exit(4);
+        _ = std.c.close(setup.pty.slave);
+        handleSegfault(0x1234, "Segmentation fault", null);
+    }
+
+    const res = try app_lifecycle.CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+    defer std.testing.allocator.free(res.out);
+    try std.testing.expect(std.c.W.IFSIGNALED(res.status));
+    try std.testing.expectEqual(std.posix.SIG.ABRT, std.c.W.TERMSIG(res.status));
+
+    const after = try io_mod.tcgetattr(setup.pty.slave);
+    try std.testing.expect(after.lflag.ICANON);
+    try std.testing.expect(after.lflag.ECHO);
+    try std.testing.expect(after.lflag.ISIG);
+
+    const seq = app_lifecycle.CrashRestoreTest.normal_sequence;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, res.out, seq));
+    const seq_pos = std.mem.find(u8, res.out, seq).?;
+    const notice_pos = std.mem.find(u8, res.out, "fx: crash report saved to").?;
+    try std.testing.expect(seq_pos < notice_pos);
+
+    const report = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path_buf[0..path_len], std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(report);
+    try std.testing.expect(std.mem.find(u8, report, "\"error\":\"signal\"") != null);
 }

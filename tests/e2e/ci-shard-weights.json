@@ -143,5 +143,7 @@
   { "file": "tui-mail-yield-shell-wait.test.ts", "weight": 60 },
   { "file": "tty-observe-drain-fuzz.test.ts", "weight": 45 },
   { "file": "shell-plain-output.test.ts", "weight": 20 },
-  { "file": "shell-plain-output-fuzz.test.ts", "weight": 45 }
+  { "file": "shell-plain-output-fuzz.test.ts", "weight": 45 },
+  { "file": "tui-crash-restore.test.ts", "weight": 30 },
+  { "file": "tui-crash-restore-fuzz.test.ts", "weight": 45 }
 ]

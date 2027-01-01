@@ -73,9 +73,10 @@ var old_sighup_action: ?std.posix.Sigaction = null;
 /// SIGINT alone has the close handler.
 var close_handlers_installed = false;
 
-/// The restore the close handlers chose, for the closer's cut of an exit that
-/// had not given the terminal back yet. Written with the handlers.
-var cut_restore: []const u8 = abnormal_exit_restore;
+/// Active abnormal-exit restore sequence selected by `installAbnormalExitHandlersWithProgress`.
+/// Published with `.release` after `found_termios` and `terminal_given_back` are set.
+const RestoreMode = enum(u8) { disarmed, normal, progress, tmux };
+var restore_mode: std.atomic.Value(RestoreMode) = .init(.disarmed);
 
 /// Set once the exit gave the terminal back, so neither a cut nor a close
 /// signal during the exit restores it a second time.
@@ -142,7 +143,37 @@ var found_termios: ?std.posix.termios = null;
 /// `tests/tla/tui_close/TuiClose.tla` `TtyRestored` pins this restore.
 fn restoreFoundTty(fd: std.posix.fd_t) void {
     const found = found_termios orelse return;
-    _ = std.c.tcsetattr(fd, .NOW, &found);
+    if (comptime builtin.target.os.tag == .linux) {
+        while (std.os.linux.errno(std.os.linux.tcsetattr(fd, .NOW, &found)) == .INTR) {}
+    } else {
+        while (std.posix.errno(std.c.tcsetattr(fd, .NOW, &found)) == .INTR) {}
+    }
+}
+
+extern "c" fn tcgetpgrp(fd: std.posix.fd_t) std.posix.pid_t;
+extern "c" fn getpgrp() std.posix.pid_t;
+
+/// Restores the interactive tty mode and screen at most once when held by the
+/// foreground process group. Async-signal-safe: atomics, `tcgetpgrp(3)`,
+/// `sigprocmask(2)`, `tcsetattr(3)` with `TCSANOW`, and `write(2)`.
+pub fn restoreTerminalForCrash() void {
+    if (comptime !shell_runtime.supports_resize_signal) return;
+    const seq: []const u8 = switch (restore_mode.load(.acquire)) {
+        .disarmed => return,
+        .normal => abnormal_exit_restore,
+        .progress => progress_abnormal_exit_restore,
+        .tmux => tmux_abnormal_exit_restore,
+    };
+    const fg = tcgetpgrp(std.posix.STDIN_FILENO);
+    if (fg > 0 and fg != getpgrp()) return;
+    if (terminal_given_back.swap(true, .acq_rel)) return;
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, .TTOU);
+    var old: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.BLOCK, &set, &old);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &old, null);
+    restoreFoundTty(std.posix.STDIN_FILENO);
+    writeExitScreen(seq);
 }
 
 /// Kills every child a signal stops, fx's runs in flight and the hook groups
@@ -159,7 +190,7 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     process_group.killLive();
     // The exit already gave the terminal back, as a third Ctrl+C during the
     // exit finds it: the restore again would move the shell's cursor.
-    if (!terminal_given_back.load(.acquire)) {
+    if (!terminal_given_back.swap(true, .acq_rel)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
         // Signal context cannot recover from a failed async-signal-safe write.
         _ = std.c.write(
@@ -257,12 +288,8 @@ fn installAbnormalExitHandlersWithProgress(
         progressAbnormalExitHandler
     else
         abnormalExitHandler;
-    cut_restore = if (tmux != null)
-        tmux_abnormal_exit_restore
-    else if (progress_enabled)
-        progress_abnormal_exit_restore
-    else
-        abnormal_exit_restore;
+    terminal_given_back.store(false, .release);
+    restore_mode.store(if (tmux != null) .tmux else if (progress_enabled) .progress else .normal, .release);
     // Every close and cut asks the MCP servers to end before it kills them.
     closer.setSignalChildren(mcp_host.signalServersForExit, mcp_host.serversLeftForExit);
     const handler: std.posix.Sigaction.handler_fn = if (closer.start(finish)) closer.handler else finish;
@@ -640,13 +667,7 @@ pub fn emitCloseSignalResumeLine(resume_line: ?[]const u8) void {
 /// Runs after the winning close saved and stopped the children. A signal is
 /// a request to close, even when it interrupted an upgrade.
 fn exitCutFinish(cause: closer.ExitCut) u8 {
-    if (!terminal_given_back.load(.acquire)) {
-        restoreFoundTty(std.posix.STDIN_FILENO);
-        // Nothing is left to tell when this write fails.
-        writeExitScreen(cut_restore);
-        // The signal's own handler then leaves the terminal as it is.
-        terminal_given_back.store(true, .release);
-    }
+    restoreTerminalForCrash();
     if (cause == .signal or deadline_restart == .none) {
         clearKeptStatusRecordForCut();
         writeExitLines();
@@ -675,6 +696,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
 pub fn uninstallAbnormalExitHandlers() void {
     if (!shell_runtime.supports_resize_signal) return;
     if (!close_handlers_installed) return;
+    restore_mode.store(.disarmed, .release);
     // fx ends next. A close signal that came first ends it instead, after its
     // save, and this waits for that (`closer.claimExit`).
     closer.claimExit();
@@ -4938,4 +4960,435 @@ test "an owed notice with a style of its own ends with a reset, so the exit's ne
     owed.note(0, "plain");
     owed.note(0, "\x1b[1mbold");
     try std.testing.expectEqualStrings("plain\n\x1b[1mbold\x1b[0m\n", owed.take());
+}
+
+pub const CrashRestoreTest = struct {
+    pub const normal_sequence = abnormal_exit_restore;
+
+    pub fn arm(found: std.posix.termios, tmux: bool, progress: bool) void {
+        if (comptime !builtin.is_test) @compileError("CrashRestoreTest is test-only");
+        found_termios = found;
+        terminal_given_back.store(false, .seq_cst);
+        const mode: RestoreMode = if (tmux) .tmux else if (progress) .progress else .normal;
+        restore_mode.store(mode, .seq_cst);
+    }
+
+    pub fn reset() void {
+        if (comptime !builtin.is_test) @compileError("CrashRestoreTest is test-only");
+        restore_mode.store(.disarmed, .seq_cst);
+        terminal_given_back.store(false, .seq_cst);
+        found_termios = null;
+    }
+
+    pub fn openCookedAndRawPty() !struct { pty: test_pty.TestPty, found: std.posix.termios, raw: std.posix.termios } {
+        if (comptime !builtin.is_test) @compileError("CrashRestoreTest is test-only");
+        const pty = try test_pty.TestPty.open();
+        errdefer pty.close();
+        var found = try io_mod.tcgetattr(pty.slave);
+        found.lflag.ICANON = true;
+        found.lflag.ECHO = true;
+        found.lflag.ISIG = true;
+        found.oflag.ONLCR = false;
+        try io_mod.tcsetattr(pty.slave, .NOW, found);
+        var raw = found;
+        raw.lflag.ICANON = false;
+        raw.lflag.ECHO = false;
+        raw.lflag.ISIG = false;
+        try io_mod.tcsetattr(pty.slave, .NOW, raw);
+        return .{ .pty = pty, .found = found, .raw = raw };
+    }
+
+    pub fn drainUntilExit(alloc: Allocator, fd: std.posix.fd_t, pid: std.posix.pid_t) !struct { out: []u8, status: u32 } {
+        if (comptime !builtin.is_test) @compileError("CrashRestoreTest is test-only");
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        var chunk: [1024]u8 = undefined;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        var exited = false;
+        var status: c_int = 0;
+        while (true) {
+            fds[0].revents = 0;
+            const ready = std.c.poll(&fds, 1, if (exited) 0 else 5);
+            if (ready > 0 and (fds[0].revents & std.posix.POLL.IN) != 0) {
+                const n = std.c.read(fd, &chunk, chunk.len);
+                if (n > 0) {
+                    const count: usize = @intCast(n);
+                    if (out.items.len < 65536) {
+                        try out.appendSlice(alloc, chunk[0..@min(count, 65536 - out.items.len)]);
+                    }
+                    continue;
+                }
+            }
+            if (!exited) {
+                const waited = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+                if (waited == pid) {
+                    exited = true;
+                    continue;
+                }
+                if (waited < 0 and std.posix.errno(waited) != .INTR) return error.Unexpected;
+            } else break;
+        }
+        return .{ .out = try out.toOwnedSlice(alloc), .status = @bitCast(status) };
+    }
+
+    fn drainReady(fd: std.posix.fd_t, buf: []u8) usize {
+        if (comptime !builtin.is_test) @compileError("CrashRestoreTest is test-only");
+        var len: usize = 0;
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (len < buf.len) {
+            fds[0].revents = 0;
+            const ready = std.c.poll(&fds, 1, 0);
+            if (ready <= 0 or (fds[0].revents & std.posix.POLL.IN) == 0) break;
+            const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        return len;
+    }
+};
+
+test "restoreTerminalForCrash is a no-op when disarmed" {
+    if (comptime !shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer CrashRestoreTest.reset();
+    CrashRestoreTest.reset();
+
+    const setup = try CrashRestoreTest.openCookedAndRawPty();
+    defer setup.pty.close();
+
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(setup.pty.master);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+        if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+        _ = std.c.close(setup.pty.slave);
+        restoreTerminalForCrash();
+        std.c._exit(0);
+    }
+
+    const res = try CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+    defer std.testing.allocator.free(res.out);
+    try std.testing.expect(std.c.W.IFEXITED(res.status));
+    try std.testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(res.status));
+    try std.testing.expectEqualStrings("", res.out);
+    const after = try io_mod.tcgetattr(setup.pty.slave);
+    try std.testing.expect(!after.lflag.ICANON);
+    try std.testing.expect(!after.lflag.ECHO);
+    try std.testing.expect(!after.lflag.ISIG);
+}
+
+test "restoreTerminalForCrash restores termios and writes each mode once" {
+    if (comptime !shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer CrashRestoreTest.reset();
+
+    const cases = [_]struct { tmux: bool, progress: bool, seq: []const u8 }{
+        .{ .tmux = false, .progress = false, .seq = abnormal_exit_restore },
+        .{ .tmux = false, .progress = true, .seq = progress_abnormal_exit_restore },
+        .{ .tmux = true, .progress = false, .seq = tmux_abnormal_exit_restore },
+    };
+
+    for (cases) |c| {
+        const setup = try CrashRestoreTest.openCookedAndRawPty();
+        defer setup.pty.close();
+        CrashRestoreTest.arm(setup.found, c.tmux, c.progress);
+
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(setup.pty.master);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+            _ = std.c.close(setup.pty.slave);
+            restoreTerminalForCrash();
+            std.c._exit(0);
+        }
+
+        const res = try CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+        defer std.testing.allocator.free(res.out);
+        try std.testing.expect(std.c.W.IFEXITED(res.status));
+        try std.testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(res.status));
+        try std.testing.expectEqualStrings(c.seq, res.out);
+        const after = try io_mod.tcgetattr(setup.pty.slave);
+        try std.testing.expect(after.lflag.ICANON);
+        try std.testing.expect(after.lflag.ECHO);
+        try std.testing.expect(after.lflag.ISIG);
+    }
+}
+
+test "restoreTerminalForCrash runs at most once across crash, noteTerminalGivenBack, exitCutFinish, and close handler" {
+    if (comptime !shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer CrashRestoreTest.reset();
+    defer resetExitLinesForTest();
+
+    const Action = enum { double_crash, after_given_back, then_exit_cut, then_close_handler };
+    const cases = [_]Action{ .double_crash, .after_given_back, .then_exit_cut, .then_close_handler };
+
+    for (cases) |action| {
+        const setup = try CrashRestoreTest.openCookedAndRawPty();
+        defer setup.pty.close();
+        resetExitLinesForTest();
+        CrashRestoreTest.arm(setup.found, false, false);
+
+        const pid = std.c.fork();
+        if (pid < 0) return error.Unexpected;
+        if (pid == 0) {
+            _ = std.c.close(setup.pty.master);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) < 0) std.c._exit(2);
+            if (std.c.dup2(setup.pty.slave, std.posix.STDOUT_FILENO) < 0) std.c._exit(3);
+            _ = std.c.close(setup.pty.slave);
+            switch (action) {
+                .double_crash => {
+                    restoreTerminalForCrash();
+                    restoreTerminalForCrash();
+                },
+                .after_given_back => {
+                    noteTerminalGivenBack();
+                    restoreTerminalForCrash();
+                },
+                .then_exit_cut => {
+                    restoreTerminalForCrash();
+                    _ = exitCutFinish(.signal);
+                },
+                .then_close_handler => {
+                    restoreTerminalForCrash();
+                    abnormalExitHandlerWithRestore(abnormal_exit_restore, .TERM);
+                },
+            }
+            std.c._exit(0);
+        }
+
+        const res = try CrashRestoreTest.drainUntilExit(std.testing.allocator, setup.pty.master, pid);
+        defer std.testing.allocator.free(res.out);
+        if (action == .then_close_handler) {
+            try std.testing.expect(std.c.W.IFSIGNALED(res.status));
+            try std.testing.expectEqual(std.posix.SIG.TERM, std.c.W.TERMSIG(res.status));
+        } else {
+            try std.testing.expect(std.c.W.IFEXITED(res.status));
+            try std.testing.expectEqual(@as(u8, 0), std.c.W.EXITSTATUS(res.status));
+        }
+        const after = try io_mod.tcgetattr(setup.pty.slave);
+        if (action == .after_given_back) {
+            try std.testing.expectEqualStrings("", res.out);
+            try std.testing.expect(!after.lflag.ICANON);
+        } else {
+            try std.testing.expectEqualStrings(abnormal_exit_restore, res.out);
+            try std.testing.expect(after.lflag.ICANON);
+        }
+    }
+}
+
+test "restoreTerminalForCrash re-arms after noteTerminalGivenBack on install" {
+    if (comptime !shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    const saved = startCloseSignalsForTest(at_default_for_test);
+    defer restoreCloseSignalsForTest(saved);
+    closer.resetForTest();
+    defer closer.resetForTest();
+    defer CrashRestoreTest.reset();
+    defer uninstallAbnormalExitHandlers();
+    CrashRestoreTest.reset();
+
+    const setup = try CrashRestoreTest.openCookedAndRawPty();
+    defer setup.pty.close();
+    var out_pipe: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+    defer _ = std.c.close(out_pipe[0]);
+    defer _ = std.c.close(out_pipe[1]);
+
+    const stdin_copy = std.c.dup(std.posix.STDIN_FILENO);
+    try std.testing.expect(stdin_copy >= 0);
+    defer _ = std.c.close(stdin_copy);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) >= 0);
+    defer _ = std.c.dup2(stdin_copy, std.posix.STDIN_FILENO);
+    try std.testing.expect(std.c.dup2(out_pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    var buf: [512]u8 = undefined;
+    installAbnormalExitHandlersWithProgress(null, false, setup.found);
+    noteTerminalGivenBack();
+    restoreTerminalForCrash();
+    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+    try std.testing.expect(!(try io_mod.tcgetattr(setup.pty.slave)).lflag.ICANON);
+
+    installAbnormalExitHandlersWithProgress(null, false, setup.found);
+    restoreTerminalForCrash();
+    const n = CrashRestoreTest.drainReady(out_pipe[0], &buf);
+    try std.testing.expectEqualStrings(abnormal_exit_restore, buf[0..n]);
+    const restored = try io_mod.tcgetattr(setup.pty.slave);
+    try std.testing.expect(restored.lflag.ICANON and restored.lflag.ECHO and restored.lflag.ISIG);
+    restoreTerminalForCrash();
+    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+
+    uninstallAbnormalExitHandlers();
+    try std.testing.expectEqual(RestoreMode.disarmed, restore_mode.load(.acquire));
+    restoreTerminalForCrash();
+    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+}
+
+test "fuzz crash terminal restore state machine" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+    defer CrashRestoreTest.reset();
+    defer resetExitLinesForTest();
+    resetExitLinesForTest();
+
+    var in_pipe: [2]std.c.fd_t = undefined;
+    var out_pipe: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&in_pipe));
+    defer _ = std.c.close(in_pipe[0]);
+    defer _ = std.c.close(in_pipe[1]);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+    defer _ = std.c.close(out_pipe[0]);
+    defer _ = std.c.close(out_pipe[1]);
+
+    const stdin_copy = std.c.dup(std.posix.STDIN_FILENO);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdin_copy >= 0 and stdout_copy >= 0);
+    defer _ = std.c.close(stdin_copy);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(in_pipe[0], std.posix.STDIN_FILENO) >= 0);
+    try std.testing.expect(std.c.dup2(out_pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    defer _ = std.c.dup2(stdin_copy, std.posix.STDIN_FILENO);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    var prng = std.Random.DefaultPrng.init(0x6372_6173_685f_7265);
+    const rand = prng.random();
+    const zero_termios = std.mem.zeroes(std.posix.termios);
+    const modes = [_]RestoreMode{ .normal, .progress, .tmux };
+    var buf: [512]u8 = undefined;
+
+    for (0..3000) |_| {
+        CrashRestoreTest.reset();
+        var model_mode: RestoreMode = .disarmed;
+        var model_given_back = false;
+        var session_restores: usize = 0;
+
+        const steps = rand.intRangeAtMost(usize, 1, 12);
+        for (0..steps) |_| {
+            const op = rand.uintLessThan(u8, 6);
+            switch (op) {
+                0 => {
+                    const next_mode = modes[rand.uintLessThan(usize, modes.len)];
+                    found_termios = zero_termios;
+                    terminal_given_back.store(false, .release);
+                    restore_mode.store(next_mode, .release);
+                    model_mode = next_mode;
+                    model_given_back = false;
+                    session_restores = 0;
+                    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+                },
+                1 => {
+                    restore_mode.store(.disarmed, .release);
+                    model_mode = .disarmed;
+                    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+                },
+                2 => {
+                    noteTerminalGivenBack();
+                    model_given_back = true;
+                    try std.testing.expectEqual(@as(usize, 0), CrashRestoreTest.drainReady(out_pipe[0], &buf));
+                },
+                3, 4 => {
+                    if (op == 3) {
+                        restoreTerminalForCrash();
+                    } else {
+                        try std.testing.expectEqual(@as(u8, 0), exitCutFinish(.signal));
+                    }
+                    const n = CrashRestoreTest.drainReady(out_pipe[0], &buf);
+                    if (model_mode != .disarmed and !model_given_back) {
+                        const expected: []const u8 = switch (model_mode) {
+                            .disarmed => unreachable,
+                            .normal => abnormal_exit_restore,
+                            .progress => progress_abnormal_exit_restore,
+                            .tmux => tmux_abnormal_exit_restore,
+                        };
+                        try std.testing.expectEqualStrings(expected, buf[0..n]);
+                        model_given_back = true;
+                        session_restores += 1;
+                    } else {
+                        try std.testing.expectEqual(@as(usize, 0), n);
+                    }
+                },
+                5 => {
+                    if (model_mode != .disarmed) {
+                        const won = !terminal_given_back.swap(true, .acq_rel);
+                        try std.testing.expectEqual(!model_given_back, won);
+                        if (won) {
+                            model_given_back = true;
+                            session_restores += 1;
+                        }
+                    }
+                },
+                else => unreachable,
+            }
+            try std.testing.expect(session_restores <= 1);
+            try std.testing.expectEqual(model_given_back, terminal_given_back.load(.acquire));
+        }
+    }
+}
+
+test "restoreTerminalForCrash races safely across threads" {
+    if (comptime !shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    defer CrashRestoreTest.reset();
+    CrashRestoreTest.reset();
+
+    const setup = try CrashRestoreTest.openCookedAndRawPty();
+    defer setup.pty.close();
+    var out_pipe: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_pipe));
+    defer _ = std.c.close(out_pipe[0]);
+    defer _ = std.c.close(out_pipe[1]);
+
+    const stdin_copy = std.c.dup(std.posix.STDIN_FILENO);
+    try std.testing.expect(stdin_copy >= 0);
+    defer _ = std.c.close(stdin_copy);
+    const stdout_copy = std.c.dup(std.posix.STDOUT_FILENO);
+    try std.testing.expect(stdout_copy >= 0);
+    defer _ = std.c.close(stdout_copy);
+    try std.testing.expect(std.c.dup2(setup.pty.slave, std.posix.STDIN_FILENO) >= 0);
+    defer _ = std.c.dup2(stdin_copy, std.posix.STDIN_FILENO);
+    try std.testing.expect(std.c.dup2(out_pipe[1], std.posix.STDOUT_FILENO) >= 0);
+    defer _ = std.c.dup2(stdout_copy, std.posix.STDOUT_FILENO);
+
+    const Gate = struct {
+        ready: std.atomic.Value(u32) = .init(0),
+        go: std.atomic.Value(bool) = .init(false),
+        fn run(gate: *@This()) void {
+            _ = gate.ready.fetchAdd(1, .acq_rel);
+            while (!gate.go.load(.acquire)) std.atomic.spinLoopHint();
+            restoreTerminalForCrash();
+        }
+    };
+
+    const modes = [_]struct { mode: RestoreMode, seq: []const u8 }{
+        .{ .mode = .normal, .seq = abnormal_exit_restore },
+        .{ .mode = .progress, .seq = progress_abnormal_exit_restore },
+        .{ .mode = .tmux, .seq = tmux_abnormal_exit_restore },
+    };
+    var buf: [512]u8 = undefined;
+    for (0..200) |round| {
+        try io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, setup.raw);
+        const entry = modes[round % modes.len];
+        found_termios = setup.found;
+        terminal_given_back.store(false, .release);
+        restore_mode.store(entry.mode, .release);
+
+        var gate: Gate = .{};
+        const t1 = try std.Thread.spawn(.{}, Gate.run, .{&gate});
+        errdefer {
+            gate.go.store(true, .release);
+            t1.join();
+        }
+        const t2 = try std.Thread.spawn(.{}, Gate.run, .{&gate});
+        while (gate.ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+        gate.go.store(true, .release);
+        t1.join();
+        t2.join();
+
+        const n = CrashRestoreTest.drainReady(out_pipe[0], &buf);
+        try std.testing.expectEqualStrings(entry.seq, buf[0..n]);
+        try std.testing.expect(terminal_given_back.load(.acquire));
+        const after = try io_mod.tcgetattr(std.posix.STDIN_FILENO);
+        try std.testing.expect(after.lflag.ICANON and after.lflag.ECHO and after.lflag.ISIG);
+    }
 }
