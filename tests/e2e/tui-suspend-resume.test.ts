@@ -8,6 +8,7 @@ import {
   fakeGatewayFinalText,
   shellQuote,
   startDynamicFakeGateway,
+  TEST_TMUX_SERVER,
   TmuxSession,
   tmuxAvailable,
   tmuxStatus,
@@ -29,7 +30,7 @@ afterEach(async () => {
 });
 
 afterAll(() => {
-  tmuxStatus(["kill-server"]);
+  tmuxStatus(["kill-server"], { server: TEST_TMUX_SERVER });
 });
 
 function createEnvDir(prompt: string) {
@@ -419,6 +420,52 @@ tmuxTest("opening and closing /model picker after fg leaves composer cleanly at 
     ctx.gateway.stop();
   }
 }, 45_000);
+
+tmuxTest("Ctrl+Z and fg past 65535 visual rows keeps visible rows and expands follow-up submit", async () => {
+  const n = 66_000;
+  const body = ["```text", ...Array.from({ length: n }, (_, i) => (i + 1 === n ? "END_66K" : (i + 1).toString(36))), "```"].join("\n");
+  let turn = 0;
+  const ctx = await startShellFx({
+    cols: 80,
+    rows: 24,
+    shell: "zsh",
+    replyHandler: () => {
+      turn += 1;
+      if (turn === 1) return fakeGatewayFinalText(body);
+      return fakeGatewayFinalText(Array.from({ length: 10 }, (_, i) => `POST66K_${i + 1}`).join("\n"));
+    },
+  });
+  try {
+    await ctx.session.sendLiteral("go");
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForPane((p) => p.includes("END_66K") && isIdleComposer(p), 30_000);
+    await ctx.session.waitForPane(() => {
+      const t = existsSync(ctx.dirs.trace) ? readFileSync(ctx.dirs.trace, "utf8") : "";
+      const last = t.lastIndexOf("history_catchup");
+      return historySize(ctx.session) >= 100 && (last === -1 || !t.slice(last).includes("pending=true"));
+    }, 30_000).catch(() => {});
+    await Bun.sleep(500);
+
+    await ctx.suspendAndResume("echo HELLO_66K", "HELLO_66K");
+    const histBefore = historySize(ctx.session);
+    await ctx.session.sendLiteral("x");
+    await ctx.session.waitForPane((p) => /┃ x/.test(p), TIMEOUT_MS);
+    const paneX = await waitStablePane(ctx.session, 80);
+    expect(paneX, `trace: ${ctx.dirs.trace}\n${paneX}`).toContain("HELLO_66K");
+    expect(historySize(ctx.session), `trace: ${ctx.dirs.trace}`).toBe(histBefore);
+
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForPane((p) => p.includes("POST66K_10") && isIdleComposer(p), TIMEOUT_MS);
+    const paneSub = await waitStablePane(ctx.session, 80);
+    const subStats = paneStats(paneSub);
+    for (let i = 1; i <= 10; i += 1) {
+      expect(paneSub, `trace: ${ctx.dirs.trace}\n${paneSub}`).toContain(`POST66K_${i}`);
+    }
+    expect(subStats.composerRow, `trace: ${ctx.dirs.trace}\n${paneSub}`).toBeGreaterThanOrEqual(22);
+  } finally {
+    ctx.gateway.stop();
+  }
+}, 60_000);
 
 tmuxTest("fixed-seed outside fuzz across sizes, shells, clear, resize, and submit preserves visible rows", async () => {
   const runSeed = async (seed: number) => {

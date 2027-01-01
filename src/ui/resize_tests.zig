@@ -22521,6 +22521,183 @@ test "job-control resume in recovering state keeps owned_top on next frame" {
     try std.testing.expect(h.shell.owned_top_row >= top_recovering -| 2);
 }
 
+test "job-control resume handles saturated u16 preview totals above 65535 without collapsing" {
+    const alloc = std.testing.allocator;
+    const MockSource = struct {
+        bytes: []const u8 = "",
+        transcript_visual_row_offsets: []const u32 = &.{},
+    };
+    const MockCtx = struct {
+        source: ?*const MockSource = null,
+        pending_tail_rows: u16 = 0,
+        last_transcript_rows: u16 = 0,
+
+        fn prepare(self: *@This(), layout: render_engine.frame_layout.FrameLayout) !render_engine.frame_fixed_point.CandidatePreparation {
+            self.last_transcript_rows = layout.transcript_area.height();
+            return .{ .inline_advance_rows = 0, .occupied_transcript_rows = layout.transcript_area.height() };
+        }
+
+        fn resolve(_: *@This(), layout: render_engine.frame_layout.FrameLayout, _: render_engine.frame_scroll_plan.FrameScrollPlan) !render_engine.frame_fixed_point.CandidateResolution {
+            return .{ .occupied_transcript_rows = layout.transcript_area.height() };
+        }
+    };
+
+    const max_u16 = std.math.maxInt(u16);
+    var metrics = Metrics{};
+    const stableAnchor = struct {
+        fn make(rows: u32) @TypeOf((transcript_runtime.TranscriptRuntime{}).transcript_commit_state) {
+            return .{ .stable = .{
+                .selection = .{ .top_row = 20, .bottom_row = 20, .start_line = 0, .partial_skip_rows = 0, .line_count = 0 },
+                .visual_offset = rows,
+                .history_visual_offset = rows,
+                .total_visual_rows = rows,
+                .flow = &.{},
+                .cursor_row = 20,
+                .cursor_col = 1,
+                .occupied_last_row = 20,
+                .occupied_last_row_blank = false,
+                .layout_id = 1,
+                .normal_buffer_recovery_pending = false,
+                .history_catchup_pending = false,
+            } };
+        }
+    }.make;
+    var shell = transcript_runtime.TranscriptRuntime{
+        .layout = layoutFor(80, 24, 4),
+        .has_committed_frame = true,
+        .owned_top_row = 20,
+        .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24, .owned_top = 20 },
+        .transcript_commit_state = stableAnchor(65539),
+    };
+    defer {
+        shell.transcript_commit_state = .invalid;
+        shell.deinit(alloc);
+    }
+    const footer = render_engine.frame_layout.FooterMeasurement{ .natural_rows = 4, .min_rows = 1, .max_rows = 4 };
+    var prepared: ?transcript_painter.PreparedTranscriptSurfacePaint = null;
+
+    // 1. Stable at 65539 with no new rows: stays at owned_top 20 with 1 body row.
+    const offs_same = [_]u32{ 0, 65539 };
+    var src = MockSource{ .bytes = "x", .transcript_visual_row_offsets = &offs_same };
+    var ctx = MockCtx{ .source = &src };
+    const plan_same = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 20), plan_same.layout.owned_top);
+    try std.testing.expectEqual(@as(u16, 1), ctx.last_transcript_rows);
+
+    // 2. Stable grows from 65539 to 65554 (+15 rows): must expand to 15 rows, not collapse to 1.
+    const offs_grown = [_]u32{ 0, 65554 };
+    src.transcript_visual_row_offsets = &offs_grown;
+    const plan_grown = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 15), ctx.last_transcript_rows);
+    try std.testing.expectEqual(@as(u16, 6), plan_grown.layout.owned_top);
+
+    // 3. Stable with pending_tail_rows=4 and active saturated prompt_turn: trims against 65543 (not 65535).
+    src.transcript_visual_row_offsets = &offs_same;
+    ctx.pending_tail_rows = 4;
+    const plan_pt = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prompt_turn = .{ .transcript_rows = max_u16, .activity = render_engine.frame_layout.liveBandAfterUserTurn() },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 4), ctx.last_transcript_rows);
+    try std.testing.expect(plan_pt.layout.owned_top >= 12 and plan_pt.layout.owned_top <= 17);
+    ctx.pending_tail_rows = 0;
+
+    // 4. Recovering at 66000 grows to 66012 (+12 rows): expands to 12 rows at matching cols.
+    shell.transcript_commit_state = .{ .recovering = .{
+        .attempt_cols = 80,
+        .accepted_history_visual_offset = 66000,
+        .remaining_resize_reflow_rows = 0,
+        .remaining_semantic_rows = 0,
+        .remaining_semantic_progress_rows = 0,
+        .dropped_semantic_rows = 0,
+        .projection_rebase_pending = false,
+        .tracks_semantic_progress = true,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+        .history_behind_live_view = false,
+    } };
+    const offs_rec = [_]u32{ 0, 66012 };
+    src.transcript_visual_row_offsets = &offs_rec;
+    const plan_rec = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 12), ctx.last_transcript_rows);
+    try std.testing.expectEqual(@as(u16, 9), plan_rec.layout.owned_top);
+
+    // 5. Frame 1 after fg (flow_unwritten) passes exact u32 total to resumeCommittedFloor.
+    shell.transcript_commit_state = .invalid;
+    shell.flow_unwritten = true;
+    shell.resume_committed_history = .{ .visual_offset = 66000, .source_cols = 80, .visible_non_space_bytes = 0 };
+    const offs_66k = [_]u32{ 0, 66000 };
+    src.transcript_visual_row_offsets = &offs_66k;
+    const plan_fg = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 20), plan_fg.layout.owned_top);
+    try std.testing.expectEqual(@as(u16, 1), ctx.last_transcript_rows);
+
+    const offs_66k10 = [_]u32{ 0, 66010 };
+    src.transcript_visual_row_offsets = &offs_66k10;
+    const plan_fg_grown = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 10), ctx.last_transcript_rows);
+    try std.testing.expectEqual(@as(u16, 11), plan_fg_grown.layout.owned_top);
+
+    // 6. Fail-safe: when offsets are empty and preview is saturated, skip trimming in both branches.
+    src.transcript_visual_row_offsets = &.{};
+    const plan_fail_fg = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 1), plan_fail_fg.layout.owned_top);
+    try std.testing.expect(ctx.last_transcript_rows > 1);
+
+    shell.flow_unwritten = false;
+    shell.resume_committed_history = null;
+    shell.transcript_commit_state = stableAnchor(65539);
+    const plan_fail_stable = try shell.solveFrameWithFooterCloseReset(&metrics, MockCtx, &ctx, .{
+        .terminal = shell.layout,
+        .owned_top = 20,
+        .footer = footer,
+        .transcript = .{ .natural_visual_rows = max_u16 },
+        .prior = shell.committed_frame_layout,
+    }, MockCtx.prepare, MockCtx.resolve, false, &prepared);
+    try std.testing.expectEqual(@as(u16, 1), plan_fail_stable.layout.owned_top);
+    try std.testing.expect(ctx.last_transcript_rows > 1);
+}
+
 test "job-control resume fuzz keeps owned_top stable and preserves transcript rows" {
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;
