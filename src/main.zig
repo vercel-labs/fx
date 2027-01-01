@@ -6554,6 +6554,7 @@ noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8
     var c_buf: [max_path]u8 = undefined;
     var join_buf: [max_path * 2]u8 = undefined;
     var end = path.len;
+    var unknown_unreadable = false;
     while (true) {
         const trimmed = std.mem.trimEnd(u8, path[0..end], "/");
         const prefix = if (trimmed.len == 0) "/" else trimmed;
@@ -6567,6 +6568,7 @@ noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8
                 defer _ = std.c.close(fd);
                 if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&join_buf)) == -1) return null;
             }
+            if (unknown_unreadable and std.c.faccessat(std.c.AT.FDCWD, c_buf[0..prefix.len :0].ptr, std.c.X_OK, 0) == 0) return null;
             const rlen = std.mem.findScalar(u8, join_buf[0..max_path], 0) orelse return null;
             const tail = path[end..];
             if (rlen + tail.len > join_buf.len) return null;
@@ -6574,18 +6576,14 @@ noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8
             return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
         }
         const err = std.posix.errno(-1);
-        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR and (!allow_inaccessible or (err != .ACCES and err != .PERM) or isSymlinkRaw(c_buf[0..prefix.len :0].ptr)))) return null;
+        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR and (!allow_inaccessible or (err != .ACCES and err != .PERM)))) return null;
+        if (err == .ACCES or err == .PERM) {
+            const p = c_buf[0..prefix.len :0].ptr;
+            if (std.c.readlink(p, &join_buf, 1) >= 0) return null;
+            if (std.posix.errno(-1) != .INVAL) unknown_unreadable = true else if (std.c.faccessat(std.c.AT.FDCWD, p, std.c.X_OK, 0) != 0) unknown_unreadable = false;
+        }
         end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
     }
-}
-
-fn isSymlinkRaw(path_z: [*:0]const u8) bool {
-    var probe: [1]u8 = undefined;
-    if (comptime builtin.target.os.tag == .macos) {
-        var st: std.c.Stat = undefined;
-        if (std.c.fstatat(std.c.AT.FDCWD, path_z, &st, std.c.AT.SYMLINK_NOFOLLOW) == 0) return std.c.S.ISLNK(st.mode);
-    }
-    return std.c.readlink(path_z, &probe, 1) >= 0;
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or

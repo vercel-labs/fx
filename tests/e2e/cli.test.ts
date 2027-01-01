@@ -6794,15 +6794,20 @@ describe("cli: status", () => {
       if (platform() === "darwin") {
         const symNoRead = join(outer, "sym-noread");
         const symMidNoRead = join(outer, "sym-mid-noread");
+        const symAcl = join(outer, "sym-acl");
         symlinkSync(ws, symNoRead);
         symlinkSync(root, symMidNoRead);
+        symlinkSync(ws, symAcl);
         expect(spawnSync("/bin/chmod", ["-h", "0000", symNoRead, symMidNoRead]).status).toBe(0);
+        const aclSet = spawnSync("/bin/chmod", ["-h", "+a", "everyone deny read,readattr", symAcl]).status === 0;
         try {
-          for (const [h, fxh, checkDir] of [
+          const cases: Array<readonly [string, string, string]> = [
             [symNoRead, root, root],
             [symNoRead, ws, ws],
             [join(symMidNoRead, "ws"), root, root],
-          ] as const) {
+          ];
+          if (aclSet) cases.push([symAcl, root, root], [symAcl, ws, ws]);
+          for (const [h, fxh, checkDir] of cases) {
             const res = await runFx(["config", "set", "theme", "light"], {
               cwd: ws,
               env: { ...baseEnv, HOME: h, FX_HOME: fxh },
