@@ -6715,6 +6715,92 @@ describe("cli: status", () => {
     }
   }, TIMEOUT);
 
+  test("FX_HOME allows unreadable HOME while keeping ancestor and symlink guards", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-unreadable-")));
+    const root = join(outer, "r");
+    const home000 = join(root, "home-000");
+    const home111 = join(root, "home-111");
+    const locked = join(root, "locked");
+    const lockedSub = join(locked, "sub");
+    const sym000 = join(outer, "sym-000");
+    const symLockedSub = join(outer, "sym-locked-sub");
+    const symMid = join(outer, "sym-mid");
+    const symMid000 = join(symMid, "home-000");
+    const ws = join(root, "ws");
+    const traceLog = join(ws, "trace.log");
+    const goodFx = join(root, "good-fx");
+    const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+    try {
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(ws, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
+      symlinkSync(home000, sym000);
+      symlinkSync(lockedSub, symLockedSub);
+      symlinkSync(root, symMid);
+      chmodSync(root, 0o755);
+      chmodSync(goodFx, 0o700);
+      chmodSync(home000, 0o000);
+      chmodSync(home111, 0o111);
+      chmodSync(locked, 0o000);
+
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (isRoot) return;
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+        FX_HOME: goodFx,
+      };
+      const unreadableHomes = [home000, home111, lockedSub, symMid000];
+      if (platform() === "darwin" && existsSync("/var/root")) unreadableHomes.push("/var/root");
+      for (const badHome of unreadableHomes) {
+        for (const args of [
+          ["--version"],
+          ["status", "--json"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: ws, env: { ...baseEnv, HOME: badHome } });
+          expect({ badHome, args, code: res.code, stderr: res.stderr, traceLog }).toEqual({
+            badHome,
+            args,
+            code: 0,
+            stderr: "",
+            traceLog,
+          });
+        }
+        if (badHome !== "/var/root") {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: root } });
+          expect({ badHome, code: anc.code, stderr: anc.stderr }).toEqual({ badHome, code: 1, stderr: homeErr });
+          const self = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: badHome } });
+          expect(self.code).toBe(1);
+        } else {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: "/var/root", FX_HOME: "/private/var" } });
+          expect({ code: anc.code, stderr: anc.stderr }).toEqual({ code: 1, stderr: homeErr });
+        }
+      }
+      // Symlink HOME pointing directly to an unreadable target or parent fails closed.
+      for (const symHome of [sym000, symLockedSub]) {
+        const symRes = await runFx(["config", "set", "theme", "light"], {
+          cwd: ws,
+          env: { ...baseEnv, HOME: symHome, FX_HOME: root },
+        });
+        expect({ symHome, code: symRes.code }).toEqual({ symHome, code: 1 });
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+      // Unreadable FX_HOME still fails closed.
+      const lockedFx = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: ws, FX_HOME: lockedSub } });
+      expect(lockedFx.code).toBe(1);
+    } finally {
+      for (const p of [outer, root, home000, home111, locked]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fresh and resumed asks retain an unavailable exact login with an environment key", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-ask-exact-source-"));
     const gateway = startFakeGateway([
