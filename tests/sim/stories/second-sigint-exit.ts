@@ -6,16 +6,12 @@ import type { Fx } from "../fx";
 import type { Story } from "../run";
 
 const fxChildPid = async (fx: Fx): Promise<string> => {
-  const { out } = await fx.box.run(
-    "pane=$(tmux list-panes -t fx -F '#{pane_pid}'); ps -o pid=,ppid= -A 2>/dev/null || ps -eo pid=,ppid= | awk -v p=\"$pane\" '$2==p {print $1; exit}'",
-  );
-  // Filter cleanly in JS when ps -A returned all lines.
-  const { out: paneOut } = await fx.box.run("tmux list-panes -t fx -F '#{pane_pid}'");
-  const pane = paneOut.trim();
+  const pane = await fx.panePid();
+  if (!/^\d+$/.test(pane)) return "";
+  const { out } = await fx.box.run("ps -o pid=,ppid= -A 2>/dev/null || ps -eo pid=,ppid=");
   for (const line of out.split("\n")) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length === 1 && parts[0] && /^\d+$/.test(parts[0])) return parts[0];
-    if (parts.length >= 2 && parts[1] === pane && parts[0]) return parts[0];
+    const [pid, ppid] = line.trim().split(/\s+/);
+    if (ppid === pane && pid && /^\d+$/.test(pid)) return pid;
   }
   return "";
 };
@@ -42,7 +38,7 @@ export default [
       await fx.shows(token);
       check.way("fx saved the turn", await fx.box.waitFor("grep -q action=EndTurn /box/run/trace", 30));
       const pid = await fxChildPid(fx);
-      check.way("found fx pid under tmux pane", /^\d+$/.test(pid));
+      check.way("found fx pid under pane", /^\d+$/.test(pid));
 
       try {
         await fx.box.run(`kill -INT ${pid}`);
