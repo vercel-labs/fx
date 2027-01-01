@@ -6673,17 +6673,38 @@ describe("cli: status", () => {
     const steps: string[] = [];
     try {
       const home = join(root, "home");
+      const home000 = join(root, "home-000");
+      const home111 = join(root, "home-111");
+      const locked = join(root, "locked");
+      const lockedSub = join(locked, "sub");
+      const symMid = join(outer, "sym-mid");
+      const symMid000 = join(symMid, "home-000");
+      const goodFx = join(outer, "good-fx");
       const workspace = join(outer, "workspace");
       mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
       mkdirSync(workspace, { mode: 0o755 });
+      symlinkSync(root, symMid);
       chmodSync(outer, 0o755);
       chmodSync(root, 0o755);
       chmodSync(home, 0o755);
+      chmodSync(goodFx, 0o700);
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (!isRoot) {
+        chmodSync(home000, 0o000);
+        chmodSync(home111, 0o111);
+        chmodSync(locked, 0o000);
+      }
       symlinkSync(home, join(root, "lh"));
       symlinkSync(root, join(root, "lr"));
 
+      const homes = isRoot ? [home] : [home, home000, home111, lockedSub, symMid000];
       const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
       const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      let sawUnreadable = false;
       for (let i = 0; i < 24; i++) {
         let candidate = bases[next() % bases.length];
         const depth = next() % 3;
@@ -6691,26 +6712,44 @@ describe("cli: status", () => {
           const sepStr = next() % 3 === 0 ? "//" : "/";
           candidate += sepStr + parts[next() % parts.length];
         }
-        steps.push(candidate);
+        const envHome = homes[next() % homes.length];
+        if (envHome === home) chmodSync(home, 0o755);
+        steps.push(`${envHome}::${candidate}`);
         await runFx(["config", "set", "theme", "light"], {
           cwd: workspace,
           env: {
             ...NO_GATEWAY_AUTH,
             ...NO_SETTING_ENV,
-            HOME: home,
+            HOME: envHome,
             FX_HOME: candidate,
             FX_DISABLE_KEYCHAIN: "1",
           },
         });
-        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        if (envHome !== home) {
+          sawUnreadable = true;
+          const ok = await runFx(["status", "--json"], {
+            cwd: workspace,
+            env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: envHome, FX_HOME: goodFx, FX_DISABLE_KEYCHAIN: "1" },
+          });
+          expect({ envHome, code: ok.code, stderr: ok.stderr }).toEqual({ envHome, code: 0, stderr: "" });
+        } else {
+          expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        }
         expect(lstatSync(root).mode & 0o777).toBe(0o755);
+        expect(lstatSync(outer).mode & 0o777).toBe(0o755);
+        if (!isRoot) {
+          expect(lstatSync(home000).mode & 0o777).toBe(0o000);
+          expect(lstatSync(home111).mode & 0o777).toBe(0o111);
+          expect(lstatSync(locked).mode & 0o777).toBe(0o000);
+        }
       }
+      if (!isRoot) expect(sawUnreadable).toBe(true);
     } catch (err) {
       throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
     } finally {
-      chmodSync(outer, 0o755);
-      if (existsSync(root)) chmodSync(root, 0o755);
-      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      for (const p of [outer, root, join(root, "home"), join(root, "home-000"), join(root, "home-111"), join(root, "locked")]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
       rmSync(outer, { recursive: true, force: true });
     }
   }, TIMEOUT);
