@@ -7869,14 +7869,30 @@ describe("ssh_fence: decision prompt orphan-fence, theme, and hint handling", ()
           expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
 
           const rawOut = pty.output().slice(afterOsc11Offset);
-          if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
-            const tail = existsSync(tracePath)
-              ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
-              : "<missing>";
-            throw new Error(`direct-start (${label}) showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+          if (theme === "dark") {
+            // Standalone launch DA1 arriving while the question surface is already
+            // focused must fail closed rather than learning canonical_da1.
+            if (!rawOut.includes(SETTLING_HINT) && !rawOut.includes(ORPHAN_HINT)) {
+              const tail = existsSync(tracePath)
+                ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+                : "<missing>";
+              throw new Error(`direct-start (${label}, held) missed expected lock hint (trace=${tracePath})\n${tail}`);
+            }
+            expect(existsSync(tracePath) && readTrace(tracePath).includes("decision_dropped_input_guard")).toBe(true);
+            pty.write("1");
+            expect(await waitForCondition(() => gateway.requests.length >= 2, 400)).toBe(false);
+            pty.write("\x1b[B");
+            expect(await pty.waitForQuietOutput(50, 2_000)).toBe(true);
+            pty.write("1");
+          } else {
+            if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+              const tail = existsSync(tracePath)
+                ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+                : "<missing>";
+              throw new Error(`direct-start (${label}) showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+            }
+            pty.write("1");
           }
-
-          pty.write("1");
           const answered = await waitForCondition(() => gateway.requests.length >= 2, 3_000);
           if (!answered) {
             throw new Error(
@@ -7897,6 +7913,108 @@ describe("ssh_fence: decision prompt orphan-fence, theme, and hint handling", ()
           expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
           expect(pty.stderr()).toBe("");
         } finally {
+          await pty.dispose();
+        }
+      }
+
+      // (a2) Direct-start question under FX_THEME=dark when launch DA1 is answered
+      //      normally before the question surface opens: stays unlocked with no hint.
+      {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "direct-start-dark-settled.log");
+        let releaseQuestion!: () => void;
+        const launchDa1Settled = new Promise<void>((resolve) => {
+          releaseQuestion = resolve;
+        });
+        const turnBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+          turnBodies.push(body);
+          if (turnBodies.length === 1) {
+            await launchDa1Settled;
+            return shortQuestionCall("q_start_dark_settled", "Pick start?");
+          }
+          return outerText("start-dark-settled-ok");
+        });
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty-start-dark-settled");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          args: ["Ask immediately."],
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            SSH_CONNECTION: SSH_CONN,
+            FX_THEME: "dark",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty, { holdDa1: false, holdDecrqm: false });
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              () => responder.seen.da1 >= 1 && turnBodies.length >= 1,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await waitForInputTrace(tracePath, "launch_prompt_submit", TIMEOUT);
+          // Pinned themes emit no trace line on launch DA1 completion; let fx
+          // consume the launch DA1 before releasing the question tool call.
+          await responder.settle(5_000, 400);
+          releaseQuestion();
+
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("Pick start?") && out.includes(FENCE_DECRQM),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(5_000);
+          await waitForInputTrace(tracePath, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+
+          const rawOut = pty.output();
+          if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+              : "<missing>";
+            throw new Error(`direct-start (dark, settled) showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+          }
+
+          pty.write("1");
+          const answered = await waitForCondition(() => turnBodies.length >= 2, 3_000);
+          if (!answered) {
+            throw new Error(`direct-start (dark, settled) blocked '1' (trace=${tracePath})`);
+          }
+          expect(turnBodies[1]!).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("start-dark-settled-ok"),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          releaseQuestion();
           await pty.dispose();
         }
       }

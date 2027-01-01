@@ -271,7 +271,6 @@ pub const Monitor = struct {
     /// `--resume`, where no composer input preceded frame 1) from an approval
     /// opened after user typing when launch DA1 was suppressed (`RULES.md` S1).
     saw_composer_input: bool = false,
-    launch_da1_deadline_ms: i64 = 0,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
     /// (for callers like `beginDecisionFenceWithProbes` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
@@ -501,7 +500,6 @@ pub const Monitor = struct {
     pub fn noteLaunchDa1Sent(self: *Monitor, now_ms: i64) void {
         self.noteDa1Sent();
         if (self.enabled) self.armExpectedDa1(now_ms);
-        self.launch_da1_deadline_ms = if (self.enabled) io_mod.addMillis(now_ms, background_response_timeout_ms) else 0;
     }
 
     fn armExpectedOsc11AndDa1(self: *Monitor, now_ms: i64) void {
@@ -1352,7 +1350,7 @@ pub const Monitor = struct {
                 const valid_grammar = isValidCanonicalDa1(candidate);
                 const is_launch_probe_first_da1 = self.da1_received == 0 and !self.saw_composer_input and switch (self.query_state) {
                     .awaiting_background => |query| query.from_launch_probe,
-                    else => self.launch_da1_deadline_ms != 0 and now_ms < self.launch_da1_deadline_ms,
+                    else => false,
                 };
                 if (self.canonical_da1_len == 0 and
                     self.pending_canonical_da1_len == 0 and
@@ -1649,7 +1647,7 @@ pub const Monitor = struct {
                     } else {
                         self.abandoned_private_csi = true;
                     }
-                } else if (candidate.len == 2 and std.mem.eql(u8, candidate, "\x1b[") and self.hasOutstandingDa1(now_ms)) {
+                } else if (candidate.len == 2 and std.mem.eql(u8, candidate, "\x1b[") and self.da1_received < self.da1_sent) {
                     self.abandoned_private_csi = true;
                 }
                 if ((candidate.len >= 3 or (candidate.len == 2 and self.osc11_unanswered)) and
@@ -2077,7 +2075,7 @@ pub const Monitor = struct {
         if (self.candidate_len >= 3) {
             const prefix = self.candidate[0 .. self.candidate_len - 1];
             if ((prefix.len >= 3 and std.mem.startsWith(u8, prefix, "\x1b[?")) or
-                (prefix.len == 2 and std.mem.eql(u8, prefix, "\x1b[") and self.hasOutstandingDa1(now_ms)))
+                (prefix.len == 2 and std.mem.eql(u8, prefix, "\x1b[") and self.da1_received < self.da1_sent))
             {
                 self.abandoned_private_csi = true;
             } else if (prefix.len >= 3 and std.mem.startsWith(u8, prefix, "\x1b]")) {
@@ -4384,7 +4382,7 @@ test "ssh_fence: completed late private CSI does not latch abandoned_private_csi
     }
 }
 
-test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing saw_composer_input" {
+test "ssh_fence: noteLaunchDa1Sent learns baseline only on composer, never on decision surface" {
     const feedRead = struct {
         fn run(monitor: *Monitor, bytes: []const u8, now_ms: i64, focused: bool) void {
             for (bytes) |byte| {
@@ -4397,37 +4395,57 @@ test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing sa
         }
     }.run;
 
-    // (a) Composer DA1 learns baseline and advances da1_received so the launch window closes.
+    // (a1) Composer DA1 within 1_000 ms learns baseline and advances da1_received.
     {
         var monitor = Monitor{};
         monitor.start();
         monitor.noteLaunchDa1Sent(100);
-        try std.testing.expectEqual(@as(i64, 1_100), monitor.launch_da1_deadline_ms);
         try std.testing.expect(monitor.hasOutstandingDa1(150));
         feedRead(&monitor, "\x1b[?62;22c", 150, false);
         try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
-        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonical_da1[0..monitor.canonical_da1_len]);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
         try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
         feedRead(&monitor, "\x1b[?62;4c", 250, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonical_da1[0..monitor.canonical_da1_len]);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
     }
 
-    // (b) Decision-surface DA1 with da1_received == 0 and !saw_composer_input within deadline learns baseline.
+    // (a2) Composer DA1 after 1_000 ms still learns baseline cleanly.
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.noteLaunchDa1Sent(100);
-        feedRead(&monitor, "\x1b[?62;22c", 200, true);
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteLaunchDa1Sent(base_ms);
+        const late_ms = base_ms + 5_000;
+        try std.testing.expect(!monitor.hasOutstandingDa1(late_ms));
+        feedRead(&monitor, "\x1b[?62;22c", late_ms, false);
         try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
-        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonical_da1[0..monitor.canonical_da1_len]);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
         try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
-        feedRead(&monitor, "\x1b[?62;4c", 250, true);
-        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonical_da1[0..monitor.canonical_da1_len]);
     }
 
-    // (c1) Decision-surface DA1 after composer input still latches sticky drop.
+    // (a3) Disabled monitor records da1_sent without arming expected DA1 deadlines.
+    {
+        var monitor = Monitor{};
+        monitor.noteLaunchDa1Sent(100);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+        try std.testing.expectEqual(@as(i64, 0), monitor.expected_da1_deadline_ms);
+        try std.testing.expect(!monitor.hasOutstandingDa1(150));
+    }
+
+    // (b) Decision-surface DA1 after noteLaunchDa1Sent does not establish canonical_da1
+    //     and latches sticky drop, even within 1_000 ms and for valid grammar.
+    for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, reply, 200, true);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+    }
+
+    // (c1) Decision-surface DA1 after composer input latches sticky drop.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -4435,20 +4453,20 @@ test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing sa
         monitor.noteComposerUserInput();
         feedRead(&monitor, "\x1b[?62;22c", 200, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c2) Decision-surface DA1 past the 1 s deadline still latches sticky drop.
+    // (c2) Decision-surface DA1 past 1_000 ms latches sticky drop.
     {
         var monitor = Monitor{};
         monitor.start();
         monitor.noteLaunchDa1Sent(100);
         feedRead(&monitor, "\x1b[?62;22c", 1_100, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c3) Decision-surface DA1 split across reads still latches sticky drop.
+    // (c3) Decision-surface DA1 split across reads latches sticky drop.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -4456,30 +4474,30 @@ test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing sa
         feedRead(&monitor, "\x1b[?62;", 150, true);
         feedRead(&monitor, "22c", 160, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c4) Decision-surface DA1 coalesced with a user byte still latches sticky drop.
+    // (c4) Decision-surface DA1 followed by a user byte in the same read latches sticky drop.
     {
         var monitor = Monitor{};
         monitor.start();
         monitor.noteLaunchDa1Sent(100);
         feedRead(&monitor, "\x1b[?62;22c\r", 150, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c5) Decision-surface DA1 with unknown attribute/class still latches sticky drop.
+    // (c5) Decision-surface DA1 with unknown attribute/class latches sticky drop.
     for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c", "\x1b[?62;999c" }) |bad| {
         var monitor = Monitor{};
         monitor.start();
         monitor.noteLaunchDa1Sent(100);
         feedRead(&monitor, bad, 150, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c6) noteReplyStreamProgress does not extend the launch DA1 baseline window past 1_000 ms.
+    // (c6) noteReplyStreamProgress does not allow a decision-surface DA1 to learn baseline.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -4489,10 +4507,10 @@ test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing sa
         try std.testing.expect(monitor.expected_da1_deadline_ms > 1_100);
         feedRead(&monitor, "\x1b[?62;22c", 1_100, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c7) Later armExpectedDa1 / takeQueryRequest does not re-arm the launch DA1 baseline window.
+    // (c7) Later armExpectedDa1 / takeQueryRequest does not allow a decision-surface DA1 to learn baseline.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -4505,22 +4523,24 @@ test "ssh_fence: noteLaunchDa1Sent learns baseline at launch without relaxing sa
         try std.testing.expect(!monitor.saw_composer_input);
         feedRead(&monitor, "\x1b[?62;22c", 60_050, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 
-    // (c8) Conflicting twin DA1s in one read on a decision surface clear pending baseline and latch sticky drop.
-    {
+    // (c8) Conflicting twin DA1s in one read on a decision surface clear pending baseline
+    //      and latch sticky drop for both standalone and launch-background probes.
+    for ([_]bool{ false, true }) |use_bg| {
         var monitor = Monitor{};
         monitor.start();
-        monitor.noteLaunchDa1Sent(0);
+        if (use_bg) monitor.noteLaunchBackgroundQuerySent(false, 0) else monitor.noteLaunchDa1Sent(0);
         feedRead(&monitor, "\x1b[?62;22c\x1b[?62;4c", 50, true);
         try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
-        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
     }
 }
 
-test "ssh_fence: stale unanswered DA1 does not poison bare ESC [ timeout" {
-    // 1. Stale unanswered DA1 whose deadline has expired must not poison bare ESC [.
+test "ssh_fence: unanswered DA1 past deadline still preserves bare ESC [ abandonment" {
+    // 1. With da1_received < da1_sent past expected_da1_deadline_ms (!hasOutstandingDa1),
+    //    bare ESC [ timing out at 75 ms still records abandonment.
     {
         var monitor = Monitor{};
         monitor.start();
@@ -4535,27 +4555,58 @@ test "ssh_fence: stale unanswered DA1 does not poison bare ESC [ timeout" {
         try std.testing.expect(monitor.feed('[', stale_ms) == .pending);
         monitor.poll(stale_ms + 100);
         try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
-        try std.testing.expect(!monitor.abandoned_private_csi);
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
     }
 
-    // 2. Contrast: while hasOutstandingDa1 is true and bare ESC [ hits its 75 ms idle
-    //    timeout (e.g. standalone noteDa1Sent within its 1 s window), it must latch.
+    // 2. With da1_received < da1_sent past expected_da1_deadline_ms, bare ESC [
+    //    interrupted by 0x1b (forwardCandidateRetainingEscape) still records abandonment.
     {
         var monitor = Monitor{};
         monitor.start();
         const base_ms = io_mod.milliTimestamp();
         monitor.noteDa1Sent();
-        try std.testing.expect(monitor.hasOutstandingDa1(base_ms + 50));
-        try std.testing.expect(monitor.hasOutstandingDa1(base_ms + 150));
+        const stale_ms = base_ms + 5_000;
+        try std.testing.expect(monitor.da1_received < monitor.da1_sent);
+        try std.testing.expect(!monitor.hasOutstandingDa1(stale_ms));
 
-        try std.testing.expect(monitor.feed(0x1b, base_ms + 50) == .pending);
-        try std.testing.expect(monitor.feed('[', base_ms + 50) == .pending);
-        monitor.poll(base_ms + 150);
-        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
-        try std.testing.expect(monitor.abandoned_private_csi);
+        try std.testing.expect(monitor.feed(0x1b, stale_ms) == .pending);
+        try std.testing.expect(monitor.feed('[', stale_ms) == .pending);
+        const res = monitor.feed(0x1b, stale_ms + 10);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[", res.forward.slice());
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
     }
 
-    // 3. Contrast: with an active launch background query, bare ESC [ stays held
+    // 3. Contrast: once da1_received == da1_sent, neither idle timeout nor 0x1b
+    //    interruption of bare ESC [ records abandonment.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteDa1Sent();
+        for ("\x1b[?62;22c") |byte| {
+            _ = monitor.feed(byte, base_ms + 10);
+        }
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqual(monitor.da1_sent, monitor.da1_received);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+
+        const later_ms = base_ms + 5_000;
+        try std.testing.expect(monitor.feed(0x1b, later_ms) == .pending);
+        try std.testing.expect(monitor.feed('[', later_ms) == .pending);
+        monitor.poll(later_ms + 100);
+        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+
+        try std.testing.expect(monitor.feed(0x1b, later_ms + 200) == .pending);
+        try std.testing.expect(monitor.feed('[', later_ms + 200) == .pending);
+        const res = monitor.feed(0x1b, later_ms + 210);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[", res.forward.slice());
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 4. Contrast: with an active launch background query, bare ESC [ stays held
     //    across 100 ms (within the 1 s expected-DA1 window) rather than timing out.
     {
         var monitor = Monitor{};
@@ -4567,7 +4618,7 @@ test "ssh_fence: stale unanswered DA1 does not poison bare ESC [ timeout" {
         try std.testing.expect(monitor.feed('[', base_ms + 50) == .pending);
         monitor.poll(base_ms + 150);
         try std.testing.expect(monitor.candidate_len == 2);
-        try std.testing.expect(!monitor.abandoned_private_csi);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
     }
 }
 
@@ -4775,7 +4826,6 @@ test "ssh_fence: DA1 table accepts real terminals up to 64 bytes and rejects mal
         "\x1b[?1;2c",
         "\x1b[?62;c",
         "\x1b[?62;52;c",
-        "\x1b[?62;;52;c",
         "\x1b[?1;2;4c",
         "\x1b[?62;1;4c",
         "\x1b[?61;1;21;22;28c",

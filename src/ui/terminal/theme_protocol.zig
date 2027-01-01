@@ -12,10 +12,9 @@ const ResponseStatus = enum { invalid, pending, complete };
 
 const primary_device_attributes_prefix = "\x1b[?";
 
-/// Classifies a primary device attributes reply (`ESC [ ? Ps ; ... c`, empty
-/// trailing/interior parameters allowed after the first digit). Every terminal
-/// answers that query, so fx sends it as a fence after a query the terminal may
-/// ignore.
+/// Classifies a primary device attributes reply (`ESC [ ? Ps ; ... c`, optional
+/// trailing empty parameter after the first digit). Every terminal answers that
+/// query, so fx sends it as a fence after a query the terminal may ignore.
 pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
     if (std.mem.startsWith(u8, primary_device_attributes_prefix, bytes)) return .pending;
     if (!std.mem.startsWith(u8, bytes, primary_device_attributes_prefix)) return .invalid;
@@ -28,10 +27,11 @@ pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
             continue;
         }
         if (byte == ';' and !expect_digit) {
+            expect_digit = true;
             continue;
         }
         if (byte == 'c') {
-            return if (!expect_digit and index + 1 == parameters.len)
+            return if (index > 0 and index + 1 == parameters.len)
                 .complete
             else
                 .invalid;
@@ -184,14 +184,12 @@ test "OSC 11 parser rejects non-OSC-11 envelopes" {
     }
 }
 
-test "DA1 classifier accepts real terminal forms including empty params and rejects malformed" {
+test "DA1 classifier accepts real terminal forms including trailing empty param and rejects malformed" {
     const valid = [_][]const u8{
         "\x1b[?6c",
         "\x1b[?1;2c",
         "\x1b[?62;c",
         "\x1b[?62;52;c",
-        "\x1b[?62;;52;c",
-        "\x1b[?62;;c",
         "\x1b[?1;2;4c",
         "\x1b[?62;1;4c",
         "\x1b[?61;1;21;22;28c",
@@ -230,6 +228,9 @@ test "DA1 classifier accepts real terminal forms including empty params and reje
         "\x1b[?c",
         "\x1b[?;c",
         "\x1b[?;1c",
+        "\x1b[?62;;c",
+        "\x1b[?62;;22c",
+        "\x1b[?62;;52;c",
         "\x1b[?62;abc",
         "\x1b[?62;ca",
         "\x1b[?62;22R",

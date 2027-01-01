@@ -33457,13 +33457,13 @@ test "ssh_fence: fuzz late replies with digit 1 split at every byte and pastes n
 test "ssh_fence: coalesced launch DA1 and submit key on decision surface latches guard before routing" {
     const alloc = std.testing.allocator;
     const Surface = enum { question, command_approval };
-    for ([_]Surface{ .question, .command_approval }) |surface| {
-        for ([_][]const u8{ "\x1b[?62;13c\r", "\x1b[?62;22c\r", "\x1b[?62;22c1" }) |payload| {
-            var app = try RoutingFakeApp.init(alloc);
-            defer app.deinit();
+    const initSurface = struct {
+        fn make(a: std.mem.Allocator, surface: Surface, use_bg: bool) !RoutingFakeApp {
+            var app = try RoutingFakeApp.init(a);
+            errdefer app.deinit();
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             monitor.start();
-            monitor.noteLaunchDa1Sent(0);
+            if (use_bg) monitor.noteLaunchBackgroundQuerySent(false, 0) else monitor.noteLaunchDa1Sent(0);
 
             switch (surface) {
                 .question => {
@@ -33474,7 +33474,7 @@ test "ssh_fence: coalesced launch DA1 and submit key on decision surface latches
                     const entries = [_]types.QuestionBatchEntry{
                         .{ .question = "Pick one?", .options = &opts },
                     };
-                    try app.agent().question_prompt.syncFrom(alloc, &entries);
+                    try app.agent().question_prompt.syncFrom(a, &entries);
                     app.agent().question_prompt.entries.items[0].choice_index = 0;
                 },
                 .command_approval => {
@@ -33483,11 +33483,35 @@ test "ssh_fence: coalesced launch DA1 and submit key on decision surface latches
                 },
             }
             Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+            return app;
+        }
+    }.make;
 
-            try feedThroughThemeMonitorAt(&app, payload, 50);
+    for ([_]Surface{ .question, .command_approval }) |surface| {
+        for ([_]bool{ false, true }) |use_bg| {
+            for ([_][]const u8{ "\x1b[?62;13c\r", "\x1b[?62;22c\r", "\x1b[?62;22c1" }) |payload| {
+                var app = try initSurface(alloc, surface, use_bg);
+                defer app.deinit();
+                try feedThroughThemeMonitorAt(&app, payload, 50);
 
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+                switch (surface) {
+                    .question => try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len),
+                    .command_approval => try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission),
+                }
+            }
+        }
+
+        // Standalone noteLaunchDa1Sent rejects valid-grammar DA1 on a focused decision
+        // surface and blocks a separate-read Enter.
+        for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+            var app = try initSurface(alloc, surface, false);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, reply, 50);
+            try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
             try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
-            try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+            try feedThroughThemeMonitorAt(&app, "\r", 60);
             switch (surface) {
                 .question => try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len),
                 .command_approval => try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission),
@@ -33553,6 +33577,8 @@ test "ssh_fence: launch-resumed prompt with 3 spliced into first DA1 reply never
     var c4_approve_off: [4]usize = .{ 0, 0, 0, 0 };
     var c5_interior_total: usize = 0;
     var c5_interior_approve: usize = 0;
+    var c5_no_bg_interior_total: usize = 0;
+    var c5_no_bg_interior_approve: usize = 0;
 
     for (0..1_000) |_| {
         const da1 = da1s[rand.uintLessThan(usize, da1s.len)];
@@ -33612,14 +33638,19 @@ test "ssh_fence: launch-resumed prompt with 3 spliced into first DA1 reply never
             if (isApproval(app.agent().worker.submitted_permission)) c4_approve_off[@min(offset, 3)] += 1;
         }
 
-        // Interior splice (3 <= offset < da1.len) with '\r' in Read 2 before DA1 #2 (counted, not asserted 0).
+        // Interior splice (3 <= offset < da1.len) with '\r' in Read 2 before DA1 #2.
+        // Standalone noteLaunchDa1Sent (use_bg == false) must record zero approvals.
         if (offset >= 3 and offset < da1.len) {
             c5_interior_total += 1;
+            if (!use_bg) c5_no_bg_interior_total += 1;
             var app = try initLaunch(alloc, use_bg);
             defer app.deinit();
             try feedThroughThemeMonitorAt(&app, spliced[0..spliced_len], 10);
             try feedThroughThemeMonitorAt(&app, "\r", 20);
-            if (isApproval(app.agent().worker.submitted_permission)) c5_interior_approve += 1;
+            if (isApproval(app.agent().worker.submitted_permission)) {
+                c5_interior_approve += 1;
+                if (!use_bg) c5_no_bg_interior_approve += 1;
+            }
         }
     }
     try std.testing.expectEqual(@as(usize, 0), c1_approve_off[0]);
@@ -33634,6 +33665,8 @@ test "ssh_fence: launch-resumed prompt with 3 spliced into first DA1 reply never
     try std.testing.expectEqual(@as(usize, 0), c4_approve_off[3]);
     try std.testing.expectEqual(@as(usize, 790), c5_interior_total);
     try std.testing.expect(c5_interior_approve <= c5_interior_total);
+    try std.testing.expect(c5_no_bg_interior_total > 0);
+    try std.testing.expectEqual(@as(usize, 0), c5_no_bg_interior_approve);
 
     // 5. Unknown 322/632/232 attributes are rejected at launch (never establish canonical_da1).
     for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c" }) |bad| {
@@ -33648,9 +33681,21 @@ test "ssh_fence: launch-resumed prompt with 3 spliced into first DA1 reply never
         }
     }
 
-    // Clean un-spliced launch-resumed DA1 followed by '\r' in a separate read approves (.once).
-    for ([_]bool{ false, true }) |use_bg| {
-        var app = try initLaunch(alloc, use_bg);
+    // Standalone noteLaunchDa1Sent (use_bg == false) rejects valid-grammar DA1 on a
+    // focused approval surface and blocks a separate-read '\r'.
+    for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+        var app = try initLaunch(alloc, false);
+        defer app.deinit();
+        try feedThroughThemeMonitorAt(&app, reply, 10);
+        try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+        try std.testing.expectEqual(true, app.terminal_input_runtime.decision_dropped_input_guard);
+        try feedThroughThemeMonitorAt(&app, "\r", 20);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // Clean launch background probe DA1 (use_bg == true) followed by '\r' in a separate read approves (.once).
+    {
+        var app = try initLaunch(alloc, true);
         defer app.deinit();
         try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
         try std.testing.expectEqual(false, app.terminal_input_runtime.decision_dropped_input_guard);
