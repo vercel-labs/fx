@@ -12,9 +12,10 @@ const ResponseStatus = enum { invalid, pending, complete };
 
 const primary_device_attributes_prefix = "\x1b[?";
 
-/// Classifies a primary device attributes reply (`ESC [ ? Ps ; ... c`). Every
-/// terminal answers that query, so fx sends it as a fence after a query the
-/// terminal may ignore.
+/// Classifies a primary device attributes reply (`ESC [ ? Ps ; ... c`, empty
+/// trailing/interior parameters allowed after the first digit). Every terminal
+/// answers that query, so fx sends it as a fence after a query the terminal may
+/// ignore.
 pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
     if (std.mem.startsWith(u8, primary_device_attributes_prefix, bytes)) return .pending;
     if (!std.mem.startsWith(u8, bytes, primary_device_attributes_prefix)) return .invalid;
@@ -27,7 +28,6 @@ pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
             continue;
         }
         if (byte == ';' and !expect_digit) {
-            expect_digit = true;
             continue;
         }
         if (byte == 'c') {
@@ -182,4 +182,62 @@ test "OSC 11 parser rejects non-OSC-11 envelopes" {
     for (invalid) |sample| {
         try std.testing.expect(parseOsc11Response(sample) == null);
     }
+}
+
+test "DA1 classifier accepts real terminal forms including empty params and rejects malformed" {
+    const valid = [_][]const u8{
+        "\x1b[?6c",
+        "\x1b[?1;2c",
+        "\x1b[?62;c",
+        "\x1b[?62;52;c",
+        "\x1b[?62;;52;c",
+        "\x1b[?62;;c",
+        "\x1b[?1;2;4c",
+        "\x1b[?62;1;4c",
+        "\x1b[?61;1;21;22;28c",
+        "\x1b[?65;1;4;9c",
+        "\x1b[?62;22;52c",
+        "\x1b[?65;4;6;18;22c",
+        "\x1b[?65;4;6;18;22;52c",
+        "\x1b[?62;4;22;28;52c",
+        "\x1b[?62;4;22;28;29;52c",
+        "\x1b[?64;1;2;4;6;17;18;21;22;52c",
+        "\x1b[?64;1;2;6;9;15;17;18;21;22;28c",
+        "\x1b[?64;1;2;6;9;15;16;17;18;21;22;28c",
+        "\x1b[?64;1;2;4;6;9;11;15;21;22;28;29c",
+        "\x1b[?65;1;2;3;4;6;9;11;15;21;22;28;29;52c",
+        "\x1b[?61;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;1;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;1;6;7;21;22;23;24;28;32;42;52c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c",
+        "\x1b[?65;1;3;4;7;9;18;21;22;29;52;314c",
+        "\x1b[?65;1;2;4;6;8;9;15;18;21;22;28;29;314c",
+        "\x1b[?64;1;2;3;4;6;9;15;16;17;18;21;22;28;29c",
+        "\x1b[?64;1;2;38c",
+        "\x1b[?65;1;2;6;7;8;9;12;15;18;19;21;22;23;24;42;44;45;46c",
+    };
+    for (valid) |seq| {
+        try std.testing.expectEqual(ResponseStatus.complete, classifyPrimaryDeviceAttributes(seq));
+        try std.testing.expectEqual(ResponseStatus.pending, classifyPrimaryDeviceAttributes(seq[0 .. seq.len - 1]));
+    }
+    const invalid = [_][]const u8{
+        "\x1b[62c",
+        "\x1b[62;1c",
+        "\x1b[>1;10;0c",
+        "\x1b[23;1R",
+        "\x1b[?5522;2$y",
+        "\x1b[?c",
+        "\x1b[?;c",
+        "\x1b[?;1c",
+        "\x1b[?62;abc",
+        "\x1b[?62;ca",
+        "\x1b[?62;22R",
+        "\x1b[?62;22$y",
+        "\x1b[?62;22x",
+    };
+    for (invalid) |seq| {
+        try std.testing.expectEqual(ResponseStatus.invalid, classifyPrimaryDeviceAttributes(seq));
+    }
+    try std.testing.expectEqual(ResponseStatus.pending, classifyPrimaryDeviceAttributes("\x1b[?62;22"));
 }
