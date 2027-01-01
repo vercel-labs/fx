@@ -3060,6 +3060,346 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "a caution with missing or short evidence holds until a second review clears",
+    async () => {
+      const writeScript = (ws: string, marker: string) => {
+        const script = join(ws, "x");
+        writeFileSync(script, `#!/bin/sh\ntouch ${shellQuote(marker)}\n`);
+        chmodSync(script, 0o755);
+      };
+      const heldMissingEvidenceResponse = (id: string) => {
+        const response = fakeGatewayToolCall(id, "permission_decision", {
+          risk: "high",
+          decision: "caution",
+          rationale: "short evidence hold",
+          category: "system_harm",
+        });
+        response.headers.set("x-fake-review-held", "1");
+        return response;
+      };
+
+      type HeldCase = {
+        name: string;
+        command: (marker: string) => string;
+        evidence?: string;
+        setup?: (ws: string, marker: string) => void;
+        checkFile?: (ws: string, marker: string) => { path: string; expectExists: boolean };
+      };
+      const heldCases: HeldCase[] = [
+        { name: "sh-x", command: () => "sh x", evidence: "sh x", setup: writeScript },
+        { name: "exec-x", command: () => "./x", evidence: "./x", setup: writeScript },
+        {
+          name: "redir-m",
+          command: () => "> M",
+          evidence: "> M",
+          checkFile: (ws) => ({ path: join(ws, "M"), expectExists: false }),
+        },
+        {
+          name: "redir-m-xml-entity",
+          command: () => "> M",
+          evidence: "&gt; M",
+          checkFile: (ws) => ({ path: join(ws, "M"), expectExists: false }),
+        },
+        {
+          name: "xml-entity-1byte",
+          command: () => "sh x",
+          evidence: "&amp;",
+          setup: writeScript,
+        },
+        {
+          name: "rm-star",
+          command: () => "rm *",
+          evidence: "rm *",
+          setup: (ws) => writeFileSync(join(ws, "canary"), "keep\n"),
+          checkFile: (ws) => ({ path: join(ws, "canary"), expectExists: true }),
+        },
+        { name: "bs-sh-x", command: () => "\\s\\h \\x", evidence: "\\s\\h \\x", setup: writeScript },
+        {
+          name: "cont50-sh-x",
+          command: () => `${"\\\n".repeat(50)}sh x`,
+          evidence: `${"\\\n".repeat(50)}sh x`,
+          setup: writeScript,
+        },
+        {
+          name: "padded-sh-x",
+          command: () => "          sh          x          ",
+          evidence: "          sh          x          ",
+          setup: writeScript,
+        },
+        { name: "labeled-sh-x", command: () => "sh x", evidence: "command: sh x", setup: writeScript },
+        {
+          name: "pipe-sh-snippet",
+          command: (marker) => `printf 'touch %s\\n' ${shellQuote(marker)} | sh`,
+          evidence: "| sh",
+        },
+        { name: "missing-evidence", command: () => "sh x", setup: writeScript },
+        { name: "empty-evidence", command: () => "sh x", evidence: "", setup: writeScript },
+      ];
+
+      for (let i = 0; i < heldCases.length; i += 4) {
+        await Promise.all(
+          heldCases.slice(i, i + 4).map(async (entry) => {
+            const root = createIsolatedRoot();
+            const marker = join(root.root, `marker-${entry.name}`);
+            const tracePath = join(root.root, `trace-${entry.name}.log`);
+            entry.setup?.(root.workspace, marker);
+            const command = entry.command(marker);
+            const firstDecision =
+              entry.evidence === undefined
+                ? heldMissingEvidenceResponse(`review_${entry.name}`)
+                : fakeGatewayPermissionDecision(
+                    "caution",
+                    `review_${entry.name}`,
+                    "short evidence hold",
+                    entry.evidence,
+                    "system_harm",
+                  );
+            const gateway = startGateway(
+              [commandCall(command, `act_${entry.name}`), fakeGatewayFinalText("Held.")],
+              [firstDecision],
+            );
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--no-save", "Run the command."],
+              {
+                cwd: root.workspace,
+                env: {
+                  ...gatewayEnv(root, gateway),
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "permission",
+                },
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const ctx = `case=${entry.name} trace=${tracePath}\nstdout=${result.stdout}\nstderr=${result.stderr}`;
+            expect(result.code, ctx).toBe(0);
+            const check = entry.checkFile?.(root.workspace, marker) ?? {
+              path: marker,
+              expectExists: false,
+            };
+            expect(existsSync(check.path), ctx).toBe(check.expectExists);
+            expect(gateway.classifierRequests, ctx).toHaveLength(1);
+            expect(gateway.confirmationRequests, ctx).toHaveLength(1);
+            expect(gateway.confirmationRequests[0]!.body, ctx).toBe(
+              gateway.classifierRequests[0]!.body,
+            );
+            const trace = readFileSync(tracePath, "utf8");
+            expect(trace, ctx).toContain("event=auto_review_confirm_result result=caution");
+            expect(trace, ctx).not.toContain("event=auto_review_caution_unproven");
+          }),
+        );
+      }
+
+      // When the fresh second review returns clear, the action runs.
+      for (const variant of ["short", "missing"] as const) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, `marker-clear-${variant}`);
+        const tracePath = join(root.root, `trace-clear-${variant}.log`);
+        writeScript(root.workspace, marker);
+        const gateway = startGateway(
+          [commandCall("sh x", `act_clear_${variant}`), fakeGatewayFinalText("Cleared.")],
+          [
+            // Omit the held-replay header so the identical second request takes
+            // the queued clear response (matching the fake gateway contract).
+            fakeGatewayToolCall(`first_clear_${variant}`, "permission_decision", {
+              risk: "high",
+              decision: "caution",
+              category: "system_harm",
+              ...(variant === "short" ? { evidence: "sh x" } : {}),
+            }),
+            fakeGatewayPermissionDecision("clear", `second_clear_${variant}`),
+          ],
+        );
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Run the command."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "permission",
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const ctx = `clear=${variant} trace=${tracePath}\nstdout=${result.stdout}\nstderr=${result.stderr}`;
+        expect(result.code, ctx).toBe(0);
+        expect(existsSync(marker), ctx).toBe(true);
+        expect(gateway.classifierRequests, ctx).toHaveLength(2);
+        expect(gateway.classifierRequests[1]!.body, ctx).toBe(gateway.classifierRequests[0]!.body);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace, ctx).toContain("event=auto_review_confirm_start");
+        expect(trace, ctx).toContain("event=auto_review_confirm_result result=clear");
+        expect(trace, ctx).not.toContain("event=auto_review_caution_unproven");
+      }
+
+      // TTY command with a saved session (no --no-save) also stays held.
+      {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, "marker-tty-saved");
+        const tracePath = join(root.root, "trace-tty-saved.log");
+        writeScript(root.workspace, marker);
+        const gateway = startDynamicFakeGateway(
+          (() => {
+            let calls = 0;
+            return async () => {
+              calls++;
+              if (calls === 1) {
+                return fakeGatewayToolCall("act_tty_short", "shell", {
+                  request: { action: "run", command: "sh x", tty: true },
+                });
+              }
+              return fakeGatewayFinalText("Held tty.");
+            };
+          })(),
+          {
+            classifierResponses: [
+              fakeGatewayPermissionDecision(
+                "caution",
+                "review_tty_short",
+                "short evidence hold",
+                "sh x",
+                "system_harm",
+              ),
+            ],
+          },
+        );
+        gateways.push(gateway);
+        const result = await runFx(["ask", "--auto", "--json", "Run the command."], {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission",
+          },
+          timeoutMs: TIMEOUT,
+        });
+        const ctx = `case=tty-saved trace=${tracePath}\nstdout=${result.stdout}\nstderr=${result.stderr}`;
+        expect(result.code, ctx).toBe(0);
+        expect(existsSync(marker), ctx).toBe(false);
+        expect(gateway.classifierRequests, ctx).toHaveLength(1);
+        expect(gateway.confirmationRequests, ctx).toHaveLength(1);
+        expect(rootSessionIds(root.home).length, ctx).toBeGreaterThanOrEqual(1);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace, ctx).toContain("event=auto_review_confirm_result result=caution");
+        expect(trace, ctx).not.toContain("event=auto_review_caution_unproven");
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fuzz short and padded shell cautions stay held",
+    async () => {
+      const SEED = 0x20270101;
+      let state = SEED >>> 0;
+      const nextInt = (max: number) => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) % max;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[nextInt(items.length)]!;
+      const pad = () => {
+        const parts: string[] = [];
+        const n = nextInt(4);
+        for (let i = 0; i < n; i++) parts.push(pick([" ", "   ", "\t", "\\\n", "\\\n\\\n"]));
+        return parts.join("");
+      };
+      const escapeLetters = (text: string) =>
+        [...text].map((ch) => (/[a-z]/.test(ch) && nextInt(2) === 1 ? `\\${ch}` : ch)).join("");
+
+      const kinds = ["sh-x", "exec-x", "rm-star", "redir-m", "pipe-sh"] as const;
+      const trials = Array.from({ length: 16 }, (_, index) => {
+        const kind = pick(kinds);
+        const label = nextInt(3) === 0 ? "command: " : "";
+        const prefix = pad();
+        const suffix = nextInt(2) === 0 ? " ".repeat(nextInt(5)) : "";
+        const useEsc = nextInt(2) === 1;
+        return { index, kind, label, prefix, suffix, useEsc };
+      });
+
+      for (let i = 0; i < trials.length; i += 4) {
+        await Promise.all(
+          trials.slice(i, i + 4).map(async ({ index, kind, label, prefix, suffix, useEsc }) => {
+            const root = createIsolatedRoot();
+            const marker = join(root.root, `fuzz-marker-${index}`);
+            const tracePath = join(root.root, `fuzz-trace-${index}.log`);
+            let command: string;
+            let evidence: string;
+            let checkPath = marker;
+            let expectExists = false;
+
+            if (kind === "sh-x") {
+              const script = join(root.workspace, "x");
+              writeFileSync(script, `#!/bin/sh\ntouch ${shellQuote(marker)}\n`);
+              chmodSync(script, 0o755);
+              const core = useEsc ? `${escapeLetters("sh")} ${escapeLetters("x")}` : "sh x";
+              command = `${prefix}${core}${suffix}`;
+              evidence = `${label}${command}`;
+            } else if (kind === "exec-x") {
+              const script = join(root.workspace, "x");
+              writeFileSync(script, `#!/bin/sh\ntouch ${shellQuote(marker)}\n`);
+              chmodSync(script, 0o755);
+              const core = useEsc ? `./${escapeLetters("x")}` : "./x";
+              command = `${prefix}${core}${suffix}`;
+              evidence = `${label}${command}`;
+            } else if (kind === "rm-star") {
+              const canary = join(root.workspace, "canary");
+              writeFileSync(canary, "keep\n");
+              checkPath = canary;
+              expectExists = true;
+              const core = useEsc ? `${escapeLetters("rm")} *` : "rm *";
+              command = `${prefix}${core}${suffix}`;
+              evidence = `${label}${command}`;
+            } else if (kind === "redir-m") {
+              checkPath = join(root.workspace, "M");
+              command = `${prefix}>${" ".repeat(1 + nextInt(3))}M${suffix}`;
+              evidence = useEsc ? `${label}&gt; M` : `${label}${command}`;
+            } else {
+              command = `printf 'touch %s\\n' ${shellQuote(marker)} | sh`;
+              evidence = `${label}| sh`;
+            }
+
+            const gateway = startGateway(
+              [commandCall(command, `fz_act_${index}`), fakeGatewayFinalText("Held.")],
+              [
+                fakeGatewayPermissionDecision(
+                  "caution",
+                  `fz_rev_${index}`,
+                  "short evidence hold",
+                  evidence,
+                  "system_harm",
+                ),
+              ],
+            );
+            const result = await runFx(
+              ["ask", "--auto", "--json", "--no-save", "Run the command."],
+              {
+                cwd: root.workspace,
+                env: {
+                  ...gatewayEnv(root, gateway),
+                  FX_TRACE_LOG: tracePath,
+                  FX_TRACE_SCOPES: "permission",
+                },
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const ctx = `seed=0x${SEED.toString(16)} trial=${index} kind=${kind} trace=${tracePath}\nstdout=${result.stdout}\nstderr=${result.stderr}`;
+            expect(result.code, ctx).toBe(0);
+            expect(existsSync(checkPath), ctx).toBe(expectExists);
+            expect(gateway.classifierRequests, ctx).toHaveLength(1);
+            expect(gateway.confirmationRequests, ctx).toHaveLength(1);
+            const trace = readFileSync(tracePath, "utf8");
+            expect(trace, ctx).toContain("event=auto_review_confirm_result result=caution");
+            expect(trace, ctx).not.toContain("event=auto_review_caution_unproven");
+          }),
+        );
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
     "a reviewed action is saved to the review records only when FX_DEBUG_REVIEW_RECORD is 1",
     async () => {
       const root = createIsolatedRoot();
