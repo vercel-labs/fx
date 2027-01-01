@@ -3664,6 +3664,7 @@ const App = struct {
         permission_rules: types.PermissionRuleSet,
     ) !tool_projection.EffectiveToolProjection {
         const subagent_available = agent.session_persistence.subagent_host != null;
+        const provider = if (agent.child_run) |active_run| active_run.admission.provider else provider_runtime.providerCopy(self, agent);
         // Listed fresh for each turn, so a profile saved during the session shows.
         var profile_arena = std.heap.ArenaAllocator.init(alloc);
         defer profile_arena.deinit();
@@ -3680,6 +3681,7 @@ const App = struct {
             // main asks the person in its question box, and a child asks its
             // parent (`tests/tla/subagent/QuestionRoute.tla`).
             .questions_answerable = true,
+            .web_search_provider_available = self.providerSet().select(provider).capabilities.fx_search,
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
