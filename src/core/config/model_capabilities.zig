@@ -53,6 +53,7 @@ pub const ResolvedProviderOptions = struct {
     /// writes them as text.
     tool_history_as_text: bool = false,
     omit_reasoning_summary: bool = false,
+    omit_gemini_thoughts: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and

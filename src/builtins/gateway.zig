@@ -214,6 +214,7 @@ pub fn buildAgentRequest(
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
     provider_options.progress_updates = vercel_model_policy.writesProgressUpdates(request.model);
     provider_options.omit_reasoning_summary = provider_options.omit_reasoning_summary and vercel_model_policy.isOpenAIServedGatewayModel(request.model);
+    provider_options.omit_gemini_thoughts = request.provider_options.omit_reasoning_summary and vercel_model_policy.isGeminiGatewayModel(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
@@ -559,6 +560,358 @@ test "buildAgentRequest gates reasoning summary omission to OpenAI-served gatewa
     if (parsed_disabled.value.object.get("providerOptions")) |po| {
         try std.testing.expect(po.object.get("openai") == null);
     }
+}
+
+test "buildAgentRequest gates Gemini thought summary omission to google/gemini gateway models" {
+    const alloc = std.testing.allocator;
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    const high = shared_types.ReasoningEffort.literal("high");
+    const allowed = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-2.5-pro",
+        "google/gemini-3-flash",
+        "google/gemini-helium",
+    };
+    const excluded = [_][]const u8{
+        "google/gemma-4-31b-it",
+        "google/veo-2",
+        "google/gemini-",
+        "google/gemini",
+        "gemini-4-neon",
+        "Google/gemini-4-neon",
+        "google/GEMINI-4-neon",
+        "vertex/gemini-4-neon",
+        "openai/gpt-5.6",
+        "anthropic/claude-opus-5.6",
+        "",
+    };
+
+    for (allowed) |model| {
+        errdefer std.debug.print("failed allowed Gemini model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true, .reasoning = high },
+        });
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "\"google\":{\"thinkingConfig\":{\"includeThoughts\":false}}") != null);
+        try std.testing.expect(std.mem.find(u8, body, "reasoningSummary") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("reasoning").?.string);
+        const po = parsed.value.object.get("providerOptions").?.object;
+        try std.testing.expect(po.get("openai") == null);
+        const include_thoughts = po.get("google").?.object.get("thinkingConfig").?.object.get("includeThoughts").?;
+        try std.testing.expect(include_thoughts == .bool and !include_thoughts.bool);
+
+        const body_no_effort = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true },
+        });
+        defer alloc.free(body_no_effort);
+        const parsed_no_effort = try std.json.parseFromSlice(std.json.Value, alloc, body_no_effort, .{});
+        defer parsed_no_effort.deinit();
+        try std.testing.expect(parsed_no_effort.value.object.get("reasoning") == null);
+        const po_no_effort = parsed_no_effort.value.object.get("providerOptions").?.object;
+        try std.testing.expect(po_no_effort.get("openai") == null);
+        const flag = po_no_effort.get("google").?.object.get("thinkingConfig").?.object.get("includeThoughts").?;
+        try std.testing.expect(flag == .bool and !flag.bool);
+    }
+
+    for (excluded) |model| {
+        errdefer std.debug.print("failed excluded Gemini model: {s}\n", .{model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{ .omit_reasoning_summary = true, .reasoning = high },
+        });
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "includeThoughts") == null);
+        try std.testing.expect(std.mem.find(u8, body, "thinkingConfig") == null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        if (parsed.value.object.get("providerOptions")) |po| {
+            try std.testing.expect(po.object.get("google") == null);
+        }
+        if (std.mem.eql(u8, model, "openai/gpt-5.6")) {
+            const summary = parsed.value.object.get("providerOptions").?.object.get("openai").?.object.get("reasoningSummary").?;
+            try std.testing.expect(summary == .null);
+        }
+    }
+
+    const disabled_body = try buildAgentRequest(alloc, .{
+        .model = "google/gemini-4-neon",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .omit_reasoning_summary = false, .reasoning = high },
+    });
+    defer alloc.free(disabled_body);
+    try std.testing.expect(std.mem.find(u8, disabled_body, "includeThoughts") == null);
+    try std.testing.expect(std.mem.find(u8, disabled_body, "thinkingConfig") == null);
+    const parsed_disabled = try std.json.parseFromSlice(std.json.Value, alloc, disabled_body, .{});
+    defer parsed_disabled.deinit();
+    try std.testing.expectEqualStrings("high", parsed_disabled.value.object.get("reasoning").?.string);
+    if (parsed_disabled.value.object.get("providerOptions")) |po| {
+        try std.testing.expect(po.object.get("google") == null);
+    }
+
+    // Exercise every combination of sibling provider blocks for valid JSON and commas.
+    for (0..16) |mask| {
+        errdefer std.debug.print("failed Gemini sibling provider mask: {d}\n", .{mask});
+        const want_gateway = (mask & 1) != 0;
+        const want_openai = (mask & 2) != 0;
+        const want_anthropic = (mask & 4) != 0;
+        const want_xai = (mask & 8) != 0;
+        const body = try buildAgentRequest(alloc, .{
+            .model = "google/gemini-4-neon",
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = .{
+                .omit_reasoning_summary = true,
+                .prompt_caching = want_gateway,
+                .ultrafast = want_openai,
+                .compaction = if (want_anthropic) .anthropic else null,
+                .parallel_tool_calls = if (want_xai) true else null,
+                .reasoning = high,
+            },
+        });
+        defer alloc.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const po = parsed.value.object.get("providerOptions").?.object;
+        const flag = po.get("google").?.object.get("thinkingConfig").?.object.get("includeThoughts").?;
+        try std.testing.expect(flag == .bool and !flag.bool);
+        try std.testing.expectEqual(want_gateway or want_openai, po.get("gateway") != null);
+        try std.testing.expectEqual(want_openai, po.get("openai") != null);
+        if (po.get("openai")) |openai_obj| {
+            try std.testing.expect(openai_obj.object.get("reasoningSummary") == null);
+        }
+        try std.testing.expectEqual(want_anthropic, po.get("anthropic") != null);
+        try std.testing.expectEqual(want_xai, po.get("xai") != null);
+    }
+
+    const calls = [_]shared_types.ToolCall{.{ .id = "call-1", .name = "read_file", .arguments_json = "{\"path\":\"file\"}" }};
+    const replay_messages = [_]shared_types.ChatMessage{
+        .{ .role = .assistant, .content = "", .tool_calls = &calls, .provider_replay = .{
+            .source = .{ .provider = .gateway, .model = "google/gemini-4-neon" },
+            .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"googleVertex\":{\"thoughtSignature\":\"sig-reason\"}}},{\"type\":\"tool-call\",\"toolCallId\":\"call-1\",\"providerOptions\":{\"vertex\":{\"thoughtSignature\":\"sig-call\"}}}]",
+        } },
+        .{ .role = .tool, .tool_call_id = "call-1", .tool_name = "read_file", .content = "ok" },
+    };
+    const replay_body = try buildAgentRequest(alloc, .{
+        .model = "google/gemini-4-neon",
+        .instructions = &.{},
+        .messages = &replay_messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .omit_reasoning_summary = true, .reasoning = high },
+    });
+    defer alloc.free(replay_body);
+    const parsed_replay = try std.json.parseFromSlice(std.json.Value, alloc, replay_body, .{});
+    defer parsed_replay.deinit();
+    const replay_flag = parsed_replay.value.object.get("providerOptions").?.object.get("google").?.object.get("thinkingConfig").?.object.get("includeThoughts").?;
+    try std.testing.expect(replay_flag == .bool and !replay_flag.bool);
+    const parts = parsed_replay.value.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqualStrings("", parts[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("sig-reason", parts[0].object.get("providerOptions").?.object.get("googleVertex").?.object.get("thoughtSignature").?.string);
+    try std.testing.expectEqualStrings("sig-call", parts[1].object.get("providerOptions").?.object.get("vertex").?.object.get("thoughtSignature").?.string);
+}
+
+test "fuzz buildAgentRequest Gemini thought summary omission across provider option combinations" {
+    const alloc = std.testing.allocator;
+    const seed: u64 = 0x2026_1240;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    const reasoning_choices = [_]?shared_types.ReasoningEffort{
+        null,
+        shared_types.ReasoningEffort.auto,
+        shared_types.ReasoningEffort.literal("low"),
+        shared_types.ReasoningEffort.literal("medium"),
+        shared_types.ReasoningEffort.literal("high"),
+    };
+    const order_google = [_][]const u8{"google"};
+    const order_vertex = [_][]const u8{"vertex"};
+    const order_openai = [_][]const u8{"openai"};
+    const order_vertex_google = [_][]const u8{ "vertex", "google" };
+    const order_openai_azure = [_][]const u8{ "openai", "azure" };
+    const order_choices = [_][]const []const u8{
+        &.{},
+        &order_google,
+        &order_vertex,
+        &order_openai,
+        &order_vertex_google,
+        &order_openai_azure,
+    };
+    const parallel_choices = [_]?bool{ null, false, true };
+    const compaction_choices = [_]?model_capabilities.ProviderCompaction{ null, .openai, .anthropic };
+    const exact_models = [_][]const u8{
+        "",
+        "google/",
+        "google/gemini",
+        "google/gemini-",
+        "Google/gemini-4-neon",
+        "google/GEMINI-4-neon",
+        "vertex/gemini-4-neon",
+        "gemini-4-neon",
+        "google/gemma-4-31b-it",
+        "google/veo-2",
+        "openai/gpt-5.6",
+        "openai/gpt-oss-120b",
+        "openai/o3",
+        "anthropic/claude-opus-5.6",
+        "xai/grok-4",
+    };
+    const prefixes = [_][]const u8{
+        "google/gemini-",
+        "google/gemini-",
+        "google/gemma-",
+        "google/veo-",
+        "Google/gemini-",
+        "vertex/gemini-",
+        "gemini-",
+        "openai/gpt-",
+        "openai/gpt-oss-",
+        "anthropic/claude-",
+        "xai/grok-",
+    };
+    const first_alphabet = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const tail_alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-._";
+    const Helper = struct {
+        fn hasOpenAI(order: []const []const u8) bool {
+            for (order) |slug| {
+                if (std.mem.eql(u8, slug, "openai")) return true;
+            }
+            return false;
+        }
+        fn refGemini(model: []const u8) bool {
+            const prefix = "google/gemini-";
+            return std.mem.startsWith(u8, model, prefix) and model.len > prefix.len;
+        }
+    };
+
+    var model_buf: [64]u8 = undefined;
+    var gemini_omit_count: usize = 0;
+    var openai_omit_count: usize = 0;
+    var non_gemini_google_omit_count: usize = 0;
+    var omit_false_count: usize = 0;
+    var restricted_count: usize = 0;
+
+    for (0..300) |iter| {
+        const model: []const u8 = if (rng.uintLessThan(u8, 3) == 0)
+            exact_models[rng.uintLessThan(usize, exact_models.len)]
+        else blk: {
+            const prefix = prefixes[rng.uintLessThan(usize, prefixes.len)];
+            const extra_len = rng.uintLessThan(usize, 14);
+            @memcpy(model_buf[0..prefix.len], prefix);
+            model_buf[prefix.len] = first_alphabet[rng.uintLessThan(usize, first_alphabet.len)];
+            for (0..extra_len) |k| {
+                model_buf[prefix.len + 1 + k] = tail_alphabet[rng.uintLessThan(usize, tail_alphabet.len)];
+            }
+            break :blk model_buf[0 .. prefix.len + 1 + extra_len];
+        };
+
+        const opts: model_capabilities.ResolvedProviderOptions = .{
+            .omit_reasoning_summary = rng.boolean(),
+            .reasoning = reasoning_choices[rng.uintLessThan(usize, reasoning_choices.len)],
+            .provider_order = order_choices[rng.uintLessThan(usize, order_choices.len)],
+            .provider_strict = rng.boolean(),
+            .prompt_caching = rng.boolean(),
+            .explicit_prefix_caching = rng.boolean(),
+            .parallel_tool_calls = parallel_choices[rng.uintLessThan(usize, parallel_choices.len)],
+            .fast = rng.boolean(),
+            .ultrafast = rng.boolean(),
+            .compaction = compaction_choices[rng.uintLessThan(usize, compaction_choices.len)],
+        };
+        errdefer std.debug.print("fuzz Gemini thought summary failed: seed=0x{x} iter={d} model={s} opts={any}\n", .{ seed, iter, model, opts });
+
+        const expect_restricted = opts.ultrafast and opts.provider_strict and opts.provider_order.len > 0 and !Helper.hasOpenAI(opts.provider_order);
+        if (expect_restricted) {
+            restricted_count += 1;
+            try std.testing.expectError(error.UltrafastProviderRestricted, buildAgentRequest(alloc, .{
+                .model = model,
+                .instructions = &.{},
+                .messages = &messages,
+                .tool_choice = .auto,
+                .provider_options = opts,
+            }));
+            continue;
+        }
+
+        const is_gemini = Helper.refGemini(model);
+        const is_openai = vercel_model_policy.isOpenAIServedGatewayModel(model);
+        if (opts.omit_reasoning_summary) {
+            if (is_gemini) gemini_omit_count += 1;
+            if (is_openai) openai_omit_count += 1;
+            if (std.mem.startsWith(u8, model, "google/") and !is_gemini) non_gemini_google_omit_count += 1;
+        } else {
+            omit_false_count += 1;
+        }
+
+        const body = try buildAgentRequest(alloc, .{
+            .model = model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = opts,
+        });
+        defer alloc.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+
+        const expected_reasoning = if (opts.reasoning) |*r| r.gatewayValue() else null;
+        if (expected_reasoning) |expected| {
+            try std.testing.expectEqualStrings(expected, root.get("reasoning").?.string);
+        } else {
+            try std.testing.expect(root.get("reasoning") == null);
+        }
+
+        const po = if (root.get("providerOptions")) |v| v.object else null;
+        const google = if (po) |obj| obj.get("google") else null;
+        const expect_google = opts.omit_reasoning_summary and is_gemini;
+        try std.testing.expectEqual(expect_google, google != null);
+        if (google) |g| {
+            const flag = g.object.get("thinkingConfig").?.object.get("includeThoughts").?;
+            try std.testing.expect(flag == .bool and !flag.bool);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body, "includeThoughts") == null);
+        }
+
+        const other_openai = opts.ultrafast or
+            (opts.explicit_prefix_caching and vercel_model_policy.cacheMarkers(model) == .openai) or
+            opts.compaction == .openai;
+        const expect_openai_summary = opts.omit_reasoning_summary and is_openai;
+        const openai = if (po) |obj| obj.get("openai") else null;
+        try std.testing.expectEqual(other_openai or expect_openai_summary, openai != null);
+        if (openai) |o| {
+            const summary = o.object.get("reasoningSummary");
+            try std.testing.expectEqual(expect_openai_summary, summary != null);
+            if (summary) |val| try std.testing.expect(val == .null);
+        }
+
+        const expect_gateway = opts.fast or opts.ultrafast or opts.prompt_caching or opts.provider_order.len > 0;
+        const expect_anthropic = opts.compaction == .anthropic or vercel_model_policy.writesProgressUpdates(model);
+        const expect_xai = opts.parallel_tool_calls != null;
+        try std.testing.expectEqual(expect_gateway, if (po) |obj| obj.get("gateway") != null else false);
+        try std.testing.expectEqual(expect_anthropic, if (po) |obj| obj.get("anthropic") != null else false);
+        try std.testing.expectEqual(expect_xai, if (po) |obj| obj.get("xai") != null else false);
+    }
+
+    try std.testing.expect(gemini_omit_count > 0);
+    try std.testing.expect(openai_omit_count > 0);
+    try std.testing.expect(non_gemini_google_omit_count > 0);
+    try std.testing.expect(omit_false_count > 0);
+    try std.testing.expect(restricted_count > 0);
 }
 
 test "agent request builder sends effort updates only to a model that takes them (D106)" {
