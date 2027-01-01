@@ -917,16 +917,20 @@ async function runPtyShellScenario(
       data(term, data) {
         const chunk = Buffer.from(data).toString("latin1");
         out += chunk;
-        for (const match of chunk.matchAll(/\x1b\[(\d+);\d+H/g)) {
-          cursorRow = Number(match[1]);
-        }
+        const updateCursorRow = (segment: string) => {
+          for (const match of segment.matchAll(/\x1b\[(\d+);\d+H/g)) {
+            cursorRow = Number(match[1]);
+          }
+        };
         scanBuf += chunk;
         while (true) {
           const idx = scanBuf.indexOf("\x1b[6n");
           if (idx === -1) {
+            updateCursorRow(scanBuf);
             scanBuf = scanBuf.slice(-16);
             break;
           }
+          updateCursorRow(scanBuf.slice(0, idx));
           const pre = scanBuf.slice(Math.max(0, idx - 8), idx);
           const isSecond = pre.endsWith("\x1b[2G");
           const isFirst = pre.endsWith("\x1b[1G") || scanBuf.slice(idx + 4, idx + 8) === "\x1b[2G";
