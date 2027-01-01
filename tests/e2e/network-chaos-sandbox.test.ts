@@ -14,6 +14,7 @@ import {
   listProfiles,
   listScenarios,
   loadScenarioFile,
+  makeSandboxCa,
   parseSandboxMode,
   resolveProfile,
   resolveScenario,
@@ -71,6 +72,62 @@ describe("net-sandbox engine unit checks", () => {
       expect(resolveProfile(s.initialProfile)).toBeDefined();
     }
     expect(() => resolveScenario("does-not-exist")).toThrow();
+  });
+
+  test("makeSandboxCa emits SHA-256 named-curve CA and leaf certificates", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-sb-ca-"));
+    try {
+      const pki = makeSandboxCa(dir);
+      expect(pki.caPath).toBe(join(dir, "ca.pem"));
+      expect(pki.cert).toContain("BEGIN CERTIFICATE");
+      expect(pki.key).toContain("BEGIN ");
+
+      const inspect = (path: string) => {
+        const res = Bun.spawnSync(["openssl", "x509", "-in", path, "-text", "-noout"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(res.exitCode, res.stderr.toString("utf8")).toBe(0);
+        return res.stdout.toString("utf8");
+      };
+
+      const caText = inspect(pki.caPath);
+      const leafPath = join(dir, "server.pem");
+      const leafText = inspect(leafPath);
+
+      for (const text of [caText, leafText]) {
+        expect(text).toContain("Signature Algorithm: ecdsa-with-SHA256");
+        expect(text).not.toContain("SHA1");
+        expect(text).toContain("ASN1 OID: prime256v1");
+        expect(text).not.toContain("Field Type: prime-field");
+      }
+
+      expect(caText.match(/X509v3 Basic Constraints:/g)?.length).toBe(1);
+      expect(caText).toMatch(/X509v3 Basic Constraints:\s*critical\s+CA:TRUE/);
+      expect(caText).toMatch(/X509v3 Key Usage:\s*critical\s+Certificate Sign, CRL Sign/);
+
+      expect(leafText).toMatch(/X509v3 Basic Constraints:\s+CA:FALSE/);
+      expect(leafText).toMatch(/X509v3 Key Usage:\s+Digital Signature/);
+      expect(leafText).toMatch(/X509v3 Extended Key Usage:\s+TLS Web Server Authentication/);
+      for (const san of ["DNS:ai-gateway.vercel.sh", "DNS:*.vercel.sh", "DNS:model.test", "IP Address:127.0.0.1"]) {
+        expect(leafText).toContain(san);
+      }
+
+      const caCn = caText.match(/Subject:.*CN\s*=\s*([^\n,]+)/)?.[1]?.trim();
+      const leafCn = leafText.match(/Subject:.*CN\s*=\s*([^\n,]+)/)?.[1]?.trim();
+      expect(caCn).toBeTruthy();
+      expect(leafCn).toBeTruthy();
+      expect(leafCn).not.toBe(caCn);
+
+      const verify = Bun.spawnSync(["openssl", "verify", "-CAfile", pki.caPath, leafPath], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(verify.exitCode, verify.stderr.toString("utf8")).toBe(0);
+      expect(verify.stdout.toString("utf8")).toContain("OK");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("ImpairedPipe enforces one-way delay and blackhole forwarding stop", async () => {
