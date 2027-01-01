@@ -425,7 +425,7 @@ function expectScopedImageContext(
 
 function fakeGatewayEnv(
   root: ReturnType<typeof createIsolatedRoot>,
-  gateway: ReturnType<typeof startImageGateway>,
+  gateway: Pick<ReturnType<typeof startImageGateway>, "baseUrl" | "chatUrl">,
   model: string,
 ) {
   return {
@@ -5578,4 +5578,345 @@ describe("vision: agent trace headers", () => {
       rmSync(root.root, { recursive: true, force: true });
     }
   }, TIMEOUT * 2);
+});
+
+describe("vision: parallel execution", () => {
+  const parallelVisionModels = {
+    models: [
+      { id: GEMINI_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] },
+      { id: GLM_MODEL, type: "language", tags: ["tool-use"] },
+    ],
+  };
+  const isVisionRequest = (body: string) => body.includes('"fx_vision_evidence"');
+  const snapshotRoot = realpathSync("/tmp");
+  const listSnapshotDirs = () =>
+    readdirSync(snapshotRoot).filter((name) => name.startsWith("fx-image-snapshots-"));
+
+  function mulberry32(seed: number) {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function createBarrier(target: number, fallbackMs: number) {
+    let arrived = 0;
+    let released = false;
+    const waiters: Array<() => void> = [];
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const releaseAll = () => {
+      released = true;
+      for (const timer of timers) clearTimeout(timer);
+      timers.clear();
+      while (waiters.length > 0) waiters.pop()!();
+    };
+    const arrive = () => {
+      arrived += 1;
+      if (released || arrived >= target) {
+        releaseAll();
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          timers.delete(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          const idx = waiters.indexOf(wake);
+          if (idx >= 0) waiters.splice(idx, 1);
+          resolve();
+        }, fallbackMs);
+        timers.add(timer);
+        waiters.push(wake);
+      });
+    };
+    return { arrive, releaseAll };
+  }
+
+  function toolResultsInOrder(body: string) {
+    return promptParts(body).filter(
+      (part): part is Record<string, unknown> & { toolCallId: string } =>
+        part.type === "tool-result" && typeof part.toolCallId === "string",
+    );
+  }
+
+  function autoEnv(
+    root: ReturnType<typeof createIsolatedRoot>,
+    gateway: Pick<ReturnType<typeof startImageGateway>, "baseUrl" | "chatUrl">,
+    tracePath: string,
+  ) {
+    return {
+      ...fakeGatewayEnv(root, gateway, GLM_MODEL),
+      FX_HOME: join(root.home, ".fx"),
+      FX_PERMISSION_MODE: "auto",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "tool",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+    };
+  }
+
+  test(
+    "batched vision calls run concurrently in auto mode",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace-parallel-vision.log");
+      writeFileSync(join(root.workspace, "a.png"), solidPng(16, 16));
+      writeFileSync(join(root.workspace, "b.png"), solidPng(24, 16));
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let mainStep = 0;
+      let step2Body = "";
+      const timings: Array<{ slot: number; start: number; end: number }> = [];
+      const barrier = createBarrier(2, 600);
+
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (isVisionRequest(body)) {
+          const slot = body.includes("focus-v2") ? 2 : body.includes("focus-v1") ? 1 : 0;
+          const start = performance.now();
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            await barrier.arrive();
+            timings.push({ slot, start, end: performance.now() });
+            return sseText(visionResult(1, `evidence-v${slot}`));
+          } finally {
+            inFlight -= 1;
+          }
+        }
+        mainStep += 1;
+        if (mainStep === 1) {
+          return sseToolCalls([
+            { toolName: "vision", input: { paths: ["a.png"], focus: "focus-v1" }, toolCallId: "v1" },
+            { toolName: "vision", input: { paths: ["b.png"], focus: "focus-v2" }, toolCallId: "v2" },
+          ]);
+        }
+        step2Body = body;
+        return sseText("VISION_DONE");
+      }, parallelVisionModels);
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Inspect the two workspace images."],
+          {
+            cwd: root.workspace,
+            env: autoEnv(root, gateway, tracePath),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(json.exit_code).toBe(0);
+        expect(json.output).toBe("VISION_DONE");
+        expect(
+          maxInFlight,
+          `expected concurrent vision calls (timings=${JSON.stringify(timings)}, trace=${tracePath})`,
+        ).toBe(2);
+        expect(timings).toHaveLength(2);
+        expect(Math.max(timings[0]!.start, timings[1]!.start)).toBeLessThanOrEqual(
+          Math.min(timings[0]!.end, timings[1]!.end),
+        );
+
+        const ordered = toolResultsInOrder(step2Body);
+        expect(ordered.map((part) => part.toolCallId)).toEqual(["v1", "v2"]);
+        expect(toolResultText(step2Body, "v1")).toContain("evidence-v1");
+        expect(toolResultText(step2Body, "v2")).toContain("evidence-v2");
+        expect(trace, `missing parallel_tool_group_start in ${tracePath}`).toMatch(
+          /event=parallel_tool_group_start\b.*\bkind=read_only count=2\b/,
+        );
+        expect(trace, `missing parallel_tool_group_finish in ${tracePath}`).toMatch(
+          /event=parallel_tool_group_finish\b.*\bkind=read_only count=2\b/,
+        );
+      } finally {
+        barrier.releaseAll();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "batched vision and read_file run in one read_only parallel group in auto mode",
+    async () => {
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace-mixed-vision.log");
+      writeFileSync(join(root.workspace, "a.png"), solidPng(16, 16));
+      writeFileSync(join(root.workspace, "note.txt"), "MIXED_NOTE_BODY\n");
+
+      let mainStep = 0;
+      let step2Body = "";
+      const gateway = startDynamicFakeGateway((body) => {
+        if (isVisionRequest(body)) {
+          return sseText(visionResult(1, "evidence-mixed-a"));
+        }
+        mainStep += 1;
+        if (mainStep === 1) {
+          return sseToolCalls([
+            { toolName: "vision", input: { paths: ["a.png"], focus: "focus-mixed-a" }, toolCallId: "mix_v1" },
+            { toolName: "read_file", input: { path: "note.txt" }, toolCallId: "mix_r2" },
+          ]);
+        }
+        step2Body = body;
+        return sseText("MIXED_DONE");
+      }, parallelVisionModels);
+
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "Inspect the image and note."],
+          {
+            cwd: root.workspace,
+            env: autoEnv(root, gateway, tracePath),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+        const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        expect(json.exit_code).toBe(0);
+        expect(json.output).toBe("MIXED_DONE");
+
+        const ordered = toolResultsInOrder(step2Body);
+        expect(ordered.map((part) => part.toolCallId)).toEqual(["mix_v1", "mix_r2"]);
+        expect(toolResultText(step2Body, "mix_v1")).toContain("evidence-mixed-a");
+        expect(toolResultText(step2Body, "mix_r2")).toContain("MIXED_NOTE_BODY");
+        expect(trace, `missing parallel_tool_group_start in ${tracePath}`).toMatch(
+          /event=parallel_tool_group_start\b.*\bkind=read_only count=2\b/,
+        );
+        expect(trace, `missing parallel_tool_group_finish in ${tracePath}`).toMatch(
+          /event=parallel_tool_group_finish\b.*\bkind=read_only count=2\b/,
+        );
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "batched vision parallel completion order fuzz with fixed seed",
+    async () => {
+      const rng = mulberry32(0x20261230);
+      const trials = Array.from({ length: 20 }, (_, trial) => {
+        const count = rng() < 0.5 ? 2 : 3;
+        const order = Array.from({ length: count }, (_, i) => i);
+        for (let i = order.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = order[i]!;
+          order[i] = order[j]!;
+          order[j] = tmp;
+        }
+        const delaysMs = new Array<number>(count).fill(10);
+        for (let rank = 0; rank < count; rank += 1) {
+          delaysMs[order[rank]!] = 10 + rank * 20 + Math.floor(rng() * 11);
+        }
+        return { trial, count, order, delaysMs };
+      });
+
+      const baselineSnapshots = new Set(listSnapshotDirs());
+      const runTrial = async (spec: (typeof trials)[number]) => {
+        const root = createIsolatedRoot();
+        const tracePath = join(root.root, `trace-fuzz-${spec.trial}.log`);
+        for (let i = 0; i < spec.count; i += 1) {
+          writeFileSync(join(root.workspace, `img-${i}.png`), solidPng(16 + i * 4, 16));
+        }
+
+        let inFlight = 0;
+        let maxInFlight = 0;
+        let mainStep = 0;
+        let step2Body = "";
+        const barrier = createBarrier(spec.count, 500);
+        const pendingDelays = new Set<ReturnType<typeof setTimeout>>();
+
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (isVisionRequest(body)) {
+            let slot = -1;
+            for (let i = 0; i < spec.count; i += 1) {
+              if (body.includes(`focus-slot-${i}`)) {
+                slot = i;
+                break;
+              }
+            }
+            expect(slot, `trial ${spec.trial}: unrecognized vision request`).toBeGreaterThanOrEqual(0);
+            inFlight += 1;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            try {
+              await barrier.arrive();
+              const delayMs = spec.delaysMs[slot]!;
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(() => {
+                  pendingDelays.delete(timer);
+                  resolve();
+                }, delayMs);
+                pendingDelays.add(timer);
+              });
+              return sseText(visionResult(1, `evidence-slot-${slot}`));
+            } finally {
+              inFlight -= 1;
+            }
+          }
+          mainStep += 1;
+          if (mainStep === 1) {
+            return sseToolCalls(
+              Array.from({ length: spec.count }, (_, i) => ({
+                toolName: "vision",
+                input: { paths: [`img-${i}.png`], focus: `focus-slot-${i}` },
+                toolCallId: `v${i}`,
+              })),
+            );
+          }
+          step2Body = body;
+          return sseText(`FUZZ_DONE_${spec.trial}`);
+        }, parallelVisionModels);
+
+        try {
+          const result = await runFx(
+            ["ask", "--json", "--auto", "--no-save", "Inspect the workspace images."],
+            {
+              cwd: root.workspace,
+              env: autoEnv(root, gateway, tracePath),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          const ctx = `trial=${spec.trial} count=${spec.count} order=${JSON.stringify(spec.order)} delays=${JSON.stringify(spec.delaysMs)} trace=${tracePath}`;
+          expect(json.exit_code, ctx).toBe(0);
+          expect(json.output, ctx).toBe(`FUZZ_DONE_${spec.trial}`);
+          expect(maxInFlight, ctx).toBeGreaterThanOrEqual(2);
+
+          const expectedIds = Array.from({ length: spec.count }, (_, i) => `v${i}`);
+          expect(toolResultsInOrder(step2Body).map((part) => part.toolCallId), ctx).toEqual(expectedIds);
+          for (let i = 0; i < spec.count; i += 1) {
+            expect(toolResultText(step2Body, `v${i}`), ctx).toContain(`evidence-slot-${i}`);
+          }
+          expect(trace, ctx).toMatch(
+            new RegExp(`event=parallel_tool_group_start\\b.*\\bkind=read_only count=${spec.count}\\b`),
+          );
+          expect(trace, ctx).toMatch(
+            new RegExp(`event=parallel_tool_group_finish\\b.*\\bkind=read_only count=${spec.count}\\b`),
+          );
+        } finally {
+          barrier.releaseAll();
+          for (const timer of pendingDelays) clearTimeout(timer);
+          pendingDelays.clear();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      };
+
+      for (let start = 0; start < trials.length; start += 4) {
+        await Promise.all(trials.slice(start, start + 4).map(runTrial));
+        const leaked = listSnapshotDirs().filter((name) => !baselineSnapshots.has(name));
+        expect(leaked, `leaked snapshot dirs after batch ${start / 4}`).toEqual([]);
+      }
+    },
+    TIMEOUT * 4,
+  );
 });

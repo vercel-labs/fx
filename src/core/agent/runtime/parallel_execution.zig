@@ -37,6 +37,7 @@ pub fn isReadOnlyCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
         .read_file,
         .read_tool_result,
         .grep_files,
+        .vision,
         .web_fetch,
         .web_search,
         => tool.activity_kind == .read,
@@ -171,6 +172,7 @@ pub const ParallelRunResult = struct {
 /// Per-call admission snapshot forwarded to `executeToolCall`. Slices are
 /// borrowed from the owning turn arena until the parallel batch joins.
 pub const AdmittedParallelCall = struct {
+    authority: @FieldType(ToolExecutionRequest, "authority") = .ordinary,
     live_authority: ?LiveToolAuthority = null,
     permission_mode: ?types.PermissionMode = null,
     session_grants: []const PermissionGrant = &.{},
@@ -492,9 +494,9 @@ comptime {
     // ToolExecutionRequest (32 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
-        &.{ "call", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id", "expected_read_identity" },
+        &.{ "call", "authority", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id", "expected_read_identity" },
         &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "authority", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call", "defer_wait", "steer_yield_immediate", "max_wait_ms", "await_call" },
+        &.{ "observer", "handoff_allocator", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call", "defer_wait", "steer_yield_immediate", "max_wait_ms", "await_call" },
     });
     // ToolExecutionResult (25 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
@@ -527,7 +529,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = call,
-        .authority = .ordinary,
+        .authority = admitted.authority,
         .credential = exec_ctx.credential,
         .permission_mode = admitted.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
@@ -955,6 +957,127 @@ test "parallel classifier admits approval-bearing web fetch read groups" {
     };
 
     try std.testing.expectEqual(@as(usize, 2), parallelReadOnlyPrefixLen(registry, &calls));
+}
+
+test "isReadOnlyCall accepts builtin vision with read activity" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const host_tool_runtime = @import("../../tooling/host_tool_runtime.zig");
+    const call = toolCall("v1", "vision", "{\"paths\":[\"a.png\"]}");
+
+    const vision_tools = [_]tool_dispatch.Tool{builtin_tools.vision};
+    try std.testing.expect(isReadOnlyCall(.{ .tools = &vision_tools }, call));
+
+    var with_provider_result = call;
+    with_provider_result.provider_result = "{\"images\":[]}";
+    try std.testing.expect(!isReadOnlyCall(.{ .tools = &vision_tools }, with_provider_result));
+
+    for (std.enums.values(types.ToolActivityKind)) |activity| {
+        if (activity == .read) continue;
+        var non_read = builtin_tools.vision;
+        non_read.activity_kind = activity;
+        const non_read_tools = [_]tool_dispatch.Tool{non_read};
+        try std.testing.expect(!isReadOnlyCall(.{ .tools = &non_read_tools }, call));
+    }
+
+    var host_vision = builtin_tools.vision;
+    host_vision.executor_kind = .host;
+    host_vision.activity_kind = .read;
+    const host_tools = [_]tool_dispatch.Tool{host_vision};
+    try std.testing.expect(!isReadOnlyCall(.{ .tools = &host_tools }, call));
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        std.testing.allocator,
+        "[{\"name\":\"vision\",\"description\":\"Host vision\",\"inputSchema\":{},\"idempotent\":true,\"writes\":false}]",
+        .{},
+    );
+    defer parsed.deinit();
+    var host = try host_tool_runtime.Runtime.init(std.testing.allocator, parsed.value);
+    defer host.deinit();
+    try std.testing.expect(!isReadOnlyCall(host.toolSet().registry, call));
+}
+
+test "parallel_execution fuzz read-only prefix with vision" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    var host_named_vision = builtin_tools.vision;
+    host_named_vision.executor_kind = .host;
+    host_named_vision.activity_kind = .read;
+
+    var host_other = builtin_tools.vision;
+    host_other.name = "host_vision";
+    host_other.executor_kind = .host;
+    host_other.activity_kind = .read;
+
+    const builtin_registry_tools = [_]tool_dispatch.Tool{
+        builtin_tools.read_file,
+        builtin_tools.glob_files,
+        builtin_tools.vision,
+        builtin_tools.write_file,
+        host_other,
+    };
+    const host_registry_tools = [_]tool_dispatch.Tool{
+        builtin_tools.read_file,
+        builtin_tools.glob_files,
+        host_named_vision,
+        builtin_tools.write_file,
+        host_other,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1230);
+    const random = prng.random();
+    var calls: [12]ToolCall = undefined;
+
+    for (0..200) |_| {
+        const vision_is_host = random.boolean();
+        const registry = tool_dispatch.Registry{
+            .tools = if (vision_is_host) &host_registry_tools else &builtin_registry_tools,
+        };
+        const len = random.intRangeAtMost(usize, 0, calls.len);
+        var expected: usize = 0;
+        var in_prefix = true;
+
+        for (0..len) |i| {
+            const kind = random.uintLessThan(u8, 6);
+            var call: ToolCall = undefined;
+            var read_only = false;
+            switch (kind) {
+                0 => {
+                    call = toolCall("r", "read_file", "{\"path\":\"a.txt\"}");
+                    read_only = true;
+                },
+                1 => {
+                    call = toolCall("g", "glob_files", "{\"pattern\":\"*.png\"}");
+                    read_only = true;
+                },
+                2 => {
+                    call = toolCall("v", "vision", "{\"paths\":[\"a.png\"]}");
+                    read_only = !vision_is_host;
+                },
+                3 => {
+                    call = toolCall("vp", "vision", "{\"paths\":[\"a.png\"]}");
+                    call.provider_result = "{\"images\":[]}";
+                    read_only = false;
+                },
+                4 => {
+                    call = toolCall("w", "write_file", "{\"path\":\"out.txt\",\"content\":\"x\"}");
+                    read_only = false;
+                },
+                5 => {
+                    call = toolCall("h", "host_vision", "{}");
+                    read_only = false;
+                },
+                else => unreachable,
+            }
+            calls[i] = call;
+            if (in_prefix and read_only) {
+                expected += 1;
+            } else {
+                in_prefix = false;
+            }
+        }
+
+        try std.testing.expectEqual(expected, parallelReadOnlyPrefixLen(registry, calls[0..len]));
+    }
 }
 
 test "parallel classifier rejects prompts approvals dynamic tools and mutations" {
@@ -1654,6 +1777,53 @@ test "parallel batch contract: parallelHookExecute forwards per-call authority m
     try std.testing.expectEqualSlices(?u64, &.{ 11, 22 }, &capture.gens);
     try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, &capture.grant_counts);
     try std.testing.expectEqualSlices(bool, &.{ true, false }, &capture.complete);
+}
+
+test "parallelHookExecute forwards vision_paths authority" {
+    const Authority = @FieldType(ToolExecutionRequest, "authority");
+    const Target = std.meta.Elem(@FieldType(@FieldType(Authority, "vision_paths"), "targets"));
+    const Capture = struct {
+        authorities: [2]?Authority = .{ null, null },
+        idx: usize = 0,
+        fn exec(raw: *anyopaque, req: ToolExecutionRequest) !ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.authorities[self.idx] = req.authority;
+            self.idx += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+    const targets = [_]Target{
+        .{ .canonical_path = "/tmp/a.png", .identity = .{ .device = 1, .inode = 101, .kind = .file } },
+        .{ .canonical_path = "/tmp/b.png", .identity = .{ .device = 1, .inode = 202, .kind = .file } },
+    };
+    const expected_authority: Authority = .{ .vision_paths = .{ .targets = &targets } };
+    var capture: Capture = .{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.start_workspace_capture = null;
+    deps.reach_workspace = null;
+    deps.observer = null;
+    deps.execute_tool_call = Capture.exec;
+    const admitted = [_]AdmittedParallelCall{
+        .{ .authority = expected_authority },
+        .{},
+    };
+    var ctx: ParallelHookExecContext = .{
+        .hooks = &deps,
+        .turn_id = 1,
+        .root_user_intent_context = "",
+        .current_turn_messages = &.{},
+        .admitted_calls = &admitted,
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{},
+    };
+    _ = try parallelHookExecute(&ctx, std.testing.allocator, toolCall("v1", "vision", "{\"paths\":[\"a.png\",\"b.png\"]}"), 0);
+    _ = try parallelHookExecute(&ctx, std.testing.allocator, toolCall("r1", "read_file", "{\"path\":\"note.txt\"}"), 1);
+
+    const forwarded = capture.authorities[0] orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualDeep(expected_authority, forwarded);
+    try std.testing.expectEqual(&targets[0], &forwarded.vision_paths.targets[0]);
+    try std.testing.expectEqual(std.meta.Tag(Authority).ordinary, std.meta.activeTag(capture.authorities[1].?));
 }
 
 test "parallel batch contract: duplicateParallelToolResult preserves display_output failure_kind and cancelled" {

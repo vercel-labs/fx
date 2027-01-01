@@ -4768,6 +4768,41 @@ noinline fn settleParallelPermissionDenied(
     if (hook_retry) try runtime_tool_batch.appendToolNotice(arena, step_batch, try runtime_user_hooks.deniedRetryNote(arena, parallel_call));
 }
 
+// Only builtin read-only tools enter `.read_only` groups, so `.host` tools named `"vision"` stay blocked.
+noinline fn validateParallelAuthority(
+    execution_authority: *const ?command_admission.ToolExecutionAuthority,
+    is_read_only_group: bool,
+    call_name: []const u8,
+) !*const command_admission.ToolExecutionAuthority {
+    const authority = if (execution_authority.*) |*value| value else return error.MissingToolExecutionAuthority;
+    const allow_vision_paths = is_read_only_group and std.mem.eql(u8, call_name, "vision");
+    return switch (authority.*) {
+        .ordinary => authority,
+        .vision_paths => if (allow_vision_paths) authority else error.UnexpectedCommandExecutionAuthority,
+        .run_command, .file_mutation => error.UnexpectedCommandExecutionAuthority,
+    };
+}
+
+noinline fn recordAlwaysGrant(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    local_grants: *std.ArrayList(PermissionGrant),
+    workspace_root: []const u8,
+    call: ToolCall,
+    permission_outcome: *const command_admission.PermissionOutcome,
+    authority: *const command_admission.ToolExecutionAuthority,
+    advertised_dynamic_tool_names: []const []const u8,
+) !void {
+    if (authority.* == .vision_paths) {
+        for (authority.vision_paths.targets) |target| {
+            try runtime_tool_admission.applyInitialSessionGrants(deps, arena, local_grants, workspace_root, call, permission_outcome.mcp_permission, target.canonical_path, permission_outcome.human_approval.shell_epoch);
+        }
+        return;
+    }
+    const target_path = try deps.permission_target_for_call(deps.ctx, arena, call, advertised_dynamic_tool_names);
+    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, local_grants, workspace_root, call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+}
+
 fn rejectPermissionForLiveAuthority(
     outcome: *command_admission.PermissionOutcome,
 ) void {
@@ -20970,7 +21005,12 @@ fn processQueuedPromptLoop(
             else
                 runtime_parallel_execution.LeadingGroup{};
             for (0..parallel_group.len) |offset| {
-                if (context_deferred_calls[tool_call_index + offset]) {
+                // Keep route- and required-vision-blocked calls on the serial path, which skips visible tool status.
+                const route_blocked = switch (prepared_tool_calls[tool_call_index + offset]) {
+                    .blocked => |blocked| blocked.kind == .route_unavailable or blocked.kind == .required_vision,
+                    .ready, .provider_executed => false,
+                };
+                if (context_deferred_calls[tool_call_index + offset] or route_blocked) {
                     parallel_group.len = offset;
                     break;
                 }
@@ -21287,18 +21327,13 @@ fn processQueuedPromptLoop(
                         continue;
                     }
 
+                    const parallel_authority = try validateParallelAuthority(&permission_outcome.execution_authority, parallel_group.kind == .read_only, parallel_call.name);
                     if (decision == .always) {
-                        const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
-                        try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+                        try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, parallel_call, &permission_outcome, parallel_authority, advertised_dynamic_tool_names);
                     }
 
                     if (!parallel_status_started[group_index]) {
                         parallel_status_started[group_index] = try runtime_tool_presentation.startToolVisibleLifecycle(deps, arena, turn_id, stream_ctx.provisional_statuses.presentation_group_id, parallel_call, null, advertised_dynamic_tool_names);
-                    }
-                    const parallel_authority = permission_outcome.execution_authority orelse
-                        return error.MissingToolExecutionAuthority;
-                    if (parallel_authority != .ordinary) {
-                        return error.UnexpectedCommandExecutionAuthority;
                     }
                     const classification_complete = if (preparation_batch.preparations[tool_call_index + group_index]) |preparation|
                         switch (preparation) {
@@ -21321,6 +21356,7 @@ fn processQueuedPromptLoop(
                     } else {
                         try executable_calls.append(tool_call_arena, parallel_call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = parallel_authority.*,
                             .permission_mode = action_permission_mode,
                             .classification_complete = classification_complete,
                             .expected_read_identity = permission_outcome.expected_read_identity,
@@ -21381,11 +21417,10 @@ fn processQueuedPromptLoop(
                                 latest_generation_stale = true;
                                 continue;
                             }
+                            const revalidated_authority = try validateParallelAuthority(&revalidated.execution_authority, parallel_group.kind == .read_only, slot.call.name);
                             if (revalidated.decision == .always and slot.permission_outcome.decision != .always) {
-                                const target_path = try deps.permission_target_for_call(deps.ctx, arena, slot.call, advertised_dynamic_tool_names);
-                                try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, slot.call, revalidated.mcp_permission, target_path, revalidated.human_approval.shell_epoch);
+                                try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, slot.call, &revalidated, revalidated_authority, advertised_dynamic_tool_names);
                             }
-                            if ((revalidated.execution_authority orelse return error.MissingToolExecutionAuthority) != .ordinary) return error.UnexpectedCommandExecutionAuthority;
                             slot.permission_outcome = revalidated;
                             slot.permission_mode = permissionModeForAction(job.permission_mode, root_live_permission_mode, if (slot.live_authority) |resolved| resolved.authority.permission_mode else null);
                         }
@@ -21397,6 +21432,7 @@ fn processQueuedPromptLoop(
                         if (parallel_group.kind == .read_only and slot.permission_mode == .ask) has_ask_read_only_state = true;
                         try executable_calls.append(tool_call_arena, slot.call);
                         parallel_scope.executable_admitted[executable_admitted_count] = .{
+                            .authority = slot.permission_outcome.execution_authority.?,
                             .live_authority = if (slot.live_authority) |resolved| resolved.authority else null,
                             .permission_mode = slot.permission_mode,
                             .session_grants = if (slot.live_authority) |resolved| resolved.authority.grants else local_grants.items,
@@ -22679,22 +22715,8 @@ fn processQueuedPromptLoop(
                         offer.grants,
                         permission_outcome.human_approval.shell_epoch,
                     );
-                } else if (execution_authority == .vision_paths) {
-                    for (execution_authority.vision_paths.targets) |target| {
-                        try runtime_tool_admission.applyInitialSessionGrants(
-                            deps,
-                            arena,
-                            &local_grants,
-                            config.workspace_root,
-                            tool_call,
-                            permission_outcome.mcp_permission,
-                            target.canonical_path,
-                            permission_outcome.human_approval.shell_epoch,
-                        );
-                    }
                 } else {
-                    const target_path = try deps.permission_target_for_call(deps.ctx, arena, tool_call, advertised_dynamic_tool_names);
-                    try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+                    try recordAlwaysGrant(deps, arena, &local_grants, config.workspace_root, tool_call, &permission_outcome, &execution_authority, advertised_dynamic_tool_names);
                 }
             }
 
@@ -25122,4 +25144,99 @@ test "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted
 
 test "pending_cancel_outcomes saved seeds fit buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_cancel_outcomes, PendingCancelTest.buffer_bytes);
+}
+
+test "validateParallelAuthority and always grant isolate vision_paths in parallel admission" {
+    const alloc = std.testing.allocator;
+    const support = @import("tests/support.zig");
+
+    const sample_targets = [_]command_admission.VisionPathExecutionTarget{
+        .{ .canonical_path = "/tmp/a.png", .identity = .{ .device = 1, .inode = 11, .kind = .file } },
+    };
+    const vision_auth: ?command_admission.ToolExecutionAuthority = .{ .vision_paths = .{ .targets = &sample_targets } };
+    const ordinary_auth: ?command_admission.ToolExecutionAuthority = .ordinary;
+    const missing_auth: ?command_admission.ToolExecutionAuthority = null;
+
+    var host_vision = support.vision_agent_test_tools[0];
+    host_vision.executor_kind = .host;
+    host_vision.activity_kind = .read;
+    const host_tools = [_]tool_dispatch.Tool{host_vision};
+    const host_calls = [_]ToolCall{support.toolCall("h1", "vision", "{\"paths\":[\"a.png\"]}")};
+    const host_group = runtime_parallel_execution.leadingParallelGroup(alloc, .{ .tools = &host_tools }, &host_calls);
+    try std.testing.expect(host_group.kind != .read_only);
+
+    try std.testing.expectError(
+        error.UnexpectedCommandExecutionAuthority,
+        validateParallelAuthority(&vision_auth, host_group.kind == .read_only, "vision"),
+    );
+    try std.testing.expectError(
+        error.UnexpectedCommandExecutionAuthority,
+        validateParallelAuthority(&vision_auth, true, "read_file"),
+    );
+    try std.testing.expectError(
+        error.MissingToolExecutionAuthority,
+        validateParallelAuthority(&missing_auth, true, "vision"),
+    );
+    try std.testing.expectError(
+        error.MissingToolExecutionAuthority,
+        validateParallelAuthority(&missing_auth, false, "vision"),
+    );
+    try std.testing.expectEqual(&vision_auth.?, try validateParallelAuthority(&vision_auth, true, "vision"));
+    try std.testing.expectEqual(&ordinary_auth.?, try validateParallelAuthority(&ordinary_auth, false, "vision"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.png", .data = "\x89PNG\r\n\x1a\na" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.png", .data = "\x89PNG\r\n\x1a\nb" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "denied.png", .data = "\x89PNG\r\n\x1a\nd" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const path_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "a.png");
+    defer alloc.free(path_a);
+    const path_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "b.png");
+    defer alloc.free(path_b);
+    const path_denied = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "denied.png");
+    defer alloc.free(path_denied);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "parallel-vision.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "tool");
+
+    const calls = [_]ToolCall{
+        support.toolCall("v1", "vision", "{\"paths\":[\"a.png\",\"b.png\"],\"focus\":\"first\"}"),
+        support.toolCall("v2", "vision", "{\"paths\":[\"denied.png\"],\"focus\":\"second\"}"),
+    };
+    const completions = [_]support.FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = support.FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake_deps.deinit();
+    fake_deps.tool_registry = .{ .tools = support.vision_agent_test_tools[0..] };
+    fake_deps.workspace_root = workspace;
+    fake_deps.permission_decisions = &.{ .always, .policy_denied };
+    var fixture = support.PromptFixture{ .workspace_root = workspace };
+    var job = fixture.job();
+    job.model = @constCast("zai/glm-5.2");
+    job.permission_mode = .auto;
+
+    try support.runFakePrompt(&gateway, &fake_deps, fixture.config(), job);
+    debug_trace.shutdown();
+
+    const trace = try support.readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), support.countNeedle(trace, "event=parallel_tool_group_start"));
+    try std.testing.expectEqual(@as(usize, 1), fake_deps.executed_call_ids.items.len);
+    try std.testing.expectEqualStrings("v1", fake_deps.executed_call_ids.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), fake_deps.propagated_grants.items.len);
+    for (fake_deps.propagated_grants.items) |grant| {
+        try std.testing.expectEqualStrings("vision", grant.tool_name);
+        try std.testing.expect(!std.mem.eql(u8, grant.target_path, path_denied));
+    }
+    try std.testing.expectEqualStrings(path_a, fake_deps.propagated_grants.items[0].target_path);
+    try std.testing.expectEqualStrings(path_b, fake_deps.propagated_grants.items[1].target_path);
 }

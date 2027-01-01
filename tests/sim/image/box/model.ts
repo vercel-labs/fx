@@ -9,7 +9,7 @@ const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CO
 type ToolSpec = { tool: string; input: object; id?: string };
 type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; finishRaw?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, vision, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; vision?: { waitFor: number }; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
@@ -102,7 +102,8 @@ const promptPartsOf = (body: string): { toolResults?: string[]; userTexts?: stri
   } catch { return {}; }
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
-let calls = 0;
+let calls = 0, visionInFlight = 0, visionMax = 0;
+const visionWaiters: (() => void)[] = [];
 
 Bun.serve({
   port: 8080, hostname: "127.0.0.1", idleTimeout: 0, maxRequestBodySize: 512 << 20,
@@ -116,6 +117,21 @@ Bun.serve({
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
     if (body.includes("Generate a short title")) return sse(end("stop"));
+    if (body.includes('"fx_vision_evidence"')) {
+      visionInFlight += 1;
+      visionMax = Math.max(visionMax, visionInFlight);
+      const need = vision?.waitFor ?? 1;
+      if (visionInFlight < need) {
+        await new Promise<void>((resolve) => {
+          const wake = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { const i = visionWaiters.indexOf(wake); if (i >= 0) visionWaiters.splice(i, 1); resolve(); }, 1000);
+          visionWaiters.push(wake);
+        });
+      } else while (visionWaiters.length) visionWaiters.pop()!();
+      seen("vision", { inFlight: visionInFlight, max: visionMax, overlapped: visionMax >= need });
+      visionInFlight -= 1;
+      return sse({ type: "text-delta", id: "v", delta: JSON.stringify({ images: [{ image_id: 1, status: "ok", summary: "ok", visible_text: [], details: [] }] }) }, end("stop"));
+    }
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {
       const of = requests.findLastIndex((r) => r.rest === rest) + 1; // 0 when no request had these bytes
