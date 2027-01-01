@@ -393,7 +393,8 @@ type Keys = { first: string; second: string; gap: number; sameAgent?: boolean };
 /// Answers one question with `first`, and presses `second` about `gap` ms
 /// later, once the next question is on screen. Says what the second key did and
 /// then answers what is left, so a question that stayed open still takes a yes.
-/// A run whose keys came too far apart for the 300 ms is done again.
+/// A run whose first key did not count, or whose keys came too far apart for
+/// the 300 ms, is done again.
 async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promise<"answered" | "left open"> {
   const write: Step = { tool: "write", key: "1", done: true };
   const isNo = (key: string) => key === "3" || key === "Escape";
@@ -416,7 +417,10 @@ async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promi
       // The helper sends at once and then rests, which these keys must not.
       const began = performance.now();
       const pressed = [session.sendHexBytes([KEY_BYTES[first]!])];
-      await session.waitForPane((pane) => askingName(pane) === other && (!sameAgent || stripAnsi(pane).includes("alpha-1.txt")), 10_000);
+      // fx drops a yes while it still draws the question; such a run tells
+      // nothing about the second key, and is done again.
+      const moved = await session.waitForPane((pane) => askingName(pane) === other && (!sameAgent || stripAnsi(pane).includes("alpha-1.txt")), 5_000).then(() => true, () => false);
+      if (!moved) return void await Promise.all(pressed);
       await Bun.sleep(Math.max(0, gap - (performance.now() - began)));
       pressed.push(session.sendHexBytes([KEY_BYTES[second]!]));
       const apart = performance.now() - began;
@@ -435,7 +439,7 @@ async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promi
     });
     if (did) return did;
   }
-  throw new Error("the two keys never came within 280 ms");
+  throw new Error("no run had two keys that counted within 280 ms");
 }
 
 describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unanswered parent approval (24 fixed seeds)", () => {
