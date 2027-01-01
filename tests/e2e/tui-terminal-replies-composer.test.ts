@@ -478,12 +478,30 @@ async function expectExitsWithZero(timeoutMs: number): Promise<void> {
   expect(outcome).toEqual({ kind: "exited", code: 0 });
 }
 
+// Sends Ctrl+U and bare Esc in one write and waits for the cleared composer
+// frame, so 0x1b has been read into fx before the test goes on. Without this,
+// a slow runner can leave 0x1b unread in the pty until /quit arrives, and fx
+// then reads both at once as atomic Meta-/.
+async function bareEscReadByFx(): Promise<void> {
+  write(MARKER);
+  await waitFor(() => {
+    const markerAt = ptyOutput.indexOf(MARKER);
+    return markerAt !== -1 && ptyOutput.includes("\x1b[?25h", markerAt);
+  }, "composer marker before bare Esc");
+  const afterMarker = ptyOutput.length;
+  write("\x15\x1b");
+  await waitFor(() => {
+    const cleared = ptyOutput.slice(afterMarker);
+    return cleared.includes("\x1b[?2026h") && cleared.includes("\x1b[K") && cleared.includes("\x1b[?25h") && !cleared.includes(MARKER);
+  }, "cleared composer after bare Esc");
+}
+
 for (const gapMs of [50, 60, 110]) {
   test(
     `bare Esc followed by /quit after ${gapMs}ms exits instead of pairing as Meta-/`,
     async () => {
       await startFx(40, ["ok"]);
-      write("\x1b");
+      await bareEscReadByFx();
       await Bun.sleep(gapMs);
       write("/quit\r");
       await expectExitsWithZero(5_000);
@@ -497,20 +515,7 @@ test(
   "bare Esc followed by /quit across a SIGSTOP stall exits instead of pairing as Meta-/",
   async () => {
     await startFx(40, ["ok"]);
-    write(MARKER);
-    await waitFor(() => {
-      const markerAt = ptyOutput.indexOf(MARKER);
-      return markerAt !== -1 && ptyOutput.includes("\x1b[?25h", markerAt);
-    }, "composer marker before bare Esc");
-    const afterMarker = ptyOutput.length;
-    // Send Ctrl+U and bare Esc in one write and wait for the cleared composer
-    // frame so 0x1b is guaranteed to have been read into fx (not left unread in
-    // the PTY to coalesce with /quit as atomic Meta-/) before SIGSTOP.
-    write("\x15\x1b");
-    await waitFor(() => {
-      const cleared = ptyOutput.slice(afterMarker);
-      return cleared.includes("\x1b[?2026h") && cleared.includes("\x1b[K") && cleared.includes("\x1b[?25h") && !cleared.includes(MARKER);
-    }, "cleared composer after bare Esc");
+    await bareEscReadByFx();
     const pid = ptyFx!.pid;
     process.kill(pid, "SIGSTOP");
     try {
