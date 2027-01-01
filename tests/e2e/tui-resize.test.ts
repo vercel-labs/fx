@@ -2604,7 +2604,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
     try {
       await session.waitForComposer();
       await session.sendText("Change the files and run the gate.");
-      await waitForCondition(() => existsSync(started), "gate.sh to start executing", TIMEOUT);
+      expect(await waitForCondition(() => existsSync(started), TIMEOUT), "gate.sh to start executing").toBe(true);
       await session.waitForText("Wrote file-21.txt", TIMEOUT);
       await session.resizeWindow(99, 22, 0);
       await waitForTraceCount(tracePath, "settled_reset_committed", 1, TIMEOUT);

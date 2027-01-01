@@ -105,7 +105,26 @@ retry_whole_unit() {
   fi
 }
 
-tmux_root="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/fx-e2e-tmux"
+if [ -n "${RUNNER_TEMP:-}" ]; then
+  tmux_root="${RUNNER_TEMP}/fx-e2e-tmux"
+else
+  tmux_base="${TMPDIR:-/tmp}"
+  if ! tmux_real="$(CDPATH='' cd -- "$tmux_base" 2>/dev/null && pwd -P)"; then
+    tmux_real="$tmux_base"
+  fi
+  # macOS sun_path is 103 bytes and tmux resolves /var and /tmp via /private;
+  # a long TMPDIR (such as /var/folders/.../T) overflows once
+  # /fx-e2e-tmux-<n>/tmux-<uid>/<socket> (up to 64 bytes) is appended.
+  if [ "${#tmux_real}" -gt 35 ]; then
+    tmux_temp_dir="$(mktemp -d /tmp/fx-e2e-XXXXXX)" || exit 1
+    trap 'rm -rf -- "$tmux_temp_dir" 2>/dev/null || true' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    tmux_root="$tmux_temp_dir/fx-e2e-tmux"
+  else
+    tmux_root="${tmux_base%/}/fx-e2e-tmux"
+  fi
+fi
 status=0
 index=0
 

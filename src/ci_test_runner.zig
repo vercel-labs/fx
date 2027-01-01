@@ -337,7 +337,8 @@ const WatchdogState = struct {
                     const msg = std.mem.print(&msg_buf, "\nTIMEOUT ({d}s): {s}\n", .{ seconds, name }) catch "\nTIMEOUT\n";
                     // Dropped on purpose: stderr write failure cannot be reported right before timeout exit 124 (RULES S6).
                     Io.File.stderr().writeStreamingAll(io, msg) catch {};
-                    std.process.exit(124);
+                    // Bypass libc atexit/stdio locks that a hung test thread may hold.
+                    if (builtin.link_libc) std.c._exit(124) else std.process.exit(124);
                 }
             }
             // Dropped on purpose: a failed or canceled sleep rechecks `stop` and the clock (RULES S6).
@@ -617,12 +618,11 @@ pub fn main(init: std.process.Init.Minimal) void {
             },
         }
 
+        testing.io_instance.deinit();
+        const leak_count = testing.allocator_instance.deinit();
         if (timeout_s > 0) {
             watchdog_state.disarm();
         }
-
-        testing.io_instance.deinit();
-        const leak_count = testing.allocator_instance.deinit();
         FatalSignal.clearActive();
         if (leak_count != 0) {
             leaks += 1;

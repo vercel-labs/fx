@@ -4830,7 +4830,7 @@ test "terminal snapshot with empty delta after prior overflow clears output_trun
 
     var input = StartCapturedInput{
         .execution_id = "empty-stop-after-overflow",
-        .command = "mkfifo gate && dd if=/dev/zero bs=200 count=1 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; }",
+        .command = "mkfifo gate && dd if=/dev/zero bs=200 count=1 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; } 2>/dev/null",
         .cwd = cwd,
         .environment = .legacy,
         .authority = undefined,
