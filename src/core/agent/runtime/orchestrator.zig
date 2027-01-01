@@ -469,11 +469,13 @@ const ContinuedAnswer = struct {
 
     /// The whole answer, ending with `last`, the reply that finishes it. The
     /// parts' messages and fx's notes leave `suffix` when nothing came after
-    /// them, so the saved turn holds the answer once.
-    fn finish(self: *ContinuedAnswer, arena: Allocator, last: []const u8, suffix: *std.ArrayList(ChatMessage)) ![]const u8 {
+    /// them, so the saved turn holds the answer once. What a compaction cut
+    /// (`compacted_suffix_len`) stays: the turn's execution memory must still
+    /// hold those entries for the cut's boundary to drop them.
+    fn finish(self: *ContinuedAnswer, arena: Allocator, last: []const u8, suffix: *std.ArrayList(ChatMessage), compacted_suffix_len: usize) ![]const u8 {
         defer self.forget();
         const start = self.suffix_start orelse return last;
-        if (suffix.items.len == self.suffix_end) suffix.shrinkRetainingCapacity(start);
+        if (suffix.items.len == self.suffix_end) suffix.shrinkRetainingCapacity(@max(start, compacted_suffix_len));
         return try std.mem.concat(arena, u8, &.{ self.text.items, last });
     }
 };
@@ -20101,7 +20103,7 @@ fn processQueuedPromptLoop(
             // A reply cut before any tool call ends the answer it continued:
             // the turn keeps every part, then says why it stopped. Only this
             // reply's text is shown, since the earlier parts already were.
-            const earlier = if (tool_calls) "" else try continued_answer.finish(arena, "", &within_turn_suffix);
+            const earlier = if (tool_calls) "" else try continued_answer.finish(arena, "", &within_turn_suffix, compacted_suffix_len);
             const assistant_text = try runtime_assistant_stream.finishLengthLimitedToolCallCompletion(deps, arena, completion, &stream_ctx, earlier, blocker);
             debug_trace.eventf("agent", "provider_completion_blocked", step_ctx, "finish_reason={s} tool_calls={d}", .{
                 finish_reason.label(),
@@ -20164,7 +20166,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // This reply finishes an answer that cut replies began, so the
             // turn's text is every part of it.
-            const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
+            const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix, compacted_suffix_len);
             const has_content =
                 std.mem.trim(u8, answer, " \t\r\n").len > 0;
             const empty_other = (finish_reason == .other or completion.only_media) and !has_content;
