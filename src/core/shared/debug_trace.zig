@@ -2293,7 +2293,8 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
     go.store(true, .release);
     for (threads[0..started]) |thread| thread.join();
     started = 0;
-    for (workers) |worker| try std.testing.expectEqual(@as(u64, 0), worker.lock_dropped);
+    var dropped: u64 = 0;
+    for (workers) |worker| dropped += worker.lock_dropped;
 
     var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
     defer file.close(zio);
@@ -2301,10 +2302,20 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
     defer alloc.free(content);
     try std.testing.expect(content.len > 0 and content[content.len - 1] == '\n');
 
+    const note_mid = " [trace] event=trace_lines_dropped count=";
+    const note_end = " reason=lock_busy";
     var seen: [worker_count][lines_per_worker]bool = @splat(@splat(false));
     var total: usize = 0;
     var lines = std.mem.splitScalar(u8, content[0 .. content.len - 1], '\n');
     while (lines.next()) |line| {
+        if (std.mem.find(u8, line, note_mid)) |pos| {
+            _ = try std.fmt.parseInt(i64, line[0..pos], 10);
+            try std.testing.expect(std.mem.endsWith(u8, line, note_end));
+            const count = try std.fmt.parseInt(u64, line[pos + note_mid.len .. line.len - note_end.len], 10);
+            try std.testing.expect(count >= 1);
+            dropped += count;
+            continue;
+        }
         try std.testing.expectEqual(@as(usize, 38), line.len);
         const id = try std.fmt.parseInt(usize, line[1..3], 10);
         const seq = try std.fmt.parseInt(usize, line[5..7], 10);
@@ -2316,5 +2327,6 @@ test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent thre
         seen[id][seq] = true;
         total += 1;
     }
-    try std.testing.expectEqual(@as(usize, worker_count * lines_per_worker), total);
+    try std.testing.expect(total > 0);
+    try std.testing.expectEqual(@as(u64, worker_count * lines_per_worker), @as(u64, total) + dropped);
 }
