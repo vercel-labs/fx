@@ -1306,6 +1306,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const pending = new Map();
   let nextId = 1;
   let sessionId = null;
+  const requestedSessionId = options.sessionId ?? null;
   const hookScopes = new Map();
   // Observation never participates in effects, journal barriers, or retries.
   // Contain both throws and rejected promises, including an error handler's.
@@ -1578,14 +1579,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (journalFailure) throw journalFailure;
   }
   const emit = (type, detail = {}) => {
-    try { options.onEvent?.({ type, timestamp: performance.now(), ...detail }); } catch {}
+    try { options.onEvent?.({ type, timestamp: performance.now(), sessionId: sessionId ?? requestedSessionId, ...detail }); } catch {}
   };
   // A checkpoint saved by another libfx, with other tools, or for another
   // model still restores; the host hears what changed.
   const compareCheckpointMeta = (saved) => {
     if (!saved || typeof saved !== "object") return;
     const changed = Object.keys(checkpointMeta).filter((key) => typeof saved[key] === "string" && saved[key] !== "" && saved[key] !== checkpointMeta[key]);
-    if (changed.length) emit("checkpoint.mismatch", { sessionId, changed, saved, current: checkpointMeta });
+    if (changed.length) emit("checkpoint.mismatch", { changed, saved, current: checkpointMeta });
   };
   // Saves a checkpoint once the records since the last one reach
   // `checkpointAfterBytes`, or with `force` whatever their size, at a point
@@ -1998,7 +1999,6 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     await request("initialize", initializeParams);
 
     const loaded = persistence ? await loadPersistence(persistence) : null;
-    const requestedSessionId = options.sessionId ?? null;
     const sessionResult = await request("libfx/new", {
       ...(requestedSessionId === null ? {} : { sessionId: requestedSessionId }),
       ...(options.hooks ? { hooks: { captureContent: options.hooks.captureContent === true } } : {}),

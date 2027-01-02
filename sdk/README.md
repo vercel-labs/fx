@@ -464,6 +464,8 @@ A session stores each prompt as JSON before it runs, so a session prompt takes i
 
 `onEvent` receives diagnostics apart from the model's output: request timing and retries, and session events such as `session.deadline` when a turn stops for a function's time limit, and `session.handoff` when `handOff()` cuts one off at its bound. The `FxAgentEvent` type lists them all.
 
+Engine events carry `sessionId`. If you supply an ID, the engine uses it from the first event; otherwise, `sessionId` is `null` until the core assigns one.
+
 ## Observe semantic execution
 
 Pass `observe` to `createFxAgent()` or `createFxEngine()` to observe semantic execution on both native and Wasm backends. `hooks` is the old name of this option and still works; it is deprecated. Your host owns span topology, naming, redaction, and export. libfx doesn't load a tracing library.

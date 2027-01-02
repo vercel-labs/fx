@@ -131,4 +131,45 @@ for (const cancelAt of ["permission.request", "permission.resolve"]) {
   assert.deepEqual(deltas, chunks);
   await agent.close();
 }
+// Engine diagnostics carry the supplied sessionId from the first event, or null
+// until libfx/new assigns one when sessionId is omitted.
+for (const suppliedSessionId of ["supplied-session", undefined]) {
+  const assignedSessionId = suppliedSessionId ?? "assigned-session";
+  const events = [];
+  let handler, exit;
+  const runtime = {
+    exited: new Promise((resolve) => { exit = resolve; }),
+    setLineHandler(value) { handler = value; },
+    write(data) {
+      const message = JSON.parse(data);
+      const deliver = (value) => queueMicrotask(() => handler(value));
+      if (message.method === "initialize") deliver({ id: message.id, result: {} });
+      if (message.method === "libfx/new") deliver({ id: message.id, result: { sessionId: assignedSessionId } });
+      if (message.method === "session/prompt") deliver({ id: message.id, result: { stopReason: "end_turn" } });
+    },
+    abortHostEffects() {},
+    closeStdin() { exit(0); },
+  };
+  const agent = await createFxEngine({
+    apiKey: "session-id-fixture",
+    ...(suppliedSessionId === undefined ? {} : { sessionId: suppliedSessionId }),
+    runtimeFactory: () => runtime,
+    onEvent(event) { events.push(event); },
+  });
+  const turn = agent.prompt("ping");
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await agent.close();
+
+  const runtimeStart = events.find((event) => event.type === "runtime.start");
+  const promptSend = events.find((event) => event.type === "acp.send" && event.message?.method === "session/prompt");
+  const runtimeExit = events.find((event) => event.type === "runtime.exit");
+  assert.ok(runtimeStart && promptSend && runtimeExit, "expected startup, prompt, and exit events");
+  if (suppliedSessionId !== undefined) {
+    assert.ok(events.every((event) => event.sessionId === suppliedSessionId), "all events carry the supplied sessionId");
+  } else {
+    assert.equal(runtimeStart.sessionId, null, "startup events carry null before assignment");
+    assert.equal(promptSend.sessionId, assignedSessionId, "post-assignment events carry the assigned sessionId");
+    assert.equal(runtimeExit.sessionId, assignedSessionId, "exit event carries the assigned sessionId");
+  }
+}
 console.log("core output framing passed: fragmented UTF-8, isolation, ordering, invalid and bounded records, text as sent");
