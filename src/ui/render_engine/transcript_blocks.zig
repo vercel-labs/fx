@@ -149,6 +149,7 @@ pub const ToolDetailRecord = struct {
     /// named nothing for, and for a restored row.
     live_target: ?[]u8 = null,
     invalid_field_count: u16 = 0,
+    skill_lines: ?[2]u64 = null,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {
         // Hand-built details and restored records may predate the explicit

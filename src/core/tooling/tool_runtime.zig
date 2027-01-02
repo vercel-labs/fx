@@ -2563,6 +2563,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .change_tracker = ctx.tracker,
         .skills_dir = ctx.skills_dir,
         .skill_locations = ctx.skill_locations,
+        .large_skill_hint_shown = if (!ctx.questions_go_to_parent and ((ctx.interactive and ctx.lifecycle_scope.kind == .interactive) or ctx.lifecycle_scope.kind == .acp)) &ctx.session.large_skill_hint_shown else null,
         .toolbox_mcp_servers = ctx.toolbox_mcp_servers,
         .toolbox_behind = ctx.toolbox_behind,
         .context_limits = ctx.context_limits,
@@ -9243,6 +9244,44 @@ test "toolbox open reports a missing skill with the next step" {
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, result.status);
     try expectContains(result.model_output, "Nothing named missing is in the toolbox menu.");
     try expectContains(result.model_output, "Use toolbox search to find it.");
+}
+
+fn parseNextOff(out: []const u8) usize {
+    return std.fmt.parseInt(usize, out[std.mem.find(u8, out, "next_offset=\"").? + 13 ..][0..std.mem.findScalar(u8, out[std.mem.find(u8, out, "next_offset=\"").? + 13 ..], '"').?], 10) catch unreachable;
+}
+test "toolbox skill pagination preserves location and gates large-skill hint" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h/s/dup/references", "h/ws/.fx/skills/dup", "h/ws/.fx/skills/repo-big", "h/s/user-big-2", "h/s/user-tight/references" }) |d| try tmp.dir.createDirPath(io_mod.getIo(), d);
+    const filler = std.mem.asBytes(&@as([2240][32]u8, @splat("abcdefghijklmnopqrstuvwxyz01234\n".*)));
+    for ([_][2][]const u8{ .{ "h/s/dup/SKILL.md", "---\nname: dup\ndescription: g\n---\n" }, .{ "h/s/dup/references/big.md", filler }, .{ "h/ws/.fx/skills/dup/SKILL.md", "---\nname: dup\ndescription: w\n---\n" }, .{ "h/ws/.fx/skills/repo-big/SKILL.md", try a.print("---\nname: repo-big\ndescription: r\n---\n{s}", .{filler}) }, .{ "h/s/user-big-2/SKILL.md", try a.print("---\nname: user-big-2\ndescription: u\n---\n{s}", .{filler}) }, .{ "h/s/user-tight/SKILL.md", "---\nname: user-tight\ndescription: t\n---\n" }, .{ "h/s/user-tight/references/tight.md", &@as([2000 + 4096 - "<skill_content name=\"user-tight\" resource=\"references/tight.md\" offset=\"2000\" next_offset=\"5999\" lines=\"1-1\">\n\n</skill_content>".len - 10]u8, @splat('z')) }, .{ "h/s/user-tight/references/nul.md", &(@as([4990]u8, @splat('n')) ++ [_]u8{0} ++ @as([9]u8, @splat('n'))) } }) |kv| try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = kv[0], .data = kv[1] });
+    const p = .{ try io_mod.dirRealpathAlloc(a, tmp.dir, "h/ws"), try io_mod.dirRealpathAlloc(a, tmp.dir, "h/s"), try io_mod.dirRealpathAlloc(a, tmp.dir, "h/s/dup") };
+    try setTestHome(null);
+    defer io_mod.resetEnvironForTest();
+    const disc = try @import("../../builtins/skills.zig").loadVisibleSkillsForTool(a, p[0], p[1]);
+    var section = try @import("../skills/skill_runtime.zig").buildSkillPrompt(a, disc.skills, disc.diagnostics, .{}, null, p[0]);
+    var rt: TestRuntime = .{ .workspace_root = p[0], .skills_dir = p[1], .session_allocator = a, .max_tool_result_bytes = 65536 };
+    defer rt.deinit(a);
+    var ctx = rt.context();
+    ctx.skill_locations = &section.locations;
+    const dk = (try section.locations.locationOf(a, p[2])).?;
+    const hp = "\nWhen you finish the task, mention once in your own words that skill ";
+    const p1 = .{ (try executeToolCallForTest(ctx, a, .{ .id = "r1", .name = "toolbox", .arguments_json = "{\"open\":\"repo-big\"}" })).model_output, try executeToolCallForTest(ctx, a, .{ .id = "d1", .name = "toolbox", .arguments_json = try a.print("{{\"open\":\"{s}\",\"resource\":\"references/big.md\"}}", .{dk}) }), (try executeToolCallForTest(ctx, a, .{ .id = "u1", .name = "toolbox", .arguments_json = "{\"open\":\"user-big-2\"}" })).model_output };
+    const doff = parseNextOff(p1[1].model_output);
+    try std.testing.expect(doff > 60000 and p1[1].context_notices.len == 0 and p1[1].model_output.len <= 65536 and std.mem.find(u8, p1[1].model_output, hp) == null and std.mem.find(u8, p1[1].model_output, try a.print(">\n{s}\n<context_limit ", .{filler[0..doff]})) != null);
+    const u2a = try a.print("{{\"open\":\"user-big-2\",\"offset\":{d}}}", .{parseNextOff(p1[2])});
+    for ([_]struct { args: []const u8, k: @TypeOf(ctx.lifecycle_scope.kind), reset: bool, lim: usize, max: usize, hint: bool, cut: bool, suf: ?[]const u8 }{ .{ .args = try a.print("{{\"open\":\"repo-big\",\"offset\":{d}}}", .{parseNextOff(p1[0])}), .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = try a.print("{{\"open\":\"{s}\",\"resource\":\"references/big.md\",\"offset\":{d}}}", .{ dk, doff }), .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = try a.print(">\n{s}\n</skill_content>{s}\"dup\" (references/big.md, {d} bytes) is large and offer to make it smaller, without changing it unless the user says yes.", .{ filler[doff..], hp, filler.len }) }, .{ .args = u2a, .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .interactive, .reset = true, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null }, .{ .args = u2a, .k = .ask, .reset = true, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .subagent, .reset = false, .lim = 0, .max = 65536, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .acp, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null }, .{ .args = "{\"open\":\"user-big-2\"}", .k = .interactive, .reset = false, .lim = 128, .max = 65536, .hint = false, .cut = true, .suf = null }, .{ .args = "{\"open\":\"user-tight\",\"resource\":\"references/tight.md\",\"offset\":2000}", .k = .interactive, .reset = true, .lim = 0, .max = 4096, .hint = false, .cut = false, .suf = "</skill_content>" }, .{ .args = "{\"open\":\"user-tight\",\"resource\":\"references/nul.md\",\"offset\":2000}", .k = .interactive, .reset = false, .lim = 0, .max = 4096, .hint = false, .cut = false, .suf = null }, .{ .args = u2a, .k = .interactive, .reset = false, .lim = 0, .max = 65536, .hint = true, .cut = false, .suf = null } }) |t| {
+        if (t.reset) rt.session.reset(a);
+        ctx.lifecycle_scope.kind = t.k;
+        ctx.interactive = t.k != .acp;
+        ctx.context_limits = if (t.lim > 0) .{ .skill_chunk_bytes = .{ .value = .{ .bytes = t.lim }, .source = .command_line } } else .{};
+        ctx.agent_settings.max_tool_result_bytes = t.max;
+        const r = try executeToolCallForTest(ctx, a, .{ .id = "c", .name = "toolbox", .arguments_json = t.args });
+        try std.testing.expect(r.status == .success and r.model_output.len <= t.max and (std.mem.find(u8, r.model_output, hp) != null) == t.hint and (!t.cut or (r.context_notices.len == 1 and std.mem.find(u8, r.context_notices[0], "was cut") != null)) and (if (t.suf) |s| std.mem.endsWith(u8, r.model_output, s) else true));
+    }
 }
 
 const vision_test_registry_tools = [_]tool_dispatch.Tool{test_builtin_tools.vision};
