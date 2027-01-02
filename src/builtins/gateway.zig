@@ -14,6 +14,7 @@ const collections = @import("../core/shared/collections.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
+const mem_utils = @import("../core/shared/mem_utils.zig");
 const os_errors = @import("../core/shared/os_errors.zig");
 const gateway_client = @import("../gateway/client.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
@@ -341,6 +342,31 @@ fn buildAgentToolsJson(
     }
     try out.writer.writeByte(']');
     return out.toOwnedSlice();
+}
+
+/// Returns the first provider-executed tool name advertised by `tools`, as a
+/// static string literal (caller does not free), or `null`.
+fn expectedAgentProviderToolName(
+    alloc: Allocator,
+    vision_mode: agent_stream_provider_contract.VisionMode,
+    tools: agent_stream_provider_contract.ToolSelection,
+) !?[]const u8 {
+    if (vision_mode == .required) return null;
+    for (tools.advertised_names) |name| {
+        if (tools.advertisedFunction(name) != null) continue;
+        const tool = tools.registry.lookup(name) orelse return error.AdvertisedToolNotRegistered;
+        const write_advertisement = tool.write_provider_advertisement_fn orelse
+            return error.AdvertisedToolSchemaMissing;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer mem_utils.deinit_writer_allocating(&out);
+        try out.writer.writeByte('[');
+        try write_advertisement(alloc, &out.writer);
+        try out.writer.writeByte(']');
+        if (try gateway_client.expectedProviderToolNameFromTools(alloc, out.written())) |matched| {
+            return matched;
+        }
+    }
+    return null;
 }
 
 fn toolNameSelected(names: []const []const u8, expected: []const u8) bool {
@@ -831,6 +857,85 @@ test "required vision request contains only the registered vision schema" {
     try std.testing.expect(std.mem.find(u8, body, "\"maxOutputTokens\":128000") != null);
 }
 
+test "expectedAgentProviderToolName honors vision mode, shadows, custom writers, and backend env" {
+    const H = struct {
+        fn decode(_: tool_dispatch.DispatchContext, _: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+            return error.InvalidToolArguments;
+        }
+        fn call(_: tool_dispatch.DispatchContext, _: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+            return error.InvalidToolArguments;
+        }
+        fn readsOnly(_: tool_dispatch.ToolInput) bool {
+            return true;
+        }
+        fn writePerplexity(_: Allocator, writer: *std.Io.Writer) tool_dispatch.ProviderAdvertisementError!void {
+            try writer.writeAll("{\"type\":\"provider\",\"id\":\"gateway.perplexity_search\",\"name\":\"perplexity_search\"}");
+        }
+        fn writeMulti(_: Allocator, writer: *std.Io.Writer) tool_dispatch.ProviderAdvertisementError!void {
+            try writer.writeAll("{\"type\":\"function\",\"name\":\"noop\"},{\"type\":\"provider\",\"id\":\"gateway.parallel_search\",\"name\":\"parallel_search\"}");
+        }
+        fn writeFunc(_: Allocator, writer: *std.Io.Writer) tool_dispatch.ProviderAdvertisementError!void {
+            try writer.writeAll("{\"type\":\"function\",\"name\":\"noop\"}");
+        }
+        fn writeSelected(alloc: Allocator, writer: *std.Io.Writer) tool_dispatch.ProviderAdvertisementError!void {
+            const p = default_web_search_policy;
+            const raw = try providerToolsJson(alloc, .{
+                .backend = try selectedWebSearchBackend(),
+                .max_results = p.max_results,
+                .max_output_tokens = p.max_output_tokens,
+                .max_output_chars = p.max_output_chars,
+            });
+            defer alloc.free(raw);
+            if (raw.len < 2 or raw[0] != '[' or raw[raw.len - 1] != ']') return error.InvalidGatewayAdvertisement;
+            try writer.writeAll(raw[1 .. raw.len - 1]);
+        }
+        fn tool(name: []const u8, writer: @TypeOf((@as(tool_dispatch.Tool, undefined)).write_provider_advertisement_fn)) tool_dispatch.Tool {
+            return .{
+                .name = name,
+                .description = name,
+                .model_schema = .{ .name = name, .description = name },
+                .executor_kind = .web_search,
+                .write_provider_advertisement_fn = writer,
+                .decode = decode,
+                .call = call,
+                .reads_only_fn = readsOnly,
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const reg_tools = [_]tool_dispatch.Tool{
+        H.tool("perp", H.writePerplexity),
+        H.tool("multi", H.writeMulti),
+        H.tool("func", H.writeFunc),
+        H.tool("noschema", null),
+        H.tool("web_search", H.writeSelected),
+    };
+    const reg: tool_dispatch.Registry = .{ .tools = &reg_tools };
+    const shadow = [_]model_tool_schema.FunctionSchema{.{ .name = "perp", .description = "shadow" }};
+
+    try std.testing.expect((try expectedAgentProviderToolName(alloc, .required, .{ .registry = reg, .advertised_names = &.{"perp"} })) == null);
+    try std.testing.expect((try expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"perp"}, .advertised_functions = &shadow })) == null);
+    try std.testing.expectEqualStrings("perplexity_search", (try expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{ "func", "perp" } })).?);
+    try std.testing.expectEqualStrings("parallel_search", (try expectedAgentProviderToolName(alloc, .optional, .{ .registry = reg, .advertised_names = &.{"multi"} })).?);
+    try std.testing.expect((try expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"func"} })) == null);
+    try std.testing.expectError(error.AdvertisedToolNotRegistered, expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"missing"} }));
+    try std.testing.expectError(error.AdvertisedToolSchemaMissing, expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"noschema"} }));
+
+    const env_cases = [_]struct { pairs: []const [2][]const u8, expected: []const u8 }{
+        .{ .pairs = &.{}, .expected = "exa_search" },
+        .{ .pairs = &.{.{ web_search_backend_env, "ai_gateway_perplexity_search" }}, .expected = "perplexity_search" },
+        .{ .pairs = &.{.{ web_search_backend_env, "ai_gateway_parallel_search" }}, .expected = "parallel_search" },
+    };
+    for (env_cases) |case| {
+        const env = try raw_answer_testing.Env.install(alloc, case.pairs);
+        defer env.deinit();
+        try std.testing.expectEqualStrings(case.expected, (try expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"web_search"} })).?);
+    }
+    const disabled = try raw_answer_testing.Env.install(alloc, &.{.{ web_search_backend_env, "none" }});
+    defer disabled.deinit();
+    try std.testing.expectError(error.WebSearchDisabled, expectedAgentProviderToolName(alloc, .unavailable, .{ .registry = reg, .advertised_names = &.{"web_search"} }));
+}
+
 fn streamAgentCompletion(
     context: ?*anyopaque,
     alloc: Allocator,
@@ -855,6 +960,7 @@ fn streamAgentCompletion(
     const payload = request.prepared_request_body orelse
         try buildAgentRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
+    const expected_provider_tool_name = try expectedAgentProviderToolName(alloc, request.vision_mode, request.tools);
     var events = request.events;
     const file = if (credential_source != .host_managed) gateway_endpoint.requestFile() else null;
     const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
@@ -911,6 +1017,7 @@ fn streamAgentCompletion(
         gateway_client.streamGatewayCompletionBounded(
             alloc,
             stream_request,
+            expected_provider_tool_name,
             &events,
             agent_stream_provider_contract.EventSink.onContentChunk,
             agent_stream_provider_contract.EventSink.onToolStart,
@@ -921,6 +1028,7 @@ fn streamAgentCompletion(
         gateway_client.streamGatewayCompletion(
             alloc,
             stream_request,
+            expected_provider_tool_name,
             &events,
             agent_stream_provider_contract.EventSink.onContentChunk,
             agent_stream_provider_contract.EventSink.onToolStart,

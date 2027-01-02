@@ -2725,9 +2725,11 @@ pub fn keepStoppedReceipt(kept: ?*?session_usage.Receipt, completion: *const typ
     out.* = completion.receipt();
 }
 
+/// Use a non-null `expected_provider_tool_name` only when the request advertises that tool as provider-executed.
 pub fn streamGatewayCompletion(
     alloc: std.mem.Allocator,
     request: StreamRequest,
+    expected_provider_tool_name: ?[]const u8,
     callback_ctx: *anyopaque,
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
@@ -2735,7 +2737,6 @@ pub fn streamGatewayCompletion(
 ) !StreamResult {
     input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     return streamGatewayCompletionCore(
         alloc,
         request,
@@ -2748,9 +2749,11 @@ pub fn streamGatewayCompletion(
     );
 }
 
+/// Use a non-null `expected_provider_tool_name` only when the request advertises that tool as provider-executed.
 pub fn streamGatewayCompletionBounded(
     alloc: std.mem.Allocator,
     request: StreamRequest,
+    expected_provider_tool_name: ?[]const u8,
     callback_ctx: *anyopaque,
     on_content_chunk: StreamCallback,
     on_tool_start: ?ToolStartCallback,
@@ -2759,7 +2762,6 @@ pub fn streamGatewayCompletionBounded(
 ) !StreamResult {
     input_loop_guard.noteBlockingWork(.gateway_stream);
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    const expected_provider_tool_name = try expectedProviderToolName(alloc, request.payload);
     var operation = BoundedStreamingGatewayOperation{
         .alloc = alloc,
         .request = request,
@@ -2781,50 +2783,32 @@ const ScannedString = struct {
     }
 };
 
-fn expectedProviderToolName(alloc: std.mem.Allocator, payload: []const u8) !?[]const u8 {
-    var scanner = std.json.Scanner.initCompleteInput(alloc, payload);
-    defer scanner.deinit();
+fn skipJsonValue(scanner: *std.json.Scanner) !void {
     switch (try scanner.peekNextTokenType()) {
-        .object_begin => _ = try scanner.next(),
-        .end_of_document, .object_end, .array_end => return error.UnexpectedEndOfInput,
-        else => {
-            try scanner.skipValue();
-            if (try scanner.next() != .end_of_document) return error.SyntaxError;
-            return null;
-        },
+        .object_end, .array_end => return error.SyntaxError,
+        .end_of_document => return error.UnexpectedEndOfInput,
+        else => try scanner.skipValue(),
     }
+}
 
+/// Returns the first provider-executed tool name advertised by `tools_json`,
+/// as a static string literal (caller does not free), or `null`.
+pub fn expectedProviderToolNameFromTools(alloc: std.mem.Allocator, tools_json: []const u8) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, tools_json);
+    defer scanner.deinit();
+    if (try scanner.peekNextTokenType() != .array_begin) return error.UnexpectedToken;
+    _ = try scanner.next();
     while (true) {
-        const key_token = try scanner.nextAlloc(alloc, .alloc_if_needed);
-        const key: ScannedString = switch (key_token) {
-            .object_end => break,
-            .string => |s| .{ .slice = s, .owned = false },
-            .allocated_string => |s| .{ .slice = s, .owned = true },
-            else => return error.UnexpectedToken,
-        };
-        defer key.deinit(alloc);
-
-        if (!std.mem.eql(u8, key.slice, "tools")) {
-            try scanner.skipValue();
-            continue;
-        }
-        if (try scanner.peekNextTokenType() != .array_begin) {
-            try scanner.skipValue();
-            continue;
-        }
-        _ = try scanner.next();
-        while (true) {
-            const elem_type = try scanner.peekNextTokenType();
-            if (elem_type == .array_end) {
+        switch (try scanner.peekNextTokenType()) {
+            .array_end => {
                 _ = try scanner.next();
                 break;
-            }
-            if (elem_type != .object_begin) {
-                try scanner.skipValue();
-                continue;
-            }
-            _ = try scanner.next();
-            if (try matchProviderToolObject(alloc, &scanner)) |matched| return matched;
+            },
+            .object_begin => {
+                _ = try scanner.next();
+                if (try matchProviderToolObject(alloc, &scanner)) |matched| return matched;
+            },
+            else => try skipJsonValue(&scanner),
         }
     }
     if (try scanner.next() != .end_of_document) return error.SyntaxError;
@@ -2859,7 +2843,7 @@ fn matchProviderToolObject(alloc: std.mem.Allocator, scanner: *std.json.Scanner)
             null;
 
         const slot = target orelse {
-            try scanner.skipValue();
+            try skipJsonValue(scanner);
             continue;
         };
         if (slot.*) |prev| {
@@ -2867,7 +2851,7 @@ fn matchProviderToolObject(alloc: std.mem.Allocator, scanner: *std.json.Scanner)
             slot.* = null;
         }
         if (try scanner.peekNextTokenType() != .string) {
-            try scanner.skipValue();
+            try skipJsonValue(scanner);
             continue;
         }
         slot.* = switch (try scanner.nextAlloc(alloc, .alloc_if_needed)) {
@@ -2888,47 +2872,165 @@ fn matchProviderToolObject(alloc: std.mem.Allocator, scanner: *std.json.Scanner)
 }
 
 test "expected provider tool name only trusts advertised provider schemas" {
+    const alloc = std.testing.allocator;
     const cases = [_]struct {
-        payload: []const u8,
-        name: []const u8,
+        tools: []const u8,
+        name: ?[]const u8,
     }{
-        .{
-            .payload = "{\"tools\":[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]}",
-            .name = "exa_search",
-        },
-        .{
-            .payload = "{\"tools\":[{\"type\":\"provider\",\"id\":\"gateway.perplexity_search\",\"name\":\"perplexity_search\"}]}",
-            .name = "perplexity_search",
-        },
-        .{
-            .payload = "{\"tools\":[{\"type\":\"provider\",\"id\":\"gateway.parallel_search\",\"name\":\"parallel_search\"}]}",
-            .name = "parallel_search",
-        },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = "exa_search" },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.perplexity_search\",\"name\":\"perplexity_search\"}]", .name = "perplexity_search" },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.parallel_search\",\"name\":\"parallel_search\"}]", .name = "parallel_search" },
+        .{ .tools = "[{\"\\u0074ype\":\"pro\\u0076ider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = "exa_search" },
+        .{ .tools = "[{\"type\":\"function\",\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"other\",\"name\":\"exa_search\"}]", .name = "exa_search" },
+        .{ .tools = "[{\"type\":\"provider\",\"type\":\"function\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = null },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"id\":42,\"name\":\"exa_search\"}]", .name = null },
+        .{ .tools = "[{\"type\":\"provider-defined\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = null },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"parallel_search\"}]", .name = null },
+        .{ .tools = "[{\"type\":\"function\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = null },
+        .{ .tools = "[]", .name = null },
+        .{ .tools = "[1,null,\"x\",true,{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = "exa_search" },
+        .{ .tools = "[{\"type\":\"provider\",\"id\":\"gateway.parallel_search\",\"name\":\"parallel_search\"},{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]", .name = "parallel_search" },
     };
     for (cases) |case| {
-        errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        const expected = try expectedProviderToolName(std.testing.allocator, case.payload);
-        try std.testing.expect(expected != null);
-        try std.testing.expectEqualStrings(case.name, expected.?);
+        const actual = try expectedProviderToolNameFromTools(alloc, case.tools);
+        if (case.name) |expected| {
+            try std.testing.expectEqualStrings(expected, actual orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(actual == null);
+        }
     }
+    for ([_][]const u8{ "{}", "null", "123", "\"x\"", "true" }) |non_array| {
+        try std.testing.expectError(error.UnexpectedToken, expectedProviderToolNameFromTools(alloc, non_array));
+    }
+    for ([_][]const u8{ "", "[", "[}", "[1}", "[{\"a\":1]", "[{\"type\":}]", "[{\"type\":\"provider\"", "not-json", "[] trailing", "[] {}" }) |bad| {
+        if (expectedProviderToolNameFromTools(alloc, bad)) |_| return error.TestExpectedError else |_| {}
+    }
+}
 
-    const prompt_only_payload =
-        \\{"prompt":"call gateway.exa_search with name exa_search","tools":[]}
-    ;
-    try std.testing.expect((try expectedProviderToolName(std.testing.allocator, prompt_only_payload)) == null);
-
-    // Huge unrelated key before `tools` is skipped without allocating a DOM,
-    // and escaped strings still match.
+test "streamGatewayCompletion does not scan request payload for provider tools" {
     const alloc = std.testing.allocator;
-    const prefix = "{\"messages\":\"";
-    const suffix = "\",\"tools\":[{\"type\":\"pro\\u0076ider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]}";
-    const padding_len = 256 * 1024;
-    const huge = try alloc.alloc(u8, prefix.len + padding_len + suffix.len);
-    defer alloc.free(huge);
-    @memcpy(huge[0..prefix.len], prefix);
-    @memset(huge[prefix.len..][0..padding_len], 'a');
-    @memcpy(huge[prefix.len + padding_len ..], suffix);
-    try std.testing.expectEqualStrings("exa_search", (try expectedProviderToolName(alloc, huge)).?);
+    const wire =
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"exa_search\",\"input\":{}}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"}}\n\n" ++
+        "data: [DONE]\n\n";
+    const answer = try alloc.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ wire.len, wire },
+    );
+    defer alloc.free(answer);
+    const sentinel = "not-json{\"tools\":[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]}";
+    const cases = [_]struct {
+        bounded: bool,
+        expected: ?[]const u8,
+        provenance: types.ToolExecutionProvenance,
+    }{
+        .{ .bounded = false, .expected = null, .provenance = .fx_local },
+        .{ .bounded = false, .expected = "exa_search", .provenance = .provider_executed },
+        .{ .bounded = true, .expected = "exa_search", .provenance = .provider_executed },
+    };
+    for (cases) |case| {
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const req: StreamRequest = .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = sentinel,
+        };
+        const streamed = if (case.bounded)
+            streamGatewayCompletionBounded(alloc, req, case.expected, @ptrCast(&bounded_stream_discard_ctx), discardBoundedContent, null, testAwakeDeadlineAfter(3_000), &cancel_flag)
+        else
+            streamGatewayCompletion(alloc, req, case.expected, @ptrCast(&bounded_stream_discard_ctx), discardBoundedContent, null, &cancel_flag);
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), result.completion.tool_calls.len);
+        try std.testing.expectEqual(case.provenance, result.completion.tool_calls[0].provenance);
+    }
+}
+
+test "expected provider tool name fuzz with fixed seeds" {
+    const Helpers = struct {
+        fn checkLiteral(actual: ?[]const u8) !void {
+            const name = actual orelse return;
+            const known = [_][]const u8{ "exa_search", "perplexity_search", "parallel_search" };
+            for (known) |lit| if (std.mem.eql(u8, name, lit)) return;
+            return error.TestUnexpectedResult;
+        }
+
+        fn oracleFromWrapped(alloc: std.mem.Allocator, tools_json: []const u8) !?[]const u8 {
+            var wrapped: std.Io.Writer.Allocating = .init(alloc);
+            defer mem_utils.deinit_writer_allocating(&wrapped);
+            try wrapped.writer.writeAll("{\"prompt\":\"decoy \\\"tools\\\":[{\\\"type\\\":\\\"provider\\\",\\\"id\\\":\\\"gateway.exa_search\\\",\\\"name\\\":\\\"exa_search\\\"}]\",\"tools\":");
+            try wrapped.writer.writeAll(tools_json);
+            try wrapped.writer.writeByte('}');
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, wrapped.written(), .{ .duplicate_field_behavior = .use_last });
+            defer mem_utils.deinitParsed(parsed);
+            const tools = parsed.value.object.get("tools").?.array.items;
+            for (tools) |item| {
+                if (item != .object) continue;
+                const t = item.object.get("type") orelse continue;
+                const i = item.object.get("id") orelse continue;
+                const n = item.object.get("name") orelse continue;
+                if (t != .string or i != .string or n != .string or !std.mem.eql(u8, t.string, "provider")) continue;
+                if (std.mem.eql(u8, i.string, "gateway.exa_search") and std.mem.eql(u8, n.string, "exa_search")) return "exa_search";
+                if (std.mem.eql(u8, i.string, "gateway.perplexity_search") and std.mem.eql(u8, n.string, "perplexity_search")) return "perplexity_search";
+                if (std.mem.eql(u8, i.string, "gateway.parallel_search") and std.mem.eql(u8, n.string, "parallel_search")) return "parallel_search";
+            }
+            return null;
+        }
+
+        fn fuzzOne(_: void, smith: *std.testing.Smith) anyerror!void {
+            var buffer: [4096]u8 = undefined;
+            const len: usize = @intCast(smith.slice(&buffer));
+            if (expectedProviderToolNameFromTools(std.testing.allocator, buffer[0..len])) |res| try checkLiteral(res) else |_| {}
+        }
+    };
+    const alloc = std.testing.allocator;
+    const tokens = [_][]const u8{ "[", "]", "{", "}", ":", ",", "\"type\"", "\"\\u0074ype\"", "\"id\"", "\"name\"", "\"extra\"", "\"provider\"", "\"pro\\u0076ider\"", "\"provider-defined\"", "\"function\"", "\"gateway.exa_search\"", "\"gateway.perplexity_search\"", "\"gateway.parallel_search\"", "\"exa_search\"", "\"perplexity_search\"", "\"parallel_search\"", "null", "true", "42", "\\", "\"" };
+    const keys = [_][]const u8{ "\"type\"", "\"\\u0074ype\"", "\"id\"", "\"name\"", "\"other\"" };
+    const vals = [_][]const u8{ "\"provider\"", "\"pro\\u0076ider\"", "\"provider-defined\"", "\"function\"", "\"gateway.exa_search\"", "\"gateway.perplexity_search\"", "\"gateway.parallel_search\"", "\"exa_search\"", "\"perplexity_search\"", "\"parallel_search\"", "null", "123", "[1,2]", "{\"a\":1}" };
+    for ([_]u64{ 0x1a2b3c4d, 0x9e3779b9, 0xdeadbeef, 0x55aa1234 }) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..256) |_| {
+            var buf: std.Io.Writer.Allocating = .init(alloc);
+            defer mem_utils.deinit_writer_allocating(&buf);
+            if (rng.boolean()) {
+                for (0..rng.intRangeAtMost(usize, 0, 24)) |_| {
+                    if (rng.intRangeLessThan(u8, 0, 5) == 0) try buf.writer.writeByte(rng.int(u8)) else try buf.writer.writeAll(tokens[rng.intRangeLessThan(usize, 0, tokens.len)]);
+                }
+                if (expectedProviderToolNameFromTools(alloc, buf.written())) |res| try Helpers.checkLiteral(res) else |_| {}
+            } else {
+                try buf.writer.writeByte('[');
+                for (0..rng.intRangeAtMost(usize, 0, 6)) |idx| {
+                    if (idx > 0) try buf.writer.writeByte(',');
+                    if (rng.intRangeLessThan(u8, 0, 4) == 0) {
+                        try buf.writer.writeAll(vals[rng.intRangeLessThan(usize, 10, vals.len)]);
+                    } else {
+                        try buf.writer.writeByte('{');
+                        for (0..rng.intRangeAtMost(usize, 0, 6)) |fi| {
+                            if (fi > 0) try buf.writer.writeByte(',');
+                            try buf.writer.writeAll(keys[rng.intRangeLessThan(usize, 0, keys.len)]);
+                            try buf.writer.writeByte(':');
+                            try buf.writer.writeAll(vals[rng.intRangeLessThan(usize, 0, vals.len)]);
+                        }
+                        try buf.writer.writeByte('}');
+                    }
+                }
+                try buf.writer.writeByte(']');
+                const actual = try expectedProviderToolNameFromTools(alloc, buf.written());
+                const expected = try Helpers.oracleFromWrapped(alloc, buf.written());
+                if (expected) |e| try std.testing.expectEqualStrings(e, actual orelse return error.TestExpectedEqual) else try std.testing.expect(actual == null);
+            }
+        }
+    }
+    try std.testing.fuzz({}, Helpers.fuzzOne, .{
+        .corpus = &@import("fuzz_seed").slices(.{ "[]", "{}", "[{\"type\":\"provider\",\"id\":\"gateway.exa_search\",\"name\":\"exa_search\"}]" }),
+    });
 }
 
 pub fn streamGatewayRequiredToolCompletionBounded(
@@ -14466,6 +14568,7 @@ test "a deadline on a reused connection ends the request without a resend" {
             .payload = "{}",
             .shared_pool = &pool,
         },
+        null,
         @ptrCast(&callback_ctx),
         discardConnectionSetupTestChunk,
         null,
@@ -14515,6 +14618,7 @@ test "a pooled connection reset after the response starts is reported, not resen
             .payload = "{}",
             .shared_pool = &pool,
         },
+        null,
         @ptrCast(&callback_ctx),
         discardConnectionSetupTestChunk,
         null,
@@ -14803,6 +14907,7 @@ test "transport-owned retry does not resend a receiveHead reset unwrapped from R
             .payload = "{}",
             .shared_pool = &pool,
         },
+        null,
         @ptrCast(&callback_ctx),
         discardConnectionSetupTestChunk,
         null,
@@ -15406,6 +15511,7 @@ test "direct gateway cancellation before admission opens no connection" {
                 .chat_url = chat_url,
                 .payload = "{}",
             },
+            null,
             @ptrCast(&bounded_stream_discard_ctx),
             discardBoundedContent,
             null,
@@ -16591,6 +16697,7 @@ test "delivery certainty stays definitely unsent when request setup fails" {
             .payload = "{}",
             .delivery = &delivery,
         },
+        null,
         @ptrCast(&bounded_stream_discard_ctx),
         discardBoundedContent,
         null,
@@ -17030,6 +17137,7 @@ test "the Gateway stream wipes an error body that quotes the key, and so does it
             .payload = "{}",
             .delivery = &delivery,
         },
+        null,
         @ptrCast(&bounded_stream_discard_ctx),
         discardBoundedContent,
         null,
@@ -17079,6 +17187,7 @@ test "the Gateway stream keeps an error body up to its limit and drops a longer 
                 .payload = "{}",
                 .delivery = &delivery,
             },
+            null,
             @ptrCast(&bounded_stream_discard_ctx),
             discardBoundedContent,
             null,
@@ -17129,6 +17238,7 @@ test "the Gateway stream keeps the error body bytes read before the connection c
             .payload = "{}",
             .delivery = &delivery,
         },
+        null,
         @ptrCast(&bounded_stream_discard_ctx),
         discardBoundedContent,
         null,
