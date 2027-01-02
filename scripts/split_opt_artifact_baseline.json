@@ -102,7 +102,7 @@
     ],
     "large_function_threshold_bytes": 32768,
     "large_functions": {
-      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 142428,
+      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 142776,
       "main.App.loopCollectFacts": 45180
     },
     "large_stack_frame_threshold_bytes": 65536,
@@ -111,7 +111,7 @@
       "acp.server.run": 65552,
       "acp.server.serve": 198832,
       "acp.server.takeQueuedReportContinuations": 110272,
-      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 313536,
+      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 313584,
       "core.app.app_callbacks.Bindings(main.App).workerBridgeCommandOutputComplete": 201376,
       "core.app.app_session_runtime.Runtime(main.App).rebuildChildView": 94224,
       "core.app.app_worker_runtime.Runtime(main.App).drainEvents": 102336,
@@ -151,7 +151,7 @@
       "gateway.google_gemini.streamPrepared": 297888,
       "gateway.openai_codex.streamPrepared": 292992,
       "gateway.xai_grok.streamPrepared": 293024,
-      "main.runInteractiveToExit": 316640,
+      "main.runInteractiveToExit": 316784,
       "tools.filesystem.grep_files.searchGrepRoot": 67392,
       "tools.filesystem.grep_files.streamGroupContext": 65840,
       "ui.ask_presentation.Runtime.initConfigured": 89024,
