@@ -1313,16 +1313,31 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Returns the saved permission rules that apply to `agent`. The caller
+        /// frees the returned state with `deinit(app.alloc)`.
+        noinline fn snapshotEffectivePermissionState(app: *App, agent: *AppAgent, mode: types.PermissionMode) !session_permission_state.State {
+            if (comptime agents.hasAgentField(App, "child_run")) if (agent.child_run) |*run| {
+                var snap = try run.authority_resolver.resolveForUser(app.alloc, run.child_id, mode);
+                defer snap.deinit(app.alloc);
+                const state = snap.permission_state;
+                snap.permission_state = .{};
+                return state;
+            };
+            if (comptime agents.hasAgentField(App, "role")) if (agent.role == .subagent) return error.PermissionStateUnavailable;
+            return agent.session.snapshotPermissionState(app.alloc);
+        }
+
         fn reminderPolicyDenialReason(app: *App, agent: *AppAgent, start_args_json: ?[]const u8) ?[]const u8 {
             if (comptime !@hasField(App, "permission_engine")) return null;
-            if (app_permission_runtime.Runtime(App).modeOf(app, agent) == .yolo) return null;
+            const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
+            if (mode == .yolo) return null;
             if (permissions.rulesHideTool(app.permission_engine.rules, "monitor")) {
                 return "permission rule now denies this monitor";
             }
             if (start_args_json) |args_json| {
                 if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
                     // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` S1).
-                    var state = agent.session.snapshotPermissionState(app.alloc) catch
+                    var state = snapshotEffectivePermissionState(app, agent, mode) catch
                         return "could not check saved permission rules";
                     defer state.deinit(app.alloc);
                     if (state.rules.items.len > 0) {
@@ -1347,7 +1362,8 @@ pub fn Runtime(comptime App: type) type {
             if (reminderPolicyDenialReason(app, agent, null)) |reason| return reason;
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
-                if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
+                const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
+                if (mode != .yolo) {
                     var check_arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer check_arena_state.deinit();
                     const check_arena = check_arena_state.allocator();
@@ -1389,7 +1405,7 @@ pub fn Runtime(comptime App: type) type {
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
                         // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).
-                        var state = agent.session.snapshotPermissionState(app.alloc) catch
+                        var state = snapshotEffectivePermissionState(app, agent, mode) catch
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);
                         if (state.rules.items.len > 0) {
@@ -2197,5 +2213,387 @@ test "permission identity: seeded fuzz of schedulePolicyDenialReason parity" {
         const want = permissions.ruleDecisionForPermissionPattern(rules, "bash", cmd, .none) == .deny;
         const got = Rt.schedulePolicyDenialReason(&app, &app.main_agent, cmd, &cfg);
         try std.testing.expectEqual(want, got != null);
+    }
+}
+
+const FakeAuthoritySnapshot = struct {
+    permission_state: session_permission_state.State = .{},
+    marker: []u8,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.permission_state.deinit(alloc);
+        alloc.free(self.marker);
+        self.* = undefined;
+    }
+};
+
+const FakeAuthorityResolver = struct {
+    state: session_permission_state.State = .{},
+    failure: ?anyerror = null,
+    mode: types.PermissionMode = .ask,
+    mutex: ?*std.Io.Mutex = null,
+    calls: usize = 0,
+    locked_seen: bool = false,
+    last_child_id: []const u8 = "",
+    last_mode: ?types.PermissionMode = null,
+
+    pub fn currentMode(self: *@This(), _: std.mem.Allocator, _: []const u8) !types.PermissionMode {
+        return self.mode;
+    }
+
+    pub fn resolveForUser(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        child_id: []const u8,
+        mode: types.PermissionMode,
+    ) !FakeAuthoritySnapshot {
+        if (self.mutex) |mutex| {
+            if (!mutex.tryLock()) {
+                self.locked_seen = true;
+            } else {
+                mutex.unlock(io_mod.getIo());
+            }
+        }
+        self.calls += 1;
+        self.last_child_id = child_id;
+        self.last_mode = mode;
+        if (self.failure) |err| return err;
+        const marker = try alloc.dupe(u8, child_id);
+        errdefer alloc.free(marker);
+        const state = try session_permission_state.dupe(alloc, self.state);
+        return .{ .permission_state = state, .marker = marker };
+    }
+};
+
+const FakeAuthorityChildRun = struct {
+    child_id: []const u8 = "child-1",
+    authority_resolver: *FakeAuthorityResolver,
+};
+
+const SubagentAuthorityTestAgent = struct {
+    role: agents.Role = .instance,
+    root_instance: ?*@This() = null,
+    permission_mode: ?types.PermissionMode = .ask,
+    session_grants: std.ArrayList(types.PermissionGrant) = .empty,
+    child_run: ?FakeAuthorityChildRun = null,
+    session: RecheckTestSession = .{},
+};
+
+const SubagentAuthorityTestApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    main_agent: SubagentAuthorityTestAgent = .{},
+    screen_owner: ?*SubagentAuthorityTestAgent = null,
+    permission_engine: permissions.PermissionEngine = .{},
+    permission_state: app_permission_runtime.State = .{},
+};
+
+fn testSubagentScheduleConfig(alloc: std.mem.Allocator) !monitor.StoredRunConfig {
+    return monitor.StoredRunConfig.cloneFrom(alloc, .{
+        .cwd = "/tmp",
+        .environment = .{ .clean = "/bin/sh" },
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .{
+                .command = "echo ok",
+                .resolved_cwd = "/tmp",
+                .target_os = .linux,
+                .environment = .{ .clean = "/bin/sh" },
+                .monitor_kind = .scheduled,
+                .monitor_every = "5m",
+            },
+            .source = .interactive_once,
+        } },
+    });
+}
+
+fn testSubagentCheckReason(
+    app: *SubagentAuthorityTestApp,
+    agent: *SubagentAuthorityTestAgent,
+    is_schedule: bool,
+    reminder_args: []const u8,
+    run_cfg: *const monitor.StoredRunConfig,
+) ?[]const u8 {
+    const Rt = Runtime(SubagentAuthorityTestApp);
+    return if (is_schedule)
+        Rt.schedulePolicyDenialReason(app, agent, "echo ok", run_cfg)
+    else
+        Rt.reminderPolicyDenialReason(app, agent, reminder_args);
+}
+
+fn testExpectOptionalString(expected: ?[]const u8, actual: ?[]const u8) !void {
+    if (expected) |want| {
+        const got = actual orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(want, got);
+    } else {
+        try std.testing.expectEqual(@as(?[]const u8, null), actual);
+    }
+}
+
+test "monitor policy recheck uses resolved subagent authority for saved denies" {
+    const alloc = std.testing.allocator;
+    const deny_msg = "permission rule now denies this monitor";
+    const err_msg = "could not check saved permission rules";
+    const reminder_args = "{\"action\":\"start\",\"prompt\":\"check the build\"}";
+
+    var run_cfg = try testSubagentScheduleConfig(alloc);
+    defer run_cfg.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rem_key = try tool_admission.monitorReminderStateKey(arena, "", reminder_args);
+    const sched_key = try tool_admission.commandStateKeyForContext(arena, .{
+        .command = "echo ok",
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = .{ .clean = "/bin/sh" },
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    });
+
+    for ([_]bool{ false, true }) |is_schedule| {
+        const key = if (is_schedule) sched_key else rem_key;
+        var deny_state = try savedRuleState(alloc, key, .deny);
+        defer deny_state.deinit(alloc);
+        var allow_state = try savedRuleState(alloc, key, .allow);
+        defer allow_state.deinit(alloc);
+
+        // Root instance reads its own session snapshot: empty/allow -> null, deny -> deny_msg, error -> err_msg.
+        {
+            var app: SubagentAuthorityTestApp = .{};
+            try testExpectOptionalString(null, testSubagentCheckReason(&app, &app.main_agent, is_schedule, reminder_args, &run_cfg));
+            app.main_agent.session.state = allow_state;
+            try testExpectOptionalString(null, testSubagentCheckReason(&app, &app.main_agent, is_schedule, reminder_args, &run_cfg));
+            app.main_agent.session.state = deny_state;
+            try testExpectOptionalString(deny_msg, testSubagentCheckReason(&app, &app.main_agent, is_schedule, reminder_args, &run_cfg));
+            app.main_agent.session.failure = error.InvalidPermissionState;
+            try testExpectOptionalString(err_msg, testSubagentCheckReason(&app, &app.main_agent, is_schedule, reminder_args, &run_cfg));
+        }
+
+        // Subagent with child_run resolves parent/root deny even when its own session is empty or unreadable.
+        for ([_]?anyerror{ null, error.InvalidPermissionState }) |session_failure| {
+            var app: SubagentAuthorityTestApp = .{};
+            var resolver: FakeAuthorityResolver = .{
+                .state = deny_state,
+                .mode = .auto,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = null,
+                .child_run = .{ .child_id = "child-7", .authority_resolver = &resolver },
+                .session = .{ .failure = session_failure },
+            };
+            try testExpectOptionalString(deny_msg, testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg));
+            try std.testing.expectEqual(@as(usize, 1), resolver.calls);
+            try std.testing.expectEqualStrings("child-7", resolver.last_child_id);
+            try std.testing.expectEqual(@as(?types.PermissionMode, .auto), resolver.last_mode);
+            try std.testing.expect(!resolver.locked_seen);
+        }
+
+        // Subagent with child_run resolving allow only is permitted without blocking spuriously.
+        {
+            var app: SubagentAuthorityTestApp = .{};
+            var resolver: FakeAuthorityResolver = .{
+                .state = allow_state,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = .ask,
+                .child_run = .{ .authority_resolver = &resolver },
+            };
+            try testExpectOptionalString(null, testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg));
+            try std.testing.expectEqual(@as(usize, 1), resolver.calls);
+            try std.testing.expect(!resolver.locked_seen);
+        }
+
+        // Subagent in yolo mode (own or inherited via resolver) skips saved-deny recheck and stays allowed.
+        for ([_]?types.PermissionMode{ .yolo, null }) |own_mode| {
+            var app: SubagentAuthorityTestApp = .{};
+            var resolver: FakeAuthorityResolver = .{
+                .state = deny_state,
+                .mode = .yolo,
+                .failure = error.HostAuthorityUnavailable,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = own_mode,
+                .child_run = .{ .authority_resolver = &resolver },
+            };
+            try testExpectOptionalString(null, testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg));
+            try std.testing.expectEqual(@as(usize, 0), resolver.calls);
+        }
+    }
+}
+
+test "monitor policy recheck fails closed for subagent without child_run or on resolver error" {
+    const alloc = std.testing.allocator;
+    const err_msg = "could not check saved permission rules";
+    const reminder_args = "{\"action\":\"start\",\"prompt\":\"check the build\"}";
+
+    var run_cfg = try testSubagentScheduleConfig(alloc);
+    defer run_cfg.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rem_key = try tool_admission.monitorReminderStateKey(arena, "", reminder_args);
+    const sched_key = try tool_admission.commandStateKeyForContext(arena, .{
+        .command = "echo ok",
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = .{ .clean = "/bin/sh" },
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    });
+
+    for ([_]bool{ false, true }) |is_schedule| {
+        // Missing child_run fails closed even when the subagent's own session is empty.
+        {
+            var app: SubagentAuthorityTestApp = .{};
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = .ask,
+                .child_run = null,
+            };
+            try testExpectOptionalString(err_msg, testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg));
+        }
+
+        // Resolver failure fails closed without leaking or falling back to own session.
+        for ([_]anyerror{ error.HostAuthorityUnavailable, error.ChildNotAttached, error.StoreUnavailable }) |failure| {
+            var app: SubagentAuthorityTestApp = .{};
+            var resolver: FakeAuthorityResolver = .{
+                .failure = failure,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = .ask,
+                .child_run = .{ .authority_resolver = &resolver },
+            };
+            try testExpectOptionalString(err_msg, testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg));
+            try std.testing.expectEqual(@as(usize, 1), resolver.calls);
+            try std.testing.expect(!resolver.locked_seen);
+        }
+
+        // Any allocation failure while resolving subagent authority fails closed with zero leaks.
+        var allow_state = try savedRuleState(alloc, if (is_schedule) sched_key else rem_key, .allow);
+        defer allow_state.deinit(alloc);
+        var fail_index: usize = 0;
+        while (true) : (fail_index += 1) {
+            var failing: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = fail_index };
+            var app: SubagentAuthorityTestApp = .{ .alloc = failing.allocator() };
+            var resolver: FakeAuthorityResolver = .{
+                .state = allow_state,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var sub: SubagentAuthorityTestAgent = .{
+                .role = .subagent,
+                .root_instance = &app.main_agent,
+                .permission_mode = .ask,
+                .child_run = .{ .authority_resolver = &resolver },
+            };
+            const reason = testSubagentCheckReason(&app, &sub, is_schedule, reminder_args, &run_cfg);
+            if (!failing.induced) {
+                try testExpectOptionalString(null, reason);
+                break;
+            }
+            if (is_schedule) {
+                try std.testing.expect(std.mem.startsWith(u8, reason orelse "", "could not check"));
+            } else {
+                try testExpectOptionalString(err_msg, reason);
+            }
+        }
+        try std.testing.expect(fail_index > 0);
+    }
+}
+
+test "monitor policy recheck subagent authority fuzz across four seeds" {
+    const alloc = std.testing.allocator;
+    const deny_msg = "permission rule now denies this monitor";
+    const err_msg = "could not check saved permission rules";
+    const reminder_args = "{\"action\":\"start\",\"prompt\":\"check the build\"}";
+
+    var run_cfg = try testSubagentScheduleConfig(alloc);
+    defer run_cfg.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rem_key = try tool_admission.monitorReminderStateKey(arena, "", reminder_args);
+    const sched_key = try tool_admission.commandStateKeyForContext(arena, .{
+        .command = "echo ok",
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = .{ .clean = "/bin/sh" },
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    });
+
+    var rem_deny = try savedRuleState(alloc, rem_key, .deny);
+    defer rem_deny.deinit(alloc);
+    var rem_allow = try savedRuleState(alloc, rem_key, .allow);
+    defer rem_allow.deinit(alloc);
+    var sched_deny = try savedRuleState(alloc, sched_key, .deny);
+    defer sched_deny.deinit(alloc);
+    var sched_allow = try savedRuleState(alloc, sched_key, .allow);
+    defer sched_allow.deinit(alloc);
+
+    const seeds = [_]u64{ 0x1b4e_92a1, 0x5c83_d7f4, 0x9a20_e613, 0xd4f7_185b };
+    for (seeds) |seed| {
+        var prng: std.Random.DefaultPrng = .init(seed);
+        const rng = prng.random();
+        for (0..128) |_| {
+            const is_subagent = rng.boolean();
+            const has_child_run = rng.boolean();
+            const resolver_fails = rng.boolean();
+            const has_deny = rng.boolean();
+            const is_schedule = rng.boolean();
+            const include_allow = rng.boolean();
+
+            const active_state: session_permission_state.State = if (has_deny)
+                (if (is_schedule) sched_deny else rem_deny)
+            else if (include_allow)
+                (if (is_schedule) sched_allow else rem_allow)
+            else
+                .{};
+
+            var app: SubagentAuthorityTestApp = .{};
+            var resolver: FakeAuthorityResolver = .{
+                .state = active_state,
+                .failure = if (resolver_fails) error.HostAuthorityUnavailable else null,
+                .mode = if (rng.boolean()) .ask else .auto,
+                .mutex = &app.permission_state.authority_mutex,
+            };
+            var agent: SubagentAuthorityTestAgent = .{
+                .role = if (is_subagent) .subagent else .instance,
+                .root_instance = if (is_subagent) &app.main_agent else null,
+                .permission_mode = if (is_subagent and rng.boolean()) null else .ask,
+                .child_run = if (is_subagent and has_child_run) .{ .authority_resolver = &resolver } else null,
+                .session = if (is_subagent)
+                    .{ .failure = if (rng.boolean()) error.InvalidPermissionState else null }
+                else
+                    .{ .state = active_state, .failure = if (resolver_fails) error.InvalidPermissionState else null },
+            };
+
+            const expected: ?[]const u8 = if (is_subagent) blk: {
+                if (!has_child_run or resolver_fails) break :blk err_msg;
+                break :blk if (has_deny) deny_msg else null;
+            } else blk: {
+                if (resolver_fails) break :blk err_msg;
+                break :blk if (has_deny) deny_msg else null;
+            };
+
+            const actual = testSubagentCheckReason(&app, &agent, is_schedule, reminder_args, &run_cfg);
+            try testExpectOptionalString(expected, actual);
+            try std.testing.expectEqual(@as(usize, if (is_subagent and has_child_run) 1 else 0), resolver.calls);
+            try std.testing.expect(!resolver.locked_seen);
+        }
     }
 }
