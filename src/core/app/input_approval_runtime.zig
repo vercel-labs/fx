@@ -41,10 +41,11 @@ pub fn ApprovalRuntime(comptime App: type) type {
         }
 
         /// A letter on an approval that takes none: the person types a message
-        /// and has not seen the question.
+        /// and has not seen the question. A letter in its open note is meant
+        /// for it, so a yes counts again.
         pub fn noteTypedOver(app: *App, agent: *AppAgent) void {
             if (comptime !@hasField(App, "typed_over_ms")) return;
-            if (!agent.approval_prompt.isAmending()) app.typed_over_ms = io_mod.awakeMilliTimestamp();
+            app.typed_over_ms = if (agent.approval_prompt.isAmending()) -App.typing_rest_ms else io_mod.awakeMilliTimestamp();
         }
 
         fn handlePermissionActionWithLimit(
@@ -54,7 +55,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
             max_len: ?usize,
         ) !edit_contract.ByteResult {
             const shown_choice = agent.approval_prompt.decision.choice_index;
-            if (action == .insert_ascii or action == .backspace) noteTypedOver(app, agent);
+            if (action == .insert_ascii or (action == .backspace and !agent.approval_prompt.isAmending())) noteTypedOver(app, agent);
             const event = try applyDecisionAction(app, agent, action, max_len);
             switch (event) {
                 .none => return .ignored,
@@ -94,7 +95,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     const asker: ?u64 = if (comptime @hasField(App, "last_answer")) @as(*AppAgent, @alignCast(@fieldParentPtr("worker", app.approvalWorker(agent)))).screen_id else null;
                     const other_asker = if (comptime @hasField(App, "last_answer")) app.last_answer.asker != null and app.last_answer.asker != asker and now_ms - app.last_answer.ms <= 300 else false;
                     const typed_over = if (comptime @hasField(App, "typed_over_ms")) now_ms - app.typed_over_ms < App.typing_rest_ms else false;
-                    if (typed_over) noteTypedOver(app, agent);
+                    if (comptime @hasField(App, "typed_over_ms")) app.typed_over_ms = if (typed_over) now_ms else app.typed_over_ms;
                     if (decision != .deny and (other_asker or typed_over or (action == .submit and agent.approval_prompt.rule_management == null and agent.approval_prompt.isTrailingEnterAfterDigit(request_id, now_ms)))) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
                         traceBlockedAnswer(request_id, decision, if (typed_over) "person_typing" else if (other_asker) "another_agent_just_answered" else "trailing_enter_after_digit");
@@ -730,6 +731,20 @@ test "a yes within 300 ms of an answer never goes to another agent's question (3
             try std.testing.expectEqual(rested, app.shell.render_requests.hasReason(.modal));
             try std.testing.expectEqual(rested, app.typed_over_ms == held_ms);
             try std.testing.expectEqual(@as(usize, 0), asker.worker.answers);
+            app.typed_over_ms = io_mod.awakeMilliTimestamp();
+            // Tab may have been part of the message, so the yes of an empty
+            // note waits too. A letter in the note is meant for the question.
+            for ([_]approval_decision.Action{ .tab, .backspace }) |edit| _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, edit, 1024);
+            try std.testing.expect(app.main_agent.approval_prompt.isAmending());
+            for ([_]bool{ false, false, true }) |written| {
+                if (written) _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .{ .insert_ascii = 'n' }, 1024);
+                app.shell.render_requests = .{};
+                _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .submit, 1024);
+                try std.testing.expectEqual(written, app.shell.render_requests.hasReason(.modal));
+                try std.testing.expectEqual(@as(usize, 0), asker.worker.answers);
+            }
+            app.main_agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+            _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{ .id = 1, .label = "shell ls" });
             app.typed_over_ms = io_mod.awakeMilliTimestamp();
             _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .{ .number = 2 }, 1024);
             try std.testing.expectEqual(@as(usize, 1), asker.worker.answers);

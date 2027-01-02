@@ -2968,6 +2968,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (approvalOwnsCurrentSurface(app, agent)) {
                 if (byte >= 0x80) {
+                    approval_rt.noteTypedOver(app, agent);
                     if (agent.approval_prompt.isAmending()) {
                         try handleTextByte(app, agent, .approval_amendment, byte, max_input_len);
                     } else {
@@ -2975,7 +2976,6 @@ pub fn Runtime(comptime App: type) type {
                             &app.input_runtime.text_scalar,
                             "approval_decision_active",
                         );
-                        approval_rt.noteTypedOver(app, agent);
                     }
                     return true;
                 }
