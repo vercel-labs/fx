@@ -72,6 +72,7 @@
   { "file": "tui-agent.test.ts", "weight": 1 },
   { "file": "tui-auth-source-selection.test.ts", "weight": 740 },
   { "file": "tui-cache-warming-stop.test.ts", "weight": 145 },
+  { "file": "tui-combining-overflow.test.ts", "weight": 25 },
   { "file": "tui-command-permissions.test.ts", "weight": 142 },
   { "file": "tui-compaction-activity.test.ts", "weight": 102 },
   { "file": "tui-composer-edit-contracts.test.ts", "weight": 122 },
