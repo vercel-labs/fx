@@ -13,24 +13,30 @@ import type { Story } from "../run";
 const write = (path: string) => ({ path, content: "ok\n" });
 
 /// Goes to the agent `down` rows below main in the agent list, or back to main.
-async function goTo(fx: Fx, down: number, from = 0) {
+/// `nth` counts the switches of the story.
+async function goTo(fx: Fx, down: number, from = 0, nth = 1) {
   await fx.press("C-x");
   await fx.shows("enter switch", 10);
   for (let n = from; n !== down; n += n < down ? 1 : -1) await fx.press(n < down ? "Down" : "Up");
   await fx.press("Enter");
-  await fx.box.waitFor("! tmux capture-pane -p -t fx | grep -q 'enter switch'", 10);
+  await fx.until("trace.agent_switched", nth, 10);
 }
 
+/// The agents of `giveTasks` ask once this file is there.
+const BACK = "/box/run/back-on-main";
+
 /// The person types each agent's task on its own screen and goes back to main.
-/// Each asks there first, and then main's screen gets the question.
+/// Only then do they ask, so the Enter that goes back meets no question.
 async function giveTasks(fx: Fx, agents: number) {
   await fx.until("trace.child_finished", agents, 30);
   for (let n = 1; n <= agents; n += 1) {
-    await goTo(fx, n, n - 1);
-    await fx.type("Write the files.");
-    await fx.until("trace.approval_requested", n, 30);
+    await goTo(fx, n, n - 1, n);
+    await fx.type("Write a file.");
+    await fx.shows("Working", 10);
   }
-  await goTo(fx, 0, agents);
+  await goTo(fx, 0, agents, agents + 1);
+  await fx.shows("MAIN WAITS", 10);
+  await fx.box.run(`touch ${BACK}`);
 }
 
 export default [{
@@ -63,7 +69,7 @@ export default [{
     fx.model.callsBatch(["one", "two"].map((agent) => ({ tool: "subagent", input: { request: { action: "message", agent, message: "Wait for the person." } } })));
     for (let n = 0; n < 6; n += 1) fx.model.says("MAIN WAITS");
     for (let n = 0; n < 2; n += 1) fx.model.subagentSays("READY");
-    for (const name of ["a", "b"]) fx.model.subagentCalls("write_file", write(`${name}.txt`));
+    for (const name of ["a", "b"]) fx.model.subagentCalls("write_file", write(`${name}.txt`), BACK);
     for (let n = 0; n < 2; n += 1) fx.model.subagentSays("CHILD DONE");
     await fx.open();
     await fx.type("Start both.");
