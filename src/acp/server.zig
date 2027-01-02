@@ -293,6 +293,11 @@ pub const ActiveSessionState = struct {
     /// context `usage_update` reports; 0 until a completion reports both.
     /// `usize` keeps it atomic on wasm32.
     context_used: std.atomic.Value(usize) = .init(0),
+    /// Next unused compaction number for live `compaction_update` ids during
+    /// this session open; paired with `compaction_nonce` so live ids never
+    /// collide across `session/resume` or reconnects.
+    next_compaction_id: usize = 1,
+    compaction_nonce: ?acp_types.CompactionNonceBuffer = null,
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
     mode: []const u8,
@@ -350,6 +355,15 @@ pub const ActiveSessionState = struct {
     /// The missing image names the last open reported, eligible to stage past
     /// `max_staged_images` up to `max_open_staged_images`. Owned by `state.alloc`.
     staging_needed: std.array_hash_map.Auto(session_codec.ImageName, void) = .empty,
+
+    pub fn compactionNonce(self: *ActiveSessionState) *const acp_types.CompactionNonceBuffer {
+        if (self.compaction_nonce == null) {
+            var nonce: acp_types.CompactionNonceBuffer = undefined;
+            acp_types.generateCompactionNonce(&nonce);
+            self.compaction_nonce = nonce;
+        }
+        return &self.compaction_nonce.?;
+    }
 
     pub fn retainGrant(self: *ActiveSessionState, alloc: Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         for (self.session_grants) |*grant| {
@@ -427,6 +441,8 @@ pub const ServerState = struct {
     client_config_option_updates: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
+    /// The client takes ACP v1 compaction updates (`session.compaction`).
+    client_compaction: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     workspace_root: []u8 = &.{},
     /// The folder `fx acp` started in, as `initialize` found it. A session's
@@ -4331,6 +4347,8 @@ const InitializeRequest = struct {
     client_terminal_auth: bool = false,
     /// The client shows ACP v1 Session Notices (`session.notices`).
     client_notices: bool = false,
+    /// The client takes ACP v1 compaction updates (`session.compaction`).
+    client_compaction: bool = false,
     client_config_option_updates: bool = false,
     client_elicitation: elicitation.Capabilities = .{},
     host_tools: host_tool_runtime.Runtime = .{},
@@ -4369,11 +4387,17 @@ fn parseInitializeRequest(
         return request;
     if (capabilities != .object) return request;
     if (capabilities.object.get("session")) |session| {
-        // ACP v1 advertises notices with an object, `{}`. Omitted, null,
-        // and any value v1 doesn't define, such as `false`, all mean no.
-        if (session == .object) if (session.object.get("notices")) |notices| {
-            request.client_notices = notices == .object;
-        };
+        // ACP v1 advertises notices and compaction with an object, `{}`.
+        // Omitted, null, and any value v1 doesn't define, such as `false`,
+        // all mean no.
+        if (session == .object) {
+            if (session.object.get("notices")) |notices| {
+                request.client_notices = notices == .object;
+            }
+            if (session.object.get("compaction")) |compaction| {
+                request.client_compaction = compaction == .object;
+            }
+        }
     }
     if (capabilities.object.get("auth")) |auth| {
         if (auth == .object) if (auth.object.get("terminal")) |value| {
@@ -5394,6 +5418,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
     state.terminal_ui = request.terminal_ui;
     state.client_notices = request.client_notices;
+    state.client_compaction = request.client_compaction;
     state.client_config_option_updates = request.client_config_option_updates;
     state.client_elicitation = request.client_elicitation;
     state.host_tools.deinit();
@@ -9709,6 +9734,32 @@ test "ACP initialize reads session.notices as advertised only for an object" {
         defer alloc.free(params);
         const request = try parseInitializeRequest(alloc, params, false);
         std.testing.expectEqual(case.advertised, request.client_notices) catch |err| {
+            std.debug.print("capabilities: {s}\n", .{case.capabilities});
+            return err;
+        };
+    }
+}
+
+test "ACP initialize reads session.compaction as advertised only for an object" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { capabilities: []const u8, advertised: bool }{
+        .{ .capabilities = "{\"session\":{\"compaction\":{}}}", .advertised = true },
+        .{ .capabilities = "{\"session\":{\"compaction\":{\"_meta\":{}}}}", .advertised = true },
+        .{ .capabilities = "{\"session\":{\"compaction\":{},\"notices\":{}}}", .advertised = true },
+        .{ .capabilities = "{}", .advertised = false },
+        .{ .capabilities = "{\"session\":null}", .advertised = false },
+        .{ .capabilities = "{\"session\":{}}", .advertised = false },
+        .{ .capabilities = "{\"session\":{\"compaction\":null}}", .advertised = false },
+        .{ .capabilities = "{\"session\":{\"compaction\":false}}", .advertised = false },
+        .{ .capabilities = "{\"session\":{\"compaction\":true}}", .advertised = false },
+        .{ .capabilities = "{\"session\":{\"compaction\":\"yes\"}}", .advertised = false },
+        .{ .capabilities = "{\"session\":{\"compaction\":[]}}", .advertised = false },
+    };
+    for (cases) |case| {
+        const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{s}}}", .{case.capabilities});
+        defer alloc.free(params);
+        const request = try parseInitializeRequest(alloc, params, false);
+        std.testing.expectEqual(case.advertised, request.client_compaction) catch |err| {
             std.debug.print("capabilities: {s}\n", .{case.capabilities});
             return err;
         };
