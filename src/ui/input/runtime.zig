@@ -792,6 +792,7 @@ pub const Runtime = struct {
     /// True while the footer shows the orphan control-string recovery hint on a
     /// decision or auth surface so bytes are never dropped silently (RULES D9).
     orphan_discard_hint_shown: bool = false,
+    orphan_discard_hint_text: []const u8 = "",
     /// True once the currently visible decision/auth surface has committed its
     /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
     decision_cpr_fence_committed: bool = false,

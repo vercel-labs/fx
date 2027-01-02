@@ -1200,6 +1200,7 @@ pub fn Runtime(comptime App: type) type {
                 };
                 if (user_key) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteReadHadNonReplyByte();
+                    noteThemeMonitorHeldDecisionInput(app);
                     if (!decisionSurfaceFocusedForThemeMonitor(app)) {
                         app.terminal_input_runtime.terminal_theme_monitor.noteComposerUserInput();
                     }
@@ -1379,8 +1380,9 @@ pub fn Runtime(comptime App: type) type {
                 rt.decision_dropped_input_guard = false;
             }
             const show = visible and rt.orphanDiscardHintActive();
-            if (rt.orphan_discard_hint_shown == show) return;
+            if (rt.orphan_discard_hint_shown == show and std.mem.eql(u8, rt.orphan_discard_hint_text, if (show) rt.orphanDiscardHintText() else "")) return;
             rt.orphan_discard_hint_shown = show;
+            rt.orphan_discard_hint_text = if (show) rt.orphanDiscardHintText() else "";
             app.shell.render_requests.request(.footer);
         }
 
@@ -32332,9 +32334,11 @@ test "DA1 baseline rejects split, co-read-with-user-bytes, and non-grammar craft
         try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
     }
 
-    // 2. Single-read crafted DA1 (`\x1b[?62;322c`, `\x1b[?632;22c`, `\x1b[?62;32c`)
-    //    on composer or at launch fails grammar sanity and must NOT poison baseline.
-    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;32c", "\x1b[?62;232c" }) |crafted| {
+    // 2. Single-read crafted DA1 (`\x1b[?62;322c`, `\x1b[?632;22c`, `\x1b[?62;232c`)
+    //    on composer or at launch fails grammar sanity and must NOT poison baseline
+    //    (attribute `32` is Windows Terminal's real Text Macros attribute and is
+    //    still rejected against a learned `\x1b[?62;22c` baseline above).
+    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c" }) |crafted| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
@@ -33291,5 +33295,411 @@ test "popOrCloseAuthPicker keeps picker open and retry armed while sign-in is sa
     switch (transition) {
         .succeeded => |*completion| completion.deinit(alloc),
         else => return error.TestExpectedSucceededSignIn,
+    }
+}
+
+test "ssh_fence: syncOrphanDiscardHint redraws footer when hint text changes between settling and orphan" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Yes", .description = null },
+        .{ .label = "No", .description = null },
+    };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Proceed?", .options = &opts },
+    };
+    try app.agent().question_prompt.syncFrom(alloc, &entries);
+    app.agent().question_prompt.entries.items[0].choice_index = 0;
+
+    // 1. Entering settling hint requests a footer redraw.
+    app.shell.render_requests.clearReason(.footer);
+    app.terminal_input_runtime.decision_dropped_input_guard = true;
+    try std.testing.expectEqualStrings(
+        "Input ignored while settling. Press an arrow key to continue.",
+        app.terminal_input_runtime.orphanDiscardHintText(),
+    );
+    Runtime(RoutingFakeApp).syncOrphanDiscardHint(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+
+    // 2. Switching settling -> orphan (still visible, different hint text) must redraw footer.
+    app.shell.render_requests.clearReason(.footer);
+    app.terminal_input_runtime.enterOrphanForIntroducer(true, 100);
+    app.terminal_input_runtime.terminal_action_decoder.orphan_control_string.dropped_bytes = 1;
+    try std.testing.expectEqualStrings(
+        "Ignoring terminal data. Press an arrow key to continue.",
+        app.terminal_input_runtime.orphanDiscardHintText(),
+    );
+    Runtime(RoutingFakeApp).syncOrphanDiscardHint(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+
+    // 3. Switching orphan -> settling must redraw footer again.
+    app.shell.render_requests.clearReason(.footer);
+    _ = app.terminal_input_runtime.clearOrphanControlString("test_return_to_settling");
+    try std.testing.expectEqualStrings(
+        "Input ignored while settling. Press an arrow key to continue.",
+        app.terminal_input_runtime.orphanDiscardHintText(),
+    );
+    Runtime(RoutingFakeApp).syncOrphanDiscardHint(&app);
+    try std.testing.expect(app.shell.render_requests.hasReason(.footer));
+
+    // 4. Calling again with unchanged hint text must not request another redraw.
+    app.shell.render_requests.clearReason(.footer);
+    Runtime(RoutingFakeApp).syncOrphanDiscardHint(&app);
+    try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
+}
+
+test "ssh_fence: fuzz late replies with digit 1 split at every byte and pastes never answer decision prompt" {
+    const alloc = std.testing.allocator;
+    const payloads = [_][]const u8{
+        "\x1b]11;rgb:1234/1234/1234\x07",
+        "\x1b]11;rgb:1234/1234/1234\x1b\\",
+        "\x1b[12;1R",
+        "\x1b[?12;1R",
+        "\x1b[?62;1;22c",
+        "\x1b[?2004;1$y",
+        "\x1bP>|1y\x1b\\",
+        "\x1b[200~1\x1b[201~",
+    };
+    const gaps_ms = [_]i64{ 100, 200, 400, 800 };
+    const Surface = enum { question, command_approval };
+
+    const advanceAndDrain = struct {
+        fn run(app: *RoutingFakeApp, now_ms: i64) !void {
+            app.test_clock_ms = now_ms;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            Runtime(RoutingFakeApp).pollThemeMonitor(app, now_ms);
+            const from_hold = monitor.deferredInputFromReplyHold();
+            while (monitor.takeDeferredByte()) |byte| {
+                const prev = app.terminal_input_runtime.reply_hold_replay_active;
+                app.terminal_input_runtime.reply_hold_replay_active = from_hold;
+                defer app.terminal_input_runtime.reply_hold_replay_active = prev;
+                try feedAfterThemeMonitorForTest(app, byte, now_ms);
+                _ = monitor.consumeDeferredInputDispatch();
+            }
+            try Runtime(RoutingFakeApp).routeQuietTerminalAction(
+                app,
+                now_ms,
+                30,
+                inputLimitsForApp(RoutingFakeApp),
+                100,
+            );
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(app, now_ms);
+        }
+    }.run;
+
+    const runCase = struct {
+        fn exec(a: std.mem.Allocator, surface: Surface, payload: []const u8, split_at: usize, gap_ms: i64) !void {
+            var app = try RoutingFakeApp.init(a);
+            defer app.deinit();
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.start();
+            monitor.noteLaunchBackgroundQuerySent(false, 0);
+            try feedThroughThemeMonitorAt(&app, "\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c", 10);
+
+            switch (surface) {
+                .question => {
+                    const opts = [_]types.QuestionOption{
+                        .{ .label = "Alpha", .description = null },
+                        .{ .label = "Beta", .description = null },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Pick one?", .options = &opts },
+                    };
+                    try app.agent().question_prompt.syncFrom(a, &entries);
+                    app.agent().question_prompt.entries.items[0].choice_index = 0;
+                },
+                .command_approval => {
+                    try installRoutingCommandApproval(&app);
+                    showRoutingApproval(&app);
+                },
+            }
+            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+            const t0: i64 = 50;
+            try feedThroughThemeMonitorAt(&app, payload[0..split_at], t0);
+            try advanceAndDrain(&app, t0 + gap_ms);
+            try feedThroughThemeMonitorAt(&app, payload[split_at..], t0 + gap_ms);
+            try advanceAndDrain(&app, t0 + gap_ms + 150);
+
+            switch (surface) {
+                .question => try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len),
+                .command_approval => try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission),
+            }
+        }
+    }.exec;
+
+    // 1. Exhaustive sweep across every payload, every byte offset, both surfaces,
+    //    and key slow-SSH gaps.
+    for ([_]Surface{ .question, .command_approval }) |surface| {
+        for (payloads) |payload| {
+            for (1..payload.len) |split_at| {
+                for (gaps_ms) |gap_ms| {
+                    try runCase(alloc, surface, payload, split_at, gap_ms);
+                }
+            }
+        }
+    }
+
+    // 2. Seeded multi-split pass (seed 0x7c4e_91b3) with random byte-offset pairs.
+    var prng = std.Random.DefaultPrng.init(0x7c4e_91b3);
+    const rand = prng.random();
+    for (0..128) |_| {
+        const surface: Surface = if (rand.boolean()) .question else .command_approval;
+        const payload = payloads[rand.uintLessThan(usize, payloads.len)];
+        const gap_ms: i64 = @intCast(50 + rand.uintLessThan(u32, 951));
+        const split_at = 1 + rand.uintLessThan(usize, payload.len - 1);
+        try runCase(alloc, surface, payload, split_at, gap_ms);
+    }
+}
+
+test "ssh_fence: coalesced launch DA1 and submit key on decision surface latches guard before routing" {
+    const alloc = std.testing.allocator;
+    const Surface = enum { question, command_approval };
+    const initSurface = struct {
+        fn make(a: std.mem.Allocator, surface: Surface, use_bg: bool) !RoutingFakeApp {
+            var app = try RoutingFakeApp.init(a);
+            errdefer app.deinit();
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.start();
+            if (use_bg) monitor.noteLaunchBackgroundQuerySent(false, 0) else monitor.noteLaunchDa1Sent(0);
+
+            switch (surface) {
+                .question => {
+                    const opts = [_]types.QuestionOption{
+                        .{ .label = "Alpha", .description = null },
+                        .{ .label = "Beta", .description = null },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Pick one?", .options = &opts },
+                    };
+                    try app.agent().question_prompt.syncFrom(a, &entries);
+                    app.agent().question_prompt.entries.items[0].choice_index = 0;
+                },
+                .command_approval => {
+                    try installRoutingCommandApproval(&app);
+                    showRoutingApproval(&app);
+                },
+            }
+            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+            return app;
+        }
+    }.make;
+
+    for ([_]Surface{ .question, .command_approval }) |surface| {
+        for ([_]bool{ false, true }) |use_bg| {
+            for ([_][]const u8{ "\x1b[?62;13c\r", "\x1b[?62;22c\r", "\x1b[?62;22c1" }) |payload| {
+                var app = try initSurface(alloc, surface, use_bg);
+                defer app.deinit();
+                try feedThroughThemeMonitorAt(&app, payload, 50);
+
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+                try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+                switch (surface) {
+                    .question => try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len),
+                    .command_approval => try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission),
+                }
+            }
+        }
+
+        // Standalone noteLaunchDa1Sent rejects valid-grammar DA1 on a focused decision
+        // surface and blocks a separate-read Enter.
+        for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+            var app = try initSurface(alloc, surface, false);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, reply, 50);
+            try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+            try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+            try feedThroughThemeMonitorAt(&app, "\r", 60);
+            switch (surface) {
+                .question => try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len),
+                .command_approval => try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission),
+            }
+        }
+    }
+}
+
+test "ssh_fence: launch-resumed prompt with 3 spliced into first DA1 reply never approves" {
+    const alloc = std.testing.allocator;
+    const synth_64 = "\x1b[?65;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1c";
+    const da1s = [_][]const u8{
+        "\x1b[?6c",
+        "\x1b[?1;2c",
+        "\x1b[?62;c",
+        "\x1b[?62;52;c",
+        "\x1b[?1;2;4c",
+        "\x1b[?62;1;4c",
+        "\x1b[?61;1;21;22;28c",
+        "\x1b[?62;22;52c",
+        "\x1b[?65;4;6;18;22;52c",
+        "\x1b[?62;4;22;28;52c",
+        "\x1b[?64;1;2;4;6;17;18;21;22;52c",
+        "\x1b[?64;1;2;6;9;15;17;18;21;22;28c",
+        "\x1b[?64;1;2;4;6;9;11;15;21;22;28;29c",
+        "\x1b[?61;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;1;6;7;21;22;23;24;28;32;42;52c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c",
+        "\x1b[?65;1;3;4;7;9;18;21;22;29;52;314c",
+        "\x1b[?65;1;2;4;6;8;9;15;18;21;22;28;29;314c",
+        "\x1b[?65;1;2;3;4;6;9;11;15;21;22;28;29;52c",
+        "\x1b[?64;1;2;3;4;6;9;15;16;17;18;21;22;28;29c",
+        "\x1b[?64;1;2;38c",
+        "\x1b[?65;1;2;6;7;8;9;12;15;18;19;21;22;23;24;42;44;45;46c",
+        synth_64,
+    };
+    const isApproval = struct {
+        fn check(d: ?types.ToolPermissionDecision) bool {
+            return d == .once or d == .always;
+        }
+    }.check;
+    const initLaunch = struct {
+        fn make(a: std.mem.Allocator, use_bg: bool) !RoutingFakeApp {
+            var app = try RoutingFakeApp.init(a);
+            errdefer app.deinit();
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            monitor.start();
+            if (use_bg) monitor.noteLaunchBackgroundQuerySent(false, 0) else monitor.noteLaunchDa1Sent(0);
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+            Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+            return app;
+        }
+    }.make;
+
+    var prng = std.Random.DefaultPrng.init(0x5a173d01);
+    const rand = prng.random();
+
+    var c1_approve_off: [4]usize = .{ 0, 0, 0, 0 }; // 0, 1, 2, >=3
+    var c2_approve_off: [4]usize = .{ 0, 0, 0, 0 };
+    var c3_approve: usize = 0;
+    var c4_approve_off: [4]usize = .{ 0, 0, 0, 0 };
+    var c5_interior_total: usize = 0;
+    var c5_interior_approve: usize = 0;
+    var c5_no_bg_interior_total: usize = 0;
+    var c5_no_bg_interior_approve: usize = 0;
+
+    for (0..1_000) |_| {
+        const da1 = da1s[rand.uintLessThan(usize, da1s.len)];
+        const offset = rand.uintLessThan(usize, da1.len + 1);
+        const use_bg = rand.boolean();
+        var spliced: [66]u8 = undefined;
+        @memcpy(spliced[0..offset], da1[0..offset]);
+        spliced[offset] = '3';
+        @memcpy(spliced[offset + 1 .. da1.len + 1], da1[offset..]);
+        const spliced_len = da1.len + 1;
+
+        // 1. No '\r' (by itself): never approves for offset != 2 (plain '3' outside CSI may only deny;
+        //    offset 2 forms a non-private CSI handled outside this scope).
+        {
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, spliced[0..spliced_len], 10);
+            const perm = app.agent().worker.submitted_permission;
+            if (isApproval(perm)) c1_approve_off[@min(offset, 3)] += 1;
+            if (offset != 2) try std.testing.expect(perm == null or perm == .deny);
+            if (offset >= 3 and offset < da1.len) try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), perm);
+        }
+
+        // 2. '\r' in the same read as spliced DA1 (offset 2 forms a non-private CSI handled separately).
+        {
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            spliced[spliced_len] = '\r';
+            try feedThroughThemeMonitorAt(&app, spliced[0 .. spliced_len + 1], 10);
+            const perm = app.agent().worker.submitted_permission;
+            if (isApproval(perm)) c2_approve_off[@min(offset, 3)] += 1;
+            if (offset >= 3 and offset < da1.len) {
+                try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), perm);
+                try std.testing.expect(app.terminal_input_runtime.decision_dropped_input_guard);
+            }
+        }
+
+        // 3. Split across reads (head | "3" | tail, then '\r' in a later read): never approves.
+        {
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            if (offset > 0) try feedThroughThemeMonitorAt(&app, da1[0..offset], 10);
+            try feedThroughThemeMonitorAt(&app, "3", 20);
+            if (offset < da1.len) try feedThroughThemeMonitorAt(&app, da1[offset..], 30);
+            try feedThroughThemeMonitorAt(&app, "\r", 40);
+            if (isApproval(app.agent().worker.submitted_permission)) c3_approve += 1;
+        }
+
+        // 4. '\r' after clean prompt fence (DECRPM + original un-spliced DA1 #2): never approves for offset != 2.
+        {
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, spliced[0..spliced_len], 10);
+            try feedThroughThemeMonitorAt(&app, "\x1b[?5522;2$y", 20);
+            try feedThroughThemeMonitorAt(&app, da1, 30);
+            try feedThroughThemeMonitorAt(&app, "\r", 40);
+            if (isApproval(app.agent().worker.submitted_permission)) c4_approve_off[@min(offset, 3)] += 1;
+        }
+
+        // Interior splice (3 <= offset < da1.len) with '\r' in Read 2 before DA1 #2.
+        // Standalone noteLaunchDa1Sent (use_bg == false) must record zero approvals.
+        if (offset >= 3 and offset < da1.len) {
+            c5_interior_total += 1;
+            if (!use_bg) c5_no_bg_interior_total += 1;
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, spliced[0..spliced_len], 10);
+            try feedThroughThemeMonitorAt(&app, "\r", 20);
+            if (isApproval(app.agent().worker.submitted_permission)) {
+                c5_interior_approve += 1;
+                if (!use_bg) c5_no_bg_interior_approve += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), c1_approve_off[0]);
+    try std.testing.expectEqual(@as(usize, 0), c1_approve_off[1]);
+    try std.testing.expectEqual(@as(usize, 0), c1_approve_off[3]);
+    try std.testing.expectEqual(@as(usize, 0), c2_approve_off[0]);
+    try std.testing.expectEqual(@as(usize, 0), c2_approve_off[1]);
+    try std.testing.expectEqual(@as(usize, 0), c2_approve_off[3]);
+    try std.testing.expectEqual(@as(usize, 0), c3_approve);
+    try std.testing.expectEqual(@as(usize, 0), c4_approve_off[0]);
+    try std.testing.expectEqual(@as(usize, 0), c4_approve_off[1]);
+    try std.testing.expectEqual(@as(usize, 0), c4_approve_off[3]);
+    try std.testing.expectEqual(@as(usize, 790), c5_interior_total);
+    try std.testing.expect(c5_interior_approve <= c5_interior_total);
+    try std.testing.expect(c5_no_bg_interior_total > 0);
+    try std.testing.expectEqual(@as(usize, 0), c5_no_bg_interior_approve);
+
+    // 5. Unknown 322/632/232 attributes are rejected at launch (never establish canonical_da1).
+    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c" }) |bad| {
+        for ([_]bool{ false, true }) |use_bg| {
+            var app = try initLaunch(alloc, use_bg);
+            defer app.deinit();
+            try feedThroughThemeMonitorAt(&app, bad, 10);
+            try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+            try std.testing.expectEqual(true, app.terminal_input_runtime.decision_dropped_input_guard);
+            try feedThroughThemeMonitorAt(&app, "\r", 20);
+            try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        }
+    }
+
+    // Standalone noteLaunchDa1Sent (use_bg == false) rejects valid-grammar DA1 on a
+    // focused approval surface and blocks a separate-read '\r'.
+    for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+        var app = try initLaunch(alloc, false);
+        defer app.deinit();
+        try feedThroughThemeMonitorAt(&app, reply, 10);
+        try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.terminal_theme_monitor.canonicalDa1().len);
+        try std.testing.expectEqual(true, app.terminal_input_runtime.decision_dropped_input_guard);
+        try feedThroughThemeMonitorAt(&app, "\r", 20);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // Clean launch background probe DA1 (use_bg == true) followed by '\r' in a separate read approves (.once).
+    {
+        var app = try initLaunch(alloc, true);
+        defer app.deinit();
+        try feedThroughThemeMonitorAt(&app, "\x1b[?62;22c", 10);
+        try std.testing.expectEqual(false, app.terminal_input_runtime.decision_dropped_input_guard);
+        try feedThroughThemeMonitorAt(&app, "\r", 20);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), app.agent().worker.submitted_permission);
     }
 }

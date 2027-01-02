@@ -177,6 +177,7 @@ pub const Monitor = struct {
     /// color-scheme query (`RULES.md` A4).
     expected_da1_deadline_ms: i64 = 0,
     expected_da1_cap_ms: i64 = 0,
+    expected_report_deadline_ms: i64 = 0,
     /// Bounded tail-discard window after a confirmed OSC 11 reply hits its 15 s
     /// hard cap so trailing payload/ST bytes (`0000\x1b\\`) are absorbed
     /// without blocking non-OSC11 user keys (`z`, arrows, etc.).
@@ -251,17 +252,17 @@ pub const Monitor = struct {
     da1_sent: u64 = 0,
     da1_received: u64 = 0,
     /// Session's canonical DA1 reply learned from a single-read, whole-read,
-    /// grammar-valid DA1 reply (e.g. `\x1b[?62;22c` at launch). Once learned,
-    /// it is never overwritten for the session. On a focused decision/auth
-    /// surface, any DA1 that spans a read boundary/gap OR deviates from this
-    /// baseline (or arrives before a baseline is known) latches the sticky
-    /// guard (`RULES.md` D9, RULES S1).
-    canonical_da1: [32]u8 = undefined,
+    /// grammar-valid DA1 reply up to `max_candidate_bytes` (e.g. `\x1b[?62;22c` at
+    /// launch). Once learned, it is never overwritten for the session. On a
+    /// focused decision/auth surface, any DA1 that spans a read boundary/gap OR
+    /// deviates from this baseline (or arrives before a baseline is known)
+    /// latches the sticky guard (`RULES.md` D9, RULES S1).
+    canonical_da1: [max_candidate_bytes]u8 = undefined,
     canonical_da1_len: u8 = 0,
     /// Candidate baseline captured within the current read delivery; promoted
     /// to `canonical_da1` at `noteDeliveryEnd()` only if the entire read
     /// contained zero forwarded (non-reply/user) bytes.
-    pending_canonical_da1: [32]u8 = undefined,
+    pending_canonical_da1: [max_candidate_bytes]u8 = undefined,
     pending_canonical_da1_len: u8 = 0,
     read_had_forwarded_byte: bool = false,
     da1_trusted_pending_on_decision: bool = false,
@@ -411,6 +412,7 @@ pub const Monitor = struct {
         if (!self.rearm.due(now_ms)) return false;
         if (self.theme_dirty or self.query_state != .idle) return false;
         self.rearm.schedule(now_ms);
+        self.expected_report_deadline_ms = io_mod.addMillis(now_ms, background_response_timeout_ms);
         return true;
     }
 
@@ -491,6 +493,13 @@ pub const Monitor = struct {
             .deadline_ms = deadline_ms,
             .from_launch_probe = true,
         } };
+    }
+
+    /// Records that interactive startup sent a standalone launch DA1 query
+    /// (for example when a pinned theme skips the OSC 11 background probe).
+    pub fn noteLaunchDa1Sent(self: *Monitor, now_ms: i64) void {
+        self.noteDa1Sent();
+        if (self.enabled) self.armExpectedDa1(now_ms);
     }
 
     fn armExpectedOsc11AndDa1(self: *Monitor, now_ms: i64) void {
@@ -1365,6 +1374,7 @@ pub const Monitor = struct {
                     const matches_baseline = valid_grammar and (matches_committed or matches_pending);
                     if (self.candidate_held_across_gap or !matches_baseline) {
                         self.osc11_filter_sticky_drop = true;
+                        self.pending_canonical_da1_len = 0;
                     }
                 }
                 self.clearCandidate();
@@ -1424,6 +1434,9 @@ pub const Monitor = struct {
             },
             .invalid => {},
         }
+        // Hold a single `$` intermediate byte in a private CSI (e.g. non-5522
+        // DECRPM `CSI ? 2004 ; 1 $ y`) so its final byte reaches `forwardCandidate`.
+        if (byte == '$' and candidate.len >= 4 and theme_protocol.classifyPrimaryDeviceAttributes(candidate[0 .. candidate.len - 1]) == .pending) return .pending;
 
         // While enabled, own complete parseable OSC 11 replies. Retain only
         // samples bracketed by response fences; discard every other reply.
@@ -1801,6 +1814,7 @@ pub const Monitor = struct {
     /// nothing: not an update that waits, not a query in flight, and not the
     /// mode that waits for it (`tests/tla/theme/TerminalColors.tla` NoOwnEcho).
     fn queueRefresh(self: *Monitor, light: bool) void {
+        self.expected_report_deadline_ms = 0;
         self.saw_color_scheme_report = true;
         if (self.reportIsOwnEcho()) {
             debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
@@ -1961,13 +1975,8 @@ pub const Monitor = struct {
                 return @min(cap_ms, io_mod.addMillis(now_ms, background_response_timeout_ms));
             }
         }
-        if (self.query_state == .awaiting_report) {
-            if (std.mem.startsWith(u8, dark_response, candidate) or
-                std.mem.startsWith(u8, light_response, candidate))
-            {
-                return self.query_state.awaiting_report;
-            }
-        }
+        const report_deadline = if (self.query_state == .awaiting_report) @max(self.query_state.awaiting_report, self.expected_report_deadline_ms) else self.expected_report_deadline_ms;
+        if (report_deadline != 0 and report_deadline > now_ms and (std.mem.startsWith(u8, dark_response, candidate) or std.mem.startsWith(u8, light_response, candidate))) return report_deadline;
         return null;
     }
 
@@ -2033,7 +2042,7 @@ pub const Monitor = struct {
         if (self.candidate_len >= 4 and !is_expected_private_cpr) {
             const prefix = self.candidate[0 .. self.candidate_len - 1];
             if (std.mem.startsWith(u8, prefix, "\x1b[?")) {
-                self.abandoned_private_csi = true;
+                if (self.candidate_held_across_gap or (std.mem.findScalar(u8, "RnutmMIO", self.candidate[self.candidate_len - 1]) == null and !(self.candidate[self.candidate_len - 1] == 'y' and prefix[prefix.len - 1] == '$'))) self.abandoned_private_csi = true;
             } else if (std.mem.startsWith(u8, prefix, "\x1b]")) {
                 self.abandoned_saw_esc = false;
                 self.noteAbandonedControlString(prefix);
@@ -2118,9 +2127,9 @@ fn isOsc11BodyByte(byte: u8) bool {
 
 /// Validates that a DA1 reply (`\x1b[?Ps;...c`) has a known VT/xterm
 /// conformance class (`1, 4, 6, 7, 12, 60..65`) and only known DEC/xterm
-/// attribute codes (`0..29, 42, 44, 45, 46, 52`) so corrupted replies that
-/// absorbed user digits (e.g. `32`, `232`, `322`, `632`) can never poison
-/// the session DA1 baseline (`RULES.md` D9, RULES S1).
+/// attribute codes (`0..29, 32, 38, 42, 44, 45, 46, 52, 314`) so corrupted
+/// replies that absorbed user digits (e.g. `232`, `322`, `632`) can never
+/// poison the session DA1 baseline (`RULES.md` D9, RULES S1).
 fn isValidCanonicalDa1(candidate: []const u8) bool {
     if (candidate.len < 5 or !std.mem.startsWith(u8, candidate, "\x1b[?") or candidate[candidate.len - 1] != 'c') {
         return false;
@@ -2144,7 +2153,7 @@ fn isValidCanonicalDa1(candidate: []const u8) bool {
             if (!valid_class) return false;
         } else {
             const valid_attr = switch (val) {
-                0...29, 42, 44, 45, 46, 52 => true,
+                0...29, 32, 38, 42, 44, 45, 46, 52, 314 => true,
                 else => false,
             };
             if (!valid_attr) return false;
@@ -4225,14 +4234,15 @@ test "expected DECXCPR forward preserves provenance for unsolicited, split, and 
         try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
     }
 
-    // 2. Unsolicited tagged DECXCPR stays untrusted and abandoned.
+    // 2. Unsolicited tagged DECXCPR stays untrusted without latching abandoned_private_csi.
     {
         var monitor = Monitor{};
         monitor.start();
         monitor.expectPrivateCursorReply(false);
         const fwd = feedAll(&monitor, "\x1b[?3;1R", 10).?;
         try std.testing.expectEqual(@as(u8, 6), fwd.replay_prefix_len);
-        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+        // Single-read private CSI ends in recognized final byte `R`, so not abandoned (theme_monitor.zig:189-193).
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
     }
 
     // 3. Non-tagged private CSI stays untrusted even while expecting DECXCPR.
@@ -4242,7 +4252,8 @@ test "expected DECXCPR forward preserves provenance for unsolicited, split, and 
         monitor.expectPrivateCursorReply(true);
         const fwd = feedAll(&monitor, seq, 10).?;
         try std.testing.expectEqual(@as(u8, @intCast(seq.len - 1)), fwd.replay_prefix_len);
-        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+        // Single-read private CSI ends in a recognized final byte, so not abandoned (theme_monitor.zig:189-193).
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
     }
 
     // 4. Split expected DECXCPR (< 75 ms) keeps replay_prefix_len across the gap but does not set abandoned.
@@ -4282,5 +4293,651 @@ test "expected DECXCPR forward preserves provenance for unsolicited, split, and 
         monitor.poll(400 + response_idle_timeout_ms);
         monitor.clearCursorProbeAbandonedPrivateCsi();
         try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+}
+
+test "ssh_fence: completed late private CSI does not latch abandoned_private_csi" {
+    const feedSlice = struct {
+        fn run(monitor: *Monitor, bytes: []const u8, now_ms: i64, focused: bool) void {
+            for (bytes) |byte| {
+                _ = monitor.feedWithSurface(byte, now_ms, focused);
+            }
+            monitor.noteDeliveryEnd();
+        }
+    }.run;
+
+    // Intact single-read private CSIs with recognized reply final bytes arriving
+    // with private_cursor_reply_expected = false must not latch abandoned_private_csi.
+    for ([_][]const u8{
+        "\x1b[?16;1R",
+        "\x1b[?16;1;1R",
+        "\x1b[?0u",
+        "\x1b[?2004;1$y",
+        "\x1b[?997;31n",
+    }) |seq| {
+        for ([_]bool{ false, true }) |focused| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.expectPrivateCursorReply(false);
+            feedSlice(&monitor, seq, 100, focused);
+            try std.testing.expect(!monitor.abandoned_private_csi);
+        }
+    }
+
+    // Single-read private CSIs with unrecognized final bytes (or `y` without `$`)
+    // and cross-gap completions must latch abandoned_private_csi.
+    for ([_][]const u8{ "\x1b[?62;s", "\x1b[?2004;1y" }) |seq| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, seq, 100, false);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+    for ([_]u8{ 's', 'R' }) |final_byte| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, "\x1b[?62;", 100, false);
+        feedSlice(&monitor, &.{final_byte}, 110, false);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+
+    // Truncated / non-final private CSIs must still latch abandoned_private_csi.
+    for ([_][]const u8{
+        "\x1b[?16;1\r",
+        "\x1b[?16;1 ",
+    }) |seq| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, seq, 100, false);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+
+    // A private CSI prefix that times out without its final byte must also latch.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, "\x1b[?16;1", 100, false);
+        monitor.poll(200);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+
+    // A non-5522 DECRPM with `$` followed by a non-final byte, duplicate `$`, or timeout must latch.
+    for ([_][]const u8{ "\x1b[?2004;1$1", "\x1b[?2004;1$$" }) |seq| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, seq, 100, false);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        feedSlice(&monitor, "\x1b[?2004;1$", 100, false);
+        monitor.poll(200);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+}
+
+test "ssh_fence: noteLaunchDa1Sent learns baseline only on composer, never on decision surface" {
+    const feedRead = struct {
+        fn run(monitor: *Monitor, bytes: []const u8, now_ms: i64, focused: bool) void {
+            for (bytes) |byte| {
+                switch (monitor.feedWithSurface(byte, now_ms, focused)) {
+                    .forward => monitor.noteReadHadNonReplyByte(),
+                    else => {},
+                }
+            }
+            monitor.noteDeliveryEnd();
+        }
+    }.run;
+
+    // (a1) Composer DA1 within 1_000 ms learns baseline and advances da1_received.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        try std.testing.expect(monitor.hasOutstandingDa1(150));
+        feedRead(&monitor, "\x1b[?62;22c", 150, false);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
+        try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
+        feedRead(&monitor, "\x1b[?62;4c", 250, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
+    }
+
+    // (a2) Composer DA1 after 1_000 ms still learns baseline cleanly.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteLaunchDa1Sent(base_ms);
+        const late_ms = base_ms + 5_000;
+        try std.testing.expect(!monitor.hasOutstandingDa1(late_ms));
+        feedRead(&monitor, "\x1b[?62;22c", late_ms, false);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+        try std.testing.expectEqualStrings("\x1b[?62;22c", monitor.canonicalDa1());
+        try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
+    }
+
+    // (a3) Disabled monitor records da1_sent without arming expected DA1 deadlines.
+    {
+        var monitor = Monitor{};
+        monitor.noteLaunchDa1Sent(100);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+        try std.testing.expectEqual(@as(i64, 0), monitor.expected_da1_deadline_ms);
+        try std.testing.expect(!monitor.hasOutstandingDa1(150));
+    }
+
+    // (b) Decision-surface DA1 after noteLaunchDa1Sent does not establish canonical_da1
+    //     and latches sticky drop, even within 1_000 ms and for valid grammar.
+    for ([_][]const u8{ "\x1b[?62;22c", "\x1b[?62;13c" }) |reply| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, reply, 200, true);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+    }
+
+    // (c1) Decision-surface DA1 after composer input latches sticky drop.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        monitor.noteComposerUserInput();
+        feedRead(&monitor, "\x1b[?62;22c", 200, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c2) Decision-surface DA1 past 1_000 ms latches sticky drop.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, "\x1b[?62;22c", 1_100, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c3) Decision-surface DA1 split across reads latches sticky drop.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, "\x1b[?62;", 150, true);
+        feedRead(&monitor, "22c", 160, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c4) Decision-surface DA1 followed by a user byte in the same read latches sticky drop.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, "\x1b[?62;22c\r", 150, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c5) Decision-surface DA1 with unknown attribute/class latches sticky drop.
+    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c", "\x1b[?62;999c" }) |bad| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(100);
+        feedRead(&monitor, bad, 150, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c6) noteReplyStreamProgress does not allow a decision-surface DA1 to learn baseline.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        monitor.noteReplyStreamProgress(900);
+        monitor.poll(1_100);
+        try std.testing.expect(monitor.expected_da1_deadline_ms > 1_100);
+        feedRead(&monitor, "\x1b[?62;22c", 1_100, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c7) Later armExpectedDa1 / takeQueryRequest does not allow a decision-surface DA1 to learn baseline.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        monitor.poll(1_100);
+        monitor.theme_dirty = true;
+        try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(60_000).?);
+        monitor.armExpectedDa1(60_000);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+        try std.testing.expect(!monitor.saw_composer_input);
+        feedRead(&monitor, "\x1b[?62;22c", 60_050, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+
+    // (c8) Conflicting twin DA1s in one read on a decision surface clear pending baseline
+    //      and latch sticky drop for both standalone and launch-background probes.
+    for ([_]bool{ false, true }) |use_bg| {
+        var monitor = Monitor{};
+        monitor.start();
+        if (use_bg) monitor.noteLaunchBackgroundQuerySent(false, 0) else monitor.noteLaunchDa1Sent(0);
+        feedRead(&monitor, "\x1b[?62;22c\x1b[?62;4c", 50, true);
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqual(@as(usize, 0), monitor.canonicalDa1().len);
+    }
+}
+
+test "ssh_fence: unanswered DA1 past deadline still preserves bare ESC [ abandonment" {
+    // 1. With da1_received < da1_sent past expected_da1_deadline_ms (!hasOutstandingDa1),
+    //    bare ESC [ timing out at 75 ms still records abandonment.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteDa1Sent();
+        const stale_ms = base_ms + 5_000;
+        try std.testing.expect(monitor.da1_received < monitor.da1_sent);
+        try std.testing.expect(!monitor.hasOutstandingDa1(stale_ms));
+        try std.testing.expect(!monitor.hasOutstandingDa1(stale_ms + 100));
+
+        try std.testing.expect(monitor.feed(0x1b, stale_ms) == .pending);
+        try std.testing.expect(monitor.feed('[', stale_ms) == .pending);
+        monitor.poll(stale_ms + 100);
+        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 2. With da1_received < da1_sent past expected_da1_deadline_ms, bare ESC [
+    //    interrupted by 0x1b (forwardCandidateRetainingEscape) still records abandonment.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteDa1Sent();
+        const stale_ms = base_ms + 5_000;
+        try std.testing.expect(monitor.da1_received < monitor.da1_sent);
+        try std.testing.expect(!monitor.hasOutstandingDa1(stale_ms));
+
+        try std.testing.expect(monitor.feed(0x1b, stale_ms) == .pending);
+        try std.testing.expect(monitor.feed('[', stale_ms) == .pending);
+        const res = monitor.feed(0x1b, stale_ms + 10);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[", res.forward.slice());
+        try std.testing.expect(monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 3. Contrast: once da1_received == da1_sent, neither idle timeout nor 0x1b
+    //    interruption of bare ESC [ records abandonment.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp();
+        monitor.noteDa1Sent();
+        for ("\x1b[?62;22c") |byte| {
+            _ = monitor.feed(byte, base_ms + 10);
+        }
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqual(monitor.da1_sent, monitor.da1_received);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+
+        const later_ms = base_ms + 5_000;
+        try std.testing.expect(monitor.feed(0x1b, later_ms) == .pending);
+        try std.testing.expect(monitor.feed('[', later_ms) == .pending);
+        monitor.poll(later_ms + 100);
+        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+
+        try std.testing.expect(monitor.feed(0x1b, later_ms + 200) == .pending);
+        try std.testing.expect(monitor.feed('[', later_ms + 200) == .pending);
+        const res = monitor.feed(0x1b, later_ms + 210);
+        try std.testing.expect(res == .forward);
+        try std.testing.expectEqualStrings("\x1b[", res.forward.slice());
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+    }
+
+    // 4. Contrast: with an active launch background query, bare ESC [ stays held
+    //    across 100 ms (within the 1 s expected-DA1 window) rather than timing out.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const base_ms = io_mod.milliTimestamp() + 5_000;
+        monitor.noteLaunchBackgroundQuerySent(false, base_ms);
+        try std.testing.expect(monitor.hasOutstandingDa1(base_ms + 50));
+        try std.testing.expect(monitor.feed(0x1b, base_ms + 50) == .pending);
+        try std.testing.expect(monitor.feed('[', base_ms + 50) == .pending);
+        monitor.poll(base_ms + 150);
+        try std.testing.expect(monitor.candidate_len == 2);
+        try std.testing.expect(!monitor.takeAbandonedPrivateCsi());
+    }
+}
+
+test "ssh_fence: periodic color scheme rearm holds split report across slow SSH RTT" {
+    // 1. Rearm extends the split DEC-2031 candidate window across 400 ms and 800 ms,
+    //    then consumes cleanly when the suffix arrives at +810 ms.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expect(!monitor.takeRearmRequest(0));
+        const now: i64 = mode_rearm.interval_ms + 1_000;
+        try std.testing.expect(monitor.takeRearmRequest(now));
+
+        for ("\x1b[?997;") |byte| {
+            try std.testing.expect(monitor.feed(byte, now + 10) == .pending);
+        }
+        monitor.noteDeliveryEnd();
+
+        monitor.poll(now + 400);
+        try std.testing.expect(monitor.candidate_len > 0);
+        try std.testing.expect(!monitor.abandoned_private_csi);
+
+        monitor.poll(now + 800);
+        try std.testing.expect(monitor.candidate_len > 0);
+        try std.testing.expect(!monitor.abandoned_private_csi);
+
+        try std.testing.expect(monitor.feed('1', now + 810) == .pending);
+        try std.testing.expect(monitor.feed('n', now + 810) == .consumed);
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+        try std.testing.expect(!monitor.abandoned_private_csi);
+    }
+
+    // 2. Past 1_000 ms without the completion bytes, the rearm window expires and
+    //    latches abandoned_private_csi.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        try std.testing.expect(!monitor.takeRearmRequest(0));
+        const now: i64 = mode_rearm.interval_ms + 1_000;
+        try std.testing.expect(monitor.takeRearmRequest(now));
+
+        for ("\x1b[?997;") |byte| {
+            try std.testing.expect(monitor.feed(byte, now + 10) == .pending);
+        }
+        monitor.noteDeliveryEnd();
+
+        monitor.poll(now + 1_050);
+        try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
+        try std.testing.expect(monitor.abandoned_private_csi);
+    }
+
+    // 3. When query_state is .awaiting_report with an earlier deadline than expected_report_deadline_ms,
+    //    the longer deadline stays active so a rearmed split report is not dropped early.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        const now: i64 = 1_000;
+        monitor.query_state = .{ .awaiting_report = now + 100 };
+        monitor.expected_report_deadline_ms = now + background_response_timeout_ms;
+        for ("\x1b[?997;") |byte| {
+            try std.testing.expect(monitor.feed(byte, now + 10) == .pending);
+        }
+        monitor.noteDeliveryEnd();
+        monitor.poll(now + 500);
+        try std.testing.expect(monitor.candidate_len > 0);
+        try std.testing.expect(!monitor.abandoned_private_csi);
+    }
+}
+
+test "ssh_fence: fuzz late replies split at every byte never poison completed CSI or bypass orphan" {
+    const replies = [_][]const u8{
+        "\x1b]11;rgb:1234/1234/1234\x1b\\",
+        "\x1b]11;rgb:1111/2222/3333\x07",
+        "\x1b[?12;1R",
+        "\x1b[?62;1;2c",
+        "\x1b[?2004;1$y",
+        "\x1b[?997;1n",
+        "\x1bP>|123\x1b\\",
+        "\x1b[12;1R",
+    };
+    const intact_private_csis = [_][]const u8{
+        "\x1b[?12;1R",
+        "\x1b[?62;1;2c",
+        "\x1b[?2004;1$y",
+        "\x1b[?997;1n",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x7c4e_91b3);
+    const rand = prng.random();
+
+    // 1. Intact single-read completed private CSIs must never latch abandoned_private_csi.
+    for (intact_private_csis) |seq| {
+        for ([_]bool{ false, true }) |focused| {
+            var monitor = Monitor{};
+            monitor.start();
+            monitor.expectPrivateCursorReply(false);
+            for (seq) |byte| _ = monitor.feedWithSurface(byte, 50, focused);
+            monitor.noteDeliveryEnd();
+            try std.testing.expect(!monitor.abandoned_private_csi);
+        }
+    }
+
+    // 2. Deterministic sweep over every single byte offset of every reply across
+    //    both surfaces with random gaps 0..1500 ms.
+    for (replies) |reply| {
+        for (1..reply.len) |split_at| {
+            for ([_]bool{ false, true }) |focused| {
+                const gap_ms: i64 = @intCast(rand.uintLessThan(u32, 1_501));
+                var monitor = Monitor{};
+                monitor.start();
+                monitor.expectPrivateCursorReply(false);
+
+                for (reply[0..split_at]) |byte| {
+                    _ = monitor.feedWithSurface(byte, 100, focused);
+                }
+                monitor.noteDeliveryEnd();
+
+                const held_len = monitor.candidate_len;
+                monitor.poll(100 + gap_ms);
+                if (held_len >= 3 and monitor.candidate_len == 0) {
+                    const has_provenance = monitor.abandoned_private_csi or
+                        monitor.abandoned_control_string != null or
+                        monitor.deferredInputFromReplyHold() or
+                        monitor.osc11_tail_discard_until_ms > 0;
+                    try std.testing.expect(has_provenance);
+                }
+                while (monitor.takeDeferredByte()) |_| _ = monitor.consumeDeferredInputDispatch();
+                for (reply[split_at..]) |byte| {
+                    _ = monitor.feedWithSurface(byte, 100 + gap_ms, focused);
+                }
+                monitor.noteDeliveryEnd();
+            }
+        }
+    }
+
+    // 3. 1_000 seeded iterations pairing random replies, split offsets, gaps 0..1500 ms,
+    //    and surface focus (including with an active launch probe on half of runs).
+    for (0..1_000) |_| {
+        const reply = replies[rand.uintLessThan(usize, replies.len)];
+        const split_at = 1 + rand.uintLessThan(usize, reply.len - 1);
+        const gap_ms: i64 = @intCast(rand.uintLessThan(u32, 1_501));
+        const focused = rand.boolean();
+        const with_launch_probe = rand.boolean();
+
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.expectPrivateCursorReply(false);
+        const t0: i64 = io_mod.milliTimestamp() + 2_000;
+        if (with_launch_probe) monitor.noteLaunchBackgroundQuerySent(false, t0);
+
+        for (reply[0..split_at]) |byte| {
+            _ = monitor.feedWithSurface(byte, t0 + 10, focused);
+        }
+        monitor.noteDeliveryEnd();
+
+        const held_len = monitor.candidate_len;
+        const t1 = t0 + 10 + gap_ms;
+        monitor.poll(t1);
+        if (held_len >= 3 and monitor.candidate_len == 0) {
+            const has_provenance = monitor.abandoned_private_csi or
+                monitor.abandoned_control_string != null or
+                monitor.deferredInputFromReplyHold() or
+                monitor.osc11_tail_discard_until_ms > 0;
+            try std.testing.expect(has_provenance);
+        }
+        while (monitor.takeDeferredByte()) |_| _ = monitor.consumeDeferredInputDispatch();
+        for (reply[split_at..]) |byte| {
+            _ = monitor.feedWithSurface(byte, t1, focused);
+        }
+        monitor.noteDeliveryEnd();
+    }
+}
+
+test "ssh_fence: DA1 table accepts real terminals up to 64 bytes and rejects malformed, unknown, and over-limit" {
+    const synth_33 = "\x1b[?65;1;2;3;4;5;6;7;8;9;10;11;12c";
+    const synth_64 = "\x1b[?65;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1c";
+    const synth_65 = "\x1b[?65;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;12c";
+    const makeSynth = struct {
+        fn build(comptime n: usize) [n]u8 {
+            var buf: [n]u8 = undefined;
+            @memcpy(buf[0..6], "\x1b[?65;");
+            var i: usize = 6;
+            while (i + 2 < n) : (i += 2) {
+                buf[i] = '1';
+                buf[i + 1] = ';';
+            }
+            if (i + 1 == n - 1) buf[i] = '1';
+            buf[n - 1] = 'c';
+            return buf;
+        }
+    }.build;
+    const synth_128_arr = comptime makeSynth(128);
+    const synth_300_arr = comptime makeSynth(300);
+    const synth_128: []const u8 = &synth_128_arr;
+    const synth_300: []const u8 = &synth_300_arr;
+    try std.testing.expectEqual(@as(usize, 33), synth_33.len);
+    try std.testing.expectEqual(@as(usize, 64), synth_64.len);
+    try std.testing.expectEqual(@as(usize, 65), synth_65.len);
+    try std.testing.expectEqual(@as(usize, 128), synth_128.len);
+    try std.testing.expectEqual(@as(usize, 300), synth_300.len);
+
+    const accepted = [_][]const u8{
+        "\x1b[?6c",
+        "\x1b[?1;2c",
+        "\x1b[?62;c",
+        "\x1b[?62;52;c",
+        "\x1b[?1;2;4c",
+        "\x1b[?62;1;4c",
+        "\x1b[?61;1;21;22;28c",
+        "\x1b[?65;1;4;9c",
+        "\x1b[?62;22;52c",
+        "\x1b[?65;4;6;18;22c",
+        "\x1b[?65;4;6;18;22;52c",
+        "\x1b[?62;4;22;28;52c",
+        "\x1b[?62;4;22;28;29;52c",
+        "\x1b[?64;1;2;38c",
+        "\x1b[?64;1;2;4;6;17;18;21;22;52c",
+        "\x1b[?64;1;2;6;9;15;17;18;21;22;28c",
+        "\x1b[?64;1;2;6;9;15;16;17;18;21;22;28c",
+        "\x1b[?64;1;2;4;6;9;11;15;21;22;28;29c",
+        "\x1b[?61;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42c",
+        "\x1b[?61;1;6;7;21;22;23;24;28;32;42;52c",
+        "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c",
+        "\x1b[?65;1;3;4;7;9;18;21;22;29;52;314c",
+        "\x1b[?65;1;2;4;6;8;9;15;18;21;22;28;29;314c",
+        "\x1b[?65;1;2;3;4;6;9;11;15;21;22;28;29;52c",
+        "\x1b[?64;1;2;3;4;6;9;15;16;17;18;21;22;28;29c",
+        "\x1b[?65;1;2;6;7;8;9;12;15;18;19;21;22;23;24;42;44;45;46c",
+        synth_33,
+        synth_64,
+    };
+    for (accepted) |seq| {
+        try std.testing.expectEqual(@as(@TypeOf(theme_protocol.classifyPrimaryDeviceAttributes(seq)), .complete), theme_protocol.classifyPrimaryDeviceAttributes(seq));
+        try std.testing.expect(isValidCanonicalDa1(seq));
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        for (seq) |b| try std.testing.expect(monitor.feedWithSurface(b, 10, false) != .forward);
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqualStrings(seq, monitor.canonicalDa1());
+        try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
+
+        // Identical single-read DA1 on decision surface stays clean.
+        for (seq) |b| try std.testing.expect(monitor.feedWithSurface(b, 20, true) != .forward);
+        monitor.noteDeliveryEnd();
+        try std.testing.expect(!monitor.takeOsc11FilterStickyDrop());
+
+        // Single-byte mutation on decision surface latches sticky drop.
+        var mutated: [max_candidate_bytes]u8 = undefined;
+        @memcpy(mutated[0..seq.len], seq);
+        mutated[3] = if (mutated[3] == '6') '5' else '6';
+        for (mutated[0..seq.len]) |b| _ = monitor.feedWithSurface(b, 30, true);
+        monitor.noteDeliveryEnd();
+        try std.testing.expect(monitor.takeOsc11FilterStickyDrop());
+        try std.testing.expectEqualStrings(seq, monitor.canonicalDa1());
+    }
+
+    // Malformed lookalikes must never learn canonical_da1 or clear a DA1 fence.
+    const malformed = [_][]const u8{
+        "\x1b[62;1c",
+        "\x1b[?62;abc",
+        "\x1b[?62;22x",
+        "\x1b[?c",
+        "\x1b[?;c",
+        "\x1b[?62;22",
+        "\x1b[?62;22R",
+        "\x1b[>1;10;0c",
+        "\x1b[23;1R",
+        "\x1b[?5522;2$y",
+    };
+    for (malformed) |seq| {
+        try std.testing.expect(!isValidCanonicalDa1(seq));
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        for (seq) |b| {
+            switch (monitor.feedWithSurface(b, 10, true)) {
+                .forward => monitor.noteReadHadNonReplyByte(),
+                else => {},
+            }
+        }
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+    }
+
+    // Unknown conformance classes/attributes fail isValidCanonicalDa1 and never populate canonical_da1.
+    for ([_][]const u8{ "\x1b[?62;322c", "\x1b[?632;22c", "\x1b[?62;232c", "\x1b[?62;999c" }) |unknown| {
+        try std.testing.expect(!isValidCanonicalDa1(unknown));
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        for (unknown) |b| _ = monitor.feedWithSurface(b, 10, false);
+        monitor.noteDeliveryEnd();
+        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+    }
+
+    // Over-limit DA1 replies (65 B, 128 B, 300 B) must fail closed and never populate canonical_da1 or clear fence.
+    for ([_][]const u8{ synth_65, synth_128, synth_300 }) |too_long| {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchDa1Sent(0);
+        var saw_overflow_forward = false;
+        for (too_long) |b| {
+            switch (monitor.feedWithSurface(b, 10, false)) {
+                .forward => |fwd| {
+                    if (fwd.len == max_candidate_bytes + 1 and fwd.replay_prefix_len == max_candidate_bytes) {
+                        saw_overflow_forward = true;
+                    }
+                    monitor.noteReadHadNonReplyByte();
+                },
+                else => {},
+            }
+        }
+        monitor.noteDeliveryEnd();
+        try std.testing.expect(saw_overflow_forward);
+        try std.testing.expectEqual(@as(u8, 0), monitor.canonical_da1_len);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
     }
 }

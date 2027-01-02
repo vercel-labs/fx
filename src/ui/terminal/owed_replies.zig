@@ -721,6 +721,9 @@ test "the owed reply match counts each owed reply at most once and only whole, i
             "\x06\x9b3;1R\x9b3;2R\x1b]11;\x07\x1b[?1c",
             // fx ask's late answers: a key, the background reply, a key, the fence, the cursor answer, then keys.
             "\x0ek" ++ light_reply ++ "x" ++ fence ++ "\x1b[12;1Rzq",
+            // Empty interior DA1 parameter stays invalid; single trailing empty parameter is a valid fence.
+            "\x0f2c\x1b[?62;;22c",
+            "\x0f\x1b[?62;c",
         }) ++ @import("fuzz_corpus").owed_replies.*),
     });
 }
@@ -848,7 +851,7 @@ fn replyKind(bytes: []const u8) ?ReplyKind {
         return .background_reply;
     }
     if (std.mem.startsWith(u8, bytes, "\x1b[?") and bytes.len > 4 and bytes[bytes.len - 1] == 'c') {
-        var params = std.mem.splitScalar(u8, bytes[3 .. bytes.len - 1], ';');
+        var params = std.mem.splitScalar(u8, bytes[3 .. bytes.len - 1 - @intFromBool(bytes[bytes.len - 2] == ';')], ';');
         while (params.next()) |param| {
             if (param.len == 0) return null;
             for (param) |digit| if (!std.ascii.isDigit(digit)) return null;
@@ -957,4 +960,13 @@ test "PasteReplyFilter only strips allowed outstanding replies and leaves settle
     try testing.expectEqual(@as(usize, 0), stripped_literal);
     try testing.expect(!filter.hasPending());
     try testing.expectEqualStrings(kept_input, out.items);
+}
+
+test "owed_replies: replyKind accepts single trailing empty DA1 parameter only" {
+    try testing.expectEqual(@as(?ReplyKind, null), replyKind("\x1b[?c"));
+    try testing.expectEqual(@as(?ReplyKind, null), replyKind("\x1b[?;c"));
+    try testing.expectEqual(@as(?ReplyKind, .fence), replyKind("\x1b[?62;c"));
+    try testing.expectEqual(@as(?ReplyKind, .fence), replyKind("\x1b[?62;52;c"));
+    try testing.expectEqual(@as(?ReplyKind, null), replyKind("\x1b[?62;;22c"));
+    try testing.expectEqual(@as(?ReplyKind, null), replyKind("\x1b[?62;;c"));
 }
