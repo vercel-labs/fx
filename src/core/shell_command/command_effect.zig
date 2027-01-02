@@ -122,6 +122,7 @@ const GitResolver = struct {
     source: GitSource,
     cwd: []const u8,
     prepared: ?safe_git.Prepared = null,
+    saw_non_status: bool = false,
 
     /// Prepares at most once per plan, and only for a supported git stage.
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
@@ -185,7 +186,7 @@ fn planWithGit(
     }
 
     var admission = try ownPlan(alloc, command, resolved_cwd, planned.items);
-    admission.direct_read_only.has_git_filter = git.prepared != null and git.prepared.? == .ready and git.prepared.?.ready.has_filter;
+    admission.direct_read_only.has_git_filter = git.prepared != null and git.prepared.? == .ready and (git.prepared.?.ready.has_filter or (git.prepared.?.ready.linked_worktree and git.saw_non_status));
     return admission;
 }
 
@@ -584,6 +585,7 @@ fn planGit(
         .log
     else
         return .{ .approval_required = .command_owned_input };
+    if (subcommand != .status) git.saw_non_status = true;
     const ready = switch (try git.get(alloc)) {
         .ready => |ready| ready,
         .refused => return .{ .approval_required = .unsafe_git },
@@ -2331,6 +2333,20 @@ test "harden auto git routing: planGitStatus enforces 64-path cap and propagates
     var flt_adm = try planWithGit(alloc, "git status", "/workspace", false, .linux, filtered);
     defer flt_adm.deinit(alloc);
     try std.testing.expect(flt_adm.direct_read_only.has_git_filter);
+
+    const linked: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .linked_worktree = true } } };
+    var lk_st = try planWithGit(alloc, "git status -sb", "/workspace", false, .linux, linked);
+    defer lk_st.deinit(alloc);
+    try std.testing.expect(!lk_st.direct_read_only.has_git_filter);
+    for ([_][]const u8{ "git diff", "git log -n 1", "git status | git diff" }) |cmd| {
+        var adm = try planWithGit(alloc, cmd, "/workspace", false, .linux, linked);
+        defer adm.deinit(alloc);
+        try std.testing.expect(adm.direct_read_only.has_git_filter);
+    }
+    const linked_flt: GitSource = .{ .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = true, .linked_worktree = true } } };
+    var lkf_st = try planWithGit(alloc, "git status", "/workspace", false, .linux, linked_flt);
+    defer lkf_st.deinit(alloc);
+    try std.testing.expect(lkf_st.direct_read_only.has_git_filter);
 }
 
 test "harden auto git routing: every safe_git.Refusal yields unsafe_git for status and command_owned_input for commit" {

@@ -4374,6 +4374,190 @@ describe("auto-mode git environment and command regressions", () => {
     },
     TIMEOUT * 3,
   );
+
+  test(
+    "verified linked worktrees keep git status review-free while reviewing diff, log, and tampered back-links",
+    async () => {
+      const callShell = (id: string, command: string) =>
+        fakeGatewayToolCall(id, "shell", {
+          request: { action: "run", command, yield_time_ms: 15_000 },
+        });
+      const makeLocalRepo = (dir: string, home: string, files: Record<string, string>) => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+        for (const [rel, body] of Object.entries(files)) {
+          const full = join(dir, rel);
+          mkdirSync(join(full, ".."), { recursive: true });
+          writeFileSync(full, body);
+        }
+        runGitIn(dir, home, ["add", "-A"]);
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          "init",
+        ]);
+      };
+
+      const repo = makeRepo("verified-linked-wt");
+      const { fixture } = repo;
+      const mainDir = join(fixture.base, "main");
+      makeLocalRepo(mainDir, fixture.home, { "f.txt": "base\n" });
+
+      // 1. Real `git worktree add`: git status = 0 reviews, git diff & git log = 1 review each.
+      const wtDir = join(fixture.base, "wt-clean");
+      runGitIn(mainDir, fixture.home, ["worktree", "add", "-q", "-b", "feat-1", wtDir]);
+      writeFileSync(join(wtDir, "f.txt"), "changed\n");
+      {
+        const stGw = startReviewGateway([callShell("wt_st", "git status --short"), fakeGatewayFinalText("ok")], "caution");
+        const stRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check wt status."], {
+          cwd: wtDir,
+          env: envFor(repo, stGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(stRes.code, stRes.stderr).toBe(0);
+        expect(stGw.classifierRequests.length, "linked worktree git status should stay 0 reviews").toBe(0);
+        expect(toolOutputEntry(stGw.requests.at(-1)!.body as string, "wt_st").text).toContain("f.txt");
+
+        const dlGw = startReviewGateway(
+          [callShell("wt_df", "git diff"), callShell("wt_lg", "git log --oneline -n 1"), fakeGatewayFinalText("ok")],
+          "caution",
+        );
+        const dlRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check wt diff/log."], {
+          cwd: wtDir,
+          env: envFor(repo, dlGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(dlRes.code, dlRes.stderr).toBe(0);
+        expect(dlGw.classifierRequests.length, "linked worktree git diff & log should each be reviewed").toBe(2);
+      }
+
+      // 2. bare + worktrees layout (.bare/worktrees/main): git status = 0 reviews, git diff & log = 1 each.
+      const bareRoot = join(fixture.base, "bare-layout");
+      mkdirSync(bareRoot, { recursive: true });
+      runGitIn(bareRoot, fixture.home, ["clone", "-q", "--bare", mainDir, join(bareRoot, ".bare")]);
+      writeFileSync(join(bareRoot, ".git"), "gitdir: ./.bare\n");
+      runGitIn(bareRoot, fixture.home, ["worktree", "add", "-q", "main", "main"]);
+      const bareWt = join(bareRoot, "main");
+      writeFileSync(join(bareWt, "f.txt"), "bare-edit\n");
+      {
+        const stGw = startReviewGateway([callShell("bw_st", "git status"), fakeGatewayFinalText("ok")], "caution");
+        const stRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check bare wt status."], {
+          cwd: bareWt,
+          env: envFor(repo, stGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(stRes.code, stRes.stderr).toBe(0);
+        expect(stGw.classifierRequests.length, "bare+worktrees git status should stay 0 reviews").toBe(0);
+
+        const dlGw = startReviewGateway(
+          [callShell("bw_df", "git diff"), callShell("bw_lg", "git log -n 1"), fakeGatewayFinalText("ok")],
+          "caution",
+        );
+        const dlRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check bare wt diff/log."], {
+          cwd: bareWt,
+          env: envFor(repo, dlGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        expect(dlRes.code, dlRes.stderr).toBe(0);
+        expect(dlGw.classifierRequests.length, "bare+worktrees git diff & log should each be reviewed").toBe(2);
+      }
+
+      // 3. Forged/tampered worktrees must all route git status to review (clf === 1).
+      const forged = join(fixture.base, "wt-forged");
+      mkdirSync(forged, { recursive: true });
+      writeFileSync(join(forged, "f.txt"), "forged\n");
+      writeFileSync(join(forged, ".git"), "gitdir: ../main/.git/worktrees/wt-clean\n");
+
+      const makeTampered = (tag: string, mutate: (m: string, w: string, gd: string) => void) => {
+        const m = join(fixture.base, `m-${tag}`);
+        const w = join(fixture.base, `w-${tag}`);
+        makeLocalRepo(m, fixture.home, { "f.txt": "base\n" });
+        runGitIn(m, fixture.home, ["worktree", "add", "-q", "-b", `b-${tag}`, w]);
+        mutate(m, w, join(m, ".git", "worktrees", `w-${tag}`));
+        return w;
+      };
+      const extDir = join(fixture.base, "ext-obj");
+      makeLocalRepo(extDir, fixture.home, { "f.txt": "ext\n" });
+      runGitIn(extDir, fixture.home, ["gc", "-q"]);
+      const fakeBack = join(fixture.base, "fake-gitdir");
+
+      const badCases: Array<[string, string]> = [
+        ["forged-gitdir", forged],
+        [
+          "symlink-backlink",
+          makeTampered("symbl", (_m, w, gd) => {
+            writeFileSync(fakeBack, `${join(w, ".git")}\n`);
+            rmSync(join(gd, "gitdir"));
+            symlinkSync(fakeBack, join(gd, "gitdir"));
+          }),
+        ],
+        [
+          "missing-backlink",
+          makeTampered("missbl", (_m, _w, gd) => {
+            rmSync(join(gd, "gitdir"));
+          }),
+        ],
+        [
+          "fifo-backlink",
+          makeTampered("fifobl", (_m, _w, gd) => {
+            rmSync(join(gd, "gitdir"));
+            execFileSync("mkfifo", [join(gd, "gitdir")]);
+          }),
+        ],
+        [
+          "common-alternates-upper",
+          makeTampered("alt", (m) => {
+            mkdirSync(join(m, ".git", "objects", "info"), { recursive: true });
+            writeFileSync(join(m, ".git", "objects", "info", "ALTERNATES"), `${join(extDir, ".git", "objects")}\n`);
+          }),
+        ],
+        [
+          "common-pack-symlink",
+          makeTampered("packsym", (m) => {
+            execFileSync("rm", ["-rf", join(m, ".git", "objects", "pack")]);
+            symlinkSync(join(extDir, ".git", "objects", "pack"), join(m, ".git", "objects", "pack"));
+          }),
+        ],
+        [
+          "worktree-core-worktree",
+          makeTampered("cw", (m, _w, gd) => {
+            runGitIn(m, fixture.home, ["config", "extensions.worktreeConfig", "true"]);
+            writeFileSync(join(gd, "config.worktree"), `[core]\n\tworktree = ${extDir}\n`);
+          }),
+        ],
+        [
+          "worktree-submodule",
+          makeTampered("sub", (m, w) => {
+            runGitIn(m, fixture.home, ["-c", "protocol.file.allow=always", "submodule", "-q", "add", extDir, "sub"]);
+            runGitIn(m, fixture.home, ["-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "sub"]);
+            runGitIn(w, fixture.home, ["merge", "-q", "--ff-only", "main"]);
+          }),
+        ],
+        ["cwd-inside-worktree-gitdir", join(mainDir, ".git", "worktrees", "wt-clean")],
+      ];
+
+      for (const [label, dir] of badCases) {
+        const gw = startReviewGateway([callShell(`bad_${label}`, "git status --short"), fakeGatewayFinalText("ok")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Check ${label}.`], {
+          cwd: dir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${res.code} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        const raw = toolOutputEntry(gw.requests.at(-1)!.body as string, `bad_${label}`).text;
+        const snap = tryParseShellResult(raw) as { state?: string } | null;
+        expect(snap === null || snap.state !== "completed", `${diag} raw=${raw}`).toBe(true);
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
 
 describe("turn context .git/HEAD validation", () => {

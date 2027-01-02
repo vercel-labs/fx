@@ -205,6 +205,9 @@ pub fn indexHasGitlink(arena: Allocator, git_dir: []const u8) Allocator.Error!?b
     return false;
 }
 
+/// Reads an existing regular file at an absolute path without following a final symlink or blocking on special files.
+pub const readRegularFile = bounded_read.readAbsolute;
+
 test {
     _ = @import("bounded_read.zig");
     _ = @import("wildmatch.zig");

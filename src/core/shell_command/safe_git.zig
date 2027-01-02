@@ -90,6 +90,9 @@ pub const Ready = struct {
     /// active global filter, submodule, outside `core.worktree`, custom object
     /// format, or unverifiable index/probe).
     has_filter: bool = false,
+    /// Whether `cwd` is inside a verified linked worktree (so only `git status`
+    /// may stay review-free; `git diff` and `git log` still route to review).
+    linked_worktree: bool = false,
 };
 
 pub const Prepared = union(enum) {
@@ -251,24 +254,35 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
     }
     ready.filter_names = config_names.filter_names;
     ready.hook_names = config_names.hook_names;
-    ready.has_filter = try requiresReview(arena, executable, cwd, dirs, config_names, checks);
+    ready.has_filter = try requiresReview(arena, executable, cwd, dirs, config_names, checks, &ready.linked_worktree);
     return .{ .ready = ready };
 }
 
 /// Fast path is only for a repository where plain git without any program gives
 /// the same answer; when unsure, review.
-fn requiresReview(arena: Allocator, executable: []const u8, cwd: []const u8, dirs: RepoDirs, cfg: anytype, checks: CheckRunner) CheckError!bool {
+fn requiresReview(arena: Allocator, executable: []const u8, cwd: []const u8, dirs: RepoDirs, cfg: anytype, checks: CheckRunner, linked: *bool) CheckError!bool {
     const git_dir = dirs.git_dir orelse return false;
-    if (cfg.filter_names.len > 0 or cfg.review.object_format or cfg.review.core_worktree or (dirs.common_dir != null and !std.mem.eql(u8, dirs.common_dir.?, git_dir)) or (io_mod.statFile(std.Io.Dir.cwd(), try std.Io.Dir.path.join(arena, &.{ dirs.worktree_root orelse return true, ".git" }), .{ .follow_symlinks = false }) catch return true).kind != .directory) return true;
+    if (cfg.filter_names.len > 0 or cfg.review.object_format or cfg.review.core_worktree) return true;
+    const dot_git = try std.Io.Dir.path.join(arena, &.{ dirs.worktree_root orelse return true, ".git" });
+    const kind = (io_mod.statFile(std.Io.Dir.cwd(), dot_git, .{ .follow_symlinks = false }) catch return true).kind;
     const gd_r = trimTrailingSep(try realpathOrNull(arena, git_dir) orelse return true);
-    if (std.mem.cutPrefix(u8, trimTrailingSep(try realpathOrNull(arena, cwd) orelse return true), gd_r)) |rest| if (rest.len == 0 or isPathSep(rest[0])) return true;
-    const head = if (try scanGitDir(arena, git_dir, 16_384)) return true else if (try indexer.indexHasGitlink(arena, git_dir)) |h| (if (h) return true else CheckOutput{ .exited = .{ .code = 0, .stdout = "" } }) else checks.run(checks.context, arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", "HEAD" }, cwd, 128) catch |e| if (e == error.TimeoutExpired) return true else return e;
+    const scan_dir = if (kind == .directory and (dirs.common_dir == null or std.mem.eql(u8, dirs.common_dir.?, git_dir))) gd_r else if (kind == .file) (try verifiedWorktreeCommon(arena, dirs.common_dir, dot_git, gd_r) orelse return true) else return true;
+    linked.* = kind == .file;
+    const head = if ((if (std.mem.cutPrefix(u8, trimTrailingSep(try realpathOrNull(arena, cwd) orelse return true), scan_dir)) |r| r.len == 0 or isPathSep(r[0]) else false) or try scanGitDir(arena, scan_dir, 16_384)) return true else if (try indexer.indexHasGitlink(arena, git_dir)) |h| (if (h) return true else CheckOutput{ .exited = .{ .code = 0, .stdout = "" } }) else checks.run(checks.context, arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", "HEAD" }, cwd, 128) catch |e| if (e == error.TimeoutExpired) return true else return e;
     var it = std.mem.splitScalar(u8, if (head != .exited or head.exited.code > 1) return true else if (head.exited.code == 1) "" else (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff-index", "--cached", "--diff-filter=DT", "--raw", "-z", "HEAD" }, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) orelse return true, 0);
     while (it.next()) |meta| if (std.mem.startsWith(u8, meta, ":160000 ") or (it.next() == null and meta.len > 0)) return true;
     if ((cfg.review.global_filters orelse return true).len == 0) return false;
     var argv: std.ArrayList([]const u8) = .fromOwnedSlice(try arena.dupe([]const u8, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-z", "--" }));
     for (cfg.review.global_filters.?) |name| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,attr:filter={s})", .{name}));
     return if (checks.runOk(arena, argv.items, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) |o| o.len > 0 else true;
+}
+
+fn verifiedWorktreeCommon(arena: Allocator, common_opt: ?[]const u8, dot_git: []const u8, gd_r: []const u8) Allocator.Error!?[]const u8 {
+    const common_r = if (common_opt) |c| (if ((io_mod.statFile(std.Io.Dir.cwd(), c, .{ .follow_symlinks = false }) catch return null).kind == .directory) trimTrailingSep(try realpathOrNull(arena, c) orelse return null) else return null) else return null;
+    if (std.mem.cutPrefix(u8, gd_r, common_r)) |r1| (if (std.mem.cutPrefix(u8, r1, "/worktrees/")) |r2| (if (r2.len == 0 or std.mem.findScalar(u8, r2, '/') != null) return null) else return null) else return null;
+    const raw = try indexer.readRegularFile(arena, try std.Io.Dir.path.join(arena, &.{ gd_r, "gitdir" }), 4096);
+    const back = if (raw == .content) std.mem.trimEnd(u8, raw.content, " \t\r\n") else return null;
+    return if (back.len > 0 and std.mem.eql(u8, trimTrailingSep(try realpathOrNull(arena, try std.Io.Dir.path.resolveAlloc(arena, &.{ gd_r, back })) orelse return null), trimTrailingSep(try realpathOrNull(arena, dot_git) orelse return null))) common_r else null;
 }
 
 fn scanGitDir(arena: Allocator, dir_path: []const u8, max_entries: usize) Allocator.Error!bool {
@@ -5581,4 +5595,111 @@ test "safe git prefix and fsmonitor socket allowlist fuzz invariants" {
         try std.testing.expectEqual(name.len > 0 and std.mem.findScalar(u8, name, '/') == null, allow);
     }
     try std.testing.expect(hits > 0 and misses > 0);
+}
+
+test "safe git verifies linked worktrees for status-only fast path and rejects tampered back-links" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const io = std.testing.io;
+    const Runner = struct {
+        repo: *const SentinelRepo,
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, limit: usize) CheckError!CheckOutput {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            var real_argv = try alloc.dupe([]const u8, argv);
+            real_argv[0] = self.repo.git;
+            var env = try self.repo.childEnvironment(.{ .safe = null });
+            const res = std.process.run(alloc, std.testing.io, .{ .argv = real_argv, .cwd = .{ .path = cwd }, .environ_map = &env, .stdout_limit = .limited(limit), .stderr_limit = .limited(limit) }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed,
+            };
+            return switch (res.term) {
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
+            };
+        }
+    };
+    const r: Runner = .{ .repo = &repo };
+    const checks: CheckRunner = .{ .context = &r, .run = Runner.run };
+
+    // Real linked worktree -> has_filter = false, linked_worktree = true.
+    const wt = try repo.path("wt");
+    try repo.plain(repo.repo, &.{ "worktree", "add", "-q", "-b", "w1", wt });
+    {
+        const ready = (try prepareWith(arena, wt, checks)).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expect(ready.linked_worktree);
+    }
+
+    // Relative back-link (worktree.useRelativePaths) also verifies.
+    try repo.write("repo/.git/worktrees/wt/gitdir", "../../../../wt/.git\n");
+    {
+        const ready = (try prepareWith(arena, wt, checks)).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expect(ready.linked_worktree);
+    }
+
+    // bare + worktrees layout verifies.
+    const bare_root = try repo.path("bare-root");
+    try std.Io.Dir.cwd().createDirPath(io, bare_root);
+    try repo.plain(bare_root, &.{ "clone", "-q", "--bare", repo.repo, try repo.path("bare-root/.bare") });
+    try repo.write("bare-root/.git", "gitdir: ./.bare\n");
+    try repo.plain(bare_root, &.{ "worktree", "add", "-q", "main", "main" });
+    {
+        const ready = (try prepareWith(arena, try repo.path("bare-root/main"), checks)).ready;
+        try std.testing.expect(!ready.has_filter);
+        try std.testing.expect(ready.linked_worktree);
+    }
+
+    // Forged back-link, cwd inside .git/worktrees/wt, symlinked/FIFO/missing back-link,
+    // ALTERNATES in common, symlink in common/objects/pack, core.worktree, active global filter, submodule.
+    const forged = try repo.path("forged");
+    try std.Io.Dir.cwd().createDirPath(io, forged);
+    try repo.write("forged/.git", "gitdir: ../repo/.git/worktrees/wt\n");
+    try std.testing.expect((try prepareWith(arena, forged, checks)).ready.has_filter);
+    const in_wt_gd = try prepareWith(arena, try repo.path("repo/.git/worktrees/wt"), checks);
+    try std.testing.expect(in_wt_gd == .refused or in_wt_gd.ready.has_filter);
+
+    const testing_fifo = @import("../shared/testing_fifo.zig");
+    const back_file = try repo.path("repo/.git/worktrees/wt/gitdir");
+    const saved_back = try std.Io.Dir.cwd().readFileAlloc(io, back_file, arena, .limited(4096));
+    try std.Io.Dir.cwd().deleteFile(io, back_file);
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+    try repo.write("ext-back", saved_back);
+    try std.Io.Dir.cwd().symLink(io, try repo.path("ext-back"), back_file, .{});
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+    try std.Io.Dir.cwd().deleteFile(io, back_file);
+    const back_z = try arena.dupeSentinel(u8, back_file, 0);
+    if (testing_fifo.makeFifo(back_z.ptr)) |_| {
+        try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+        try std.Io.Dir.cwd().deleteFile(io, back_file);
+    } else |_| {}
+    try repo.write("repo/.git/worktrees/wt/gitdir", saved_back);
+
+    try std.Io.Dir.cwd().createDirPath(io, try repo.path("repo/.git/objects/info"));
+    try repo.write("repo/.git/objects/info/ALTERNATES", "/tmp/x\n");
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+    try std.Io.Dir.cwd().deleteFile(io, try repo.path("repo/.git/objects/info/ALTERNATES"));
+
+    try std.Io.Dir.cwd().createDirPath(io, try repo.path("repo/.git/objects/pack"));
+    try repo.write("ext-pack", "x");
+    try std.Io.Dir.cwd().symLink(io, try repo.path("ext-pack"), try repo.path("repo/.git/objects/pack/a.pack"), .{});
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+    try std.Io.Dir.cwd().deleteFile(io, try repo.path("repo/.git/objects/pack/a.pack"));
+
+    try repo.plain(repo.repo, &.{ "config", "extensions.worktreeConfig", "true" });
+    try repo.write("repo/.git/worktrees/wt/config.worktree", try arena.print("[core]\n\tworktree = {s}\n", .{repo.root}));
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
+    try std.Io.Dir.cwd().deleteFile(io, try repo.path("repo/.git/worktrees/wt/config.worktree"));
+
+    // Active global filter routes verified linked worktree to review.
+    try repo.write("home/.gitconfig", "[filter \"lfs\"]\n\tclean = cat\n");
+    try repo.write("wt/.gitattributes", "*.bin filter=lfs\n");
+    try repo.write("wt/a.bin", "1\n");
+    try repo.plain(wt, &.{ "add", "a.bin" });
+    try std.testing.expect((try prepareWith(arena, wt, checks)).ready.has_filter);
 }

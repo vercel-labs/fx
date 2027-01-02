@@ -55,4 +55,52 @@ export default [
       check.screens(await fx.screens(), ["Working", "GITWORKTREE DONE"]);
     },
   },
+  {
+    name: "GITWT-1: verified linked worktree runs git status without review and reviews git diff",
+    setup: { mode: "auto", saveRequests: true },
+    async run(fx, check) {
+      await fx.box.run(
+        [
+          "WS=$(cd /data/ws && pwd -P)",
+          'MAIN="$(dirname "$WS")/main-repo"',
+          'rm -rf "$MAIN" "$WS"',
+          'mkdir -p "$MAIN"',
+          'cd "$MAIN" && git init -q -b main',
+          'printf "one\\n" > "$MAIN/f.txt"',
+          'cd "$MAIN" && git add f.txt',
+          'cd "$MAIN" && git -c user.name=Sam -c user.email=sam@example.invalid commit -qm init',
+          'cd "$MAIN" && git worktree add -q -b wt-branch "$WS"',
+          'printf "edited\\n" > "$WS/f.txt"',
+        ].join(" && "),
+      );
+      fx.model.runs("git status --short");
+      fx.model.runs("git diff");
+      fx.model.says("GITWT DONE");
+      await fx.open();
+      await fx.type("Check status and diff.");
+      await fx.until("trace.prompt_finish", 1, 30);
+      await fx.shows("GITWT DONE", 15);
+      await fx.look();
+
+      const req3 = JSON.parse(await fx.box.read("/box/run/req-3.json")) as {
+        prompt?: Array<{ content?: Array<Record<string, any>> }>;
+      };
+      const parts = (req3.prompt ?? []).flatMap((m) => m.content ?? []).filter((p) => p.type === "tool-result");
+      const raw0 = typeof parts[0]?.output?.value === "string" ? parts[0].output.value : JSON.stringify(parts[0] ?? {});
+      const raw1 = typeof parts[1]?.output?.value === "string" ? parts[1].output.value : JSON.stringify(parts[1] ?? {});
+      const snap0 = tryParseShellResult(raw0) as { state?: string; exit_code?: number; output_delta?: string } | null;
+      const snap1 = tryParseShellResult(raw1) as { state?: string; exit_code?: number; output_delta?: string } | null;
+      check.result(
+        `git status completed (got ${String(snap0?.state)}/${String(snap0?.exit_code)})`,
+        snap0?.state === "completed" && snap0?.exit_code === 0 && (snap0?.output_delta ?? "").includes("f.txt"),
+      );
+      check.result(
+        `git diff completed (got ${String(snap1?.state)}/${String(snap1?.exit_code)})`,
+        snap1?.state === "completed" && snap1?.exit_code === 0 && (snap1?.output_delta ?? "").includes("edited"),
+      );
+      check.result(`neither command was held`, !raw0.includes(HOLD_TEXT) && !raw1.includes(HOLD_TEXT));
+      check.way(`1 review total (got ${fx.count("model.review")})`, fx.count("model.review") === 1);
+      check.screens(await fx.screens(), ["Working", "GITWT DONE"]);
+    },
+  },
 ] satisfies Story[];
