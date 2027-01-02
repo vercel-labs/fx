@@ -3325,6 +3325,7 @@ pub fn handlePromptWithInputId(
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .questions_answerable = questionsReachClient(state),
+        .web_search_provider_available = state.cfg.provider_set.select(ctx.routeView(session).provider).capabilities.fx_search,
         .behind_toolbox = state.toolbox_behind.slice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
     scope.tool_projection = &tool_projection;
@@ -3780,6 +3781,7 @@ pub fn runSubagentChild(
             .subagent_available = true,
             // Its questions go to its parent.
             .questions_answerable = true,
+            .web_search_provider_available = state.cfg.provider_set.select(admission.provider).capabilities.fx_search,
             .behind_toolbox = state.toolbox_behind.slice(),
         },
         .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },

@@ -386,6 +386,7 @@ fn runAskChild(
             .subagent_available = true,
             // Its questions go to its parent, the run's own agent.
             .questions_answerable = true,
+            .web_search_provider_available = ctx.cfg.provider_set.select(admission.provider).capabilities.fx_search,
             .behind_toolbox = ctx.toolbox_behind.slice(),
         },
         .{ .runner = ctx.sandbox_policy != null },
@@ -3031,6 +3032,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // No person and no parent answers a question in an fx ask run; the
         // run's instructions ask for a plain-text question instead.
         .questions_answerable = false,
+        .web_search_provider_available = ctx.cfg.provider_set.select(ctx.provider).capabilities.fx_search,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
     scope.tool_projection = &tool_projection;

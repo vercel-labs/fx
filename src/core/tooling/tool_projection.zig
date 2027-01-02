@@ -19,6 +19,10 @@ pub const Options = struct {
     monitor_available: bool = false,
     /// Whether built-in web search is offered; false hides it even in full-access mode.
     web_search_available: bool = true,
+    /// Whether the active provider runs built-in web search itself
+    /// (`provider_capabilities.fx_search`). A provider that cannot leaves
+    /// web_search out of the model's tools: fx offers no local runtime for it.
+    web_search_provider_available: bool = true,
     /// Whether this agent's questions reach someone who can answer them:
     /// the person at the terminal, an ACP client that shows forms, or the
     /// agent's parent. fx's question tool is offered only then.
@@ -549,7 +553,13 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (!includeBuiltinForKind(tool.name, kind, tool_set)) return false;
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
-    if (tool.executor_kind == .web_search and !options.web_search_available) return false;
+    if (tool.executor_kind == .web_search) {
+        if (!options.web_search_available) return false;
+        // The provider is web_search's only runner (`web_search_runtime_ready`
+        // is false on every surface), so toolbox could list it only to fail at
+        // dispatch: web_search is offered directly, never behind toolbox.
+        if (toolNameInSet(options.behind_toolbox, tool.name)) return false;
+    }
     if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
@@ -1001,4 +1011,20 @@ test "web_search_available false hides web_search from direct tools, guidance, a
     });
     defer disabled_toolbox.deinit(alloc);
     try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_search");
+}
+
+test "web_search behind toolbox is neither sent nor listed, since toolbox has no local runner for it" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{ test_read_file, test_web_search };
+    const set = testToolSetForRegistry(&tools);
+    const behind = [_][]const u8{"web_search"};
+
+    var projection = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .behind_toolbox = &behind,
+    });
+    defer projection.deinit(alloc);
+    try expectNotContainsName(projection.advertised_names, "web_search");
+    try expectNotContainsName(projection.toolbox_builtins, "web_search");
+    try std.testing.expect(std.mem.find(u8, projection.custom_guidance, test_web_search.description) == null);
 }

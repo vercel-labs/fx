@@ -55,7 +55,11 @@ fn withWebSearchDisabled(options: tool_projection.Options, disabled: bool) tool_
 }
 
 fn applyWebSearchAvailability(options: tool_projection.Options) tool_projection.Options {
-    return withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
+    var out = withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
+    // A provider without built-in web search cannot run the tool, and fx has
+    // no other runner for it, so the model never sees it.
+    if (!out.web_search_provider_available) out.web_search_available = false;
+    return out;
 }
 
 /// A copy of the tool list with its `shell` tool replaced. Null when the
@@ -158,4 +162,28 @@ test "withWebSearchDisabled removes web_search from both mode and set projection
     var by_set = try buildModelToolProjectionForSet(alloc, tool_set, opts, .{});
     defer by_set.deinit(alloc);
     try std.testing.expect(!tool_projection.containsName(by_set.advertised_names, "web_search"));
+}
+
+test "web_search is hidden from every surface when the provider cannot run it" {
+    const alloc = std.testing.allocator;
+    const tool_set = builtin_tools.advertisement_set;
+
+    const without_provider = applyWebSearchAvailability(.{
+        .permission_mode = .yolo,
+        .web_search_provider_available = false,
+    });
+    try std.testing.expect(!without_provider.web_search_available);
+    var hidden_mode = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", without_provider, .{});
+    defer hidden_mode.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(hidden_mode.advertised_names, "web_search"));
+    try std.testing.expect(!tool_projection.containsName(hidden_mode.toolbox_builtins, "web_search"));
+    var hidden_set = try buildModelToolProjectionForSet(alloc, tool_set, without_provider, .{});
+    defer hidden_set.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(hidden_set.advertised_names, "web_search"));
+
+    const with_provider = applyWebSearchAvailability(.{ .permission_mode = .yolo });
+    try std.testing.expect(with_provider.web_search_available);
+    var offered = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", with_provider, .{});
+    defer offered.deinit(alloc);
+    try std.testing.expect(tool_projection.containsName(offered.advertised_names, "web_search"));
 }
