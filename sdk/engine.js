@@ -2103,9 +2103,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     // What libfx's session worker needs beyond the public surface.
     [engineInternals]: {
       // Resolves once every record the session started has landed: a
-      // turn's result does not wait for its last ones.
-      settled() {
-        return journal ? journalSettled().then(() => checkpointing) : Promise.resolve();
+      // turn's result does not wait for its last ones. Pass `{ checkpoints: false }`
+      // before emitting turn_end so an async checkpoint save only blocks release().
+      settled({ checkpoints = true } = {}) {
+        if (!journal) return Promise.resolve();
+        return checkpoints ? journalSettled().then(() => checkpointing) : journalSettled();
       },
       // Saves a checkpoint now, at a turn's end or where it yielded, whatever
       // has accumulated since the last; resolves once it is stored or skipped.

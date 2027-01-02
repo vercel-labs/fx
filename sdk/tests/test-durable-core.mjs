@@ -9673,6 +9673,49 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("turn_end passes { checkpoints: false } to settled() while release still waits for full settled()", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-settled-cp-"));
+    dirs.push(dir);
+    const { durability } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 60_000 });
+    const settledArgs = [];
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open({ store }) {
+          await store.load();
+          return {
+            prompt(_input, { turnId }) {
+              return {
+                result: (async () => {
+                  await store.append({ idempotencyKey: `r:${turnId}`, data: encoder.encode("ok"), marks: [{ start: turnId }, { end: true }] });
+                  return { stopReason: "end_turn", usage: {} };
+                })(),
+                steer: async () => {},
+                cancel() {},
+                async *[Symbol.asyncIterator]() {},
+              };
+            },
+            resume() { throw new Error("unexpected resume"); },
+            get openTurn() { return null; },
+            async settled(options) { settledArgs.push(options?.checkpoints ?? true); },
+            async saveCheckpoint() {},
+            async exportCheckpoint() { return encoder.encode("[]"); },
+            async close() {},
+          };
+        },
+      }),
+      defaultDurability: async () => durability,
+      name: "settledCpSplit",
+    });
+    const agent = factory({ durability });
+    assert.equal((await agent.session().prompt("go").result).stopReason, "end_turn");
+    await untilIdle(agent);
+    await agent.close();
+    assert.equal(settledArgs[0], false, "turn completion calls settled({ checkpoints: false })");
+    assert.equal(settledArgs.at(-1), true, "release path still awaits full settled()");
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
