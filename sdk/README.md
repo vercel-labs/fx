@@ -104,7 +104,9 @@ export async function GET(request) {
 }
 ```
 
-Each line is one JSON object with a `type`: the model's events, such as `text_delta` and `tool_start`, and the turn's own, `turn_start` (which carries the `sessionId`), `turn_end`, `turn_resume` and `turn_yield`. Lines from `session.stream()` carry a `cursor`. Store the last one you read and pass it back to resume after it. The `FxStreamLine` type lists every field.
+Each line is one JSON object with a `type`: the model's events, such as `text_delta` and `tool_start`, and the turn's own, `turn_start`, `turn_end`, `turn_resume`, and `turn_yield`. Lines from `session.stream()` carry a `cursor`. Store the last one you read and pass it back to resume after it. The `FxStreamLine` type lists every field.
+
+`turn_start` carries the `sessionId` and the prompt text in `input`. For a block prompt, libfx joins the text blocks with newlines and skips images and resources. It omits `input` if the prompt has no text blocks.
 
 ## Durability
 

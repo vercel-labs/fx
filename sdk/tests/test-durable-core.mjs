@@ -2699,6 +2699,30 @@ test("an image prompt its first worker could not start runs from the log with th
   await agent.close();
 });
 
+test("turn_start carries joined text from block prompts and omits input when no text blocks are sent", async () => {
+  const { agent } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    await session.prompt("plain string", { messageId: "turn-string" }).result;
+    await session.prompt([
+      { type: "text", text: "first line" },
+      image,
+      { type: "resource", uri: "file:///notes.md", text: "resource body" },
+      { type: "text", text: "second line" },
+    ], { messageId: "turn-blocks" }).result;
+    await session.prompt([image, { type: "resource", uri: "file:///only-resource.md", text: "ignored" }], { messageId: "turn-no-text" }).result;
+    const lines = await readLines(session.stream(0), 20);
+    const starts = new Map(lines.filter((line) => line.type === "turn_start").map((line) => [line.messageId, line]));
+    assert.equal(starts.get("turn-string")?.input, "plain string");
+    assert.equal(starts.get("turn-blocks")?.input, "first line\nsecond line");
+    const noText = starts.get("turn-no-text");
+    assert.ok(noText, "block prompt without text emits turn_start");
+    assert.equal(Object.hasOwn(noText, "input"), false);
+  } finally {
+    await agent.close();
+  }
+});
+
 test("a prompt and a steer keep what their caller sent, however the caller changes it after the call", async () => {
   const { agent, seen } = recordingAgent(await durabilityFor());
   try {
