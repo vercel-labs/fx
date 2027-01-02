@@ -37166,7 +37166,8 @@ test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, 
     worker.agent.question_prompt.discard(alloc, "done");
     app.wait_card_enter_guard.disarm();
 
-    // 10. Unanswered parentRoutedApproval becomes lendable only after announced and !parentMayAnswer.
+    // 10. An approval main left unanswered stays with the subagent, and the
+    // note names it. One of a run the person started is lent.
     const subagent_authority = @import("core/subagent/authority.zig");
     var resolver: subagent_authority.Resolver = undefined;
     var child_id = "worker-id".*;
@@ -37185,6 +37186,10 @@ test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, 
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.approval_lender == null);
     worker.announced_approval = worker.approval_asked;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == null);
+    try std.testing.expectEqualStrings("worker needs approval", app.hiddenAgentWaitingNote(&buf));
+    worker.agent.child_run.?.work_id = &.{};
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.approval_lender == worker);
     try std.testing.expect(try App.AgentsAppRuntime.answerLentApproval(&app, &app.main_agent, NoopBody.run));

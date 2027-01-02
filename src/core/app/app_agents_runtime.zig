@@ -1835,7 +1835,7 @@ pub fn Runtime(comptime App: type) type {
                     if (child.agent.worker.recoveryAnswerUnsettled()) return false;
                 }
                 const approval = &child.agent.approval_prompt;
-                if (approval.isActive() and approval.rule_management == null and approvalLendable(app, child)) {
+                if (approval.isActive() and approval.rule_management == null and !parentRoutedApproval(app, child)) {
                     if (oldest == null or child.approval_asked < oldest.?.asked) oldest = .{ .child = child, .kind = .approval, .asked = child.approval_asked };
                 }
                 if (child.agent.question_prompt.isActive()) {
@@ -4325,9 +4325,10 @@ pub fn Runtime(comptime App: type) type {
             return run.turn != null and run.startedByParent();
         }
 
-        /// Whether `child`'s waiting approval may be lent to its root instance:
-        /// user-started runs always, and parent-routed runs once announced and
-        /// the parent can no longer answer (`announceUnansweredApprovals`).
+        /// Whether `child`'s waiting approval needs the person: user-started
+        /// runs always, and parent-routed runs once announced and the parent
+        /// can no longer answer (`announceUnansweredApprovals`). Only the first
+        /// kind is lent to a screen (`lendPromptIfReady`).
         fn approvalLendable(app: *App, child: *ChildAgent) bool {
             return !parentRoutedApproval(app, child) or
                 (child.announced_approval != 0 and child.announced_approval == child.approval_asked and !parentMayAnswer(app, child));
