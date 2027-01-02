@@ -26020,6 +26020,58 @@ test "a lent approval goes back before main's own question takes the screen" {
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
 }
 
+test "an approval main is to answer never comes to main's screen, and every other one does (64 seeds)" {
+    const alloc = std.testing.allocator;
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var turn: @import("core/subagent/execution.zig").TurnContext = undefined;
+    var child_id = "writer-id".*;
+    var work_id = "w-1".*;
+    for (0..64) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var app = App{ .alloc = alloc };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const writer = try addTestChildAgent(&app, "writer-id");
+        defer writer.agent.child_run = null;
+        defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| agent.approval_prompt.deinit(alloc);
+        for (1..30) |id| {
+            // Who started the run, and whether a command's `fx mcp call` asks,
+            // which goes to the person in every run.
+            const by_main = random.boolean();
+            const any_time = random.uintLessThan(u8, 4) == 0;
+            const typing = random.boolean();
+            app.main_agent.stream.active = random.boolean();
+            writer.agent.child_run = .{
+                .child_id = &child_id,
+                .admission = undefined,
+                .authority_resolver = &resolver,
+                .work_id = if (by_main) &work_id else &.{},
+                .turn = &turn,
+            };
+            if (typing) try app.input_runtime.edit_state.setText(alloc, "run 1") else app.input_runtime.inputResetState().clearCurrent(alloc);
+            App.AgentsAppRuntime.notePromptAsked(&app, &writer.agent, .approval);
+            _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = id, .label = "shell ls", .origin = .{ .subagent = "writer" } });
+            writer.agent.approval_prompt.any_time = any_time;
+            // Announced: main ended its turn without an answer.
+            writer.announced_approval = if (random.boolean()) writer.approval_asked else 0;
+
+            const lendable = !by_main or any_time;
+            App.AgentsAppRuntime.lendPrompt(&app);
+            try std.testing.expectEqual(lendable and !typing, app.approval_lender == writer);
+            // Ctrl+X over a draft opens the same ones, and no other.
+            if (typing) try std.testing.expectEqual(lendable, App.AgentsAppRuntime.openHeldSubagentPrompt(&app));
+            try std.testing.expectEqual(lendable, app.approval_lender == writer);
+            try std.testing.expectEqual(lendable, app.main_agent.approval_prompt.isActive());
+            app.returnLentQuestion();
+            writer.agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+        }
+    }
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
