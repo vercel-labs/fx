@@ -620,7 +620,7 @@ test "submitExternalDecision withdraws answered approval before waking worker" {
     try std.testing.expectEqual(@as(?u64, 42), app.withdrawn_request_id);
 }
 
-test "a yes within 300 ms of an answer never goes to another agent's question" {
+test "a yes within 300 ms of an answer never goes to another agent's question (32 seeds)" {
     const Worker = struct {
         answers: usize = 0,
         pub fn submitPermissionResponse(self: *@This(), _: u64, response: permission_request.OwnedPermissionResponse) enum { accepted, stale, no_pending } {
@@ -661,28 +661,45 @@ test "a yes within 300 ms of an answer never goes to another agent's question" {
     const askers = [_]*Agent{ &app.main_agent, &app.child };
     // The digits count from 0: 1, 2, and below 3, which is No.
     const yes = [_]approval_decision.Action{ .submit, .{ .number = 0 }, .{ .number = 1 } };
-    for (askers) |asker| for ([_]u64{ 0, 1, 2 }) |last| for (yes) |key| for ([_]i64{ 0, 250, 400 }) |ago| {
-        // Every agent's first request is number 1. Number 2 is an agent that
-        // closed, whose memory the asker may have now.
-        _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{ .id = 1, .label = "shell ls" });
-        app.main_agent.approval_prompt.last_digit_request_id = 0;
-        app.asker = asker;
-        app.last_answer = .{ .asker = last, .ms = io_mod.awakeMilliTimestamp() - ago };
-        const before = app.last_answer;
-        _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, key, 1024);
-        // No frame showed this one, so even a yes that counts is not taken
-        // here; only the one that waits leaves no trace of a frame asked for.
-        const waited = !app.shell.render_requests.hasReason(.modal);
-        try std.testing.expectEqual(asker.screen_id != last and ago <= 300, waited);
-        try std.testing.expectEqual(@as(u8, 0), app.main_agent.approval_prompt.decision.choice_index);
-        try std.testing.expectEqual(before, app.last_answer);
-        try std.testing.expectEqual(@as(usize, 0), asker.worker.answers);
-        app.shell.render_requests = .{};
-        // A no is never held back, and starts the time for the next question.
-        _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .{ .number = 2 }, 1024);
-        try std.testing.expectEqual(@as(usize, 1), asker.worker.answers);
-        try std.testing.expectEqual(@as(?u64, asker.screen_id), app.last_answer.asker);
-        asker.worker.answers = 0;
-        app.shell.render_requests = .{};
-    };
+    for (0..32) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        for (0..100) |_| {
+            const asker = askers[random.uintLessThan(usize, askers.len)];
+            // Number 2 is an agent that closed, whose memory the asker may
+            // have now.
+            const last = random.uintLessThan(u64, 3);
+            const key = yes[random.uintLessThan(usize, yes.len)];
+            const ago: i64 = switch (random.uintLessThan(u8, 4)) {
+                0 => 300,
+                1 => 301,
+                else => random.intRangeAtMost(i64, 0, 600),
+            };
+            // Every agent's first request is number 1.
+            _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{ .id = 1, .label = "shell ls" });
+            app.main_agent.approval_prompt.last_digit_request_id = 0;
+            app.asker = asker;
+            const set_ms = io_mod.awakeMilliTimestamp();
+            app.last_answer = .{ .asker = last, .ms = set_ms - ago };
+            const before = app.last_answer;
+            _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, key, 1024);
+            const latest = ago + io_mod.awakeMilliTimestamp() - set_ms;
+            // No frame showed this one, so even a yes that counts is not taken
+            // here; only the one that waits leaves no trace of a frame asked for.
+            const waited = !app.shell.render_requests.hasReason(.modal);
+            // A clock that passed the edge during the key proves nothing.
+            if ((ago <= 300) == (latest <= 300)) try std.testing.expectEqual(asker.screen_id != last and ago <= 300, waited);
+            try std.testing.expectEqual(@as(u8, 0), app.main_agent.approval_prompt.decision.choice_index);
+            try std.testing.expectEqual(before, app.last_answer);
+            try std.testing.expectEqual(@as(usize, 0), asker.worker.answers);
+            app.shell.render_requests = .{};
+            // A no is never held back, and starts the time for the next question.
+            _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .{ .number = 2 }, 1024);
+            try std.testing.expectEqual(@as(usize, 1), asker.worker.answers);
+            try std.testing.expectEqual(@as(?u64, asker.screen_id), app.last_answer.asker);
+            asker.worker.answers = 0;
+            app.shell.render_requests = .{};
+        }
+    }
 }

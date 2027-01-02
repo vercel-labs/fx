@@ -5494,8 +5494,9 @@ const App = struct {
     /// Gives a subagent's question or approval lent to main's screen back to
     /// it, before main's own question or session change takes the screen. A
     /// lent approval would hide main's question while that took the keys.
+    /// Another instance's screen keeps the approval it shows.
     pub fn returnLentQuestion(self: *App) void {
-        _ = AgentsAppRuntime.returnApproval(self);
+        if (self.lentApproval() != null) _ = AgentsAppRuntime.returnApproval(self);
         _ = AgentsAppRuntime.returnQuestion(self);
     }
 
@@ -25430,6 +25431,18 @@ test "a lent approval goes back before main's own question takes the screen" {
     app.main_agent.question_prompt.discard(alloc, "test");
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.approval_lender == writer);
+
+    // A question of another instance, off screen, leaves main's screen alone.
+    const second = try addTestChildAgent(&app, "");
+    second.agent.role = .instance;
+    const InSecond = struct {
+        fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
+            a.returnLentQuestion();
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, second, {}, InSecond.run);
+    try std.testing.expect(app.approval_lender == writer);
+    try std.testing.expect(app.main_agent.approval_prompt.isActive());
 }
 
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {

@@ -171,6 +171,10 @@ type Host = {
   next: Record<string, number>;
   statuses: string[];
   reviews: () => number;
+  /// Whether the second instance's model has asked its question.
+  otherAsked: () => boolean;
+  /// How many times a screen got a subagent's question.
+  lent: () => number;
   /// How many questions fx has opened.
   asked: () => number;
   onDone: (name: string, act: (body: string) => Response | null) => void;
@@ -183,7 +187,8 @@ async function withAskingSubagents(
   run: (host: Host) => Promise<void>,
   // `hold` holds a subagent's model before a step, and `review` every safety
   // review. With `launched`, the subagents belong to a second instance.
-  { hold = {}, review, mode = "ask", launched = false }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean } = {},
+  // `otherAsks` holds a question of a second instance that stays off screen.
+  { hold = {}, review, mode = "ask", launched = false, otherAsks }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean; otherAsks?: Promise<void> } = {},
 ) {
   const proxy = await startWatchProxy();
   const home = createIsolatedTestHome();
@@ -206,6 +211,7 @@ async function withAskingSubagents(
   const statuses: string[] = [];
   const acts: Record<string, (body: string) => Response | null> = {};
   let stopped = false;
+  let secondAsked = false;
   const gw = startDynamicFakeGateway(async (body) => {
     const child = subagentName(body);
     if (child) {
@@ -225,6 +231,13 @@ async function withAskingSubagents(
       if (step.tool === "edit") return toolCall(id, "edit_file", { path: `${child}-edit.txt`, old_string: `${edits}\n`, new_string: `${edits + 1}\n` });
       // The same command each time: only the answered question tells them apart.
       return toolCall(id, "shell", { action: "run", command: `echo RAN >> ${child}-shell.txt` });
+    }
+    if (body.includes("SECOND_ASKS")) {
+      await otherAsks;
+      secondAsked = true;
+      return toolResults(body).length > 0
+        ? sseText("second_done", "SECOND_DONE")
+        : toolCall("second_asks", "ask_user_question", { questions: [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }] });
     }
     for (const [name, act] of Object.entries(acts)) {
       if (!body.includes(`${name.toUpperCase()}_DONE`)) continue;
@@ -260,10 +273,20 @@ async function withAskingSubagents(
       await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
       await session.waitForComposer(15_000);
     }
+    if (otherAsks) {
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+      await session.waitForComposer(15_000);
+      await session.sendText("SECOND_ASKS");
+      await showAgent(session, "fx 1");
+      await session.waitForComposer(15_000);
+    }
     await session.sendText("START_LENT");
     await run({
       session, ws, results, next, statuses,
       reviews: () => gw.classifierRequests.length,
+      otherAsked: () => secondAsked,
+      lent: () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=approval_lent").length - 1 : 0),
       asked: () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=approval_requested").length - 1 : 0),
       onDone: (name, act) => { acts[name] = act; },
     });
@@ -370,7 +393,7 @@ function expectWorkDone(ws: string, name: string, steps: Step[]) {
 /// The agent list's rows in order; the selected one is bold.
 function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
   return paneEscapes.split("\n").flatMap((line) => {
-    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(stripAnsi(line));
+    const row = /^ {2}(?:(fx \d+|main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(stripAnsi(line));
     return row ? [{ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") }] : [];
   });
 }
@@ -894,6 +917,30 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         other.resolve();
       }
     }, { hold: { beta0: other.promise } });
+  }, TIMEOUT_MS);
+
+  test("a second instance's question off screen leaves a subagent's question where it is", async () => {
+    const other = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    await withAskingSubagents({ alpha: [write] }, async (host) => {
+      const { session, ws, lent, otherAsked } = host;
+      try {
+        await nextQuestion(host, { alpha: 0 });
+        expect(lent()).toBe(1);
+        other.resolve();
+        await session.waitForPane(() => otherAsked(), 15_000);
+        // Long enough for fx to open it and draw again.
+        await Bun.sleep(1_000);
+        expect(askingName(await session.capturePane())).toBe("alpha");
+        expect(lent()).toBe(1);
+        await answer(host, "alpha", 0, "1");
+        expectWorkDone(ws, "alpha", [write]);
+        await showAgent(session, "fx 2");
+        await session.waitForPane((pane) => pane.includes("Which size?"), 10_000);
+      } finally {
+        other.resolve();
+      }
+    }, { otherAsks: other.promise });
   }, TIMEOUT_MS);
 
   for (const first of ["3", "1", "Enter", "Escape"]) {
