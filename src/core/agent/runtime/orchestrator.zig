@@ -6266,7 +6266,8 @@ fn activeRootForSelection(
 
 /// Single-door deferral exemption check for scoped-rules gating. Always takes
 /// the unwrapped subject (`toolbox_subjects[i] orelse call`). Dynamic calls
-/// remain fail-closed when unseen rules apply (RULES.md S2).
+/// are not exempted here; `candidateHasApplicableContextDelta` returns `true`
+/// for them whenever their applicable targets introduce unseen rules (RULES S2).
 fn callExemptFromContextDeferral(
     registry: tool_dispatch.Registry,
     subject: ToolCall,
@@ -6288,8 +6289,8 @@ fn candidateHasApplicableContextDelta(
     read_check: *InstructionReadCheck,
 ) !bool {
     switch (candidate.kind) {
-        .advertised_dynamic, .deferred_dynamic, .legacy_target_resolution => return true,
-        .registered => if (candidate.applicable_targets.len == 0) return false,
+        .legacy_target_resolution => return true,
+        .registered, .advertised_dynamic, .deferred_dynamic => if (candidate.applicable_targets.len == 0) return false,
     }
 
     var selected = try context_registry.selectDefaultApplicableContext(arena, .{
