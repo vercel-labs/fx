@@ -269,7 +269,9 @@ async function withAskingSubagents(
     });
     for (const [name, steps] of Object.entries(work)) {
       const said = results[name]!.filter((result) => result.includes("user_denied")).length;
-      expect(said, `${name} reads a no only where the person gave one`).toBe(steps.slice(0, results[name]!.length - 1).filter((step) => !step.done).length);
+      // Past the last answer, an "allow for this session" answered the rest.
+      const answered = Math.min(next[name] ?? 0, results[name]!.length - 1);
+      expect(said, `${name} reads a no only where the person gave one`).toBe(steps.slice(0, answered).filter((step) => !step.done).length);
     }
     expect(proxy.hits).toEqual([]);
   } catch (error) {
@@ -860,7 +862,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         throw new Error(`seed ${seed.toString(16)} ${JSON.stringify(work)}: ${error}`);
       }
     };
-    const seeds = Array.from({ length: 20 }, (_, n) => 0x6354_0001 + n);
+    const seeds = Array.from({ length: 20 }, (_, n) => 0x4c45_0001 + n);
     for (let n = 0; n < seeds.length; n += 5) await Promise.all(seeds.slice(n, n + 5).map(run));
   }, TIMEOUT_MS);
 
