@@ -852,6 +852,7 @@ fn flushProvisionalRelativeFrame(
     next_shadow.default_foreground = foreground;
     next_shadow.default_background = background;
     next_shadow.autowrap = primary_autowrap;
+    next_shadow.over_limit = input.previous.over_limit;
     input.previous.deinit();
     input.previous.* = next_shadow;
 
@@ -8057,4 +8058,480 @@ fn prepareTranscriptDocumentAppendForTest(
         },
         true,
     );
+}
+
+fn testAppendRepeated(alloc: Allocator, list: *std.ArrayList(u8), slice: []const u8, count: usize) !void {
+    try list.ensureUnusedCapacity(alloc, slice.len * count);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        list.appendSliceAssumeCapacity(slice);
+    }
+}
+
+fn testBuildOverLimitPayload(alloc: Allocator, kind: enum { combining, zero_width, osc8, dcs }, repeat_count: usize) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    switch (kind) {
+        .combining => {
+            try buf.append(alloc, 'e');
+            try testAppendRepeated(alloc, &buf, "\u{0301}", repeat_count);
+            try buf.appendSlice(alloc, "\r\n");
+        },
+        .zero_width => {
+            try buf.append(alloc, 'a');
+            try testAppendRepeated(alloc, &buf, "\u{200B}", repeat_count);
+            try buf.appendSlice(alloc, "\r\n");
+        },
+        .osc8 => {
+            try buf.appendSlice(alloc, "\x1b]8;;https://example.com/");
+            try testAppendRepeated(alloc, &buf, "a", vt_emulator.max_string_bytes);
+            try buf.appendSlice(alloc, "\x1b\\x\x1b]8;;\x1b\\\r\n");
+        },
+        .dcs => {
+            try buf.appendSlice(alloc, "\x1bP");
+            try testAppendRepeated(alloc, &buf, "x", vt_emulator.max_string_bytes + 1);
+            try buf.appendSlice(alloc, "\x1b\\\r\n");
+        },
+    }
+    return buf.toOwnedSlice(alloc);
+}
+
+fn testMakeBlankSurface(alloc: Allocator, cols: u16, rows: u16, line: []const u8, cursor_row: u16) !frame_surface.FrameSurface {
+    var blank = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer blank.deinit();
+    const plan = cutTestPlan(cols, rows, true);
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, blank);
+    errdefer surface.deinit();
+    if (line.len > 0) {
+        _ = try surface.writeAnsiBand(1, 1, line, .transcript, .same_owner);
+    }
+    surface.cursor_target = .{ .row = cursor_row, .col = 1, .visible = true };
+    return surface;
+}
+
+fn testFlushNormalDocumentAppend(
+    alloc: Allocator,
+    shadow: *vt_emulator.Grid,
+    cols: u16,
+    rows: u16,
+    payload: []const u8,
+    scroll_rows: u16,
+) !FrameCommitResult {
+    var surface = try testMakeBlankSurface(alloc, cols, rows, "ok", 2);
+    defer surface.deinit();
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const scroll_plan = if (scroll_rows > 0)
+        frame_scroll_plan.merge(rows, 1, 0, scroll_rows)
+    else
+        frame_scroll_plan.FrameScrollPlan.none(rows, 1);
+    return flushFrame(.{
+        .previous = shadow,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .document_append = .{ .bytes = payload, .start_row = 1, .start_col = 1 },
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+}
+
+test "provisional relative frame preserves shadow over_limit policy across commits and graduations" {
+    const alloc = std.testing.allocator;
+    const Policy = @FieldType(vt_emulator.Grid, "over_limit");
+
+    const comb33 = try testBuildOverLimitPayload(alloc, .combining, 33);
+    defer alloc.free(comb33);
+    const zwsp22 = try testBuildOverLimitPayload(alloc, .zero_width, 22);
+    defer alloc.free(zwsp22);
+    const big_osc8 = try testBuildOverLimitPayload(alloc, .osc8, 0);
+    defer alloc.free(big_osc8);
+    const big_dcs = try testBuildOverLimitPayload(alloc, .dcs, 0);
+    defer alloc.free(big_dcs);
+
+    inline for ([_]Policy{ .drop, .fail }) |policy| {
+        // Non-graduating, unchanged early-return, partial writes (retry and owed tail),
+        // then height graduation.
+        {
+            var shadow = try vt_emulator.Grid.init(alloc, 40, 10);
+            defer shadow.deinit();
+            shadow.defer_sync_updates = false;
+            shadow.autowrap = false;
+            shadow.over_limit = policy;
+
+            var provisional: ?ProvisionalRelativeState = .{};
+            var metrics: Metrics = .{};
+
+            var s1 = try testMakeBlankSurface(alloc, 40, 10, "welcome", 3);
+            defer s1.deinit();
+            var sink1 = TestSink{};
+            defer sink1.deinit(alloc);
+            const r1 = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s1,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s1.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(10, 1),
+                .sink = sink1.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expect(r1.is_committed());
+            try std.testing.expect(provisional != null);
+            try std.testing.expectEqual(policy, shadow.over_limit);
+
+            // Unchanged frame early return leaves `over_limit` intact.
+            var sink_noop = TestSink{};
+            defer sink_noop.deinit(alloc);
+            const r_noop = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s1,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s1.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(10, 1),
+                .sink = sink_noop.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expect(r_noop.is_committed());
+            try std.testing.expectEqual(@as(usize, 0), sink_noop.bytes.items.len);
+            try std.testing.expectEqual(policy, shadow.over_limit);
+
+            // Partial writes: zero accepted, refused owed tail, accepted owed tail.
+            const partial_cases = [_]struct { take: usize, owes: bool }{
+                .{ .take = 0, .owes = true },
+                .{ .take = 5, .owes = false },
+                .{ .take = 5, .owes = true },
+            };
+            for (partial_cases) |pc| {
+                var sp = try testMakeBlankSurface(alloc, 40, 10, "partial", 4);
+                defer sp.deinit();
+                var osink: OwingSink = .{ .take = pc.take, .owes = pc.owes };
+                const rp = try flushFrame(.{
+                    .previous = &shadow,
+                    .surface = &sp,
+                    .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(sp.plan, .{ .include_transcript = true }),
+                    .synchronized_update = true,
+                    .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(10, 1),
+                    .sink = osink.frameSink(),
+                    .metrics = &metrics,
+                    .provisional_launch = &provisional,
+                });
+                if (pc.take > 0 and pc.owes) {
+                    try std.testing.expect(rp.is_committed());
+                } else {
+                    try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, rp.shadow_state);
+                }
+                try std.testing.expectEqual(policy, shadow.over_limit);
+            }
+
+            // Height graduation fills all rows and clears `provisional`.
+            var s_grad = try testMakeBlankSurface(alloc, 40, 10, "full", 10);
+            defer s_grad.deinit();
+            var sink_grad = TestSink{};
+            defer sink_grad.deinit(alloc);
+            const r_grad = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s_grad,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s_grad.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(10, 1),
+                .sink = sink_grad.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expect(r_grad.is_committed());
+            try std.testing.expect(provisional == null);
+            try std.testing.expectEqual(policy, shadow.over_limit);
+
+            // Subsequent normal frames with over-limit document appends obey `policy`.
+            const vectors = [_]struct { payload: []const u8, err: anyerror }{
+                .{ .payload = comb33, .err = error.CombiningPoolCapacityExceeded },
+                .{ .payload = zwsp22, .err = error.CombiningPoolCapacityExceeded },
+                .{ .payload = big_osc8, .err = error.ControlStringTooLarge },
+                .{ .payload = big_dcs, .err = error.ControlStringTooLarge },
+            };
+            for (vectors) |vec| {
+                const res = testFlushNormalDocumentAppend(alloc, &shadow, 40, 10, vec.payload, 1);
+                if (policy == .drop) {
+                    try std.testing.expect((try res).is_committed());
+                } else {
+                    try std.testing.expectError(vec.err, res);
+                }
+                try std.testing.expectEqual(policy, shadow.over_limit);
+            }
+        }
+
+        // Scroll graduation (after an initial non-graduating provisional frame),
+        // exercising both empty append and an over-limit `probe.feed` append under `.drop`.
+        inline for ([_]bool{ false, true }) |with_append| {
+            var shadow = try vt_emulator.Grid.init(alloc, 40, 10);
+            defer shadow.deinit();
+            shadow.defer_sync_updates = false;
+            shadow.autowrap = false;
+            shadow.over_limit = policy;
+
+            var provisional: ?ProvisionalRelativeState = .{};
+            var metrics: Metrics = .{};
+
+            var s1 = try testMakeBlankSurface(alloc, 40, 10, "boot", 3);
+            defer s1.deinit();
+            var sink1 = TestSink{};
+            defer sink1.deinit(alloc);
+            _ = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s1,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s1.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(10, 1),
+                .sink = sink1.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expectEqual(policy, shadow.over_limit);
+
+            const append_bytes: []const u8 = if (with_append and policy == .drop) comb33 else if (with_append) "line\r\n" else "";
+            const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = append_bytes, .start_row = 2, .start_col = 1 };
+            const scroll_plan = frame_scroll_plan.merge(10, 1, 0, 2);
+            var movement = try prepareTerminalMovementForFrame(
+                alloc,
+                &shadow,
+                append,
+                scroll_plan.terminal_scroll_rows,
+                scroll_plan.preserved_release_rows,
+                40,
+                10,
+                0,
+                .none,
+                .none,
+                .styled,
+            );
+            defer movement.deinit(alloc);
+
+            var s2 = try testMakeBlankSurface(alloc, 40, 10, "scrolled", 5);
+            defer s2.deinit();
+            var sink2 = TestSink{};
+            defer sink2.deinit(alloc);
+            const r2 = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s2,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s2.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = scroll_plan,
+                .document_append = append,
+                .prepared_movement = &movement,
+                .sink = sink2.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expect(r2.is_committed());
+            try std.testing.expect(provisional == null);
+            try std.testing.expectEqual(policy, shadow.over_limit);
+        }
+
+        // Hyperlink pool exhaustion after a provisional frame (1100 unique max-length
+        // OSC 8 links occupying distinct cells exceed the 4 MiB pool cap).
+        {
+            var links_buf: std.ArrayList(u8) = .empty;
+            defer links_buf.deinit(alloc);
+            const pad_len = vt_emulator.max_string_bytes - "8;;https://example.com/00000/".len;
+            var idx: usize = 0;
+            while (idx < 1100) : (idx += 1) {
+                var head_buf: [64]u8 = undefined;
+                const head = try std.mem.print(&head_buf, "\x1b]8;;https://example.com/{d:0>5}/", .{idx});
+                try links_buf.appendSlice(alloc, head);
+                try testAppendRepeated(alloc, &links_buf, "u", pad_len);
+                try links_buf.appendSlice(alloc, "\x1b\\X\x1b]8;;\x1b\\");
+            }
+            try links_buf.appendSlice(alloc, "\r\n");
+
+            var shadow = try vt_emulator.Grid.init(alloc, 40, 30);
+            defer shadow.deinit();
+            shadow.defer_sync_updates = false;
+            shadow.over_limit = policy;
+
+            var provisional: ?ProvisionalRelativeState = .{};
+            var metrics: Metrics = .{};
+            var s1 = try testMakeBlankSurface(alloc, 40, 30, "boot", 3);
+            defer s1.deinit();
+            var sink1 = TestSink{};
+            defer sink1.deinit(alloc);
+            _ = try flushFrame(.{
+                .previous = &shadow,
+                .surface = &s1,
+                .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(s1.plan, .{ .include_transcript = true }),
+                .synchronized_update = true,
+                .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(30, 1),
+                .sink = sink1.frameSink(),
+                .metrics = &metrics,
+                .provisional_launch = &provisional,
+            });
+            try std.testing.expectEqual(policy, shadow.over_limit);
+
+            const res = testFlushNormalDocumentAppend(alloc, &shadow, 40, 30, links_buf.items, 0);
+            if (policy == .drop) {
+                try std.testing.expect((try res).is_committed());
+            } else {
+                try std.testing.expectError(error.HyperlinkPoolCapacityExceeded, res);
+            }
+            try std.testing.expectEqual(policy, shadow.over_limit);
+        }
+    }
+}
+
+test "provisional relative frame fuzz preserves shadow over_limit across random sequences" {
+    const alloc = std.testing.allocator;
+    const Policy = @FieldType(vt_emulator.Grid, "over_limit");
+
+    const comb33 = try testBuildOverLimitPayload(alloc, .combining, 33);
+    defer alloc.free(comb33);
+    const comb48 = try testBuildOverLimitPayload(alloc, .combining, 48);
+    defer alloc.free(comb48);
+    const zwsp22 = try testBuildOverLimitPayload(alloc, .zero_width, 22);
+    defer alloc.free(zwsp22);
+    const big_osc8 = try testBuildOverLimitPayload(alloc, .osc8, 0);
+    defer alloc.free(big_osc8);
+    const big_dcs = try testBuildOverLimitPayload(alloc, .dcs, 0);
+    defer alloc.free(big_dcs);
+
+    var seed: u64 = 0;
+    while (seed < 64) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(0x5072_6f76_0000_0000 + seed);
+        const rand = prng.random();
+        const initial_policy: Policy = if (seed % 2 == 0) .drop else .fail;
+        var cols: u16 = rand.intRangeAtMost(u16, 12, 80);
+        var rows: u16 = rand.intRangeAtMost(u16, 4, 16);
+
+        var shadow = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer shadow.deinit();
+        shadow.defer_sync_updates = false;
+        shadow.autowrap = rand.boolean();
+        shadow.over_limit = initial_policy;
+
+        var provisional: ?ProvisionalRelativeState = .{};
+        var metrics: Metrics = .{};
+
+        var step: usize = 0;
+        while (step < 14) : (step += 1) {
+            if (rand.uintLessThan(u8, 4) == 0) {
+                cols = rand.intRangeAtMost(u16, 12, 80);
+                rows = rand.intRangeAtMost(u16, 4, 16);
+                if (provisional != null and rand.boolean()) {
+                    provisional = null;
+                }
+            }
+            if (provisional != null and rand.uintLessThan(u8, 5) == 0) {
+                provisional = null;
+            }
+
+            if (provisional != null) {
+                const mode = rand.uintLessThan(u8, 5);
+                if (mode == 4 and rows >= 5) {
+                    const use_over = initial_policy == .drop and rand.boolean();
+                    const append_bytes: []const u8 = if (use_over)
+                        (if (rand.boolean()) comb33 else zwsp22)
+                    else if (rand.boolean())
+                        "doc\r\n"
+                    else
+                        "";
+                    const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = append_bytes, .start_row = 1, .start_col = 1 };
+                    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, rand.intRangeAtMost(u16, 1, 2));
+                    var movement = try prepareTerminalMovementForFrame(
+                        alloc,
+                        &shadow,
+                        append,
+                        scroll_plan.terminal_scroll_rows,
+                        scroll_plan.preserved_release_rows,
+                        cols,
+                        rows,
+                        0,
+                        .none,
+                        .none,
+                        .styled,
+                    );
+                    defer movement.deinit(alloc);
+                    var surface = try testMakeBlankSurface(alloc, cols, rows, "grad", rows - 1);
+                    defer surface.deinit();
+                    var sink = TestSink{};
+                    defer sink.deinit(alloc);
+                    const res = try flushFrame(.{
+                        .previous = &shadow,
+                        .surface = &surface,
+                        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+                        .synchronized_update = rand.boolean(),
+                        .scroll_plan = scroll_plan,
+                        .document_append = append,
+                        .prepared_movement = &movement,
+                        .sink = sink.frameSink(),
+                        .metrics = &metrics,
+                        .provisional_launch = &provisional,
+                    });
+                    try std.testing.expect(res.is_committed());
+                } else {
+                    const cursor_row: u16 = if (mode == 3) rows else rand.intRangeAtMost(u16, 1, rows - 1);
+                    var label_buf: [16]u8 = undefined;
+                    const label = if (mode == 1) "same" else try std.mem.print(&label_buf, "s{d}", .{step});
+                    var surface = try testMakeBlankSurface(alloc, cols, rows, label, cursor_row);
+                    defer surface.deinit();
+                    if (mode == 2) {
+                        var osink: OwingSink = .{
+                            .take = if (rand.boolean()) 0 else rand.intRangeAtMost(usize, 1, 16),
+                            .owes = rand.boolean(),
+                        };
+                        _ = try flushFrame(.{
+                            .previous = &shadow,
+                            .surface = &surface,
+                            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+                            .synchronized_update = rand.boolean(),
+                            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(rows, 1),
+                            .sink = osink.frameSink(),
+                            .metrics = &metrics,
+                            .provisional_launch = &provisional,
+                        });
+                    } else {
+                        var sink = TestSink{};
+                        defer sink.deinit(alloc);
+                        _ = try flushFrame(.{
+                            .previous = &shadow,
+                            .surface = &surface,
+                            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
+                            .synchronized_update = rand.boolean(),
+                            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(rows, 1),
+                            .sink = sink.frameSink(),
+                            .metrics = &metrics,
+                            .provisional_launch = &provisional,
+                        });
+                    }
+                }
+            } else {
+                const payload_pick = rand.uintLessThan(u8, 6);
+                const payload: []const u8 = switch (payload_pick) {
+                    0 => "plain\r\n",
+                    1 => comb33,
+                    2 => comb48,
+                    3 => zwsp22,
+                    4 => big_osc8,
+                    else => big_dcs,
+                };
+                const is_over = payload_pick != 0;
+                const scroll_rows: u16 = rand.intRangeAtMost(u16, 0, @min(@as(u16, 2), rows - 2));
+                const res = testFlushNormalDocumentAppend(alloc, &shadow, cols, rows, payload, scroll_rows);
+                if (initial_policy == .drop) {
+                    try std.testing.expect((try res).is_committed());
+                } else if (is_over) {
+                    const expected_err: anyerror = if (payload_pick <= 3)
+                        error.CombiningPoolCapacityExceeded
+                    else
+                        error.ControlStringTooLarge;
+                    try std.testing.expectError(expected_err, res);
+                } else {
+                    try std.testing.expect((try res).is_committed());
+                }
+            }
+
+            try std.testing.expectEqual(initial_policy, shadow.over_limit);
+        }
+    }
 }
