@@ -8931,6 +8931,39 @@ test "a turn whose step a compaction summarized hands the session its whole turn
     }
 }
 
+test "a cut reply that a compaction precedes finishes with every part of its answer" {
+    const alloc = std.testing.allocator;
+    const model = "provider/cut-reply-compaction";
+    // The provider counts the first request near the compaction point, so the
+    // request asking for the rest of the cut reply compacts first. The turn's
+    // saved execution drops what the compaction cut, and the rest of the
+    // reply still joins the text the cut reply wrote.
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"Words."}, .content = "Words.", .finish_reason = .length, .usage = .{ .input_tokens = 14_500, .output_tokens = 5 } },
+        .{ .content = "Summary." },
+        .{ .chunks = &.{" Done."}, .content = " Done." },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 16_384, .max_output_tokens = 1_000 } }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &capabilities;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "Write the compaction notes") != null);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[2], "compacted_conversation") != null);
+    try std.testing.expectEqualStrings("Words. Done.", hooks.finish_assistant_text.?);
+    const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1].assistant;
+    try std.testing.expectEqualStrings("Words. Done.", saved.assistant);
+    try std.testing.expectEqual(@as(usize, 0), saved.execution.steering.len);
+}
+
 test "retained context compaction preserves recovered historical replay" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
