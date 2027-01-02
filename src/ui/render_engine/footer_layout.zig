@@ -390,4 +390,30 @@ test "footer layout fuzz: fixed seed preserves modal bottom anchor across bounde
         try std.testing.expectEqual(expected_top + expected_total - 1, rows.hint);
         try std.testing.expectEqual(expected_total, rows.total_rows);
     }
+    const max_u16 = std.math.maxInt(u16);
+    for ([_]u16{ 0, 1, 2, 3, 65534, max_u16 }) |terminal_rows| {
+        for ([_]u16{ 0, 1, max_u16 }) |requested_top| {
+            for ([_]u16{ 0, 4, max_u16 - 4, max_u16 }) |banner_rows| {
+                for ([_]u16{ 0, max_u16 }) |picker_rows| {
+                    for ([_]u16{ 0, max_u16 }) |chrome| {
+                        for ([_]bool{ false, true }) |input_visible| {
+                            const extra: u16 = banner_rows +| pickerBlockRows(input_visible, picker_rows);
+                            const base_u32: u32 = if (input_visible) @min(@as(u32, max_u16), 3 + @as(u32, chrome)) else 3;
+                            const total: u16 = @intCast(@min(@as(u32, max_u16), base_u32 + extra));
+                            try std.testing.expectEqual(total, totalReservedRows(input_visible, chrome, extra));
+                            try std.testing.expect(total >= 3);
+                            const max_top: u16 = if (terminal_rows > total) terminal_rows - total + 1 else 1;
+                            const expected_top = @min(requested_top, max_top);
+                            const span: u32 = 3 + @as(u32, if (input_visible) chrome else 0) + banner_rows + pickerBlockRows(input_visible, picker_rows);
+                            if (@as(u32, expected_top) + span - 1 > max_u16 or span > max_u16) continue;
+                            const rows = resolve(.{ .footer_top_for_extra = requested_top, .terminal_rows = terminal_rows, .activity_offset = 0, .extra_input_rows = extra, .input_extra = 0, .input_visible = input_visible, .composer_top_chrome_rows = chrome, .picker_rows = picker_rows, .banner_active = banner_rows > 0, .banner_rows = banner_rows });
+                            try std.testing.expectEqual(expected_top, rows.top);
+                            try std.testing.expectEqual(@as(u16, @intCast(span)), rows.total_rows);
+                            try std.testing.expectEqual(@as(u16, @intCast(@as(u32, expected_top) + span - 1)), rows.hint);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
