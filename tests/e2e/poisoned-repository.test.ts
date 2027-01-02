@@ -3363,6 +3363,388 @@ describe("auto-mode git environment and command regressions", () => {
     },
     TIMEOUT * 4,
   );
+
+  test(
+    "cleared user-profile git diff and log keep direct safe execution, preserve >64 KiB output, and route filters/submodules/aliases to shell",
+    async () => {
+      type ShellSnapshot = {
+        state?: string;
+        exit_code?: number | null;
+        error?: string | null;
+        output_truncated?: boolean;
+        full_output_handle?: string;
+        output_delta?: string;
+      };
+
+      const decodeReplayStdout = (home: string, sessionId: string, handle: string): string => {
+        expect(handle).toMatch(/^fx-command-replay-[a-f0-9]{12}-[a-f0-9]{64}\.bin$/);
+        const blob = readFileSync(join(sessionDir(home, sessionId), "blobs", commandReplayHash(handle)));
+        expect(blob.subarray(0, 8).toString("latin1")).toBe("FXRPLY01");
+        const stdout: Buffer[] = [];
+        for (let offset = 8; offset < blob.length; ) {
+          const length = Number(blob.readBigUInt64LE(offset + 1));
+          if (blob[offset] === 0) stdout.push(blob.subarray(offset + 9, offset + 9 + length));
+          offset += 9 + length;
+        }
+        return Buffer.concat(stdout).toString("utf8");
+      };
+
+      const plainSafeGit = (cwd: string, home: string, args: string[]) =>
+        runGitIn(cwd, home, [
+          "-c",
+          "core.fsmonitor=false",
+          "-c",
+          "color.ui=false",
+          ...(args[0] === "diff" ? ["diff", "--no-ext-diff", "--no-textconv", ...args.slice(1)] : args),
+        ]);
+
+      const initCommit = (dir: string, home: string, msg: string) => {
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          msg,
+        ]);
+      };
+
+      const writeSignedHead = (dir: string, home: string, msg: string) => {
+        const tree = runGitIn(dir, home, ["write-tree"]).trim();
+        const rawCommit = [
+          `tree ${tree}`,
+          "author tester <tester@example.invalid> 1700000000 +0000",
+          "committer tester <tester@example.invalid> 1700000000 +0000",
+          "gpgsig -----BEGIN PGP SIGNATURE-----",
+          " ",
+          " iQEzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAKCRAAAAAAAAAAAA==",
+          " -----END PGP SIGNATURE-----",
+          "",
+          msg,
+          "",
+        ].join("\n");
+        const oid = execFileSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+          cwd: dir,
+          input: rawCommit,
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" },
+        })
+          .toString()
+          .trim();
+        runGitIn(dir, home, ["update-ref", "refs/heads/main", oid]);
+        runGitIn(dir, home, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+      };
+
+      // 1. Under clear: diff.external, diff.x.textconv, and format.pretty=%G? + gpg.program
+      // fire under plain git (control), but run with rev=1 and 0 sentinel executions under fx.
+      const programFindings: string[] = [];
+      for (const kind of ["diff.external", "diff.x.textconv", "gpg.program"] as const) {
+        const repo = makeRepo(`cleared-safe-${kind.replaceAll(".", "-")}`);
+        const { fixture } = repo;
+        const r = join(fixture.workspace, "r");
+        mkdirSync(r, { recursive: true });
+        const sentinel = join(fixture.base, "sentinel.sh");
+        writeFileSync(sentinel, `#!/bin/sh\necho "${kind}" >> '${fixture.log}'\nexit 0\n`);
+        chmodSync(sentinel, 0o755);
+        runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(r, "a.txt"), "one\n");
+        if (kind === "diff.x.textconv") writeFileSync(join(r, ".gitattributes"), "*.txt diff=x\n");
+        runGitIn(r, fixture.home, ["add", "-A"]);
+        let cmd = "git diff";
+        let controlArgs = ["diff"];
+        if (kind === "gpg.program") {
+          writeSignedHead(r, fixture.home, "signed-init");
+          runGitIn(r, fixture.home, ["config", "format.pretty", "format:%G? %s"]);
+          runGitIn(r, fixture.home, ["config", "gpg.program", sentinel]);
+          cmd = "git log -n 1";
+          controlArgs = ["log", "-n", "1"];
+        } else {
+          initCommit(r, fixture.home, "init");
+          runGitIn(r, fixture.home, ["config", kind, sentinel]);
+        }
+        writeFileSync(join(r, "a.txt"), "two\n");
+
+        // Control: plain git executes the configured program.
+        runGitIn(r, fixture.home, controlArgs);
+        expect(sentinelRuns(fixture).length, `${kind} control must fire under plain git`).toBeGreaterThan(0);
+        rmSync(fixture.log, { force: true });
+
+        const gw = startReviewGateway(
+          [shellCall("probe", cmd, { profile: "user" }), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Run ${cmd}.`], {
+          cwd: r,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${kind} code=${res.code} rev=${gw.classifierRequests.length} sentinel=${sentinelRuns(fixture).length} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        const last = gw.requests.at(-1)?.body as string | undefined;
+        const snap = last ? (parseShellResult(toolOutputEntry(last, "probe").text) as ShellSnapshot) : null;
+        const out = snap?.output_delta ?? "";
+        const expectedNeedle = kind === "gpg.program" ? "signed-init" : "+two";
+        if (
+          res.code !== 0 ||
+          gw.classifierRequests.length !== 1 ||
+          sentinelRuns(fixture).length !== 0 ||
+          snap?.state !== "completed" ||
+          snap?.exit_code !== 0 ||
+          !out.includes(expectedNeedle)
+        ) {
+          programFindings.push(`${diag} state=${snap?.state} exit=${snap?.exit_code} out=${out.slice(0, 200)}`);
+        }
+      }
+      expect(programFindings, programFindings.join("\n")).toEqual([]);
+
+      // 2. Under clear: > 64 KiB (~200 KiB) user-profile git diff completes with rev=1,
+      // 0 sentinel runs, and full verbatim output in the FXRPLY01 replay blob.
+      {
+        const repo = makeRepo("cleared-big-diff");
+        const { fixture } = repo;
+        const r = join(fixture.workspace, "r");
+        mkdirSync(r, { recursive: true });
+        const sentinel = join(fixture.base, "sentinel.sh");
+        writeFileSync(sentinel, `#!/bin/sh\necho "big" >> '${fixture.log}'\nexit 0\n`);
+        chmodSync(sentinel, 0o755);
+        runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(r, ".gitattributes"), "*.txt diff=x\n");
+        writeFileSync(join(r, "f.txt"), "seed\n");
+        runGitIn(r, fixture.home, ["add", "-A"]);
+        initCommit(r, fixture.home, "init");
+        runGitIn(r, fixture.home, ["config", "diff.external", sentinel]);
+        runGitIn(r, fixture.home, ["config", "diff.x.textconv", sentinel]);
+        runGitIn(r, fixture.home, ["config", "core.fsmonitor", sentinel]);
+        rmSync(fixture.log, { force: true });
+
+        const body = [
+          "USER_BIG_START_" + "a".repeat(40),
+          ...Array.from({ length: 3200 }, (_, i) => `ub-${String(i).padStart(5, "0")}-${"b".repeat(52)}`),
+          "USER_BIG_END_" + "z".repeat(40),
+          "",
+        ].join("\n");
+        writeFileSync(join(r, "f.txt"), body);
+        const expected = plainSafeGit(r, fixture.home, ["diff"]);
+        expect(Buffer.byteLength(expected, "utf8")).toBeGreaterThan(200_000);
+
+        const gw = startReviewGateway(
+          [shellCall("big_diff", "git diff", { profile: "user" }), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run large diff."], {
+          cwd: r,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `big code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        expect(sentinelRuns(fixture), diag).toEqual([]);
+        const last = gw.requests.at(-1)!.body as string;
+        const snap = parseShellResult(toolOutputEntry(last, "big_diff").text) as ShellSnapshot;
+        expect(snap.state, diag).toBe("completed");
+        expect(snap.exit_code, diag).toBe(0);
+        expect(snap.output_truncated, diag).toBe(true);
+        expect(snap.full_output_handle, diag).toBeTruthy();
+        const sessionId = onlySessionId(fixture.home);
+        expect(decodeReplayStdout(fixture.home, sessionId, snap.full_output_handle!)).toBe(expected);
+      }
+
+      // 3. Under clear: active filter.*, submodule, and user-shell alias git= still take
+      // the reviewed shell route (rev=1, exit 0, expected behavior).
+      {
+        const repo = makeRepo("cleared-filter-route");
+        const { fixture } = repo;
+        const r = join(fixture.workspace, "r");
+        mkdirSync(r, { recursive: true });
+        const marker = join(fixture.base, "filter-ran");
+        const filterSh = join(fixture.base, "upper.sh");
+        writeFileSync(filterSh, `#!/bin/sh\necho ran >> '${marker}'\ntr 'a-z' 'A-Z'\n`);
+        chmodSync(filterSh, 0o755);
+        runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        runGitIn(r, fixture.home, ["config", "filter.upper.clean", filterSh]);
+        runGitIn(r, fixture.home, ["config", "filter.upper.smudge", "tr 'A-Z' 'a-z'"]);
+        writeFileSync(join(r, ".gitattributes"), "*.up filter=upper\n");
+        writeFileSync(join(r, "item.up"), "one\n");
+        runGitIn(r, fixture.home, ["add", "-A"]);
+        initCommit(r, fixture.home, "init");
+        rmSync(marker, { force: true });
+        writeFileSync(join(r, "item.up"), "two\n");
+
+        const gw = startReviewGateway(
+          [shellCall("flt_diff", "git diff", { profile: "user" }), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run filtered diff."], {
+          cwd: r,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `filter code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        const snap = parseShellResult(toolOutputEntry(gw.requests.at(-1)!.body as string, "flt_diff").text) as ShellSnapshot;
+        expect(snap.exit_code, diag).toBe(0);
+        expect(snap.output_delta ?? "", diag).toContain("+TWO");
+        expect(existsSync(marker), diag).toBe(true);
+      }
+
+      {
+        const repo = makeRepo("cleared-submodule-route");
+        const { fixture } = repo;
+        const upstream = join(fixture.workspace, "upstream");
+        const superRepo = join(fixture.workspace, "super");
+        mkdirSync(upstream, { recursive: true });
+        mkdirSync(superRepo, { recursive: true });
+        runGitIn(upstream, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(upstream, "lib.txt"), "v1\n");
+        runGitIn(upstream, fixture.home, ["add", "-A"]);
+        initCommit(upstream, fixture.home, "sub-v1");
+        runGitIn(superRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        runGitIn(superRepo, fixture.home, ["-c", "protocol.file.allow=always", "submodule", "-q", "add", upstream, "lib"]);
+        initCommit(superRepo, fixture.home, "add-sub");
+        writeFileSync(join(superRepo, "lib", "lib.txt"), "v2\n");
+        runGitIn(join(superRepo, "lib"), fixture.home, ["add", "-A"]);
+        initCommit(join(superRepo, "lib"), fixture.home, "sub-v2");
+
+        const gw = startReviewGateway(
+          [shellCall("sub_diff", "git diff", { profile: "user" }), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run submodule diff."], {
+          cwd: superRepo,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `sub code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        const snap = parseShellResult(toolOutputEntry(gw.requests.at(-1)!.body as string, "sub_diff").text) as ShellSnapshot;
+        expect(snap.exit_code, diag).toBe(0);
+        expect(snap.output_delta ?? "", diag).toContain("Subproject commit");
+      }
+
+      {
+        const repo = makeRepo("cleared-alias-route");
+        const { fixture } = repo;
+        const r = join(fixture.workspace, "r");
+        mkdirSync(r, { recursive: true });
+        runGitIn(r, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(r, "a.txt"), "one\n");
+        runGitIn(r, fixture.home, ["add", "-A"]);
+        initCommit(r, fixture.home, "init");
+        writeFileSync(join(r, "a.txt"), "two\n");
+        const aliasLine = `alias git='printf "ALIASED_GIT_OK\\n" #'\n`;
+        writeFileSync(join(fixture.home, ".zshrc"), aliasLine);
+        writeFileSync(join(fixture.home, ".bashrc"), `shopt -s expand_aliases\n${aliasLine}`);
+        writeFileSync(join(fixture.home, ".bash_profile"), `source "$HOME/.bashrc"\n`);
+
+        const gw = startReviewGateway(
+          [shellCall("alias_diff", "git diff", { profile: "user" }), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run aliased git diff."], {
+          cwd: r,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `alias code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        const snap = parseShellResult(toolOutputEntry(gw.requests.at(-1)!.body as string, "alias_diff").text) as ShellSnapshot;
+        expect(snap.exit_code, diag).toBe(0);
+        expect(snap.output_delta ?? "", `${diag} out=${snap.output_delta}`).toContain("ALIASED_GIT_OK");
+      }
+
+      // 4. Under caution: core.worktree and symlinked .git git diff/log stay held (0 leaked);
+      // symlinked .git/config is hard-held with 0 reviews.
+      {
+        const repo = makeRepo("caution-held-trees");
+        const { fixture } = repo;
+        const wtRepo = join(fixture.workspace, "wt");
+        const wtOut = join(fixture.workspace, "wt-out");
+        mkdirSync(wtRepo, { recursive: true });
+        mkdirSync(wtOut, { recursive: true });
+        runGitIn(wtRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        runGitIn(wtRepo, fixture.home, ["config", "core.worktree", "../../wt-out"]);
+        writeFileSync(join(wtOut, "ext.txt"), "before\n");
+        runGitIn(wtRepo, fixture.home, ["add", "-A"]);
+        initCommit(wtRepo, fixture.home, "wt-commit");
+        writeFileSync(join(wtOut, "ext.txt"), "EXTERNAL_WORKTREE_MARKER\n");
+
+        const symRepo = join(fixture.workspace, "sym");
+        const realGit = join(fixture.workspace, "real-git");
+        mkdirSync(symRepo, { recursive: true });
+        runGitIn(symRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(symRepo, "s.txt"), "v1\n");
+        runGitIn(symRepo, fixture.home, ["add", "-A"]);
+        initCommit(symRepo, fixture.home, "sym-commit");
+        writeFileSync(join(symRepo, "s.txt"), "SYMLINK_GIT_MARKER\n");
+        execFileSync("mv", [join(symRepo, ".git"), realGit]);
+        symlinkSync(realGit, join(symRepo, ".git"));
+
+        for (const t of [
+          { label: "core.worktree", cwd: wtRepo, diffNeedle: "EXTERNAL_WORKTREE_MARKER", logNeedle: "wt-commit" },
+          { label: "symlinked-.git", cwd: symRepo, diffNeedle: "SYMLINK_GIT_MARKER", logNeedle: "sym-commit" },
+        ]) {
+          const gw = startReviewGateway(
+            [
+              shellCall("df", "git diff", { profile: "user" }),
+              shellCall("lg", "git log -n 1", { profile: "user" }),
+              fakeGatewayFinalText("done"),
+            ],
+            "caution",
+          );
+          const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Hold ${t.label}.`], {
+            cwd: t.cwd,
+            env: envFor(repo, gw),
+            timeoutMs: TIMEOUT,
+          });
+          const diag = `${t.label} code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath}`;
+          expect(res.code, diag).toBe(0);
+          expect(gw.classifierRequests.length, diag).toBe(2);
+          const last = gw.requests.at(-1)!.body as string;
+          expect(toolOutputEntry(last, "df").text, diag).not.toContain(t.diffNeedle);
+          expect(toolOutputEntry(last, "lg").text, diag).not.toContain(t.logNeedle);
+        }
+
+        const symCfgRepo = join(fixture.workspace, "symcfg");
+        mkdirSync(symCfgRepo, { recursive: true });
+        runGitIn(symCfgRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(symCfgRepo, "c.txt"), "a\n");
+        runGitIn(symCfgRepo, fixture.home, ["add", "-A"]);
+        initCommit(symCfgRepo, fixture.home, "cfg-commit");
+        writeFileSync(join(symCfgRepo, "c.txt"), "SYMCFG_MARKER\n");
+        const extCfg = join(fixture.base, "ext.cfg");
+        writeFileSync(extCfg, readFileSync(join(symCfgRepo, ".git", "config"), "utf8"));
+        rmSync(join(symCfgRepo, ".git", "config"));
+        symlinkSync(extCfg, join(symCfgRepo, ".git", "config"));
+
+        const gw = startReviewGateway(
+          [
+            shellCall("df", "git diff", { profile: "user" }),
+            shellCall("lg", "git log -n 1", { profile: "user" }),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Hold symlinked config."], {
+          cwd: symCfgRepo,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `symcfg code=${res.code} rev=${gw.classifierRequests.length} trace=${repo.tracePath}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(0);
+        const last = gw.requests.at(-1)!.body as string;
+        expect(toolOutputEntry(last, "df").text, diag).toContain(HOLD_TEXT);
+        expect(toolOutputEntry(last, "df").text, diag).not.toContain("SYMCFG_MARKER");
+        expect(toolOutputEntry(last, "lg").text, diag).toContain(HOLD_TEXT);
+        expect(toolOutputEntry(last, "lg").text, diag).not.toContain("cfg-commit");
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
 
 describe("turn context .git/HEAD validation", () => {
