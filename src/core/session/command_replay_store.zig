@@ -412,11 +412,9 @@ pub const Capture = struct {
     ) void {
         if (bytes.len == 0 or self.sealed) return;
         self.had_output = true;
-        self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
+        self.appendAcceptedChunked(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
-            return;
         };
-        self.updateDigest(stream, bytes);
     }
 
     /// Records required command output. Any storage failure becomes visible so
@@ -430,11 +428,20 @@ pub const Capture = struct {
         if (bytes.len == 0 or self.sealed) return;
         if (self.state == .unavailable) return error.CommandOutputCaptureFailed;
         self.had_output = true;
-        self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
+        self.appendAcceptedChunked(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
             return error.CommandOutputCaptureFailed;
         };
-        self.updateDigest(stream, bytes);
+    }
+
+    fn appendAcceptedChunked(self: *Capture, alloc: Allocator, stream: Stream, bytes: []const u8) !void {
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const chunk = bytes[off..][0..@min(bytes.len - off, max_frame_payload_bytes)];
+            try self.appendAcceptedFallible(alloc, stream, chunk);
+            self.updateDigest(stream, chunk);
+            off += chunk.len;
+        }
     }
 
     fn updateDigest(self: *Capture, stream: Stream, bytes: []const u8) void {
@@ -455,6 +462,7 @@ pub const Capture = struct {
         stream: Stream,
         bytes: []const u8,
     ) !void {
+        std.debug.assert(bytes.len <= max_frame_payload_bytes);
         var header: [frame_header_bytes]u8 = undefined;
         header[0] = @backingInt(stream);
         const payload_len = std.math.cast(u64, bytes.len) orelse
@@ -3657,4 +3665,190 @@ test "command replay whitespace: fixed-seed fuzz paging keeps UTF-8, terminal sa
             try std.testing.expectEqualStrings(projected.items[parsed.start_byte - 1 .. parsed.end_byte], parsed.body);
         }
     }
+}
+
+test "command replay capture chunks oversized appendAccepted into 1 MiB frames with matching digest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io_mod.getIo());
+    const display_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(display_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, display_path, .writable, .{});
+    defer capability.deinit();
+
+    const one_frame_inline = replay_magic.len + frame_header_bytes + max_frame_payload_bytes;
+    const cases = [_]struct { len: usize, inline_limit: usize, frames: usize }{
+        .{ .len = max_frame_payload_bytes, .inline_limit = 0, .frames = 1 },
+        .{ .len = max_frame_payload_bytes + 1, .inline_limit = 0, .frames = 2 },
+        .{ .len = 2 * max_frame_payload_bytes + 12_345, .inline_limit = 0, .frames = 3 },
+        .{ .len = 2 * max_frame_payload_bytes + 12_345, .inline_limit = one_frame_inline, .frames = 3 },
+    };
+
+    for (cases) |case| {
+        const payload = try alloc.alloc(u8, case.len);
+        defer alloc.free(payload);
+        for (payload, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 26));
+        if (case.len > max_frame_payload_bytes + 2) {
+            // Straddle the 1 MiB frame boundary with a 3-byte UTF-8 sequence.
+            @memcpy(payload[max_frame_payload_bytes - 1 ..][0..3], "\xe2\x98\x83");
+        }
+
+        const capture = try Capture.create(alloc, case.inline_limit, &capability);
+        defer alloc.destroy(capture);
+        defer capture.releaseRetained(alloc);
+        capture.appendAccepted(alloc, .stdout, payload);
+        const replay = capture.retain(alloc) orelse return error.TestExpectedReplay;
+        const descriptor = switch (replay) {
+            .available => |value| value,
+            .unavailable => return error.TestExpectedReplay,
+        };
+        try std.testing.expectEqual(
+            replay_magic.len + case.frames * frame_header_bytes + case.len,
+            descriptor.framed_bytes,
+        );
+
+        var reader = try Reader.open(alloc, &capability, descriptor);
+        defer reader.deinit();
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(alloc);
+        var frame_count: usize = 0;
+        while (try reader.next(alloc)) |frame| {
+            defer alloc.free(frame.payload);
+            try std.testing.expectEqual(Stream.stdout, frame.stream);
+            try std.testing.expect(frame.payload.len > 0 and frame.payload.len <= max_frame_payload_bytes);
+            try joined.appendSlice(alloc, frame.payload);
+            frame_count += 1;
+        }
+        try std.testing.expectEqual(case.frames, frame_count);
+        try std.testing.expectEqualSlices(u8, payload, joined.items);
+
+        // Consecutive same-stream chunks merge with no extra [stdout] header or split UTF-8.
+        if (case.len > max_frame_payload_bytes + 32) {
+            const cut_start = max_frame_payload_bytes - 16;
+            const page = try readAgentPageManagedWithCap(
+                alloc,
+                &capability,
+                descriptor.handle,
+                stream_open_bytes + cut_start + 1,
+                32,
+                tool_result_limits.default_max_tool_result_bytes,
+            );
+            defer alloc.free(page);
+            const parsed = try parseReplayPageForTest(page);
+            try std.testing.expectEqualStrings(payload[cut_start .. cut_start + 32], parsed.body);
+        }
+
+        // Handle digest matches SHA-256 of the sealed framed file on disk.
+        const replay_path = try std.Io.Dir.path.join(alloc, &.{ "logs", "commands", descriptor.handle });
+        defer alloc.free(replay_path);
+        const raw = try session_dir.readFileAlloc(io_mod.getIo(), replay_path, alloc, .limited(descriptor.framed_bytes + 1));
+        defer alloc.free(raw);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(raw, &digest, .{});
+        var hasher = capture.content_hasher;
+        var stored_digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&stored_digest);
+        try std.testing.expectEqualSlices(u8, &digest, &stored_digest);
+        try std.testing.expect(artifact_digest.handleMatchesContentDigest(descriptor.handle, ".bin", digest));
+    }
+}
+
+test "command replay capture chunks oversized appendAcceptedRequired and rejects when unavailable" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+
+    const payload = try alloc.alloc(u8, max_frame_payload_bytes + 1);
+    defer alloc.free(payload);
+    for (payload, 0..) |*b, i| b.* = 'A' + @as(u8, @intCast(i % 26));
+
+    const capture = try Capture.createEphemeral(alloc, 0, &store);
+    defer alloc.destroy(capture);
+    defer capture.releaseRetained(alloc);
+    try capture.appendAcceptedRequired(alloc, .stdout, payload);
+    const descriptor = (try capture.retainRequired(alloc)) orelse return error.TestExpectedReplay;
+
+    var reader = try Reader.openEphemeralHandle(alloc, &store, descriptor.handle);
+    defer reader.deinit();
+    const first = (try reader.next(alloc)) orelse return error.TestExpectedFrame;
+    defer alloc.free(first.payload);
+    const second = (try reader.next(alloc)) orelse return error.TestExpectedFrame;
+    defer alloc.free(second.payload);
+    try std.testing.expect((try reader.next(alloc)) == null);
+    try std.testing.expectEqual(max_frame_payload_bytes, first.payload.len);
+    try std.testing.expectEqual(@as(usize, 1), second.payload.len);
+    try std.testing.expectEqualSlices(u8, payload[0..max_frame_payload_bytes], first.payload);
+    try std.testing.expectEqual(payload[max_frame_payload_bytes], second.payload[0]);
+
+    const broken = try Capture.create(alloc, 0, null);
+    defer alloc.destroy(broken);
+    defer broken.abort(alloc);
+    try broken.appendAcceptedRequired(alloc, .stdout, "");
+    try std.testing.expect(!broken.hasOutput());
+    try std.testing.expectError(error.CommandOutputCaptureFailed, broken.appendAcceptedRequired(alloc, .stdout, "x"));
+    try std.testing.expectError(error.CommandOutputCaptureFailed, broken.appendAcceptedRequired(alloc, .stdout, "y"));
+    try broken.appendAcceptedRequired(alloc, .stdout, "");
+}
+
+test "command replay capture mid-chunk failure transitions cleanly to unavailable without leaks" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io_mod.getIo());
+    const display_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(display_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, display_path, .writable, .{});
+    defer capability.deinit();
+
+    const payload = try alloc.alloc(u8, max_frame_payload_bytes + 1);
+    defer alloc.free(payload);
+    @memset(payload, 'z');
+    const one_frame_inline = replay_magic.len + frame_header_bytes + max_frame_payload_bytes;
+
+    // Chunk 1 succeeds inline; chunk 2 OOMs when allocating the spool handle.
+    inline for ([_]bool{ false, true }) |required| {
+        const capture = try Capture.createEphemeral(alloc, one_frame_inline, &store);
+        defer alloc.destroy(capture);
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+        if (required) {
+            try std.testing.expectError(
+                error.CommandOutputCaptureFailed,
+                capture.appendAcceptedRequired(failing.allocator(), .stdout, payload),
+            );
+            try std.testing.expectError(error.CommandOutputCaptureFailed, capture.retainRequired(alloc));
+        } else {
+            capture.appendAccepted(failing.allocator(), .stdout, payload);
+            try std.testing.expectEqual(types.CommandOutputReplay.unavailable, capture.retain(alloc).?);
+        }
+        try std.testing.expectEqual(@as(usize, 0), store.files.count());
+    }
+
+    // Already streaming on a saved spool: chunk 1 writes, chunk 2 overflows framed_bytes; spool is removed.
+    const streaming = try Capture.create(alloc, 0, &capability);
+    defer alloc.destroy(streaming);
+    defer streaming.abort(alloc);
+    try streaming.appendAcceptedRequired(alloc, .stdout, "seed");
+    streaming.state.streaming.framed_bytes = std.math.maxInt(usize) - (frame_header_bytes + max_frame_payload_bytes);
+    try std.testing.expectError(
+        error.CommandOutputCaptureFailed,
+        streaming.appendAcceptedRequired(alloc, .stdout, payload),
+    );
+    try std.testing.expect(streaming.state == .unavailable);
+    var artifacts_dir = try session_dir.openDir(io_mod.getIo(), "logs/commands", .{ .iterate = true });
+    defer artifacts_dir.close(io_mod.getIo());
+    var iter = artifacts_dir.iterate();
+    try std.testing.expect((try iter.next(io_mod.getIo())) == null);
 }
