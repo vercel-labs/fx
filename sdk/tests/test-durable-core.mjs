@@ -9673,6 +9673,66 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("follow-up prompt overlaps log.ui.length() with log.read() and waits for ui.length() before writing input", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-overlap-ui-"));
+    dirs.push(dir);
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    let arm = false;
+    let infoStarted = false;
+    let infoResolved = false;
+    let listStartedWhileInfoPending = false;
+    let inputStartedWhileInfoPending = false;
+    let releaseInfo;
+    const infoGate = new Promise((resolve) => { releaseInfo = resolve; });
+    const durability = {
+      ...base,
+      world: async () => {
+        const w = await base.world();
+        const getInfo = w.streams.getInfo.bind(w.streams);
+        const list = w.events.list.bind(w.events);
+        const create = w.events.create.bind(w.events);
+        return Object.assign(Object.create(w), {
+          streams: Object.assign(Object.create(w.streams), {
+            async getInfo(...args) {
+              if (arm && !infoStarted) {
+                infoStarted = true;
+                await infoGate;
+                infoResolved = true;
+              }
+              return getInfo(...args);
+            },
+          }),
+          events: Object.assign(Object.create(w.events), {
+            list(...args) {
+              if (arm && infoStarted && !infoResolved) {
+                listStartedWhileInfoPending = true;
+                releaseInfo();
+              }
+              return list(...args);
+            },
+            create(runId, data, params) {
+              if (arm && !infoResolved) inputStartedWhileInfoPending = true;
+              return create(runId, data, params);
+            },
+          }),
+        });
+      },
+    };
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    await session.prompt("first", { messageId: "m1" }).result;
+    await untilIdle(agent);
+    arm = true;
+    const second = session.prompt("second", { messageId: "m2" });
+    await second.accepted;
+    assert.equal(listStartedWhileInfoPending, true, "log.read() started while log.ui.length() was still pending");
+    assert.equal(inputStartedWhileInfoPending, false, "input write waited for log.ui.length()");
+    await second.result;
+    await agent.close();
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;

@@ -3422,7 +3422,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       // on: it holds what the creation showed of the log.
       // Resolves `{ started }`: whether a turn had already taken the message's
       // id when this call read the log, before it wrote anything.
-      const send = async (message, { inRequest = false, fresh = null } = {}) => {
+      const send = async (message, { inRequest = false, fresh = null, beforeWrite = null } = {}) => {
         const { created, id: sessionId } = await resolved();
         const extra = {
           ...(seeded ? {} : { seed }),
@@ -3448,7 +3448,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           const seen = worker?.mark() ?? null;
           // Fresh: the caller's own write just created the run, so its log
           // held no entry, as a read before that write would have shown.
-          const read = fresh ? [] : await log.read();
+          // `beforeWrite` (the viewer's initial UI stream length) overlaps the
+          // log read and still completes before recordMessage() writes.
+          const [read] = await Promise.all([fresh ? [] : log.read(), beforeWrite]);
           const before = foldSessionLog(read);
           const started = before.taken(message.messageId);
           const appended = await recordMessage(log, before, full);
@@ -3530,30 +3532,31 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               // turn would read is known, retried or not, as reads just before
               // the write would have returned it.
               const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
-              const queue = () => {
+              const queue = (beforeWrite = null) => {
                 if (progress) {
                   progress.watch?.(created, sessionId);
                   progress.sent = true;
                 }
-                return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
+                return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null, beforeWrite });
               };
               let attaching = type === "resume";
               let from = fresh ? 0 : null;
-              // The viewer's start is read before the message is queued, so
-              // every line this message's own turn writes comes after it, and
-              // an end for this id before it can only be from a turn this id
-              // already ran.
-              if (retried && !fresh) from = await log.ui.length();
+              // The viewer's start is read before the message is written/queued,
+              // overlapping log.read() inside send() instead of adding a serial
+              // RTT ahead of it.
               if (retried && !fresh && !aborted()) {
+                const uiLength = log.ui.length();
+                void uiLength.catch(() => {});
                 // The log, for that answer, is read alongside the one queue
                 // send.
                 const [state, { started }] = await Promise.all([
                   log.read().then(foldSessionLog),
-                  queue().then((sent) => {
+                  queue(uiLength).then((sent) => {
                     accept.resolve({ messageId, sessionId });
                     return sent;
                   }),
                 ]);
+                from = await uiLength;
                 // A turn that had taken this id before this call wrote anything
                 // is one an earlier send started, so its outcome is a repeat,
                 // also while it still runs. Otherwise the turn may be this
@@ -3571,9 +3574,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               let repeated = false;
               if (retried && !fresh) {
                 // A turn this id already ran answers from the log, without
-                // queueing it again. The viewer's start was read first, so a
-                // turn that ends after it has its end in view.
-                const state = foldSessionLog(await log.read());
+                // queueing it again. The viewer's start is read alongside it.
+                const [length, entries] = await Promise.all([log.ui.length(), log.read()]);
+                from = length;
+                const state = foldSessionLog(entries);
                 const outcome = await retryOutcome(log, state, messageId, from, { sent: false });
                 if (outcome.follow) {
                   attaching = true;
@@ -3586,17 +3590,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                   return { log, from, attaching: true, endWithinMs: retryEndWaitMs };
                 }
               }
-              // The viewer starts where the stream is now, before the
-              // message can produce anything.
-              from ??= await log.ui.length();
               if (aborted()) {
                 // A prompt whose signal aborted before its send began is never
                 // stored; a retry of one the log holds only follows its turn.
+                if (attaching) from ??= await log.ui.length();
                 accept.resolve({ messageId, sessionId });
                 if (!attaching) return { settled: { messageId, stopReason: "cancelled", usage: {} } };
                 return { log, from, attaching, repeated };
               }
-              await queue();
+              const uiLength = from === null ? log.ui.length() : null;
+              void uiLength?.catch(() => {});
+              await queue(uiLength);
+              if (uiLength !== null) from = await uiLength;
               accept.resolve({ messageId, sessionId });
               return { log, from, attaching };
             } catch (error) {
