@@ -305,7 +305,9 @@ await agent.close();
 await mcp.close();
 ```
 
-libfx doesn't own the MCP connection. You create the client, handle its auth and close it after the agent. `loadSkillFile()` reads one `SKILL.md` and nothing it references.
+libfx doesn't own the MCP connection. You create the client, handle its auth and close it after the agent.
+
+`loadSkillFile()` reads one `SKILL.md` and nothing it references. It accepts LF and CRLF line endings in the same file. The closing `---` can end the file without a trailing newline. The loader preserves line endings within the instructions.
 
 Every MCP tool comes with `idempotent: false`, since a server's hints can't be trusted. Set it to `true` on a tool you know is safe to run twice. A skill's tools set `idempotent` themselves.
 
