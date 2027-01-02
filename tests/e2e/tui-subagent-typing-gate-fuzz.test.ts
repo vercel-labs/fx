@@ -943,6 +943,31 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     }, { otherAsks: other.promise });
   }, TIMEOUT_MS);
 
+  test("main's own permission question that takes a subagent's place waits a moment for a yes, too", async () => {
+    const other = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    await withAskingSubagents({ alpha: [write], beta: [] }, async (host) => {
+      const { session, ws, onDone } = host;
+      const file = join(ws, "main.txt");
+      try {
+        await nextQuestion(host, { alpha: 0 });
+        onDone("beta", (body) => body.includes('"main_writes"') ? null : toolCall("main_writes", "write_file", { path: "main.txt", content: "main\n" }));
+        other.resolve();
+        await session.waitForPane((pane) => pane.includes("main.txt") && pane.includes("Apply this change") && askingName(pane) === null, 15_000);
+        // Nobody answered alpha's question, so no key started the time.
+        await session.sendHexBytes([KEY_BYTES["1"]!]);
+        await Bun.sleep(500);
+        expect(existsSync(file)).toBe(false);
+        await session.sendKeys("1");
+        await session.waitForPane(() => existsSync(file), 15_000);
+        await answer(host, "alpha", 0, "1");
+        expectWorkDone(ws, "alpha", [write]);
+      } finally {
+        other.resolve();
+      }
+    }, { hold: { beta0: other.promise } });
+  }, TIMEOUT_MS);
+
   for (const first of ["3", "1", "Enter", "Escape"]) {
     for (const second of ["Enter", "1", "2"]) {
       test(`${second} right after ${first} leaves another subagent's question open`, async () => {

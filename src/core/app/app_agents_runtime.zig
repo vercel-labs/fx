@@ -2253,6 +2253,8 @@ pub fn Runtime(comptime App: type) type {
             forgetShownApproval(app);
             setWaitHeldOpened(app, false);
             app.approval_lender = null;
+            // Another agent's question can take its place with no key between.
+            if (comptime @hasField(App, "last_answer")) app.last_answer = .{ .asker = child.agent.screen_id, .ms = io_mod.awakeMilliTimestamp() };
             app.shell.render_requests.request(.modal);
             return child;
         }

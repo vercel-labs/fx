@@ -25421,6 +25421,8 @@ test "a lent approval goes back before main's own question takes the screen" {
     app.returnLentQuestion();
     try std.testing.expect(app.approval_lender == null);
     try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+    // Main's own approval may come next, so the time starts here too.
+    try std.testing.expectEqual(@as(?u64, writer.agent.screen_id), app.last_answer.asker);
     try std.testing.expect(writer.agent.approval_prompt.isActive());
     // While main's question is open, the approval stays with the subagent.
     const options = [_]types.QuestionOption{.{ .label = "Green", .description = null }};
