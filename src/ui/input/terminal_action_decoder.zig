@@ -76,11 +76,11 @@ pub const Decoder = struct {
     /// Previous byte fed into the currently pending CSI sequence, used to
     /// distinguish DECRPM (`$y`) from a non-reply `'y'` completing a held CSI.
     csi_prev_byte: u8 = 0,
-    /// Captures the bytes of an in-flight escape/CSI sequence (up to 32 bytes)
+    /// Captures the bytes of an in-flight escape/CSI sequence (up to 64 bytes)
     /// so untrusted CSI completion on a focused decision surface can
     /// distinguish exact canonical replies (DA1/DECRPM/DEC-2031) from replies
     /// that could have absorbed a user key (`RULES.md` D9, RULES S1).
-    csi_buf: [32]u8 = undefined,
+    csi_buf: [64]u8 = undefined,
     csi_len: u8 = 0,
     csi_overflow: bool = false,
     /// True while feeding bytes deferred from a timed-out private `cursor_probe`
@@ -4067,5 +4067,48 @@ test "random interleaved OSC sequences with empty BEL termination never emit str
             }
         }
         try std.testing.expect(std.mem.findScalar(u8, raw_out[0..raw_len], 0xaa) == null);
+    }
+}
+
+test "ssh_fence: csi_buf has 64-byte capacity and decoder recognizes canonical DA1 within discard cap" {
+    const kitty = "\x1b[?62;52;c";
+    const xterm_414 = "\x1b[?64;1;2;6;9;15;17;18;21;22;28c";
+    const synth_33 = "\x1b[?65;1;2;3;4;5;6;7;8;9;10;11;12c";
+    const wt = "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c";
+    const contour = "\x1b[?65;1;2;4;6;8;9;15;18;21;22;28;29;314c";
+    const vt525 = "\x1b[?65;1;2;6;7;8;9;12;15;18;19;21;22;23;24;42;44;45;46c";
+    const synth_64 = "\x1b[?65;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1c";
+    try std.testing.expectEqual(@as(usize, 64), @typeInfo(@TypeOf((Decoder{}).csi_buf)).array.len);
+    try std.testing.expectEqual(@as(usize, 33), synth_33.len);
+    try std.testing.expectEqual(@as(usize, 64), synth_64.len);
+
+    // isRecognizedPrivateCsiReply matches exact canonical DA1 up to 64 B and rejects mutations.
+    for ([_][]const u8{ kitty, xterm_414, synth_33, wt, contour, vt525, synth_64 }) |seq| {
+        try std.testing.expect(isRecognizedPrivateCsiReply(seq, seq));
+        var mutated: [64]u8 = undefined;
+        @memcpy(mutated[0..seq.len], seq);
+        mutated[3] = if (mutated[3] == '6') '5' else '6';
+        try std.testing.expect(!isRecognizedPrivateCsiReply(mutated[0..seq.len], seq));
+    }
+
+    // End-to-end Decoder.feed within escape_parser's 32-param-byte cap (longer valid DA1s
+    // up to 64 B are owned and consumed upstream by theme_monitor).
+    for ([_][]const u8{ kitty, xterm_414, synth_33 }) |seq| {
+        var dec = Decoder{};
+        var last = input_action.TerminalInputIngress{};
+        for (seq) |b| {
+            last = dec.feed(b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .decision_surface_focused = true, .canonical_da1 = seq });
+        }
+        try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.none, last.discarded);
+
+        var mutated: [64]u8 = undefined;
+        @memcpy(mutated[0..seq.len], seq);
+        mutated[3] = if (mutated[3] == '6') '5' else '6';
+        var dec_bad = Decoder{};
+        var last_bad = input_action.TerminalInputIngress{};
+        for (mutated[0..seq.len]) |b| {
+            last_bad = dec_bad.feed(b, .{ .now_ms = 10, .paste_active = false, .cancel_pending = false, .decision_surface_focused = true, .canonical_da1 = seq });
+        }
+        try std.testing.expectEqual(input_action.TerminalInputIngress.Discarded.all, last_bad.discarded);
     }
 }

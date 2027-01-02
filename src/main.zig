@@ -2090,14 +2090,11 @@ const App = struct {
         defer self.terminal_progress.invalidate();
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
-        // Preserve unread TTY bytes for the shell ONLY when the pre-suspend
-        // probe drain finished cleanly with zero consumed/forwarded non-probe
-        // bytes and no bracketed paste is active. If any non-probe byte (such
-        // as early shell type-ahead) was read or the drain timed out, flush via
-        // `disableRawMode()` (`TCIFLUSH`) so the shell never receives a
-        // truncated command.
-        const keep_input = drain_outcome == .clean and !InputAppRuntime.terminalPasteActive(self);
-        try SessionAppRuntime.suspendToJobControl(self, footer_rows, keep_input);
+        // Always flush unread TTY input on suspend via `disableRawMode()`
+        // (`TCIFLUSH`), matching `0.0.21`. The probe drain stops on the final
+        // byte of a completed cursor-position reply, so leaving queued bytes in
+        // the PTY would hand them to the parent shell after `SIGTSTP`.
+        try SessionAppRuntime.suspendToJobControl(self, footer_rows, false);
         // The suspend restore turned theme notifications off, and the theme
         // may have changed while fx was stopped.
         self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
@@ -6540,9 +6537,9 @@ noinline fn selectFxHome(value: []const u8, home: ?[]const u8) profile_paths.FxH
     var bufs: [3][std.Io.Dir.max_path_bytes]u8 = undefined;
     const norm_val = profile_paths.normalizeAbsolutePosix(value, &bufs[0]) orelse return error.FxHomeUnresolvable;
     if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
-    const real_home: ?[]const u8 = if (home) |h| (if (std.Io.Dir.path.isAbsolute(h) and std.mem.findScalar(u8, h, 0) == null) realPathPrefix(h, &bufs[1]) orelse return error.FxHomeUnresolvable else null) else null;
+    const real_home: ?[]const u8 = if (home) |h| (if (std.Io.Dir.path.isAbsolute(h) and std.mem.findScalar(u8, h, 0) == null) realPathPrefix(h, &bufs[1], true) orelse return error.FxHomeUnresolvable else null) else null;
     for ([_][]const u8{ value, norm_val }) |candidate| {
-        const real_val = realPathPrefix(candidate, &bufs[2]) orelse return error.FxHomeUnresolvable;
+        const real_val = realPathPrefix(candidate, &bufs[2], false) orelse return error.FxHomeUnresolvable;
         if (std.mem.eql(u8, real_val, "/")) return error.FxHomeIsRoot;
         if (real_home) |rh| if (profile_paths.isSameOrAncestor(real_val, rh)) return error.FxHomeIsHome;
     }
@@ -6552,26 +6549,29 @@ noinline fn selectFxHome(value: []const u8, home: ?[]const u8) profile_paths.FxH
 /// Resolves the deepest existing prefix of absolute POSIX `path` with libc
 /// `realpath` (and `F_GETPATH` on macOS to collapse firmlinks and stored form),
 /// appends the remaining tail, and normalizes lexically into `out`.
-/// Fails closed on errors other than `NOENT`/`NOTDIR` or paths that do not fit
+/// Fails closed on errors other than `NOENT`/`NOTDIR` (plus non-symlink
+/// `ACCES`/`PERM` when `allow_inaccessible` is set) or paths that do not fit
 /// with a trailing NUL. Runs before fx's I/O is set up.
-noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
+noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8, allow_inaccessible: bool) ?[]const u8 {
     const max_path = std.Io.Dir.max_path_bytes;
     var c_buf: [max_path]u8 = undefined;
     var join_buf: [max_path * 2]u8 = undefined;
     var end = path.len;
+    var unknown_unreadable = false;
     while (true) {
         const trimmed = std.mem.trimEnd(u8, path[0..end], "/");
         const prefix = if (trimmed.len == 0) "/" else trimmed;
         if (prefix.len >= max_path) return null;
         @memcpy(c_buf[0..prefix.len], prefix);
         c_buf[prefix.len] = 0;
-        if (std.c.realpath(c_buf[0..prefix.len :0].ptr, join_buf[0..max_path])) |ptr| {
+        if (std.c.realpath(c_buf[0..prefix.len :0].ptr, join_buf[0..max_path])) |ptr| found: {
             if (comptime builtin.target.os.tag == .macos) {
                 const fd = std.c.open(ptr, .{ .EVTONLY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
-                if (fd < 0) return null;
+                if (fd < 0) if (allow_inaccessible) break :found else return null;
                 defer _ = std.c.close(fd);
                 if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&join_buf)) == -1) return null;
             }
+            if (unknown_unreadable and std.c.faccessat(std.c.AT.FDCWD, c_buf[0..prefix.len :0].ptr, std.c.X_OK, 0) == 0) return null;
             const rlen = std.mem.findScalar(u8, join_buf[0..max_path], 0) orelse return null;
             const tail = path[end..];
             if (rlen + tail.len > join_buf.len) return null;
@@ -6579,7 +6579,12 @@ noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8
             return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
         }
         const err = std.posix.errno(-1);
-        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR)) return null;
+        if (trimmed.len == 0 or (err != .NOENT and err != .NOTDIR and (!allow_inaccessible or (err != .ACCES and err != .PERM)))) return null;
+        if (err == .ACCES or err == .PERM) {
+            const p = c_buf[0..prefix.len :0].ptr;
+            if (std.c.readlink(p, &join_buf, 1) >= 0) return null;
+            if (std.posix.errno(-1) != .INVAL) unknown_unreadable = true else if (std.c.faccessat(std.c.AT.FDCWD, p, std.c.X_OK, 0) != 0) unknown_unreadable = false;
+        }
         end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
     }
 }
@@ -6720,7 +6725,7 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
     var out: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const probe = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-home/missing/.." });
     defer alloc.free(probe);
-    try std.testing.expectEqualStrings(home, realPathPrefix(probe, &out).?);
+    try std.testing.expectEqualStrings(home, realPathPrefix(probe, &out, false).?);
 
     // Failed selectFxHome does not clear an earlier accepted FX_HOME or activate a rejected one.
     profile_paths.resetFxHomeForTest();
@@ -6731,7 +6736,7 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
     try tmp.dir.symLink(io, "loop", "loop", .{});
     const loop_path = try std.Io.Dir.path.join(alloc, &.{ base, "loop" });
     defer alloc.free(loop_path);
-    try std.testing.expect(realPathPrefix(loop_path, &out) == null);
+    try std.testing.expect(realPathPrefix(loop_path, &out, false) == null);
     try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(loop_path, home));
 
     // Regular files and paths beneath them still resolve so namesNonFolderRaw reports them.
@@ -6755,7 +6760,7 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
         try locked_dir.setPermissions(io, .fromMode(0o000));
         const locked_sub = try std.Io.Dir.path.join(alloc, &.{ base, "locked/sub" });
         defer alloc.free(locked_sub);
-        try std.testing.expect(realPathPrefix(locked_sub, &out) == null);
+        try std.testing.expect(realPathPrefix(locked_sub, &out, false) == null);
         try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(locked_sub, home));
     }
 
@@ -6795,8 +6800,8 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
     defer alloc.free(short_h);
     const short_upper = try std.Io.Dir.path.join(alloc, &.{ base, "short-deep", "H" });
     defer alloc.free(short_upper);
-    try std.testing.expect(realPathPrefix(short_h, &out) == null);
-    try std.testing.expect(realPathPrefix(short_upper, &out) == null);
+    try std.testing.expect(realPathPrefix(short_h, &out, false) == null);
+    try std.testing.expect(realPathPrefix(short_upper, &out, false) == null);
     try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, short_h));
     try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(short_upper, home));
 
@@ -6813,7 +6818,7 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
         const fl_home = try std.Io.Dir.path.join(alloc, &.{ base, "outside/fl/home" });
         defer alloc.free(fl_home);
 
-        try std.testing.expectEqualStrings(home, realPathPrefix(data_home, &out).?);
+        try std.testing.expectEqualStrings(home, realPathPrefix(data_home, &out, false).?);
         try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home, home));
         try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_dot, home));
         try std.testing.expectError(error.FxHomeIsHome, selectFxHome(data_home_missing, home));
@@ -6825,6 +6830,115 @@ test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors"
         defer alloc.free(data_ok);
         try selectFxHome(data_ok, home);
         try std.testing.expectEqualStrings("ok", profile_paths.rootName());
+    }
+}
+
+test "FX_HOME allows unreadable HOME while keeping ancestor and symlink-target guards" {
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    defer profile_paths.resetFxHomeForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "r/home000");
+    try tmp.dir.createDirPath(io, "r/home111");
+    try tmp.dir.createDirPath(io, "r/locked/sub");
+    try tmp.dir.createDirPath(io, "r/good");
+    try tmp.dir.createDirPath(io, "r/ws");
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const r = try std.Io.Dir.path.join(alloc, &.{ base, "r" });
+    defer alloc.free(r);
+    const good = try std.Io.Dir.path.join(alloc, &.{ r, "good" });
+    defer alloc.free(good);
+    const ws = try std.Io.Dir.path.join(alloc, &.{ r, "ws" });
+    defer alloc.free(ws);
+    const home000 = try std.Io.Dir.path.join(alloc, &.{ r, "home000" });
+    defer alloc.free(home000);
+    const home111 = try std.Io.Dir.path.join(alloc, &.{ r, "home111" });
+    defer alloc.free(home111);
+    const locked_sub = try std.Io.Dir.path.join(alloc, &.{ r, "locked/sub" });
+    defer alloc.free(locked_sub);
+
+    try tmp.dir.symLink(io, home000, "sym-000", .{ .is_directory = true });
+    try tmp.dir.symLink(io, locked_sub, "sym-locked-sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, r, "sym-mid", .{ .is_directory = true });
+    const sym_000 = try std.Io.Dir.path.join(alloc, &.{ base, "sym-000" });
+    defer alloc.free(sym_000);
+    const sym_locked_sub = try std.Io.Dir.path.join(alloc, &.{ base, "sym-locked-sub" });
+    defer alloc.free(sym_locked_sub);
+    const sym_mid_000 = try std.Io.Dir.path.join(alloc, &.{ base, "sym-mid/home000" });
+    defer alloc.free(sym_mid_000);
+
+    var d000 = try tmp.dir.openDir(io, "r/home000", .{ .iterate = true });
+    defer {
+        d000.setPermissions(io, .fromMode(0o755)) catch {};
+        d000.close(io);
+    }
+    var d111 = try tmp.dir.openDir(io, "r/home111", .{ .iterate = true });
+    defer {
+        d111.setPermissions(io, .fromMode(0o755)) catch {};
+        d111.close(io);
+    }
+    var dlock = try tmp.dir.openDir(io, "r/locked", .{ .iterate = true });
+    defer {
+        dlock.setPermissions(io, .fromMode(0o755)) catch {};
+        dlock.close(io);
+    }
+    try d000.setPermissions(io, .fromMode(0o000));
+    try d111.setPermissions(io, .fromMode(0o111));
+    try dlock.setPermissions(io, .fromMode(0o000));
+
+    for ([_][]const u8{ home000, home111, locked_sub, sym_mid_000 }) |bad_home| {
+        try selectFxHome(good, bad_home);
+        try std.testing.expectEqualStrings("good", profile_paths.rootName());
+        try std.testing.expectError(error.FxHomeIsRoot, selectFxHome("/", bad_home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(r, bad_home));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(base, bad_home));
+    }
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(locked_sub, ws));
+    try std.testing.expectError(if (comptime builtin.target.os.tag == .macos) error.FxHomeUnresolvable else error.FxHomeIsHome, selectFxHome(r, sym_000));
+    try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome(r, sym_locked_sub));
+
+    if (comptime builtin.target.os.tag == .macos) {
+        try selectFxHome(good, "/var/root");
+        try std.testing.expectEqualStrings("good", profile_paths.rootName());
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome("/private/var", "/var/root"));
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome("/var", "/var/root"));
+        try tmp.dir.symLink(io, "/var/root", "sym-var-root", .{ .is_directory = true });
+        const sym_var_root = try std.Io.Dir.path.join(alloc, &.{ base, "sym-var-root" });
+        defer alloc.free(sym_var_root);
+        try std.testing.expectError(error.FxHomeUnresolvable, selectFxHome("/private/var", sym_var_root));
+        const data_000 = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", home000 });
+        defer alloc.free(data_000);
+        try selectFxHome(good, data_000);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(r, data_000));
+    }
+
+    // Fixed-seed fuzz: unreadable HOME and symlinked HOME never allow root, HOME, or an ancestor.
+    var prng = std.Random.DefaultPrng.init(0x2027_0102);
+    const rand = prng.random();
+    const homes = [_][]const u8{ home000, home111, locked_sub, sym_mid_000, sym_000, sym_locked_sub };
+    const bases = [_][]const u8{ base, r, good, ws, home000, locked_sub };
+    const segs = [_][]const u8{ "r", "good", "ws", "sub", "missing", ".", "..", "" };
+    for (0..512) |_| {
+        profile_paths.resetFxHomeForTest();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        try buf.appendSlice(alloc, bases[rand.uintLessThan(usize, bases.len)]);
+        const depth = rand.uintLessThan(usize, 4);
+        for (0..depth) |_| {
+            try buf.append(alloc, '/');
+            try buf.appendSlice(alloc, segs[rand.uintLessThan(usize, segs.len)]);
+        }
+        const h = homes[rand.uintLessThan(usize, homes.len)];
+        if (selectFxHome(buf.items, h)) |_| {
+            try std.testing.expect(profile_paths.fxHomeActive());
+            const chosen = try std.Io.Dir.path.join(alloc, &.{ profile_paths.rootParent(h), profile_paths.rootName() });
+            defer alloc.free(chosen);
+            try std.testing.expect(!std.mem.eql(u8, chosen, "/"));
+            try std.testing.expect(!profile_paths.isSameOrAncestor(chosen, r));
+        } else |_| {}
     }
 }
 
@@ -9911,7 +10025,7 @@ test "native clear probe waits for an open reply after a stop only as long as th
     }
 }
 
-test "job-control suspend drains in-flight CPR replies without blocking new probes after resume or eating shell type-ahead" {
+test "job-control suspend probe drain consumes in-flight CPR replies without blocking new probes after resume" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9946,7 +10060,8 @@ test "job-control suspend drains in-flight CPR replies without blocking new prob
     try std.testing.expectEqual(@as(isize, wire.len), std.c.write(stdin_pipe[1], wire.ptr, wire.len));
 
     try std.testing.expect(app.suspendNativeClearProbeForJobControl() == .clean);
-    // In-flight CPR reply was consumed before SIGTSTP; trailing shell type-ahead remains.
+    // In-flight CPR reply was consumed; the drain stops on the final reply byte,
+    // leaving trailing bytes for `disableRawMode()` to flush on suspend.
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
     try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.awaitingLateResponse());
     try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
@@ -9965,7 +10080,7 @@ test "job-control suspend drains in-flight CPR replies without blocking new prob
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 }
 
-test "split CPR interrupted by Ctrl+Z drains col-2 immediately and preserves trailing type-ahead" {
+test "split CPR interrupted by Ctrl+Z drains col-2 immediately and stops before trailing bytes" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -10129,6 +10244,406 @@ test "silent terminal suspend drain timeout keeps backoff across fg, remote RTT 
     var rest: [16]u8 = undefined;
     const rest_n = std.c.read(stdin_pipe[0], &rest, rest.len);
     try std.testing.expectEqualStrings("ls\n", rest[0..@intCast(rest_n)]);
+}
+
+test "suspendToJobControl flushes unread PTY input after clean probe drain and bare suspend, and cancels on paste" {
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Probe = struct {
+        var slave_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
+        var stops: std.atomic.Value(usize) = .init(0);
+        var unread_bytes: std.atomic.Value(usize) = .init(0);
+
+        fn reset(fd: std.posix.fd_t) void {
+            slave_fd.store(fd, .release);
+            stops.store(0, .release);
+            unread_bytes.store(0, .release);
+        }
+
+        fn onTstp(_: std.posix.SIG) callconv(.c) void {
+            _ = stops.fetchAdd(1, .acq_rel);
+            const fd = slave_fd.load(.acquire);
+            if (fd < 0) return;
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&fds, 1, 0) > 0 and (fds[0].revents & std.posix.POLL.IN) != 0) {
+                var buf: [256]u8 = undefined;
+                while (true) {
+                    const n = std.c.read(fd, &buf, buf.len);
+                    if (n <= 0) break;
+                    _ = unread_bytes.fetchAdd(@intCast(n), .acq_rel);
+                }
+            }
+        }
+
+        fn writeAndWaitReadable(master: std.posix.fd_t, slave: std.posix.fd_t, bytes: []const u8) !void {
+            var written: usize = 0;
+            while (written < bytes.len) {
+                const n = std.c.write(master, bytes[written..].ptr, bytes.len - written);
+                if (n <= 0) return error.WriteFailed;
+                written += @intCast(n);
+            }
+            var fds = [_]std.posix.pollfd{.{ .fd = slave, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 2000));
+        }
+
+        fn armProbe(app: *App, seed: usize, step: usize, mode: u8) !void {
+            app.shell.terminal_dimensions_invalid = false;
+            app.shell.terminal_reset_pending = false;
+            app.shell.provisional_launch = null;
+            app.shell.pending_resize_observation = null;
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+            app.shell.render_requests = .{};
+            app.terminal_input_runtime.native_clear_probe = .{};
+            app.terminal_input_runtime.terminal_cursor_probe.cancel();
+            app.maybeProbeNativeClearBeforeFrame(false, false, true);
+            if (!app.terminal_input_runtime.native_clear_probe.active()) {
+                std.debug.print(
+                    "armProbe failed seed={d} step={d} mode={d} should={} holds={} paste={} pending_act={} resize_idle={} can_begin={} row={any}\n",
+                    .{
+                        seed,
+                        step,
+                        mode,
+                        app.terminal_input_runtime.native_clear_probe.shouldProbe(.paint, true, io_mod.milliTimestamp()),
+                        app.shell.terminalHoldsCommittedFrame(),
+                        app.input_runtime.paste.active(),
+                        app.terminal_input_runtime.hasPendingTerminalAction(),
+                        shell_runtime.resizeLifecycleIdle(&app.shell),
+                        app.terminal_input_runtime.terminal_cursor_probe.canBeginOrQueue(.ansi_tagged),
+                        app.nativeClearProbeTargetAndExpectedRow(.primary),
+                    },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+
+        fn drainSlave(slave: std.posix.fd_t) void {
+            var buf: [256]u8 = undefined;
+            while (std.c.read(slave, &buf, buf.len) > 0) {}
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-suspend-flush", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const flags = std.c.fcntl(pty.slave, std.c.F.GETFL);
+    try std.testing.expect(flags >= 0);
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(pty.slave, std.c.F.SETFL, flags | nonblock));
+
+    // Keep the PTY at its default 0x0 size so resumeTerminalAfterJobControl
+    // skips the synchronous cursor query when the test SIGTSTP handler returns.
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = pty.slave;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    try app.terminal.captureOriginalTermios();
+    try app.terminal.enableRawMode();
+    defer app.terminal.disableRawMode();
+
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = Probe.onTstp },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+    defer Probe.slave_fd.store(-1, .release);
+
+    // 1. Clean probe drain with queued bracketed paste immediately behind CPR
+    //    must flush the unread trailing bytes before raising SIGTSTP.
+    try Probe.armProbe(&app, 0, 1, 0);
+    try Probe.writeAndWaitReadable(pty.master, pty.slave, "\x1b[19;1R\x1b[19;2R\x1b[200~line1\necho MARKER_CLEAN\n\x1b[201~");
+    Probe.reset(pty.slave);
+    try app.suspendToJobControl();
+    try std.testing.expectEqual(@as(usize, 1), Probe.stops.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), Probe.unread_bytes.load(.acquire));
+    try std.testing.expect(!app.terminal_input_runtime.terminal_cursor_probe.interceptsInput());
+
+    // 2. Bare suspend with no active probe (.clean) also flushes queued bytes.
+    app.terminal_input_runtime.native_clear_probe = .{};
+    app.terminal_input_runtime.terminal_cursor_probe.cancel();
+    try Probe.writeAndWaitReadable(pty.master, pty.slave, "echo MARKER_BARE\n");
+    Probe.reset(pty.slave);
+    try app.suspendToJobControl();
+    try std.testing.expectEqual(@as(usize, 1), Probe.stops.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), Probe.unread_bytes.load(.acquire));
+
+    // 3. Timed-out probe drain still flushes and raises SIGTSTP.
+    try Probe.armProbe(&app, 0, 3, 4);
+    Probe.reset(pty.slave);
+    try app.suspendToJobControl();
+    try std.testing.expectEqual(@as(usize, 1), Probe.stops.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), Probe.unread_bytes.load(.acquire));
+
+    // 4. Non-probe bytes arriving before CPR completes return .saw_non_probe and flush.
+    try Probe.armProbe(&app, 0, 4, 2);
+    try Probe.writeAndWaitReadable(pty.master, pty.slave, "echo MARKER_NONPROBE\n");
+    Probe.reset(pty.slave);
+    try app.suspendToJobControl();
+    try std.testing.expectEqual(@as(usize, 1), Probe.stops.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), Probe.unread_bytes.load(.acquire));
+
+    // 5. Bracketed paste opener arriving during drain cancels suspend and replays opener.
+    try Probe.armProbe(&app, 0, 5, 3);
+    try Probe.writeAndWaitReadable(pty.master, pty.slave, "\x1b[200~kept\n\x1b[201~");
+    Probe.reset(pty.slave);
+    try app.suspendToJobControl();
+    try std.testing.expectEqual(@as(usize, 0), Probe.stops.load(.acquire));
+    try std.testing.expect(App.InputAppRuntime.terminalPasteActive(&app));
+    Probe.drainSlave(pty.slave);
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    app.terminal_input_runtime.paste_reply_filter.reset();
+    try std.testing.expect(!App.InputAppRuntime.terminalPasteActive(&app));
+}
+
+test "suspendToJobControl fuzz never leaves unread PTY input across probe outcomes and paste states" {
+    const test_pty = @import("core/shared/test_pty.zig");
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const Probe = struct {
+        var slave_fd: std.atomic.Value(std.posix.fd_t) = .init(-1);
+        var stops: std.atomic.Value(usize) = .init(0);
+        var unread_bytes: std.atomic.Value(usize) = .init(0);
+
+        fn reset(fd: std.posix.fd_t) void {
+            slave_fd.store(fd, .release);
+            stops.store(0, .release);
+            unread_bytes.store(0, .release);
+        }
+
+        fn onTstp(_: std.posix.SIG) callconv(.c) void {
+            _ = stops.fetchAdd(1, .acq_rel);
+            const fd = slave_fd.load(.acquire);
+            if (fd < 0) return;
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            if (std.c.poll(&fds, 1, 0) > 0 and (fds[0].revents & std.posix.POLL.IN) != 0) {
+                var buf: [256]u8 = undefined;
+                while (true) {
+                    const n = std.c.read(fd, &buf, buf.len);
+                    if (n <= 0) break;
+                    _ = unread_bytes.fetchAdd(@intCast(n), .acq_rel);
+                }
+            }
+        }
+
+        fn writeAndWaitReadable(master: std.posix.fd_t, slave: std.posix.fd_t, bytes: []const u8) !void {
+            var written: usize = 0;
+            while (written < bytes.len) {
+                const n = std.c.write(master, bytes[written..].ptr, bytes.len - written);
+                if (n <= 0) return error.WriteFailed;
+                written += @intCast(n);
+            }
+            var fds = [_]std.posix.pollfd{.{ .fd = slave, .events = std.posix.POLL.IN, .revents = 0 }};
+            try std.testing.expectEqual(@as(c_int, 1), std.c.poll(&fds, 1, 2000));
+        }
+
+        fn drainSlave(slave: std.posix.fd_t) void {
+            var buf: [256]u8 = undefined;
+            while (std.c.read(slave, &buf, buf.len) > 0) {}
+        }
+
+        fn armProbe(app: *App, seed: usize, step: usize, mode: u8) !void {
+            app.shell.terminal_dimensions_invalid = false;
+            app.shell.terminal_reset_pending = false;
+            app.shell.provisional_launch = null;
+            app.shell.pending_resize_observation = null;
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+            app.shell.render_requests = .{};
+            app.terminal_input_runtime.native_clear_probe = .{};
+            app.terminal_input_runtime.terminal_cursor_probe.cancel();
+            app.maybeProbeNativeClearBeforeFrame(false, false, true);
+            if (!app.terminal_input_runtime.native_clear_probe.active()) {
+                std.debug.print(
+                    "fuzz armProbe failed seed={d} step={d} mode={d} should={} holds={} paste={} pending_act={} resize_idle={} can_begin={} row={any} decision={} cols={d}\n",
+                    .{
+                        seed,
+                        step,
+                        mode,
+                        app.terminal_input_runtime.native_clear_probe.shouldProbe(.paint, true, io_mod.milliTimestamp()),
+                        app.shell.terminalHoldsCommittedFrame(),
+                        app.input_runtime.paste.active(),
+                        app.terminal_input_runtime.hasPendingTerminalAction(),
+                        shell_runtime.resizeLifecycleIdle(&app.shell),
+                        app.terminal_input_runtime.terminal_cursor_probe.canBeginOrQueue(.ansi_tagged),
+                        app.nativeClearProbeTargetAndExpectedRow(.primary),
+                        App.InputAppRuntime.decisionOrAuthSurfaceVisible(app),
+                        app.shell.layout.cols,
+                    },
+                );
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written-suspend-fuzz", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const flags = std.c.fcntl(pty.slave, std.c.F.GETFL);
+    try std.testing.expect(flags >= 0);
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    try std.testing.expectEqual(@as(c_int, 0), std.c.fcntl(pty.slave, std.c.F.SETFL, flags | nonblock));
+    // Non-canonical baseline so poll/read inside the SIGTSTP probe detects even
+    // newline-free trailing bytes immediately after cooked-mode restore.
+    var orig = try io_mod.tcgetattr(pty.slave);
+    orig.lflag.ICANON = false;
+    orig.lflag.ECHO = false;
+    try io_mod.tcsetattr(pty.slave, .NOW, orig);
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.stdin_fd = pty.slave;
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 19, .col = 3 };
+    try app.terminal.captureOriginalTermios();
+    try app.terminal.enableRawMode();
+    defer app.terminal.disableRawMode();
+
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = Probe.onTstp },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &action, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+    defer Probe.slave_fd.store(-1, .release);
+
+    const trailers = [_][]const u8{
+        "echo MARKER_A\n",
+        "\x1b[200~a\necho MARKER_B\n\x1b[201~",
+        "trailing_no_newline",
+        "\x1b[200~partial",
+        "x\ny\nz\n",
+    };
+
+    var saw_clean: usize = 0;
+    var saw_bare: usize = 0;
+    var saw_non_probe: usize = 0;
+    var saw_paste: usize = 0;
+    var saw_timeout: usize = 0;
+
+    for (0..64) |seed| {
+        var prng = std.Random.DefaultPrng.init(0x5a17_0000 + seed);
+        const rand = prng.random();
+        for (0..8) |step| {
+            Probe.drainSlave(pty.slave);
+            app.terminal_input_runtime.native_clear_probe = .{};
+            app.terminal_input_runtime.terminal_cursor_probe.cancel();
+            app.input_runtime.paste.resetWithTrace(.session_reset);
+            app.terminal_input_runtime.paste_reply_filter.reset();
+            app.input_runtime.edit_state.input.clearRetainingCapacity();
+
+            // Cover all four ProbeDrainOutcome paths plus bare suspend (no active probe).
+            const mode: u8 = if (step == 0 and seed < 16)
+                4 // cap 20 ms timeouts at 16 across 64 seeds to stay fast while testing every variant
+            else
+                rand.uintLessThan(u8, 4);
+            const want_paste_active = rand.boolean();
+            const trailer = trailers[rand.uintLessThan(usize, trailers.len)];
+
+            switch (mode) {
+                0 => {
+                    // .clean with active probe + queued trailing bytes behind CPR.
+                    saw_clean += 1;
+                    try Probe.armProbe(&app, seed, step, mode);
+                    var wire_buf: [128]u8 = undefined;
+                    const wire = try std.mem.print(&wire_buf, "\x1b[19;1R\x1b[19;2R{s}", .{trailer});
+                    try Probe.writeAndWaitReadable(pty.master, pty.slave, wire);
+                },
+                1 => {
+                    // .clean bare suspend (no active probe) + queued trailing bytes.
+                    saw_bare += 1;
+                    try Probe.writeAndWaitReadable(pty.master, pty.slave, trailer);
+                },
+                2 => {
+                    // .saw_non_probe (printable byte before CPR finishes).
+                    saw_non_probe += 1;
+                    try Probe.armProbe(&app, seed, step, mode);
+                    var wire_buf: [128]u8 = undefined;
+                    const wire = try std.mem.print(&wire_buf, "q{s}", .{trailer});
+                    try Probe.writeAndWaitReadable(pty.master, pty.slave, wire);
+                },
+                3 => {
+                    // .saw_paste (opener arrives during drain -> cancel and replay).
+                    saw_paste += 1;
+                    try Probe.armProbe(&app, seed, step, mode);
+                    try Probe.writeAndWaitReadable(pty.master, pty.slave, "\x1b[200~body\n\x1b[201~");
+                },
+                4 => {
+                    // .timed_out (silent terminal during drain -> flush and stop).
+                    saw_timeout += 1;
+                    try Probe.armProbe(&app, seed, step, mode);
+                },
+                else => unreachable,
+            }
+
+            if (want_paste_active) {
+                for ("\x1b[200~") |b| try app.handleTerminalInputByteWithReplay(b, false);
+                try std.testing.expect(App.InputAppRuntime.terminalPasteActive(&app));
+            }
+
+            Probe.reset(pty.slave);
+            try app.suspendToJobControl();
+            const got_stops = Probe.stops.load(.acquire);
+            const got_unread = Probe.unread_bytes.load(.acquire);
+
+            if (mode == 3) {
+                if (got_stops != 0 or !App.InputAppRuntime.terminalPasteActive(&app)) {
+                    std.debug.print(
+                        "suspend fuzz fail seed={d} step={d} mode={d} paste_active={} stops={d} unread={d}\n",
+                        .{ seed, step, mode, want_paste_active, got_stops, got_unread },
+                    );
+                    return error.TestUnexpectedResult;
+                }
+            } else {
+                if (got_stops != 1 or got_unread != 0) {
+                    std.debug.print(
+                        "suspend fuzz fail seed={d} step={d} mode={d} paste_active={} stops={d} unread={d}\n",
+                        .{ seed, step, mode, want_paste_active, got_stops, got_unread },
+                    );
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+    try std.testing.expect(saw_clean > 0 and saw_bare > 0 and saw_non_probe > 0 and saw_paste > 0 and saw_timeout > 0);
 }
 
 test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {

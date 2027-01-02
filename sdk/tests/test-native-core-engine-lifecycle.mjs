@@ -1117,6 +1117,190 @@ for (const mode of ["cancel-then-close", "close-directly"]) {
   });
 }
 
+// 10. Real native core: cancel backpressure before the core opens its fetch does not hang turn.result or close().
+await run("native close and turn.result finish when session/cancel fails before the core opens its fetch", async () => {
+  const rng = makeRng(0xca0ce124);
+  for (let trial = 0; trial < 24; trial += 1) {
+    // Trial 0 is the exact deterministic regression case; trials 1..23 fuzz timing/order.
+    const failCancel = trial === 0 ? true : rng() < 0.8;
+    const holdPrompt = failCancel && (trial === 0 ? true : rng() < 0.65);
+    const withCatalog = trial === 0 ? true : rng() < 0.5;
+    const closeFirst = trial === 0 ? false : rng() < 0.4;
+    const spinMs = !holdPrompt && trial > 0 ? Math.floor(rng() * 4) : 0;
+    const deferTicks = holdPrompt && trial > 0 ? Math.floor(rng() * 3) : 0;
+    let coreHandle = null;
+    let blockedCancels = 0;
+    let abortCoreFetchCalls = 0;
+    let sawFetch = false;
+    let heldPrompt = null;
+    const fetchTaken = deferred();
+    const transportErrored = deferred();
+    const wrappedAddon = new Proxy(realAddon, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (typeof value !== "function") return value;
+        if (prop === "createCore") return (...args) => (coreHandle = value.apply(target, args));
+        if (prop === "writeCore") {
+          return (handle, buffer) => {
+            const text = Buffer.isBuffer(buffer) ? buffer.toString("utf8") : "";
+            if (holdPrompt && text.includes('"method":"session/prompt"') && !heldPrompt) {
+              heldPrompt = { handle, buffer };
+              return;
+            }
+            if (failCancel && text.includes('"method":"session/cancel"')) {
+              blockedCancels += 1;
+              const error = new Error("native input queue is full");
+              error.code = "LIBFX_NATIVE_BACKPRESSURE";
+              throw error;
+            }
+            return value.apply(target, [handle, buffer]);
+          };
+        }
+        if (prop === "takeCoreFetch") {
+          return (handle) => {
+            const taken = value.apply(target, [handle]);
+            if (taken) { sawFetch = true; fetchTaken.resolve(); }
+            return taken;
+          };
+        }
+        if (prop === "abortCoreFetch") {
+          return (handle) => {
+            abortCoreFetchCalls += 1;
+            return value.apply(target, [handle]);
+          };
+        }
+        return value.bind(target);
+      },
+    });
+    let hostFetchCalls = 0;
+    const agent = await createFxEngine({
+      nativeAddon: wrappedAddon,
+      backend: "native",
+      home: root,
+      workspaceRoot: root,
+      apiKey: "test-key",
+      gatewayChatUrl: "http://127.0.0.1:9/chat",
+      model: MODEL,
+      ...(withCatalog ? { modelCatalogBody: JSON.stringify({ data: [] }) } : {}),
+      onEvent(event) {
+        if (event.type === "transport.error") transportErrored.resolve();
+      },
+      fetch: (url, init) => {
+        if (!String(url).includes("/models")) hostFetchCalls += 1;
+        return new Promise((_res, rej) => {
+          init.signal.addEventListener("abort", () => rej(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+      },
+    });
+    let closePromise = null;
+    try {
+      const turn = agent.prompt(`hello-${trial}`);
+      if (spinMs > 0) {
+        const until = performance.now() + spinMs;
+        while (performance.now() < until) {}
+      }
+      if (failCancel) {
+        assert.throws(() => turn.cancel(), (error) => error?.code === "LIBFX_NATIVE_BACKPRESSURE", `trial ${trial}`);
+      } else {
+        turn.cancel();
+      }
+      if (heldPrompt) {
+        for (let i = 0; i < deferTicks; i += 1) await Promise.resolve();
+        realAddon.writeCore(heldPrompt.handle, heldPrompt.buffer);
+        await withTimeout(fetchTaken.promise, 3000, `trial ${trial}: takeCoreFetch`);
+        await withTimeout(transportErrored.promise, 3000, `trial ${trial}: transport.error`);
+      }
+      if (closeFirst) {
+        closePromise = agent.close();
+        assert.equal(await withTimeout(closePromise, 3000, `trial ${trial}: close`), undefined);
+        await withTimeout(turn.result.catch(() => {}), 3000, `trial ${trial}: turn.result after close`);
+      } else {
+        const result = await withTimeout(turn.result.catch((error) => ({ error })), 3000, `trial ${trial}: turn.result before close`);
+        assert.ok(result?.stopReason === "cancelled" || result?.error, `trial ${trial}: expected cancelled result`);
+        closePromise = agent.close();
+        assert.equal(await withTimeout(closePromise, 3000, `trial ${trial}: close after result`), undefined);
+      }
+      assert.equal(blockedCancels, failCancel ? 1 : 0, `trial ${trial}: blockedCancels`);
+      if (failCancel && heldPrompt && sawFetch && !closeFirst) {
+        assert.ok(abortCoreFetchCalls >= 2, `trial ${trial}: expected abortCoreFetch >= 2, got ${abortCoreFetchCalls}`);
+      }
+      if (!failCancel) {
+        assert.equal(abortCoreFetchCalls, 0, `trial ${trial}: normal cancel must not call abortCoreFetch`);
+      }
+      if (holdPrompt) assert.equal(hostFetchCalls, 0, `trial ${trial}: cancelled turn must not invoke host fetch`);
+    } finally {
+      if (coreHandle) {
+        try { realAddon.abortCoreFetch(coreHandle); } catch {}
+        try { realAddon.closeCore(coreHandle); } catch {}
+      }
+      if (closePromise) await closePromise.catch(() => {});
+      else await agent.close().catch(() => {});
+    }
+  }
+});
+
+// 11. Scripted runtime: fixed-seed fuzz verifying transportFetch chooses abortHostEffects vs cancelHostFetch across cancel/close orders.
+await run("engine transportFetch aborts host effects iff cancelFailed, closing, or cancelHostFetch is absent", async () => {
+  const rng = makeRng(0xca0ce140);
+  for (let trial = 0; trial < 40; trial += 1) {
+    const failCancel = trial === 0 ? true : rng() < 0.5;
+    const hasCancelHostFetch = trial === 0 ? true : rng() < 0.65;
+    const preClose = trial === 0 ? false : rng() < 0.4;
+    const deliverBeforeClose = trial === 0 ? false : (!preClose && rng() < 0.5);
+    const order = [];
+    let promptDeliver;
+    let fetchController = null;
+    const scripted = createScriptedRuntime({
+      ...(hasCancelHostFetch ? { onCancelHostFetch: () => { order.push("cancelHostFetch"); fetchController?.abort(); } } : {}),
+      onAbortHostEffects: () => { order.push("abortHostEffects"); fetchController?.abort(); },
+      onWrite(message, { deliver }) {
+        if (message.method === "session/prompt") { promptDeliver = () => deliver({ id: message.id, result: { stopReason: "cancelled" } }); return true; }
+        if (message.method === "session/cancel") {
+          if (failCancel) {
+            const error = new Error("backpressure");
+            error.code = "LIBFX_NATIVE_BACKPRESSURE";
+            throw error;
+          }
+          return true;
+        }
+        return false;
+      },
+    });
+    if (!hasCancelHostFetch) delete scripted.runtime.cancelHostFetch;
+    let runtimeFetch;
+    let closeStdinCalls = 0;
+    const origCloseStdin = scripted.runtime.closeStdin;
+    scripted.runtime.closeStdin = () => { closeStdinCalls += 1; origCloseStdin(); };
+    const agent = await createScriptedEngine({
+      apiKey: "test-key",
+      runtimeFactory: (opts) => { runtimeFetch = opts.fetch; return scripted.runtime; },
+      fetch: () => { throw new Error("host fetch must not run"); },
+    });
+    const turn = agent.prompt(`hi-${trial}`);
+    if (failCancel) assert.throws(() => turn.cancel(), (e) => e?.code === "LIBFX_NATIVE_BACKPRESSURE", `trial ${trial}`);
+    else turn.cancel();
+    let closeP = null;
+    if (preClose) closeP = agent.close();
+    order.length = 0;
+    fetchController = new AbortController();
+    await assert.rejects(() => runtimeFetch("http://127.0.0.1:9/chat", { method: "POST", signal: fetchController.signal }), { name: "AbortError" });
+    const closingAtFetch = preClose && failCancel;
+    const want = !closingAtFetch && !failCancel && hasCancelHostFetch ? "cancelHostFetch" : "abortHostEffects";
+    assert.deepEqual(order, [want], `trial ${trial} (fail=${failCancel}, chf=${hasCancelHostFetch}, preClose=${preClose})`);
+    if (deliverBeforeClose) {
+      promptDeliver?.();
+      await withTimeout(turn.result, 2000, `trial ${trial}: turn.result`);
+      await withTimeout(agent.close(), 2000, `trial ${trial}: close`);
+    } else {
+      closeP ??= agent.close();
+      promptDeliver?.();
+      await withTimeout(closeP, 2000, `trial ${trial}: close`);
+      await withTimeout(turn.result.catch(() => {}), 2000, `trial ${trial}: turn.result`);
+    }
+    assert.equal(closeStdinCalls, 1, `trial ${trial}: closeStdin called once`);
+  }
+});
+
 rmSync(root, { recursive: true, force: true });
 clearTimeout(deadline);
 if (failures.length > 0) {

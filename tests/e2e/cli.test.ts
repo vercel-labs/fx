@@ -88,6 +88,9 @@ import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 import { SeededRng } from "./net-sandbox/prng";
+import { completion as chatCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
+import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -6673,17 +6676,38 @@ describe("cli: status", () => {
     const steps: string[] = [];
     try {
       const home = join(root, "home");
+      const home000 = join(root, "home-000");
+      const home111 = join(root, "home-111");
+      const locked = join(root, "locked");
+      const lockedSub = join(locked, "sub");
+      const symMid = join(outer, "sym-mid");
+      const symMid000 = join(symMid, "home-000");
+      const goodFx = join(outer, "good-fx");
       const workspace = join(outer, "workspace");
       mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
       mkdirSync(workspace, { mode: 0o755 });
+      symlinkSync(root, symMid);
       chmodSync(outer, 0o755);
       chmodSync(root, 0o755);
       chmodSync(home, 0o755);
+      chmodSync(goodFx, 0o700);
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (!isRoot) {
+        chmodSync(home000, 0o000);
+        chmodSync(home111, 0o111);
+        chmodSync(locked, 0o000);
+      }
       symlinkSync(home, join(root, "lh"));
       symlinkSync(root, join(root, "lr"));
 
+      const homes = isRoot ? [home] : [home, home000, home111, lockedSub, symMid000];
       const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
       const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      let sawUnreadable = false;
       for (let i = 0; i < 24; i++) {
         let candidate = bases[next() % bases.length];
         const depth = next() % 3;
@@ -6691,26 +6715,159 @@ describe("cli: status", () => {
           const sepStr = next() % 3 === 0 ? "//" : "/";
           candidate += sepStr + parts[next() % parts.length];
         }
-        steps.push(candidate);
+        const envHome = homes[next() % homes.length];
+        if (envHome === home) chmodSync(home, 0o755);
+        steps.push(`${envHome}::${candidate}`);
         await runFx(["config", "set", "theme", "light"], {
           cwd: workspace,
           env: {
             ...NO_GATEWAY_AUTH,
             ...NO_SETTING_ENV,
-            HOME: home,
+            HOME: envHome,
             FX_HOME: candidate,
             FX_DISABLE_KEYCHAIN: "1",
           },
         });
-        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        if (envHome !== home) {
+          sawUnreadable = true;
+          const ok = await runFx(["status", "--json"], {
+            cwd: workspace,
+            env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: envHome, FX_HOME: goodFx, FX_DISABLE_KEYCHAIN: "1" },
+          });
+          expect({ envHome, code: ok.code, stderr: ok.stderr }).toEqual({ envHome, code: 0, stderr: "" });
+        } else {
+          expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        }
         expect(lstatSync(root).mode & 0o777).toBe(0o755);
+        expect(lstatSync(outer).mode & 0o777).toBe(0o755);
+        if (!isRoot) {
+          expect(lstatSync(home000).mode & 0o777).toBe(0o000);
+          expect(lstatSync(home111).mode & 0o777).toBe(0o111);
+          expect(lstatSync(locked).mode & 0o777).toBe(0o000);
+        }
       }
+      if (!isRoot) expect(sawUnreadable).toBe(true);
     } catch (err) {
       throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
     } finally {
-      chmodSync(outer, 0o755);
-      if (existsSync(root)) chmodSync(root, 0o755);
-      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      for (const p of [outer, root, join(root, "home"), join(root, "home-000"), join(root, "home-111"), join(root, "locked")]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME allows unreadable HOME while keeping ancestor and symlink guards", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-unreadable-")));
+    const root = join(outer, "r");
+    const home000 = join(root, "home-000");
+    const home111 = join(root, "home-111");
+    const locked = join(root, "locked");
+    const lockedSub = join(locked, "sub");
+    const sym000 = join(outer, "sym-000");
+    const symLockedSub = join(outer, "sym-locked-sub");
+    const symMid = join(outer, "sym-mid");
+    const symMid000 = join(symMid, "home-000");
+    const ws = join(root, "ws");
+    const traceLog = join(ws, "trace.log");
+    const goodFx = join(root, "good-fx");
+    const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+    try {
+      mkdirSync(home000, { recursive: true, mode: 0o755 });
+      mkdirSync(home111, { recursive: true, mode: 0o755 });
+      mkdirSync(lockedSub, { recursive: true, mode: 0o755 });
+      mkdirSync(ws, { recursive: true, mode: 0o755 });
+      mkdirSync(goodFx, { recursive: true, mode: 0o700 });
+      symlinkSync(home000, sym000);
+      symlinkSync(lockedSub, symLockedSub);
+      symlinkSync(root, symMid);
+      chmodSync(root, 0o755);
+      chmodSync(goodFx, 0o700);
+      chmodSync(home000, 0o000);
+      chmodSync(home111, 0o111);
+      chmodSync(locked, 0o000);
+
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+      if (isRoot) return;
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+        FX_HOME: goodFx,
+      };
+      const unreadableHomes = [home000, home111, lockedSub, symMid000];
+      if (platform() === "darwin" && existsSync("/var/root")) unreadableHomes.push("/var/root");
+      for (const badHome of unreadableHomes) {
+        for (const args of [
+          ["--version"],
+          ["status", "--json"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: ws, env: { ...baseEnv, HOME: badHome } });
+          expect({ badHome, args, code: res.code, stderr: res.stderr, traceLog }).toEqual({
+            badHome,
+            args,
+            code: 0,
+            stderr: "",
+            traceLog,
+          });
+        }
+        if (badHome !== "/var/root") {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: root } });
+          expect({ badHome, code: anc.code, stderr: anc.stderr }).toEqual({ badHome, code: 1, stderr: homeErr });
+          const self = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: badHome, FX_HOME: badHome } });
+          expect(self.code).toBe(1);
+        } else {
+          const anc = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: "/var/root", FX_HOME: "/private/var" } });
+          expect({ code: anc.code, stderr: anc.stderr }).toEqual({ code: 1, stderr: homeErr });
+        }
+      }
+      // Symlink HOME pointing directly to an unreadable target or parent fails closed.
+      for (const symHome of [sym000, symLockedSub]) {
+        const symRes = await runFx(["config", "set", "theme", "light"], {
+          cwd: ws,
+          env: { ...baseEnv, HOME: symHome, FX_HOME: root },
+        });
+        expect({ symHome, code: symRes.code }).toEqual({ symHome, code: 1 });
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+      // On macOS, a chmod -h 0000 symlink (or deny-read ACL) is still a live HOME and must fail closed.
+      if (platform() === "darwin") {
+        const symNoRead = join(outer, "sym-noread");
+        const symMidNoRead = join(outer, "sym-mid-noread");
+        const symAcl = join(outer, "sym-acl");
+        symlinkSync(ws, symNoRead);
+        symlinkSync(root, symMidNoRead);
+        symlinkSync(ws, symAcl);
+        expect(spawnSync("/bin/chmod", ["-h", "0000", symNoRead, symMidNoRead]).status).toBe(0);
+        const aclSet = spawnSync("/bin/chmod", ["-h", "+a", "everyone deny read,readattr", symAcl]).status === 0;
+        try {
+          const cases: Array<readonly [string, string, string]> = [
+            [symNoRead, root, root],
+            [symNoRead, ws, ws],
+            [join(symMidNoRead, "ws"), root, root],
+          ];
+          if (aclSet) cases.push([symAcl, root, root], [symAcl, ws, ws]);
+          for (const [h, fxh, checkDir] of cases) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: ws,
+              env: { ...baseEnv, HOME: h, FX_HOME: fxh },
+            });
+            expect({ h, fxh, code: res.code }).toEqual({ h, fxh, code: 1 });
+            expect(lstatSync(checkDir).mode & 0o777).toBe(0o755);
+          }
+        } finally {
+          spawnSync("/bin/chmod", ["-h", "0755", symNoRead, symMidNoRead]);
+        }
+      }
+      // Unreadable FX_HOME still fails closed.
+      const lockedFx = await runFx(["status"], { cwd: ws, env: { ...baseEnv, HOME: ws, FX_HOME: lockedSub } });
+      expect(lockedFx.code).toBe(1);
+    } finally {
+      for (const p of [outer, root, home000, home111, locked]) {
+        if (existsSync(p)) chmodSync(p, 0o755);
+      }
       rmSync(outer, { recursive: true, force: true });
     }
   }, TIMEOUT);
@@ -21842,6 +21999,897 @@ describe("cli: ask stream events", () => {
       }
     },
     TIMEOUT,
+  );
+
+  test(
+    "fx ask does not mark approval-blocked, malformed, or unstarted tool calls as partly run on resume",
+    async () => {
+      const targetBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const extractToolResults = (body: string) => {
+        const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+        const byId = new Map<string, string>();
+        for (const msg of parsed.prompt ?? []) {
+          if (msg.role !== "tool" || !Array.isArray(msg.content)) continue;
+          for (const part of msg.content as Array<{ type?: string; toolCallId?: string; output?: { value?: unknown } }>) {
+            if (part.type === "tool-result" && typeof part.toolCallId === "string") {
+              byId.set(part.toolCallId, typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output ?? ""));
+            }
+          }
+        }
+        return byId;
+      };
+      const makeEnv = (home: string, gateway: { baseUrl: string; chatUrl: string }, tracePath: string) => ({
+        HOME: home,
+        FX_HOME: undefined,
+        FX_SOUND: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        AI_GATEWAY_API_KEY: "test-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TRACE_LOG: tracePath,
+      });
+
+      // 1. Single approval-blocked shell call in --ask --stream-events, --auto (ask rule), and --ask --json.
+      for (const mode of ["ask_stream", "auto_rule", "ask_json"] as const) {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        if (mode === "auto_rule") {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: { bash: { "touch *asked-marker*": "ask" } } }));
+        }
+        const marker = join(workspace, "asked-marker.txt");
+        const tracePath = join(home, `${mode}.trace.log`);
+        const resumeTracePath = join(home, `${mode}.resume.log`);
+        const callId = `call_blocked_${mode}`;
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("blocked title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK_RESUMED");
+          }
+          return fakeGatewaySse([
+            { type: "tool-input-start", id: callId, toolName: "shell" },
+            { type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(marker)}` } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const args =
+            mode === "ask_stream"
+              ? ["ask", "--stream-events", "--ask", "--model", FAKE_GATEWAY_MODEL, "create marker"]
+              : mode === "auto_rule"
+                ? ["ask", "--stream-events", "--auto", "--model", FAKE_GATEWAY_MODEL, "create marker"]
+                : ["ask", "--json", "--ask", "--model", FAKE_GATEWAY_MODEL, "create marker"];
+          const res = await runFx(args, { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, tracePath), timeoutMs: TIMEOUT });
+          const ctx = `${mode} code=${res.code} stderr=${res.stderr.slice(0, 300)} trace=${tracePath}`;
+          expect(res.code, ctx).toBe(1);
+          expect(existsSync(marker), ctx).toBe(false);
+          if (mode !== "ask_json") {
+            const events = res.stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+            expect(events.map((e) => e.type), ctx).toEqual(["turn_start", "tool_start", "tool_end", "result"]);
+            expect(events[2], ctx).toMatchObject({ type: "tool_end", call_id: callId, status: "denied" });
+            expect(events[3], ctx).toMatchObject({ type: "result", exit_code: 1, error: "NonInteractivePermissionRequired" });
+          } else {
+            expect(JSON.parse(res.stdout), ctx).toMatchObject({ exit_code: 1, error: "NonInteractivePermissionRequired" });
+          }
+
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "What happened?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${rr.code} resumeTrace=${resumeTracePath}`;
+          expect(rr.code, rCtx).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("What happened?")) ?? "";
+          expect(body, rCtx).not.toContain("may have partly run");
+          expect(body, rCtx).not.toContain("partially executed");
+          expect(body, rCtx).toContain(callId);
+          expect(extractToolResults(body).get(callId) ?? "", rCtx).toContain("The tool did not run");
+          expect(existsSync(marker), rCtx).toBe(false);
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Completed read_file followed by blocked shell call: real result kept, blocked call says did not run, no abort note.
+      {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(workspace, "a.txt"), "ALPHA_CONTENT");
+        const marker = join(workspace, "after-read-marker.txt");
+        const tracePath = join(home, "read-then-blocked.trace.log");
+        const resumeTracePath = join(home, "read-then-blocked.resume.log");
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_read_ok", toolName: "read_file", input: { path: "a.txt" } },
+            { type: "tool-call", toolCallId: "call_shell_blocked", toolName: "shell", input: { action: "run", command: `touch ${shellQuote(marker)}` } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const res = await runFx(
+            ["ask", "--stream-events", "--ask", "--model", FAKE_GATEWAY_MODEL, "read then touch"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, tracePath), timeoutMs: TIMEOUT },
+          );
+          expect(res.code, `trace=${tracePath}`).toBe(1);
+          expect(existsSync(marker), `trace=${tracePath}`).toBe(false);
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "What happened?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          expect(rr.code, `resumeTrace=${resumeTracePath}`).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("What happened?")) ?? "";
+          const results = extractToolResults(body);
+          expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("may have partly run");
+          expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("partially executed");
+          expect(results.get("call_read_ok") ?? "", `resumeTrace=${resumeTracePath}`).toContain("ALPHA_CONTENT");
+          expect(results.get("call_shell_blocked") ?? "", `resumeTrace=${resumeTracePath}`).toContain("The tool did not run");
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 3. Parallel read_file batch where the second call requires approval: blocked call reports permission denial, unstarted sibling says it did not run.
+      {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(workspace, "a.txt"), "alpha");
+        writeFileSync(join(workspace, "secret.txt"), "secret");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission: { read: { "*secret.txt": "ask" } } }));
+        const tracePath = join(home, "parallel-read.trace.log");
+        const resumeTracePath = join(home, "parallel-read.resume.log");
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_par_ok", toolName: "read_file", input: { path: "a.txt" } },
+            { type: "tool-call", toolCallId: "call_par_blocked", toolName: "read_file", input: { path: "secret.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const res = await runFx(
+            ["ask", "--stream-events", "--auto", "--model", FAKE_GATEWAY_MODEL, "read both"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, tracePath), timeoutMs: TIMEOUT },
+          );
+          expect(res.code, `trace=${tracePath}`).toBe(1);
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "What happened?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          expect(rr.code, `resumeTrace=${resumeTracePath}`).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("What happened?")) ?? "";
+          const results = extractToolResults(body);
+          expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("may have partly run");
+          expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("partially executed");
+          expect(results.get("call_par_ok") ?? "", `resumeTrace=${resumeTracePath}`).toBe("fx stopped before this tool started, so it did not run.");
+          expect(results.get("call_par_blocked") ?? "", `resumeTrace=${resumeTracePath}`).toContain("The tool did not run");
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 4. Mixed [c0: started deferred shell, c1: blocked shell, c2: unreached read_file].
+      {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(workspace, "a.txt"), "alpha");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { bash: { "*c0-started*": "allow", "*c1-blocked*": "ask" } } }),
+        );
+        const blockedMarker = join(workspace, "c1-blocked.txt");
+        const startedMarker = join(workspace, "c0-started.txt");
+        const tracePath = join(home, "mixed.trace.log");
+        const resumeTracePath = join(home, "mixed.resume.log");
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          return fakeGatewaySse([
+            { type: "tool-call", toolCallId: "call_mix_0", toolName: "shell", input: { action: "run", command: `touch ${shellQuote(startedMarker)}; sleep 30`, yield_time_ms: 30_000 } },
+            { type: "tool-call", toolCallId: "call_mix_1", toolName: "shell", input: { action: "run", command: `touch ${shellQuote(blockedMarker)}` } },
+            { type: "tool-call", toolCallId: "call_mix_2", toolName: "read_file", input: { path: "a.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const res = await runFx(
+            ["ask", "--stream-events", "--auto", "--model", FAKE_GATEWAY_MODEL, "run mixed"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, tracePath), timeoutMs: TIMEOUT },
+          );
+          const ctx = `mixed code=${res.code} stderr=${res.stderr.slice(0, 300)} trace=${tracePath}`;
+          expect(res.code, ctx).toBe(1);
+          expect(existsSync(blockedMarker), ctx).toBe(false);
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "What happened?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${rr.code} resumeTrace=${resumeTracePath}`;
+          expect(rr.code, rCtx).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("What happened?")) ?? "";
+          const results = extractToolResults(body);
+          expect(results.get("call_mix_0") ?? "", rCtx).toContain("may have partly run");
+          expect(results.get("call_mix_1") ?? "", rCtx).toContain("The tool did not run");
+          expect(results.get("call_mix_1") ?? "", rCtx).not.toContain("may have partly run");
+          expect(results.get("call_mix_2") ?? "", rCtx).toBe("fx stopped before this tool started, so it did not run.");
+          expect(body, rCtx).toContain("<turn_aborted>");
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 5. Malformed tool-call arguments (truncated and invalid JSON) on closed pipe are omitted on resume.
+      for (const variant of [
+        { label: "truncated", callId: "call_mal_trunc", input: '{"action":"run","command":"echo broken' },
+        { label: "syntax", callId: "call_mal_syn", input: "{not valid json}" },
+      ]) {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        const tracePath = join(home, `mal-${variant.label}.trace.log`);
+        const resumeTracePath = join(home, `mal-${variant.label}.resume.log`);
+        const statusPath = join(home, "status");
+        const errPath = join(home, "err");
+        const headDonePath = join(home, "head.done");
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          const deadline = Date.now() + 5_000;
+          while (!existsSync(headDonePath) && Date.now() < deadline) await Bun.sleep(5);
+          return fakeGatewaySse([
+            { type: "text-delta", id: "t1", delta: "Working...\n" },
+            { type: "tool-call", toolCallId: variant.callId, toolName: "shell", input: variant.input },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const proc = Bun.spawn(
+            [
+              "sh",
+              "-c",
+              '("$0" "$@" 2>"$E"; echo $? > "$S") | (head -n 1 > /dev/null; exec <&-; touch "$D")',
+              targetBin,
+              "ask",
+              "--stream-events",
+              "--full-access",
+              "--model",
+              FAKE_GATEWAY_MODEL,
+              "mal only",
+            ],
+            { cwd: workspace, env: plainEnv(fxChildEnv({ ...makeEnv(home, gateway, tracePath), E: errPath, S: statusPath, D: headDonePath })) },
+          );
+          await proc.exited;
+          const exitCode = Number(readFileSync(statusPath, "utf8").trim());
+          const ctx = `mal-${variant.label} exit=${exitCode} trace=${tracePath}`;
+          expect([0, 1, 141], ctx).toContain(exitCode);
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "status?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${rr.code} resumeTrace=${resumeTracePath}`;
+          expect(rr.code, rCtx).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("status?")) ?? "";
+          expect(body, rCtx).not.toContain("may have partly run");
+          expect(body, rCtx).not.toContain(variant.callId);
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 6. Valid shell call whose stdout pipe closes before execution starts is not marked as partly run.
+      {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        const marker = join(workspace, "never-started-marker.txt");
+        const tracePath = join(home, "pipe-before-start.trace.log");
+        const resumeTracePath = join(home, "pipe-before-start.resume.log");
+        const statusPath = join(home, "status");
+        const errPath = join(home, "err");
+        const headDonePath = join(home, "head.done");
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          const deadline = Date.now() + 5_000;
+          while (!existsSync(headDonePath) && Date.now() < deadline) await Bun.sleep(5);
+          return fakeGatewaySse([
+            { type: "text-delta", id: "t1", delta: "Working...\n" },
+            { type: "tool-call", toolCallId: "call_pipe_unstarted", toolName: "shell", input: { action: "run", command: `touch ${shellQuote(marker)}` } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } },
+          ]);
+        });
+        try {
+          const proc = Bun.spawn(
+            [
+              "sh",
+              "-c",
+              '("$0" "$@" 2>"$E"; echo $? > "$S") | (head -n 1 > /dev/null; exec <&-; touch "$D")',
+              targetBin,
+              "ask",
+              "--stream-events",
+              "--full-access",
+              "--model",
+              FAKE_GATEWAY_MODEL,
+              "pipe before start",
+            ],
+            { cwd: workspace, env: plainEnv(fxChildEnv({ ...makeEnv(home, gateway, tracePath), E: errPath, S: statusPath, D: headDonePath })) },
+          );
+          await proc.exited;
+          const exitCode = Number(readFileSync(statusPath, "utf8").trim());
+          const ctx = `pipe-before-start exit=${exitCode} trace=${tracePath}`;
+          expect(exitCode, ctx).toBe(141);
+          expect(existsSync(marker), ctx).toBe(false);
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "status?"],
+            { bin: targetBin, cwd: workspace, env: makeEnv(home, gateway, resumeTracePath), timeoutMs: TIMEOUT },
+          );
+          const rCtx = `${ctx} resumeCode=${rr.code} resumeTrace=${resumeTracePath}`;
+          expect(rr.code, rCtx).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("status?")) ?? "";
+          expect(body, rCtx).not.toContain("may have partly run");
+          expect(body, rCtx).not.toContain("call_pipe_unstarted");
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "fx ask resume outside fuzz preserves kept-step siblings and provider replay",
+    async () => {
+      const targetBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const mulberry32 = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const next = mulberry32(0x5b6a_f702);
+      const extractToolResults = (body: string) => {
+        const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+        const byId = new Map<string, string>();
+        const callIds = new Set<string>();
+        for (const msg of parsed.prompt ?? []) {
+          if (!Array.isArray(msg.content)) continue;
+          if (msg.role === "assistant") {
+            for (const part of msg.content as Array<{ type?: string; toolCallId?: string }>) {
+              if (part.type === "tool-call" && typeof part.toolCallId === "string") callIds.add(part.toolCallId);
+            }
+          }
+          if (msg.role !== "tool") continue;
+          for (const part of msg.content as Array<{ type?: string; toolCallId?: string; output?: { value?: unknown } }>) {
+            if (part.type === "tool-result" && typeof part.toolCallId === "string") {
+              byId.set(part.toolCallId, typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output ?? ""));
+            }
+          }
+        }
+        return { byId, callIds };
+      };
+      type Trial = {
+        idx: number;
+        kind: "blocked" | "parallel_blocked" | "malformed_pipe" | "unstarted_pipe";
+        leadingReads: number;
+        leadingPending: boolean;
+        trailingUnreached: number;
+        trailingMalformed: boolean;
+      };
+      const kinds: Trial["kind"][] = ["blocked", "parallel_blocked", "malformed_pipe", "unstarted_pipe"];
+      const trials: Trial[] = Array.from({ length: 20 }, (_, idx) => ({
+        idx,
+        kind: idx < kinds.length ? kinds[idx]! : kinds[Math.floor(next() * kinds.length)]!,
+        leadingReads: Math.floor(next() * 2),
+        leadingPending: next() < 0.5,
+        trailingUnreached: Math.floor(next() * 3),
+        trailingMalformed: next() < 0.5,
+      }));
+
+      const runTrial = async (tr: Trial) => {
+        const home = createIsolatedTestHome();
+        const workspace = join(home, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(workspace, "a.txt"), `OK_${tr.idx}`);
+        writeFileSync(join(workspace, "secret.txt"), "SECRET");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        writeFileSync(
+          join(home, ".fx", "settings.json"),
+          JSON.stringify({
+            permission: {
+              bash: { "*allow-run*": "allow", "*need-ask*": "ask" },
+              read: { "*secret.txt": "ask" },
+            },
+          }),
+        );
+        const tracePath = join(home, `t${tr.idx}.trace.log`);
+        const resumeTracePath = join(home, `t${tr.idx}.resume.log`);
+        const headDonePath = join(home, "head.done");
+        const statusPath = join(home, "status");
+        const errPath = join(home, "err");
+        const blockedMarker = join(workspace, "need-ask.txt");
+        const pendingMarker = join(workspace, "allow-run.txt");
+
+        const keepStep = tr.kind === "blocked" || tr.kind === "parallel_blocked";
+        const replaySig = `SIG_FUZZ_${tr.idx}_KEEP`;
+        const thoughtSig = `THOUGHT_FUZZ_${tr.idx}_KEEP`;
+        const events: object[] = [
+          { type: "reasoning-start", id: "r0" },
+          { type: "reasoning-delta", id: "r0", delta: `plan ${tr.idx}` },
+          { type: "reasoning-end", id: "r0", providerMetadata: { anthropic: { signature: replaySig } } },
+        ];
+        const completedIds: string[] = [];
+        const pendingIds: string[] = [];
+        const blockedIds: string[] = [];
+        const unstartedKeptIds: string[] = [];
+        const omittedIds: string[] = [];
+        let seq = 0;
+        const cid = (tag: string) => `f${tr.idx}_${seq++}_${tag}`;
+
+        if (tr.kind === "blocked") {
+          for (let i = 0; i < tr.leadingReads; i++) {
+            const id = cid("r");
+            completedIds.push(id);
+            events.push({ type: "tool-call", toolCallId: id, toolName: "read_file", input: { path: "a.txt" } });
+          }
+          if (tr.leadingPending) {
+            const id = cid("p");
+            pendingIds.push(id);
+            events.push({
+              type: "tool-call",
+              toolCallId: id,
+              toolName: "shell",
+              input: { action: "run", command: `touch ${shellQuote(pendingMarker)}; sleep 30`, yield_time_ms: 30_000 },
+            });
+          }
+          const bid = cid("b");
+          blockedIds.push(bid);
+          events.push({
+            type: "tool-call",
+            toolCallId: bid,
+            toolName: "shell",
+            input: { action: "run", command: `touch ${shellQuote(blockedMarker)}` },
+            providerMetadata: { vertex: { thoughtSignature: thoughtSig } },
+          });
+        } else if (tr.kind === "parallel_blocked") {
+          const rid = cid("pr");
+          unstartedKeptIds.push(rid);
+          events.push({
+            type: "tool-call",
+            toolCallId: rid,
+            toolName: "read_file",
+            input: { path: "a.txt" },
+            providerMetadata: { vertex: { thoughtSignature: thoughtSig } },
+          });
+          const bid = cid("pb");
+          blockedIds.push(bid);
+          events.push({ type: "tool-call", toolCallId: bid, toolName: "read_file", input: { path: "secret.txt" } });
+        } else if (tr.kind === "malformed_pipe") {
+          events.push({ type: "text-delta", id: "t1", delta: "Working...\n" });
+          const mid = cid("m");
+          omittedIds.push(mid);
+          events.push({
+            type: "tool-call",
+            toolCallId: mid,
+            toolName: "shell",
+            input: tr.idx % 2 === 0 ? '{"action":"run","command":"broken' : "{invalid",
+          });
+        } else {
+          events.push({ type: "text-delta", id: "t1", delta: "Working...\n" });
+          const uid = cid("u");
+          omittedIds.push(uid);
+          events.push({
+            type: "tool-call",
+            toolCallId: uid,
+            toolName: "shell",
+            input: { action: "run", command: `touch ${shellQuote(blockedMarker)}` },
+          });
+        }
+        for (let i = 0; i < tr.trailingUnreached; i++) {
+          const tid = cid("t");
+          (keepStep ? unstartedKeptIds : omittedIds).push(tid);
+          events.push({ type: "tool-call", toolCallId: tid, toolName: "read_file", input: { path: "a.txt" } });
+        }
+        if (tr.trailingMalformed) {
+          const mid = cid("tm");
+          (keepStep ? unstartedKeptIds : omittedIds).push(mid);
+          events.push({ type: "tool-call", toolCallId: mid, toolName: "shell", input: '{"bad":' });
+        }
+        events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } });
+
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return fakeGatewayFinalText("OK");
+          }
+          if (tr.kind === "malformed_pipe" || tr.kind === "unstarted_pipe") {
+            const deadline = Date.now() + 5_000;
+            while (!existsSync(headDonePath) && Date.now() < deadline) await Bun.sleep(5);
+          }
+          return fakeGatewaySse(events);
+        });
+        const baseEnv = {
+          HOME: home,
+          FX_HOME: undefined,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          AI_GATEWAY_API_KEY: "test-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        };
+        try {
+          let exitCode = -1;
+          if (tr.kind === "malformed_pipe" || tr.kind === "unstarted_pipe") {
+            const proc = Bun.spawn(
+              [
+                "sh",
+                "-c",
+                '("$0" "$@" 2>"$E"; echo $? > "$S") | (head -n 1 > /dev/null; exec <&-; touch "$D")',
+                targetBin,
+                "ask",
+                "--stream-events",
+                "--full-access",
+                "--model",
+                FAKE_GATEWAY_MODEL,
+                `trial ${tr.idx}`,
+              ],
+              { cwd: workspace, env: plainEnv(fxChildEnv({ ...baseEnv, FX_TRACE_LOG: tracePath, E: errPath, S: statusPath, D: headDonePath })) },
+            );
+            await proc.exited;
+            exitCode = Number(readFileSync(statusPath, "utf8").trim());
+            expect([0, 1, 141], `trial=${tr.idx} kind=${tr.kind} exit=${exitCode} trace=${tracePath}`).toContain(exitCode);
+          } else {
+            const res = await runFx(
+              ["ask", "--stream-events", "--auto", "--model", FAKE_GATEWAY_MODEL, `trial ${tr.idx}`],
+              { bin: targetBin, cwd: workspace, env: { ...baseEnv, FX_TRACE_LOG: tracePath }, timeoutMs: TIMEOUT },
+            );
+            exitCode = res.code;
+            expect(exitCode, `trial=${tr.idx} kind=${tr.kind} trace=${tracePath}`).toBe(1);
+          }
+          expect(existsSync(blockedMarker), `trial=${tr.idx} kind=${tr.kind} trace=${tracePath}`).toBe(false);
+
+          phase = "resume";
+          const rr = await runFx(
+            ["ask", "--resume", "last", "--full-access", "--model", FAKE_GATEWAY_MODEL, "status?"],
+            { bin: targetBin, cwd: workspace, env: { ...baseEnv, FX_TRACE_LOG: resumeTracePath }, timeoutMs: TIMEOUT },
+          );
+          const ctx = `trial=${tr.idx} kind=${tr.kind} exit=${exitCode} resumeTrace=${resumeTracePath}`;
+          expect(rr.code, ctx).toBe(0);
+          const body = resumeBodies.find((b) => b.includes("status?")) ?? "";
+          const { byId: results, callIds } = extractToolResults(body);
+
+          for (const id of completedIds) {
+            expect(results.get(id) ?? "", `${ctx} missing completed ${id}`).toContain(`OK_${tr.idx}`);
+          }
+          for (const id of pendingIds) {
+            expect(results.get(id) ?? "", `${ctx} pending ${id}`).toContain("may have partly run");
+          }
+          for (const id of blockedIds) {
+            const val = results.get(id) ?? "";
+            expect(val, `${ctx} blocked ${id}`).toContain("The tool did not run");
+            expect(val, `${ctx} blocked ${id}`).not.toContain("may have partly run");
+          }
+          for (const id of unstartedKeptIds) {
+            expect(results.get(id) ?? "", `${ctx} unstarted ${id}`).toBe("fx stopped before this tool started, so it did not run.");
+          }
+          for (const id of omittedIds) {
+            expect(results.has(id), `${ctx} omitted ${id}`).toBe(false);
+            expect(callIds.has(id), `${ctx} omitted call ${id}`).toBe(false);
+          }
+          expect([...callIds].sort(), `${ctx} orphan calls/results`).toEqual([...results.keys()].sort());
+          if (keepStep) {
+            expect(body, `${ctx} replay signature dropped`).toContain(replaySig);
+            expect(body, `${ctx} thoughtSignature dropped`).toContain(thoughtSig);
+          } else {
+            expect(body, `${ctx} replay kept for omitted step`).not.toContain(replaySig);
+          }
+          if (pendingIds.length === 0) {
+            expect(body, ctx).not.toContain("may have partly run");
+            if (blockedIds.length > 0) expect(body, ctx).not.toContain("partially executed");
+          }
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      };
+
+      for (let i = 0; i < trials.length; i += 4) {
+        await Promise.all(trials.slice(i, i + 4).map(runTrial));
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test(
+    "fx ask --resume preserves unstarted sibling calls and provider replay across wire formats",
+    async () => {
+      const targetBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const NOT_STARTED = "fx stopped before this tool started, so it did not run.";
+      type Wire = "anthropic-messages" | "openai-chat-completions" | "openai-responses";
+      type CallSpec = { id: string; name: string; args: Record<string, unknown> };
+      const sse = (chunks: string[]) =>
+        new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
+
+      const runCase = async (wire: Wire, scenario: "seq" | "parallel") => {
+        const tag = `${wire}_${scenario}`;
+        const thinkText = `THINK_${tag}_VERBATIM`;
+        const sig = `SIG_${tag}_VERBATIM`;
+        const enc = `ENC_${tag}_VERBATIM`;
+        const routePath = wire === "anthropic-messages" ? anthropicPath : wire === "openai-responses" ? responsesPath : "/v1/chat/completions";
+        const finalReply = (model: string, text: string) =>
+          wire === "anthropic-messages"
+            ? anthropicCompletion(model, text)
+            : wire === "openai-responses"
+              ? responsesCompletion(model, text)
+              : chatCompletion(model, text);
+
+        const buildToolReply = (model: string, calls: CallSpec[]) => {
+          if (wire === "anthropic-messages") {
+            const events: Array<Record<string, unknown>> = [
+              { type: "message_start", message: { id: "msg-sibreplay", type: "message", role: "assistant", model, content: [], usage: { input_tokens: 12, output_tokens: 0 } } },
+              { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+              { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: thinkText } },
+              { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: sig } },
+              { type: "content_block_stop", index: 0 },
+              ...calls.flatMap((c, i) => [
+                { type: "content_block_start", index: i + 1, content_block: { type: "tool_use", id: c.id, name: c.name, input: {} } },
+                { type: "content_block_delta", index: i + 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(c.args) } },
+                { type: "content_block_stop", index: i + 1 },
+              ]),
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 5 } },
+              { type: "message_stop" },
+            ];
+            return sse(events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`));
+          }
+          if (wire === "openai-chat-completions") {
+            const chunks = [
+              { id: "chat-sibreplay", model, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: thinkText }, finish_reason: null }] },
+              {
+                id: "chat-sibreplay",
+                model,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: calls.map((c, index) => ({
+                        index,
+                        id: c.id,
+                        type: "function",
+                        function: { name: c.name, arguments: JSON.stringify(c.args) },
+                      })),
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              { id: "chat-sibreplay", model, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+            ];
+            return sse([...chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`), "data: [DONE]\n\n"]);
+          }
+          const baseResp = (status: string, extra: Record<string, unknown> = {}) => ({
+            id: "resp-sibreplay",
+            object: "response",
+            created_at: 1794248476,
+            completed_at: null,
+            status,
+            error: null,
+            incomplete_details: null,
+            model,
+            output: [],
+            usage: null,
+            ...extra,
+          });
+          const rsItem = { id: "rs-sibreplay", type: "reasoning", summary: [{ type: "summary_text", text: thinkText }], encrypted_content: enc };
+          const fcItems = calls.map((c, i) => ({
+            id: `fc-sibreplay-${i}`,
+            type: "function_call",
+            status: "completed",
+            call_id: c.id,
+            name: c.name,
+            arguments: JSON.stringify(c.args),
+          }));
+          const events: Array<Record<string, unknown>> = [
+            { type: "response.created", response: baseResp("in_progress") },
+            { type: "response.in_progress", response: baseResp("in_progress") },
+            { type: "response.output_item.added", output_index: 0, item: { id: "rs-sibreplay", type: "reasoning", summary: [] } },
+            { type: "response.reasoning_summary_part.added", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } },
+            { type: "response.reasoning_summary_text.delta", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, delta: thinkText },
+            { type: "response.reasoning_summary_text.done", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, text: thinkText },
+            { type: "response.reasoning_summary_part.done", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, part: { type: "summary_text", text: thinkText } },
+            { type: "response.output_item.done", output_index: 0, item: rsItem },
+            ...fcItems.flatMap((item, i) => [
+              { type: "response.output_item.added", output_index: i + 1, item: { ...item, status: "in_progress", arguments: "" } },
+              { type: "response.function_call_arguments.delta", item_id: item.id, output_index: i + 1, delta: item.arguments },
+              { type: "response.function_call_arguments.done", item_id: item.id, output_index: i + 1, arguments: item.arguments },
+              { type: "response.output_item.done", output_index: i + 1, item },
+            ]),
+            {
+              type: "response.completed",
+              response: baseResp("completed", {
+                completed_at: 1794248476,
+                output: [rsItem, ...fcItems],
+                usage: { input_tokens: 12, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 2 }, total_tokens: 17 },
+              }),
+            },
+          ];
+          return sse(events.map((ev, sequence_number) => `event: ${ev.type}\ndata: ${JSON.stringify({ ...ev, sequence_number })}\n\n`));
+        };
+
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: any[] = [];
+        let calls: CallSpec[] = [];
+        const handle = (body: any) => {
+          const raw = JSON.stringify(body);
+          if (raw.includes(TITLE_GENERATION_MARKER)) return finalReply(body.model, "title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return finalReply(body.model, "OK_RESUMED");
+          }
+          return buildToolReply(body.model, calls);
+        };
+        const f = createConfiguredProviderFixture(wire === "openai-chat-completions" ? handle : undefined, wire === "openai-chat-completions" ? {} : { [routePath]: handle });
+        try {
+          const isoTmp = join(f.home, "tmp");
+          mkdirSync(isoTmp, { recursive: true });
+          writeFileSync(join(f.workspace, "a.txt"), "alpha");
+          writeFileSync(join(f.workspace, "secret.txt"), "secret");
+          const marker = join(f.workspace, "blocked-marker.txt");
+          calls =
+            scenario === "seq"
+              ? [
+                  { id: `call_c1_${scenario}`, name: "shell", args: { action: "run", command: `touch ${shellQuote(marker)}` } },
+                  { id: `call_c2_${scenario}`, name: "read_file", args: { path: "a.txt" } },
+                ]
+              : [
+                  { id: `call_c0_${scenario}`, name: "read_file", args: { path: "a.txt" } },
+                  { id: `call_c1_${scenario}`, name: "read_file", args: { path: "secret.txt" } },
+                ];
+          f.settings.providers.local.protocol = wire;
+          if (scenario === "parallel") {
+            (f.settings as Record<string, unknown>).permission = { read: { "*secret.txt": "ask" } };
+          }
+          f.save();
+          const t1 = join(f.home, "turn1.trace.log");
+          const t2 = join(f.home, "turn2.trace.log");
+          const baseEnv = { ...f.env, FX_HOME: undefined, TMPDIR: isoTmp, FX_DISABLE_KEYCHAIN: "1" };
+
+          const first = await runFx(
+            ["ask", "--json", scenario === "seq" ? "--ask" : "--auto", "start"],
+            { bin: targetBin, cwd: f.workspace, env: { ...baseEnv, FX_TRACE_LOG: t1 }, timeoutMs: TIMEOUT },
+          );
+          const ctx1 = `${tag} turn1 code=${first.code} stdout=${first.stdout.slice(0, 300)} stderr=${first.stderr.slice(0, 300)} trace=${t1}`;
+          expect(first.code, ctx1).toBe(1);
+          expect(JSON.parse(first.stdout), ctx1).toMatchObject({ error: "NonInteractivePermissionRequired" });
+          expect(existsSync(marker), ctx1).toBe(false);
+
+          phase = "resume";
+          const resumed = await runFx(
+            ["ask", "--json", "--resume", "last", "next"],
+            { bin: targetBin, cwd: f.workspace, env: { ...baseEnv, FX_TRACE_LOG: t2 }, timeoutMs: TIMEOUT },
+          );
+          const ctx2 = `${tag} turn2 code=${resumed.code} stdout=${resumed.stdout.slice(0, 300)} stderr=${resumed.stderr.slice(0, 300)} trace=${t2}`;
+          expect(resumed.code, ctx2).toBe(0);
+          expect(resumeBodies.length, ctx2).toBeGreaterThanOrEqual(1);
+          const body = resumeBodies[0];
+          const raw = JSON.stringify(body);
+          expect(raw, ctx2).not.toContain("may have partly run");
+          expect(raw, ctx2).not.toContain("<turn_aborted>");
+
+          const callIds: string[] = [];
+          const results = new Map<string, string>();
+          if (wire === "anthropic-messages") {
+            const msgs = body.messages as any[];
+            const assistantIdx = msgs.findIndex((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b: any) => b.type === "tool_use"));
+            expect(assistantIdx, `${ctx2} missing assistant tool_use message`).toBeGreaterThanOrEqual(0);
+            const blocks = msgs[assistantIdx].content as any[];
+            const firstToolIdx = blocks.findIndex((b) => b.type === "tool_use");
+            const thinkingIdx = blocks.findIndex((b) => b.type === "thinking");
+            expect(thinkingIdx, `${ctx2} anthropic thinking block dropped`).toBeGreaterThanOrEqual(0);
+            expect(thinkingIdx, `${ctx2} anthropic thinking block must precede tool_use`).toBeLessThan(firstToolIdx);
+            expect(blocks[thinkingIdx].thinking, ctx2).toBe(thinkText);
+            expect(blocks[thinkingIdx].signature, ctx2).toBe(sig);
+            for (const b of blocks) if (b.type === "tool_use") callIds.push(b.id);
+            for (const m of msgs) {
+              if (!Array.isArray(m.content)) continue;
+              for (const b of m.content) if (b.type === "tool_result") results.set(b.tool_use_id, typeof b.content === "string" ? b.content : JSON.stringify(b.content));
+            }
+          } else if (wire === "openai-chat-completions") {
+            const msgs = body.messages as any[];
+            const assistant = msgs.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
+            expect(assistant, `${ctx2} missing assistant tool_calls message`).toBeDefined();
+            expect(assistant.reasoning_content, `${ctx2} chat reasoning_content dropped`).toBe(thinkText);
+            for (const tc of assistant.tool_calls) callIds.push(tc.id);
+            for (const m of msgs) if (m.role === "tool") results.set(m.tool_call_id, m.content);
+          } else {
+            const input = body.input as any[];
+            const reasoningItem = input.find((item) => item.type === "reasoning");
+            expect(reasoningItem, `${ctx2} responses reasoning item dropped`).toBeDefined();
+            expect(reasoningItem.encrypted_content, `${ctx2} responses encrypted_content dropped`).toBe(enc);
+            expect(reasoningItem.summary, ctx2).toEqual([{ type: "summary_text", text: thinkText }]);
+            for (const item of input) {
+              if (item.type === "function_call") callIds.push(item.call_id);
+              if (item.type === "function_call_output") results.set(item.call_id, typeof item.output === "string" ? item.output : JSON.stringify(item.output));
+            }
+          }
+
+          expect(callIds, `${ctx2} missing call IDs`).toEqual(calls.map((c) => c.id));
+          expect([...results.keys()].sort(), `${ctx2} orphan calls/results`).toEqual([...callIds].sort());
+          const blockedId = scenario === "seq" ? calls[0]!.id : calls[1]!.id;
+          const unstartedId = scenario === "seq" ? calls[1]!.id : calls[0]!.id;
+          const blockedOut = results.get(blockedId) ?? "";
+          expect(blockedOut, ctx2).toContain("tool_permission_denied");
+          expect(blockedOut, ctx2).toContain("The tool did not run");
+          expect(results.get(unstartedId) ?? "", ctx2).toBe(NOT_STARTED);
+        } finally {
+          f.close();
+        }
+      };
+
+      const wires: Wire[] = ["anthropic-messages", "openai-chat-completions", "openai-responses"];
+      const settled = await Promise.allSettled(wires.flatMap((w) => [runCase(w, "seq"), runCase(w, "parallel")]));
+      const failures = settled
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+      expect(failures.join("\n---\n")).toBe("");
+    },
+    TIMEOUT * 4,
   );
 
   test(

@@ -555,6 +555,8 @@ pub fn Runtime(comptime App: type) type {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 } else if (startup.theme_background_probe_asked) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
+                } else if (comptime !host_target.is_wasm) {
+                    if (app.terminal.tty_writer != null) if (app.terminal.requestThemeResponseFence()) |_| app.terminal_input_runtime.terminal_theme_monitor.noteLaunchDa1Sent(shared_io.milliTimestamp()) else |_| app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.

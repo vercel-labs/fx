@@ -96,6 +96,7 @@
   { "file": "tui-slash-extra.test.ts", "weight": 40 },
   { "file": "tui-slash-menu.test.ts", "weight": 276 },
   { "file": "tui-startup.test.ts", "weight": 99 },
+  { "file": "tui-suspend-resume.test.ts", "weight": 45 },
   { "file": "tui-slow-terminal.test.ts", "weight": 6 },
   { "file": "tui-theme-hold.test.ts", "weight": 8 },
   { "file": "tui-status-session.test.ts", "weight": 74 },
@@ -143,5 +144,6 @@
   { "file": "tui-mail-yield-shell-wait.test.ts", "weight": 60 },
   { "file": "tty-observe-drain-fuzz.test.ts", "weight": 45 },
   { "file": "shell-plain-output.test.ts", "weight": 20 },
-  { "file": "shell-plain-output-fuzz.test.ts", "weight": 45 }
+  { "file": "shell-plain-output-fuzz.test.ts", "weight": 45 },
+  { "file": "tui-ctrlo-exit-resize.test.ts", "weight": 30 }
 ]

@@ -370,8 +370,7 @@ pub const Parser = struct {
                 self.mode = .discarding_late;
                 const late_window_ms = if (self.abandoned_tail_len > 0 or self.abandoned_col1_row != null)
                     late_csi_discard_timeout_ms
-                else
-                    self.idle_timeout_ms;
+                else if (self.protocol == .private) @max(self.idle_timeout_ms, 1_000) else self.idle_timeout_ms;
                 self.deadline_ms = addMillis(now_ms, late_window_ms);
                 break :blk .probe_timed_out;
             },
