@@ -846,27 +846,43 @@ tmuxTest("key immediately followed by Ctrl+Z drains the in-flight cursor probe b
   }
 }, 60_000);
 
+const ZSH_BIN = ["/bin/zsh", "/usr/bin/zsh"].find((candidate) => existsSync(candidate));
+
+function stripAnsiForPromptCheck(text: string): string {
+  return text
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
 type PtyShellContext = {
   term: NonNullable<ReturnType<typeof Bun.spawn>["terminal"]>;
   getRow: () => number;
+  getOut: () => string;
   clearOut: () => void;
   waitOut: (pred: (s: string) => boolean, ms?: number) => Promise<string>;
-  onCsi6n: (cb: () => void) => void;
+  onCsi6n: (cb: (() => void) | null) => void;
+  tracePath: string;
 };
 
 async function runPtyShellScenario(
   name: string,
   fn: (ctx: PtyShellContext) => Promise<void>,
+  options?: { shell?: "bash" | "zsh" },
 ): Promise<void> {
+  const shellCmd = options?.shell === "zsh"
+    ? [ZSH_BIN ?? "/bin/zsh", "-f", "-i"]
+    : ["/bin/bash", "--norc", "--noprofile", "-i"];
   const dir = mkdtempSync(join(tmpdir(), "fx-pty-cpr-"));
   temp_dirs.push(dir);
   mkdirSync(join(dir, ".fx"), { recursive: true });
   writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
+  const tracePath = join(dir, "trace.log");
   const gw = startFakeGateway([fakeGatewayFinalText("READY_PTY_PROBE")], {
     models: [{ id: FAKE_GATEWAY_MODEL, type: "language" }],
   });
   let out = "";
   let cursorRow = 10;
+  let scanBuf = "";
   let waiters: Array<() => void> = [];
   const wake = () => {
     const ready = waiters;
@@ -875,19 +891,25 @@ async function runPtyShellScenario(
   };
   let csiHandler: (() => void) | null = null;
   let answeredLaunch = false;
-  const proc = Bun.spawn(["/bin/bash", "--norc", "--noprofile", "-i"], {
+  const proc = Bun.spawn(shellCmd, {
     cwd: dir,
     env: {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      SHELL: shellCmd[0],
       TERM: "xterm-256color",
       HOME: dir,
+      FX_HOME: join(dir, ".fx"),
+      TMPDIR: dir,
       PS1: "SH> ",
       AI_GATEWAY_API_KEY: "fake-pty-cpr-key",
+      FX_DISABLE_KEYCHAIN: "1",
       FX_GATEWAY_BASE_URL: gw.baseUrl,
       FX_GATEWAY_CHAT_URL: gw.chatUrl,
       FX_MODEL: FAKE_GATEWAY_MODEL,
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "native_clear",
     },
     terminal: {
       cols: 100,
@@ -895,16 +917,32 @@ async function runPtyShellScenario(
       data(term, data) {
         const chunk = Buffer.from(data).toString("latin1");
         out += chunk;
-        for (const match of chunk.matchAll(/\x1b\[(\d+);\d+H/g)) {
-          cursorRow = Number(match[1]);
+        const updateCursorRow = (segment: string) => {
+          for (const match of segment.matchAll(/\x1b\[(\d+);\d+H/g)) {
+            cursorRow = Number(match[1]);
+          }
+        };
+        scanBuf += chunk;
+        while (true) {
+          const idx = scanBuf.indexOf("\x1b[6n");
+          if (idx === -1) {
+            updateCursorRow(scanBuf);
+            scanBuf = scanBuf.slice(-16);
+            break;
+          }
+          updateCursorRow(scanBuf.slice(0, idx));
+          const pre = scanBuf.slice(Math.max(0, idx - 8), idx);
+          const isSecond = pre.endsWith("\x1b[2G");
+          const isFirst = pre.endsWith("\x1b[1G") || scanBuf.slice(idx + 4, idx + 8) === "\x1b[2G";
+          scanBuf = scanBuf.slice(idx + 4);
+          if (!answeredLaunch) {
+            if (isSecond) continue;
+            answeredLaunch = true;
+            term.write(isFirst ? "\x1b[10;1R\x1b[10;2R" : "\x1b[10;1R");
+          } else if ((isSecond || !isFirst) && csiHandler) {
+            csiHandler();
+          }
         }
-        if (!answeredLaunch && chunk.includes("\x1b[6n")) {
-          answeredLaunch = true;
-          term.write(chunk.includes("\x1b[2G\x1b[6n") ? "\x1b[10;1R\x1b[10;2R" : "\x1b[10;1R");
-          wake();
-          return;
-        }
-        if (chunk.includes("\x1b[6n") && csiHandler) csiHandler();
         wake();
       },
     },
@@ -916,7 +954,7 @@ async function runPtyShellScenario(
       if (pred(out)) return out;
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
-        throw new Error(`[${name}] timed out waiting; tail=${JSON.stringify(out.slice(-400))}`);
+        throw new Error(`[${name}] timed out waiting (trace=${tracePath}); tail=${JSON.stringify(out.slice(-400))}`);
       }
       await new Promise<void>((resolve) => {
         const timer = setTimeout(() => {
@@ -947,6 +985,7 @@ async function runPtyShellScenario(
     await fn({
       term,
       getRow: () => cursorRow,
+      getOut: () => out,
       clearOut: () => {
         out = "";
       },
@@ -954,6 +993,7 @@ async function runPtyShellScenario(
       onCsi6n: (cb) => {
         csiHandler = cb;
       },
+      tracePath,
     });
   } finally {
     csiHandler = null;
@@ -963,8 +1003,8 @@ async function runPtyShellScenario(
   }
 }
 
-test("PTY: type-ahead behind an in-flight CPR reply reaches the shell on Ctrl+Z without leaking ;1R;2R", async () => {
-  await runPtyShellScenario("same-burst-typeahead", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+test("PTY: trailing queued input behind an in-flight CPR reply is flushed on Ctrl+Z without leaking ;1R;2R", async () => {
+  await runPtyShellScenario("same-burst-typeahead", async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
     let probes = 0;
     onCsi6n(() => {
       probes++;
@@ -974,14 +1014,22 @@ test("PTY: type-ahead behind an in-flight CPR reply reaches the shell on Ctrl+Z 
     });
     clearOut();
     term.write("a\x1a");
-    const s = await waitOut((o) => o.includes("SAME_BURST_OK") && o.lastIndexOf("SH> ") > o.indexOf("SAME_BURST_OK"));
-    expect(probes).toBeGreaterThanOrEqual(1);
-    expect(s).not.toContain(";1R");
-    expect(s).not.toContain(";2R");
+    await waitOut((o) => o.includes("SH> "));
+    term.write("echo PROMPT_READY_OK\r");
+    const s = await waitOut((o) => {
+      const v = stripAnsiForPromptCheck(o);
+      const idx = v.indexOf("PROMPT_READY_OK");
+      return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+    });
+    const visible = stripAnsiForPromptCheck(s);
+    expect(probes, `trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+    expect(visible, `trace=${tracePath}`).not.toContain("SAME_BURST_OK");
+    expect(s, `trace=${tracePath}`).not.toContain(";1R");
+    expect(s, `trace=${tracePath}`).not.toContain(";2R");
   });
 }, 30_000);
 
-test("PTY: silent terminal keeps backoff across fg and preserves shell type-ahead without 250 ms Ctrl+Z stalls", async () => {
+test("PTY: silent terminal keeps backoff across fg without 250 ms Ctrl+Z stalls", async () => {
   await runPtyShellScenario("silent-terminal-backoff", async ({ term, waitOut, onCsi6n, clearOut }) => {
     let probes = 0;
     onCsi6n(() => {
@@ -992,12 +1040,10 @@ test("PTY: silent terminal keeps backoff across fg and preserves shell type-ahea
       clearOut();
       const t0 = performance.now();
       term.write("a\x1a");
-      if (i === 0) {
-        setTimeout(() => term.write("echo NO_CPR_TA_OK\r"), 35);
-      }
       await waitOut((o) => o.includes("SH> "));
       latencies.push(Math.round(performance.now() - t0));
       if (i === 0) {
+        term.write("echo NO_CPR_TA_OK\r");
         await waitOut((o) => o.includes("NO_CPR_TA_OK") && o.lastIndexOf("SH> ") > o.indexOf("NO_CPR_TA_OK"));
       }
       clearOut();
@@ -1012,8 +1058,8 @@ test("PTY: silent terminal keeps backoff across fg and preserves shell type-ahea
   });
 }, 30_000);
 
-test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and runs trailing shell type-ahead", async () => {
-  await runPtyShellScenario("split-cpr-ctrlz", async ({ term, getRow, waitOut, onCsi6n, clearOut }) => {
+test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and flushes trailing queued input", async () => {
+  await runPtyShellScenario("split-cpr-ctrlz", async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
     let probes = 0;
     onCsi6n(() => {
       probes++;
@@ -1028,11 +1074,20 @@ test("PTY: split CPR interrupted by Ctrl+Z drains col-2 immediately and runs tra
     clearOut();
     const t0 = performance.now();
     term.write("x");
-    const s = await waitOut((o) => o.includes("COL1_SPLIT_OK") && o.lastIndexOf("SH> ") > o.indexOf("COL1_SPLIT_OK"));
-    expect(probes).toBeGreaterThanOrEqual(1);
-    expect(performance.now() - t0).toBeLessThan(200);
-    expect(s).not.toContain(";1R");
-    expect(s).not.toContain(";2R");
+    await waitOut((o) => o.includes("SH> "));
+    const elapsed = performance.now() - t0;
+    term.write("echo AFTER_SPLIT_OK\r");
+    const s = await waitOut((o) => {
+      const v = stripAnsiForPromptCheck(o);
+      const idx = v.indexOf("AFTER_SPLIT_OK");
+      return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+    });
+    const visible = stripAnsiForPromptCheck(s);
+    expect(probes, `trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+    expect(elapsed, `trace=${tracePath}`).toBeLessThan(200);
+    expect(visible, `trace=${tracePath}`).not.toContain("COL1_SPLIT_OK");
+    expect(s, `trace=${tracePath}`).not.toContain(";1R");
+    expect(s, `trace=${tracePath}`).not.toContain(";2R");
   });
 }, 30_000);
 
@@ -1143,3 +1198,250 @@ test("PTY: /exit, Ctrl+C, and Ctrl+D drain in-flight cursor probes before handin
     });
   }
 }, 45_000);
+
+test("PTY: flushes trailing queued input after cursor probe completes on Ctrl+Z", async () => {
+  const shells: Array<"bash" | "zsh"> = ZSH_BIN ? ["bash", "zsh"] : ["bash"];
+  for (const shell of shells) {
+    await runPtyShellScenario(
+      `flush-paste-after-cpr-${shell}`,
+      async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
+        let probes = 0;
+        onCsi6n(() => {
+          probes++;
+          if (probes > 1) return;
+          const row = getRow();
+          term.write(`\x1b[${row};1R\x1b[${row};2R\x1b[200~line1\necho MARKER_TRAIL_${shell.toUpperCase()}\n\x1b[201~`);
+        });
+        clearOut();
+        term.write("a\x1a");
+        await waitOut((o) => o.includes("SH> "));
+        term.write("echo MARKER_AFTER_CLEAN\r");
+        const raw = await waitOut((o) => {
+          const v = stripAnsiForPromptCheck(o);
+          const idx = v.indexOf("MARKER_AFTER_CLEAN");
+          return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+        });
+        const visible = stripAnsiForPromptCheck(raw);
+        expect(probes, `trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+        expect(visible, `shell=${shell} trace=${tracePath}`).not.toContain(`MARKER_TRAIL_${shell.toUpperCase()}`);
+        expect(visible, `shell=${shell} trace=${tracePath}`).not.toContain("line1");
+        expect(raw, `shell=${shell} trace=${tracePath}`).not.toContain(";1R");
+        expect(raw, `shell=${shell} trace=${tracePath}`).not.toContain(";2R");
+        onCsi6n(() => term.write(`\x1b[${getRow()};1R\x1b[${getRow()};2R`));
+        clearOut();
+        term.write("fg\r");
+        await waitOut((o) => o.includes("\x1b[?25h"));
+      },
+      { shell },
+    );
+  }
+}, 45_000);
+
+test("PTY: bare Ctrl+Z with no active probe flushes queued trailing input and bracketed paste", async () => {
+  const shells: Array<"bash" | "zsh"> = ZSH_BIN ? ["bash", "zsh"] : ["bash"];
+  for (const shell of shells) {
+    for (const kind of ["plain", "paste"] as const) {
+      await runPtyShellScenario(
+        `bare-ctrlz-flush-${shell}-${kind}`,
+        async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
+          let probes = 0;
+          onCsi6n(() => {
+            probes++;
+          });
+          clearOut();
+          const marker = `MARKER_BARE_${shell.toUpperCase()}_${kind.toUpperCase()}`;
+          // Keep the burst within one atomic PTY write (below macOS 1024-byte
+          // TTYHOG) so the PTY master never delivers the tail after tcflush/SIGTSTP.
+          const trailer = kind === "paste"
+            ? `\x1b[200~line1\necho ${marker}\n\x1b[201~`
+            : `echo ${marker}\n`;
+          term.write(`\x1a${trailer}`);
+          await waitOut((o) => o.includes("SH> "));
+          term.write("echo MARKER_BARE_CLEAN\r");
+          const raw = await waitOut((o) => {
+            const v = stripAnsiForPromptCheck(o);
+            const idx = v.indexOf("MARKER_BARE_CLEAN");
+            return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+          });
+          const visible = stripAnsiForPromptCheck(raw);
+          expect(probes, `shell=${shell} kind=${kind} trace=${tracePath}`).toBe(0);
+          expect(visible, `shell=${shell} kind=${kind} trace=${tracePath}`).not.toContain(marker);
+          onCsi6n(() => term.write(`\x1b[${getRow()};1R\x1b[${getRow()};2R`));
+          clearOut();
+          term.write("fg\r");
+          await waitOut((o) => o.includes("\x1b[?25h"));
+        },
+        { shell },
+      );
+    }
+  }
+}, 60_000);
+
+test("PTY: no-type-ahead Ctrl+Z with in-flight CPR drains cleanly and resumes on fg", async () => {
+  await runPtyShellScenario("ctrlz-no-typeahead-resume", async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+      const row = getRow();
+      term.write(`\x1b[${row};1R\x1b[${row};2R`);
+    });
+    clearOut();
+    term.write("a\x1a");
+    await waitOut((o) => o.includes("SH> "));
+    term.write("echo MARKER_IDLE_OK\r");
+    const raw = await waitOut((o) => {
+      const v = stripAnsiForPromptCheck(o);
+      const idx = v.indexOf("MARKER_IDLE_OK");
+      return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+    });
+    expect(probes, `trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+    expect(raw, `trace=${tracePath}`).not.toContain(";1R");
+    expect(raw, `trace=${tracePath}`).not.toContain(";2R");
+    clearOut();
+    term.write("fg\r");
+    await waitOut((o) => o.includes("\x1b[?25h"));
+  });
+}, 30_000);
+
+test("PTY: Ctrl+D exit with in-flight cursor probe and delayed bracketed paste leaves shell idle", async () => {
+  await runPtyShellScenario("ctrld-delayed-paste", async ({ term, waitOut, onCsi6n, clearOut, tracePath }) => {
+    let probes = 0;
+    onCsi6n(() => {
+      probes++;
+      if (probes > 1) return;
+      term.write("\x1b[200~");
+      setTimeout(() => {
+        term.write("line1\necho MARKER_EXIT_PASTE\n\x1b[201~");
+      }, 40);
+    });
+    clearOut();
+    term.write("a\x15\x04");
+    await waitOut((o) => o.includes("SH> "));
+    term.write("echo MARKER_EXIT_CLEAN\r");
+    const raw = await waitOut((o) => {
+      const v = stripAnsiForPromptCheck(o);
+      const idx = v.indexOf("MARKER_EXIT_CLEAN");
+      return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+    });
+    const visible = stripAnsiForPromptCheck(raw);
+    expect(probes, `trace=${tracePath}`).toBeGreaterThanOrEqual(1);
+    expect(visible, `trace=${tracePath}`).not.toContain("MARKER_EXIT_PASTE");
+    expect(raw, `trace=${tracePath}`).not.toContain(";1R");
+    expect(raw, `trace=${tracePath}`).not.toContain(";2R");
+  });
+}, 30_000);
+
+test("PTY: randomized Ctrl+Z suspend trials flush trailing queued bytes across shells and probe timings", async () => {
+  const shells: Array<"bash" | "zsh"> = ZSH_BIN ? ["bash", "zsh"] : ["bash"];
+  const trailerKinds = ["plain", "multiline_paste", "partial_opener", "empty"] as const;
+  const nextRand = (state: { v: number }) => {
+    state.v = (Math.imul(state.v, 1664525) + 1013904223) >>> 0;
+    return state.v;
+  };
+  const seeds = 24;
+  for (let seed = 0; seed < seeds; seed++) {
+    const rng = { v: (0x5a170001 + seed * 7919) >>> 0 };
+    const shell = shells[nextRand(rng) % shells.length];
+    const withProbe = seed < 12 ? true : seed < 20 ? false : (nextRand(rng) & 1) === 1;
+    const cprDelayMs = withProbe ? nextRand(rng) % 26 : 0;
+    const trailerKind = trailerKinds[seed < 8 ? seed % trailerKinds.length : nextRand(rng) % trailerKinds.length];
+    const marker = `MARKER_FUZZ_${seed}`;
+    const doneMarker = `MARKER_FUZZ_DONE_${seed}`;
+    const label = `seed=${seed} shell=${shell} withProbe=${withProbe} cprDelayMs=${cprDelayMs} trailer=${trailerKind}`;
+
+    await runPtyShellScenario(
+      `fuzz-${seed}`,
+      async ({ term, getRow, waitOut, onCsi6n, clearOut, tracePath }) => {
+        let mode: "idle" | "calibrate" | "trial" | "resume" = "idle";
+        let trialProbes = 0;
+        let calProbes = 0;
+        let calDone = false;
+        let scheduledWrite: ReturnType<typeof setTimeout> | null = null;
+        const makeTrailer = () => {
+          if (trailerKind === "empty") return "";
+          if (trailerKind === "plain") {
+            return `echo ${marker}\r`;
+          }
+          if (trailerKind === "multiline_paste") {
+            return `\x1b[200~l1\necho ${marker}\n\x1b[201~`;
+          }
+          return "\x1b[20";
+        };
+
+        onCsi6n(() => {
+          const row = getRow();
+          if (mode === "calibrate") {
+            calProbes++;
+            setTimeout(() => {
+              term.write(`\x1b[${row};1R\x1b[${row};2R`);
+              calDone = true;
+            }, 35);
+          } else if (mode === "trial") {
+            trialProbes++;
+            if (trialProbes > 1) return;
+            const reply = `\x1b[${row};1R\x1b[${row};2R${makeTrailer()}`;
+            if (cprDelayMs === 0) {
+              term.write(reply);
+            } else {
+              scheduledWrite = setTimeout(() => {
+                term.write(reply);
+              }, cprDelayMs);
+            }
+          } else if (mode === "resume") {
+            term.write(`\x1b[${row};1R\x1b[${row};2R`);
+          }
+        });
+
+        try {
+          if (withProbe && cprDelayMs > 0) {
+            // Calibrate last_rtt_ms to ~35 ms so leaveProbeDrainTimeoutMs() (~70 ms)
+            // stays comfortably above cprDelayMs (<= 25 ms).
+            mode = "calibrate";
+            term.write("z");
+            await waitOut(() => calProbes >= 1 && calDone);
+            await new Promise<void>((r) => setTimeout(r, 25));
+          }
+
+          mode = "trial";
+          clearOut();
+          if (withProbe) {
+            term.write("a\x1a");
+          } else {
+            term.write(`\x1a${makeTrailer()}`);
+          }
+          await waitOut((o) => o.includes("SH> "), 5_000);
+          term.write(`echo ${doneMarker}\r`);
+          const raw = await waitOut((o) => {
+            const v = stripAnsiForPromptCheck(o);
+            const idx = v.indexOf(doneMarker);
+            return idx !== -1 && v.lastIndexOf("SH> ") > idx;
+          }, 5_000);
+          const visible = stripAnsiForPromptCheck(raw);
+          const beforeDone = visible.slice(0, visible.indexOf(doneMarker));
+          // Exclude the suspend banner (`[1]+ Stopped ...` / `zsh: suspended ...`)
+          // so digits inside the resolved binary path cannot match `"20"`.
+          const promptIdx = beforeDone.indexOf("SH> ");
+          const afterPromptBeforeDone = promptIdx === -1 ? beforeDone : beforeDone.slice(promptIdx + 4);
+          if (
+            (withProbe && trialProbes < 1) ||
+            visible.includes(marker) ||
+            raw.includes(";1R") ||
+            raw.includes(";2R") ||
+            (trailerKind === "partial_opener" && afterPromptBeforeDone.includes("20"))
+          ) {
+            throw new Error(
+              `fuzz trial failed: ${label} trialProbes=${trialProbes} trace=${tracePath} tail=${JSON.stringify(raw.slice(-400))}`,
+            );
+          }
+          mode = "resume";
+          clearOut();
+          term.write("fg\r");
+          await waitOut((o) => o.includes("\x1b[?25h"), 5_000);
+        } finally {
+          if (scheduledWrite) clearTimeout(scheduledWrite);
+        }
+      },
+      { shell },
+    );
+  }
+}, 120_000);
