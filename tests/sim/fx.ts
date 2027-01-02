@@ -77,6 +77,7 @@ export class Fx {
   }
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
+  async typeThen(text: string, keys: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter ${keys}`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
   /// Presses `key`, and `next` as soon as the screen shows `text`. It is one
   /// command in the box, so the two come close together on a slow machine too.
