@@ -88,6 +88,9 @@ import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
 import { SeededRng } from "./net-sandbox/prng";
+import { completion as chatCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
+import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
+import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -22143,7 +22146,7 @@ describe("cli: ask stream events", () => {
         }
       }
 
-      // 3. Parallel read_file batch where the second call requires approval: only the blocked call reports did not run.
+      // 3. Parallel read_file batch where the second call requires approval: blocked call reports permission denial, unstarted sibling says it did not run.
       {
         const home = createIsolatedTestHome();
         const workspace = join(home, "workspace");
@@ -22184,7 +22187,7 @@ describe("cli: ask stream events", () => {
           const results = extractToolResults(body);
           expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("may have partly run");
           expect(body, `resumeTrace=${resumeTracePath}`).not.toContain("partially executed");
-          expect(results.has("call_par_ok"), `resumeTrace=${resumeTracePath}`).toBe(false);
+          expect(results.get("call_par_ok") ?? "", `resumeTrace=${resumeTracePath}`).toBe("fx stopped before this tool started, so it did not run.");
           expect(results.get("call_par_blocked") ?? "", `resumeTrace=${resumeTracePath}`).toContain("The tool did not run");
         } finally {
           gateway.stop();
@@ -22242,7 +22245,7 @@ describe("cli: ask stream events", () => {
           expect(results.get("call_mix_0") ?? "", rCtx).toContain("may have partly run");
           expect(results.get("call_mix_1") ?? "", rCtx).toContain("The tool did not run");
           expect(results.get("call_mix_1") ?? "", rCtx).not.toContain("may have partly run");
-          expect(results.has("call_mix_2"), rCtx).toBe(false);
+          expect(results.get("call_mix_2") ?? "", rCtx).toBe("fx stopped before this tool started, so it did not run.");
           expect(body, rCtx).toContain("<turn_aborted>");
         } finally {
           gateway.stop();
@@ -22383,7 +22386,7 @@ describe("cli: ask stream events", () => {
   );
 
   test(
-    "fx ask resume outside fuzz preserves only executed and approval-blocked tool calls",
+    "fx ask resume outside fuzz preserves kept-step siblings and provider replay",
     async () => {
       const targetBin = process.env.FX_TEST_BIN ?? FX_BIN;
       const mulberry32 = (seed: number) => {
@@ -22399,15 +22402,22 @@ describe("cli: ask stream events", () => {
       const extractToolResults = (body: string) => {
         const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
         const byId = new Map<string, string>();
+        const callIds = new Set<string>();
         for (const msg of parsed.prompt ?? []) {
-          if (msg.role !== "tool" || !Array.isArray(msg.content)) continue;
+          if (!Array.isArray(msg.content)) continue;
+          if (msg.role === "assistant") {
+            for (const part of msg.content as Array<{ type?: string; toolCallId?: string }>) {
+              if (part.type === "tool-call" && typeof part.toolCallId === "string") callIds.add(part.toolCallId);
+            }
+          }
+          if (msg.role !== "tool") continue;
           for (const part of msg.content as Array<{ type?: string; toolCallId?: string; output?: { value?: unknown } }>) {
             if (part.type === "tool-result" && typeof part.toolCallId === "string") {
               byId.set(part.toolCallId, typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output ?? ""));
             }
           }
         }
-        return byId;
+        return { byId, callIds };
       };
       type Trial = {
         idx: number;
@@ -22451,10 +22461,18 @@ describe("cli: ask stream events", () => {
         const blockedMarker = join(workspace, "need-ask.txt");
         const pendingMarker = join(workspace, "allow-run.txt");
 
-        const events: object[] = [];
+        const keepStep = tr.kind === "blocked" || tr.kind === "parallel_blocked";
+        const replaySig = `SIG_FUZZ_${tr.idx}_KEEP`;
+        const thoughtSig = `THOUGHT_FUZZ_${tr.idx}_KEEP`;
+        const events: object[] = [
+          { type: "reasoning-start", id: "r0" },
+          { type: "reasoning-delta", id: "r0", delta: `plan ${tr.idx}` },
+          { type: "reasoning-end", id: "r0", providerMetadata: { anthropic: { signature: replaySig } } },
+        ];
         const completedIds: string[] = [];
         const pendingIds: string[] = [];
         const blockedIds: string[] = [];
+        const unstartedKeptIds: string[] = [];
         const omittedIds: string[] = [];
         let seq = 0;
         const cid = (tag: string) => `f${tr.idx}_${seq++}_${tag}`;
@@ -22482,11 +22500,18 @@ describe("cli: ask stream events", () => {
             toolCallId: bid,
             toolName: "shell",
             input: { action: "run", command: `touch ${shellQuote(blockedMarker)}` },
+            providerMetadata: { vertex: { thoughtSignature: thoughtSig } },
           });
         } else if (tr.kind === "parallel_blocked") {
           const rid = cid("pr");
-          omittedIds.push(rid);
-          events.push({ type: "tool-call", toolCallId: rid, toolName: "read_file", input: { path: "a.txt" } });
+          unstartedKeptIds.push(rid);
+          events.push({
+            type: "tool-call",
+            toolCallId: rid,
+            toolName: "read_file",
+            input: { path: "a.txt" },
+            providerMetadata: { vertex: { thoughtSignature: thoughtSig } },
+          });
           const bid = cid("pb");
           blockedIds.push(bid);
           events.push({ type: "tool-call", toolCallId: bid, toolName: "read_file", input: { path: "secret.txt" } });
@@ -22513,12 +22538,12 @@ describe("cli: ask stream events", () => {
         }
         for (let i = 0; i < tr.trailingUnreached; i++) {
           const tid = cid("t");
-          omittedIds.push(tid);
+          (keepStep ? unstartedKeptIds : omittedIds).push(tid);
           events.push({ type: "tool-call", toolCallId: tid, toolName: "read_file", input: { path: "a.txt" } });
         }
         if (tr.trailingMalformed) {
           const mid = cid("tm");
-          omittedIds.push(mid);
+          (keepStep ? unstartedKeptIds : omittedIds).push(mid);
           events.push({ type: "tool-call", toolCallId: mid, toolName: "shell", input: '{"bad":' });
         }
         events.push({ type: "finish", finishReason: { unified: "tool-calls", raw: "STOP" } });
@@ -22588,7 +22613,7 @@ describe("cli: ask stream events", () => {
           const ctx = `trial=${tr.idx} kind=${tr.kind} exit=${exitCode} resumeTrace=${resumeTracePath}`;
           expect(rr.code, ctx).toBe(0);
           const body = resumeBodies.find((b) => b.includes("status?")) ?? "";
-          const results = extractToolResults(body);
+          const { byId: results, callIds } = extractToolResults(body);
 
           for (const id of completedIds) {
             expect(results.get(id) ?? "", `${ctx} missing completed ${id}`).toContain(`OK_${tr.idx}`);
@@ -22601,8 +22626,19 @@ describe("cli: ask stream events", () => {
             expect(val, `${ctx} blocked ${id}`).toContain("The tool did not run");
             expect(val, `${ctx} blocked ${id}`).not.toContain("may have partly run");
           }
+          for (const id of unstartedKeptIds) {
+            expect(results.get(id) ?? "", `${ctx} unstarted ${id}`).toBe("fx stopped before this tool started, so it did not run.");
+          }
           for (const id of omittedIds) {
             expect(results.has(id), `${ctx} omitted ${id}`).toBe(false);
+            expect(callIds.has(id), `${ctx} omitted call ${id}`).toBe(false);
+          }
+          expect([...callIds].sort(), `${ctx} orphan calls/results`).toEqual([...results.keys()].sort());
+          if (keepStep) {
+            expect(body, `${ctx} replay signature dropped`).toContain(replaySig);
+            expect(body, `${ctx} thoughtSignature dropped`).toContain(thoughtSig);
+          } else {
+            expect(body, `${ctx} replay kept for omitted step`).not.toContain(replaySig);
           }
           if (pendingIds.length === 0) {
             expect(body, ctx).not.toContain("may have partly run");
@@ -22619,6 +22655,241 @@ describe("cli: ask stream events", () => {
       }
     },
     TIMEOUT * 6,
+  );
+
+  test(
+    "fx ask --resume preserves unstarted sibling calls and provider replay across wire formats",
+    async () => {
+      const targetBin = process.env.FX_TEST_BIN ?? FX_BIN;
+      const NOT_STARTED = "fx stopped before this tool started, so it did not run.";
+      type Wire = "anthropic-messages" | "openai-chat-completions" | "openai-responses";
+      type CallSpec = { id: string; name: string; args: Record<string, unknown> };
+      const sse = (chunks: string[]) =>
+        new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
+
+      const runCase = async (wire: Wire, scenario: "seq" | "parallel") => {
+        const tag = `${wire}_${scenario}`;
+        const thinkText = `THINK_${tag}_VERBATIM`;
+        const sig = `SIG_${tag}_VERBATIM`;
+        const enc = `ENC_${tag}_VERBATIM`;
+        const routePath = wire === "anthropic-messages" ? anthropicPath : wire === "openai-responses" ? responsesPath : "/v1/chat/completions";
+        const finalReply = (model: string, text: string) =>
+          wire === "anthropic-messages"
+            ? anthropicCompletion(model, text)
+            : wire === "openai-responses"
+              ? responsesCompletion(model, text)
+              : chatCompletion(model, text);
+
+        const buildToolReply = (model: string, calls: CallSpec[]) => {
+          if (wire === "anthropic-messages") {
+            const events: Array<Record<string, unknown>> = [
+              { type: "message_start", message: { id: "msg-sibreplay", type: "message", role: "assistant", model, content: [], usage: { input_tokens: 12, output_tokens: 0 } } },
+              { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+              { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: thinkText } },
+              { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: sig } },
+              { type: "content_block_stop", index: 0 },
+              ...calls.flatMap((c, i) => [
+                { type: "content_block_start", index: i + 1, content_block: { type: "tool_use", id: c.id, name: c.name, input: {} } },
+                { type: "content_block_delta", index: i + 1, delta: { type: "input_json_delta", partial_json: JSON.stringify(c.args) } },
+                { type: "content_block_stop", index: i + 1 },
+              ]),
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { input_tokens: 12, cache_read_input_tokens: 0, output_tokens: 5 } },
+              { type: "message_stop" },
+            ];
+            return sse(events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`));
+          }
+          if (wire === "openai-chat-completions") {
+            const chunks = [
+              { id: "chat-sibreplay", model, choices: [{ index: 0, delta: { role: "assistant", reasoning_content: thinkText }, finish_reason: null }] },
+              {
+                id: "chat-sibreplay",
+                model,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: calls.map((c, index) => ({
+                        index,
+                        id: c.id,
+                        type: "function",
+                        function: { name: c.name, arguments: JSON.stringify(c.args) },
+                      })),
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              },
+              { id: "chat-sibreplay", model, choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] },
+            ];
+            return sse([...chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`), "data: [DONE]\n\n"]);
+          }
+          const baseResp = (status: string, extra: Record<string, unknown> = {}) => ({
+            id: "resp-sibreplay",
+            object: "response",
+            created_at: 1794248476,
+            completed_at: null,
+            status,
+            error: null,
+            incomplete_details: null,
+            model,
+            output: [],
+            usage: null,
+            ...extra,
+          });
+          const rsItem = { id: "rs-sibreplay", type: "reasoning", summary: [{ type: "summary_text", text: thinkText }], encrypted_content: enc };
+          const fcItems = calls.map((c, i) => ({
+            id: `fc-sibreplay-${i}`,
+            type: "function_call",
+            status: "completed",
+            call_id: c.id,
+            name: c.name,
+            arguments: JSON.stringify(c.args),
+          }));
+          const events: Array<Record<string, unknown>> = [
+            { type: "response.created", response: baseResp("in_progress") },
+            { type: "response.in_progress", response: baseResp("in_progress") },
+            { type: "response.output_item.added", output_index: 0, item: { id: "rs-sibreplay", type: "reasoning", summary: [] } },
+            { type: "response.reasoning_summary_part.added", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, part: { type: "summary_text", text: "" } },
+            { type: "response.reasoning_summary_text.delta", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, delta: thinkText },
+            { type: "response.reasoning_summary_text.done", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, text: thinkText },
+            { type: "response.reasoning_summary_part.done", item_id: "rs-sibreplay", output_index: 0, summary_index: 0, part: { type: "summary_text", text: thinkText } },
+            { type: "response.output_item.done", output_index: 0, item: rsItem },
+            ...fcItems.flatMap((item, i) => [
+              { type: "response.output_item.added", output_index: i + 1, item: { ...item, status: "in_progress", arguments: "" } },
+              { type: "response.function_call_arguments.delta", item_id: item.id, output_index: i + 1, delta: item.arguments },
+              { type: "response.function_call_arguments.done", item_id: item.id, output_index: i + 1, arguments: item.arguments },
+              { type: "response.output_item.done", output_index: i + 1, item },
+            ]),
+            {
+              type: "response.completed",
+              response: baseResp("completed", {
+                completed_at: 1794248476,
+                output: [rsItem, ...fcItems],
+                usage: { input_tokens: 12, input_tokens_details: { cached_tokens: 0 }, output_tokens: 5, output_tokens_details: { reasoning_tokens: 2 }, total_tokens: 17 },
+              }),
+            },
+          ];
+          return sse(events.map((ev, sequence_number) => `event: ${ev.type}\ndata: ${JSON.stringify({ ...ev, sequence_number })}\n\n`));
+        };
+
+        let phase: "first" | "resume" = "first";
+        const resumeBodies: any[] = [];
+        let calls: CallSpec[] = [];
+        const handle = (body: any) => {
+          const raw = JSON.stringify(body);
+          if (raw.includes(TITLE_GENERATION_MARKER)) return finalReply(body.model, "title");
+          if (phase === "resume") {
+            resumeBodies.push(body);
+            return finalReply(body.model, "OK_RESUMED");
+          }
+          return buildToolReply(body.model, calls);
+        };
+        const f = createConfiguredProviderFixture(wire === "openai-chat-completions" ? handle : undefined, wire === "openai-chat-completions" ? {} : { [routePath]: handle });
+        try {
+          const isoTmp = join(f.home, "tmp");
+          mkdirSync(isoTmp, { recursive: true });
+          writeFileSync(join(f.workspace, "a.txt"), "alpha");
+          writeFileSync(join(f.workspace, "secret.txt"), "secret");
+          const marker = join(f.workspace, "blocked-marker.txt");
+          calls =
+            scenario === "seq"
+              ? [
+                  { id: `call_c1_${scenario}`, name: "shell", args: { action: "run", command: `touch ${shellQuote(marker)}` } },
+                  { id: `call_c2_${scenario}`, name: "read_file", args: { path: "a.txt" } },
+                ]
+              : [
+                  { id: `call_c0_${scenario}`, name: "read_file", args: { path: "a.txt" } },
+                  { id: `call_c1_${scenario}`, name: "read_file", args: { path: "secret.txt" } },
+                ];
+          f.settings.providers.local.protocol = wire;
+          if (scenario === "parallel") {
+            (f.settings as Record<string, unknown>).permission = { read: { "*secret.txt": "ask" } };
+          }
+          f.save();
+          const t1 = join(f.home, "turn1.trace.log");
+          const t2 = join(f.home, "turn2.trace.log");
+          const baseEnv = { ...f.env, FX_HOME: undefined, TMPDIR: isoTmp, FX_DISABLE_KEYCHAIN: "1" };
+
+          const first = await runFx(
+            ["ask", "--json", scenario === "seq" ? "--ask" : "--auto", "start"],
+            { bin: targetBin, cwd: f.workspace, env: { ...baseEnv, FX_TRACE_LOG: t1 }, timeoutMs: TIMEOUT },
+          );
+          const ctx1 = `${tag} turn1 code=${first.code} stdout=${first.stdout.slice(0, 300)} stderr=${first.stderr.slice(0, 300)} trace=${t1}`;
+          expect(first.code, ctx1).toBe(1);
+          expect(JSON.parse(first.stdout), ctx1).toMatchObject({ error: "NonInteractivePermissionRequired" });
+          expect(existsSync(marker), ctx1).toBe(false);
+
+          phase = "resume";
+          const resumed = await runFx(
+            ["ask", "--json", "--resume", "last", "next"],
+            { bin: targetBin, cwd: f.workspace, env: { ...baseEnv, FX_TRACE_LOG: t2 }, timeoutMs: TIMEOUT },
+          );
+          const ctx2 = `${tag} turn2 code=${resumed.code} stdout=${resumed.stdout.slice(0, 300)} stderr=${resumed.stderr.slice(0, 300)} trace=${t2}`;
+          expect(resumed.code, ctx2).toBe(0);
+          expect(resumeBodies.length, ctx2).toBeGreaterThanOrEqual(1);
+          const body = resumeBodies[0];
+          const raw = JSON.stringify(body);
+          expect(raw, ctx2).not.toContain("may have partly run");
+          expect(raw, ctx2).not.toContain("<turn_aborted>");
+
+          const callIds: string[] = [];
+          const results = new Map<string, string>();
+          if (wire === "anthropic-messages") {
+            const msgs = body.messages as any[];
+            const assistantIdx = msgs.findIndex((m) => m.role === "assistant" && Array.isArray(m.content) && m.content.some((b: any) => b.type === "tool_use"));
+            expect(assistantIdx, `${ctx2} missing assistant tool_use message`).toBeGreaterThanOrEqual(0);
+            const blocks = msgs[assistantIdx].content as any[];
+            const firstToolIdx = blocks.findIndex((b) => b.type === "tool_use");
+            const thinkingIdx = blocks.findIndex((b) => b.type === "thinking");
+            expect(thinkingIdx, `${ctx2} anthropic thinking block dropped`).toBeGreaterThanOrEqual(0);
+            expect(thinkingIdx, `${ctx2} anthropic thinking block must precede tool_use`).toBeLessThan(firstToolIdx);
+            expect(blocks[thinkingIdx].thinking, ctx2).toBe(thinkText);
+            expect(blocks[thinkingIdx].signature, ctx2).toBe(sig);
+            for (const b of blocks) if (b.type === "tool_use") callIds.push(b.id);
+            for (const m of msgs) {
+              if (!Array.isArray(m.content)) continue;
+              for (const b of m.content) if (b.type === "tool_result") results.set(b.tool_use_id, typeof b.content === "string" ? b.content : JSON.stringify(b.content));
+            }
+          } else if (wire === "openai-chat-completions") {
+            const msgs = body.messages as any[];
+            const assistant = msgs.find((m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
+            expect(assistant, `${ctx2} missing assistant tool_calls message`).toBeDefined();
+            expect(assistant.reasoning_content, `${ctx2} chat reasoning_content dropped`).toBe(thinkText);
+            for (const tc of assistant.tool_calls) callIds.push(tc.id);
+            for (const m of msgs) if (m.role === "tool") results.set(m.tool_call_id, m.content);
+          } else {
+            const input = body.input as any[];
+            const reasoningItem = input.find((item) => item.type === "reasoning");
+            expect(reasoningItem, `${ctx2} responses reasoning item dropped`).toBeDefined();
+            expect(reasoningItem.encrypted_content, `${ctx2} responses encrypted_content dropped`).toBe(enc);
+            expect(reasoningItem.summary, ctx2).toEqual([{ type: "summary_text", text: thinkText }]);
+            for (const item of input) {
+              if (item.type === "function_call") callIds.push(item.call_id);
+              if (item.type === "function_call_output") results.set(item.call_id, typeof item.output === "string" ? item.output : JSON.stringify(item.output));
+            }
+          }
+
+          expect(callIds, `${ctx2} missing call IDs`).toEqual(calls.map((c) => c.id));
+          expect([...results.keys()].sort(), `${ctx2} orphan calls/results`).toEqual([...callIds].sort());
+          const blockedId = scenario === "seq" ? calls[0]!.id : calls[1]!.id;
+          const unstartedId = scenario === "seq" ? calls[1]!.id : calls[0]!.id;
+          const blockedOut = results.get(blockedId) ?? "";
+          expect(blockedOut, ctx2).toContain("tool_permission_denied");
+          expect(blockedOut, ctx2).toContain("The tool did not run");
+          expect(results.get(unstartedId) ?? "", ctx2).toBe(NOT_STARTED);
+        } finally {
+          f.close();
+        }
+      };
+
+      const wires: Wire[] = ["anthropic-messages", "openai-chat-completions", "openai-responses"];
+      const settled = await Promise.allSettled(wires.flatMap((w) => [runCase(w, "seq"), runCase(w, "parallel")]));
+      const failures = settled
+        .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+        .map((r) => (r.reason instanceof Error ? r.reason.message : String(r.reason)));
+      expect(failures.join("\n---\n")).toBe("");
+    },
+    TIMEOUT * 4,
   );
 
   test(
