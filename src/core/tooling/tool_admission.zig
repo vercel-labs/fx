@@ -2031,13 +2031,9 @@ fn resolveOrdinaryPermissionOutcome(
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const starts_git = command_effect.startsWithGit(command.command);
             const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and try cwdWithinWorkspace(arena, input.workspace_root, command.resolved_cwd) and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
-            var checked_cwd = false;
-            const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
+            const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git);
             if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
             if (starts_git) {
-                if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
-                    if (!checked_cwd and !try command_effect.isGitRepoSafe(arena, command.resolved_cwd)) return .{ .tool_failure = unsafe_git_hold_output };
-                };
                 if (try command_effect.repoConfigHasNullByte(arena, command.resolved_cwd)) warning = command_effect.git_config_null_byte_warning;
             }
         }
@@ -4223,15 +4219,17 @@ fn copyPermissionFeedback(
     return @as([]const u8, try arena.dupe(u8, feedback));
 }
 
-fn defaultRunCommandPermissionOutcome(arena: Allocator, command_ctx: command_admission.CommandContext, permission_mode: PermissionMode, allow_user_git: bool, checked_cwd: *bool) Allocator.Error!command_admission.PermissionOutcome {
-    return switch (try command_admission.defaultForRunCommandWithUserGit(arena, command_ctx, permission_mode, allow_user_git, checked_cwd)) {
+fn defaultRunCommandPermissionOutcome(arena: Allocator, command_ctx: command_admission.CommandContext, permission_mode: PermissionMode, allow_user_git: bool) Allocator.Error!command_admission.PermissionOutcome {
+    return switch (try command_admission.defaultForRunCommandWithUserGit(arena, command_ctx, permission_mode, allow_user_git)) {
         .direct_only => |fingerprint| .{
             .decision = .once,
             .execution_authority = .{ .run_command = .{ .direct_only = fingerprint } },
         },
-        // Review cannot see a repository's git config, so an automatic git
-        // command that fx could not make safe does not run at all.
-        .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
+        // Keep the hard hold for non-user profiles such as `profile: "clean"`.
+        // Default `profile: "user"` routes to automatic review, where
+        // `child_env.applyAutoGit` keeps `core.fsmonitor=false`,
+        // `log.showSignature=false`, and `GIT_PAGER=cat`.
+        .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto and command_ctx.environment != .user)
             .{ .tool_failure = unsafe_git_hold_output }
         else
             .{ .decision = .permission_required },
@@ -11490,45 +11488,171 @@ test "harden auto git routing: user profile filter routing and bare cwd refusal"
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expect(filtered_clean.execution_authority.?.run_command == .direct_only);
 
-    // Symlinked config in cwd refuses bare git status, git add, and git status 2>&1 without review.
+    // Symlinked config in cwd routes bare git status, git add, and git status 2>&1 to review in user profile.
     command_effect.setGitPreparedForTest(null);
     input.workspace_root = blocked_dir;
     for ([_][]const u8{ "git status", "git add -A", "git status 2>&1" }) |command| {
+        const before = fake.calls;
         const args = try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
-        const held = try requestPermissionOutcome(input, arena, .{ .id = "hold", .name = "shell", .arguments_json = args }, .auto, &.{});
-        try std.testing.expectEqualStrings(unsafe_git_hold_output, held.tool_failure orelse return error.TestExpectedHold);
+        const reviewed = try requestPermissionOutcome(input, arena, .{ .id = "review", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expect(reviewed.tool_failure == null);
+        try std.testing.expectEqual(before + 1, fake.calls);
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            reviewed.execution_authority.?.run_command.shell_allowed.source,
+        );
     }
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
     // Non-git command in blocked cwd is not refused.
+    const before_echo = fake.calls;
     const echo_out = try requestPermissionOutcome(input, arena, .{
         .id = "echo",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"echo git status\"}",
     }, .auto, &.{});
     try std.testing.expect(echo_out.tool_failure == null);
-    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(before_echo + 1, fake.calls);
 
-    // Exhaustive refusal check for bare git commands.
+    // Exhaustive refusal check: user profile routes to review; clean profile keeps the hard hold on direct git reads.
     const safe_git = @import("../shell_command/safe_git.zig");
     inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
         const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
-        const expected_block = command_effect.isRepoUnsafeRefusal(reason);
         command_effect.setGitPreparedForTest(.{ .refused = reason });
-        const before = fake.calls;
-        const commit_out = try requestPermissionOutcome(input, arena, .{
+        const before_status = fake.calls;
+        const user_status = try requestPermissionOutcome(input, arena, status_user, .auto, &.{});
+        try std.testing.expect(user_status.tool_failure == null);
+        try std.testing.expectEqual(before_status + 1, fake.calls);
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            user_status.execution_authority.?.run_command.shell_allowed.source,
+        );
+
+        const before_add = fake.calls;
+        const add_out = try requestPermissionOutcome(input, arena, .{
             .id = "refusal",
             .name = "shell",
             .arguments_json = "{\"action\":\"run\",\"command\":\"git add -A\"}",
         }, .auto, &.{});
-        if (expected_block) {
-            try std.testing.expectEqualStrings(unsafe_git_hold_output, commit_out.tool_failure orelse return error.TestExpectedHold);
-            try std.testing.expectEqual(before, fake.calls);
-        } else {
-            try std.testing.expect(commit_out.tool_failure == null);
-            try std.testing.expectEqual(before + 1, fake.calls);
+        try std.testing.expect(add_out.tool_failure == null);
+        try std.testing.expectEqual(before_add + 1, fake.calls);
+        try std.testing.expectEqual(
+            command_admission.ShellAuthorizationSource.auto_classifier,
+            add_out.execution_authority.?.run_command.shell_allowed.source,
+        );
+
+        const before_clean = fake.calls;
+        const clean_out = try requestPermissionOutcome(input, arena, status_clean, .auto, &.{});
+        try std.testing.expect(clean_out.execution_authority == null);
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, clean_out.tool_failure orelse return error.TestExpectedHold);
+        try std.testing.expectEqual(before_clean, fake.calls);
+    }
+}
+
+test "uncheckable git config routing stays exact across seeded profiles, modes, and refusals" {
+    const safe_git = @import("../shell_command/safe_git.zig");
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer command_effect.setGitPreparedForTest(null);
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "ws");
+    const home_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_dir);
+    const ws_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws_dir);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = ws_dir;
+
+    const refusals = comptime blk: {
+        const vals = @typeInfo(safe_git.Refusal).@"enum".field_values;
+        var out: [vals.len]safe_git.Refusal = undefined;
+        for (vals, 0..) |v, i| out[i] = @fromBackingInt(@intCast(v));
+        break :blk out;
+    };
+    const commands = [_]struct { text: []const u8, direct_git: bool }{
+        .{ .text = "git status", .direct_git = true },
+        .{ .text = "git diff", .direct_git = true },
+        .{ .text = "git log", .direct_git = true },
+        .{ .text = "git add -A", .direct_git = false },
+        .{ .text = "git rev-parse --git-dir", .direct_git = false },
+    };
+    const modes = [_]PermissionMode{ .auto, .ask, .yolo };
+    var seen_refusals: [refusals.len]bool = @splat(false);
+
+    var prng = std.Random.DefaultPrng.init(0x6769_7472_6576_3031);
+    const rng = prng.random();
+    var iter_arena = std.heap.ArenaAllocator.init(alloc);
+    defer iter_arena.deinit();
+
+    for (0..240) |_| {
+        _ = iter_arena.reset(.retain_capacity);
+        const arena = iter_arena.allocator();
+        const r_idx = rng.uintLessThan(usize, refusals.len);
+        const c_idx = rng.uintLessThan(usize, commands.len);
+        const m_idx = rng.uintLessThan(usize, modes.len);
+        const is_clean = rng.boolean();
+        seen_refusals[r_idx] = true;
+
+        command_effect.setGitPreparedForTest(.{ .refused = refusals[r_idx] });
+        const cmd = commands[c_idx];
+        const mode = modes[m_idx];
+        const args = if (is_clean)
+            try arena.print("{{\"action\":\"run\",\"command\":{f},\"profile\":\"clean\"}}", .{std.json.fmt(cmd.text, .{})})
+        else
+            try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(cmd.text, .{})});
+
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(input, arena, .{
+            .id = "fuzz-git",
+            .name = "shell",
+            .arguments_json = args,
+        }, mode, &.{});
+
+        switch (mode) {
+            .auto => {
+                if (is_clean and cmd.direct_git) {
+                    try std.testing.expect(outcome.execution_authority == null);
+                    try std.testing.expectEqualStrings(unsafe_git_hold_output, outcome.tool_failure orelse return error.TestExpectedHold);
+                    try std.testing.expectEqual(before, fake.calls);
+                } else {
+                    try std.testing.expect(outcome.tool_failure == null);
+                    try std.testing.expectEqual(before + 1, fake.calls);
+                    try std.testing.expectEqual(
+                        command_admission.ShellAuthorizationSource.auto_classifier,
+                        outcome.execution_authority.?.run_command.shell_allowed.source,
+                    );
+                }
+            },
+            .ask => {
+                try std.testing.expect(outcome.tool_failure == null);
+                try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+                try std.testing.expectEqual(before, fake.calls);
+            },
+            .yolo => {
+                try std.testing.expect(outcome.tool_failure == null);
+                try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+                try std.testing.expectEqual(before, fake.calls);
+            },
         }
     }
+    for (seen_refusals) |seen| try std.testing.expect(seen);
 }
 
 test "session deny narrows configured command allow" {

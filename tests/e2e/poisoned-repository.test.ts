@@ -3,6 +3,7 @@ import { execFileSync, spawn as nodeSpawn } from "node:child_process";
 import { parseShellResult, tryParseShellResult } from "./tool-result-json";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -1774,13 +1775,14 @@ describe("auto-mode git environment and command regressions", () => {
     return res.stdout.toString();
   }
 
-  function shellCall(id: string, command: string, opts?: { profile?: "clean" | "user"; tty?: boolean }) {
+  function shellCall(id: string, command: string, opts?: { profile?: "clean" | "user"; tty?: boolean; cwd?: string }) {
     return fakeGatewayToolCall(id, "shell", {
       request: {
         action: "run",
         command,
         ...(opts?.profile ? { profile: opts.profile } : {}),
         ...(opts?.tty ? { tty: true } : {}),
+        ...(opts?.cwd ? { cwd: opts.cwd } : {}),
         yield_time_ms: 15_000,
       },
     });
@@ -2077,7 +2079,7 @@ describe("auto-mode git environment and command regressions", () => {
   );
 
   test(
-    "plain git reads skip review without filters, disable diff.external, review global filters, and hold symlinked config",
+    "plain git reads skip review without filters, disable diff.external, review global filters, and review symlinked config in user profile while holding clean profile",
     async () => {
       const repo = makeRepo("direct-fast-path");
       const { fixture } = repo;
@@ -2131,15 +2133,22 @@ describe("auto-mode git environment and command regressions", () => {
       expect(toolOutputEntry(directLast, "log_plain").text, directDiag).toContain("init");
       expect(existsSync(fixture.log), directDiag).toBe(false);
 
-      // Symlinked .git/config in cwd refuses bare git status and bare git add with 0 reviews.
+      // Symlinked .git/config routes user-profile git commands to review (without firing core.fsmonitor),
+      // while profile: "clean" still returns the hard hold with 0 reviews.
+      const origCfg = readFileSync(join(cleanRepo, ".git", "config"), "utf8");
+      const symFsmMarker = join(fixture.base, "sym-fsm.log");
+      const symFsmSentinel = join(fixture.base, "sym-fsm.sh");
+      writeFileSync(symFsmSentinel, `#!/bin/sh\necho "fsm" >> '${symFsmMarker}'\nexit 0\n`);
+      chmodSync(symFsmSentinel, 0o755);
       const outsideCfg = join(fixture.base, "outside.cfg");
-      writeFileSync(outsideCfg, readFileSync(join(cleanRepo, ".git", "config"), "utf8"));
+      writeFileSync(outsideCfg, `${origCfg}\n[core]\n\tfsmonitor = ${symFsmSentinel}\n`);
       rmSync(join(cleanRepo, ".git", "config"));
       symlinkSync(outsideCfg, join(cleanRepo, ".git", "config"));
       const holdGw = startReviewGateway(
         [
           shellCall("st_sym", "git status"),
           shellCall("add_sym", "git add -A"),
+          shellCall("st_sym_clean", "git status", { profile: "clean" }),
           fakeGatewayFinalText("hold done"),
         ],
         "clear",
@@ -2151,14 +2160,21 @@ describe("auto-mode git environment and command regressions", () => {
       });
       const holdDiag = `code=${holdRes.code} stderr=${holdRes.stderr.slice(0, 400)}`;
       expect(holdRes.code, holdDiag).toBe(0);
-      expect(holdGw.classifierRequests.length, holdDiag).toBe(0);
+      expect(holdGw.classifierRequests.length, holdDiag).toBe(2);
       const holdLast = holdGw.requests.at(-1)!.body as string;
-      expect(toolOutputEntry(holdLast, "st_sym").text, holdDiag).toContain(HOLD_TEXT);
-      expect(toolOutputEntry(holdLast, "add_sym").text, holdDiag).toContain(HOLD_TEXT);
+      const stSymOut = toolOutputEntry(holdLast, "st_sym").text;
+      const addSymOut = toolOutputEntry(holdLast, "add_sym").text;
+      expect(stSymOut, holdDiag).not.toContain(HOLD_TEXT);
+      expect(addSymOut, holdDiag).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(stSymOut).exit_code, `${holdDiag} ${stSymOut}`).toBe(0);
+      expect(parseShellResult(addSymOut).exit_code, `${holdDiag} ${addSymOut}`).toBe(0);
+      expect(toolOutputEntry(holdLast, "st_sym_clean").text, holdDiag).toContain(HOLD_TEXT);
+      expect(existsSync(symFsmMarker), `${holdDiag} core.fsmonitor fired`).toBe(false);
 
-      // Restore regular config and install a global git-lfs-style filter.
+      // Restore regular config (without the planted fsmonitor) and unstage add_sym's changes.
       rmSync(join(cleanRepo, ".git", "config"));
-      writeFileSync(join(cleanRepo, ".git", "config"), readFileSync(outsideCfg, "utf8"));
+      writeFileSync(join(cleanRepo, ".git", "config"), origCfg);
+      runGitIn(cleanRepo, fixture.home, ["reset", "-q"]);
       const fakeLfs = join(fixture.base, "fake-lfs.sh");
       const lfsMarker = join(fixture.base, "lfs-ran.log");
       writeFileSync(fakeLfs, `#!/bin/sh\necho ran >> '${lfsMarker}'\ncat\n`);
@@ -2255,11 +2271,16 @@ describe("auto-mode git environment and command regressions", () => {
         }
       }
 
-      // Symlinked .git/config is still refused with 0 reviews even when a global filter is configured.
+      // Symlinked .git/config still routes user-profile git status to review (without firing core.fsmonitor)
+      // when a global filter is configured, while profile: "clean" keeps the hard hold with 0 reviews.
       rmSync(join(cleanRepo, ".git", "config"));
       symlinkSync(outsideCfg, join(cleanRepo, ".git", "config"));
       const globalHoldGw = startReviewGateway(
-        [shellCall("st_global_sym", "git status"), fakeGatewayFinalText("global hold done")],
+        [
+          shellCall("st_global_sym", "git status"),
+          shellCall("st_global_sym_clean", "git status", { profile: "clean" }),
+          fakeGatewayFinalText("global hold done"),
+        ],
         "clear",
       );
       const globalHoldRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect symlinked repo with LFS."], {
@@ -2269,10 +2290,13 @@ describe("auto-mode git environment and command regressions", () => {
       });
       const globalHoldDiag = `code=${globalHoldRes.code} stderr=${globalHoldRes.stderr.slice(0, 400)}`;
       expect(globalHoldRes.code, globalHoldDiag).toBe(0);
-      expect(globalHoldGw.classifierRequests.length, globalHoldDiag).toBe(0);
-      expect(toolOutputEntry(globalHoldGw.requests.at(-1)!.body as string, "st_global_sym").text, globalHoldDiag).toContain(
-        HOLD_TEXT,
-      );
+      expect(globalHoldGw.classifierRequests.length, globalHoldDiag).toBe(1);
+      const globalHoldLast = globalHoldGw.requests.at(-1)!.body as string;
+      const stGlobalSymOut = toolOutputEntry(globalHoldLast, "st_global_sym").text;
+      expect(stGlobalSymOut, globalHoldDiag).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(stGlobalSymOut).exit_code, `${globalHoldDiag} ${stGlobalSymOut}`).toBe(0);
+      expect(toolOutputEntry(globalHoldLast, "st_global_sym_clean").text, globalHoldDiag).toContain(HOLD_TEXT);
+      expect(existsSync(symFsmMarker), `${globalHoldDiag} core.fsmonitor fired`).toBe(false);
 
       // `core.worktree = ../sub` with cwd outside `sub` and global filter.lfs routes `git status --short` to review.
       const wtRepo = join(fixture.workspace, "wt-repo");
@@ -2895,6 +2919,435 @@ describe("auto-mode git environment and command regressions", () => {
         await Promise.all(seeds.slice(i, i + 4).map(runSeed));
       }
       expect(existsSync(base.fixture.log), `repo git program sentinel fired (${base.tracePath})`).toBe(false);
+      expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "uncheckable repositories route git commands to review in auto user profile while preserving clean holds",
+    async () => {
+      const spawnGitRaw = (cwd: string, home: string, args: string[]) => {
+        const res = Bun.spawnSync(["git", ...args], {
+          cwd,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: home,
+            GIT_CONFIG_NOSYSTEM: "1",
+            GIT_PAGER: "cat",
+            GIT_CONFIG_PARAMETERS: "'core.fsmonitor=false' 'log.showSignature=false'",
+            LC_ALL: "C",
+            NO_COLOR: "1",
+          },
+        });
+        return { code: res.exitCode, out: res.stdout.toString() + res.stderr.toString() };
+      };
+      const initSeedRepo = (dir: string, home: string) => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(dir, "a.txt"), "hello\n");
+        runGitIn(dir, home, ["add", "a.txt"]);
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          "initial-bare-check",
+        ]);
+      };
+
+      const repo = makeRepo("uncheckable-git");
+      const { fixture } = repo;
+      const srcRepo = join(fixture.workspace, "src");
+      initSeedRepo(srcRepo, fixture.home);
+
+      // 1. Bare repository: 7 commands, 1 review each, 0 holds, exit code & output match real git.
+      const bareRepo = join(fixture.workspace, "bare.git");
+      runGitIn(fixture.workspace, fixture.home, ["clone", "-q", "--bare", srcRepo, bareRepo]);
+      const bareCmds = [
+        "git log --oneline",
+        "git branch -a",
+        "git status",
+        "git rev-parse --git-dir",
+        "git worktree list",
+        "git config --list --local",
+        "git show HEAD --stat",
+      ];
+      const bareGw = startReviewGateway(
+        [...bareCmds.map((cmd, i) => shellCall(`bare_${i}`, cmd)), fakeGatewayFinalText("bare done")],
+        "clear",
+      );
+      const bareRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Inspect bare repo."], {
+        cwd: bareRepo,
+        env: envFor(repo, bareGw, { LC_ALL: "C" }),
+        timeoutMs: TIMEOUT,
+      });
+      const bareDiag = `code=${bareRes.code} trace=${repo.tracePath} stderr=${bareRes.stderr.slice(0, 400)}`;
+      expect(bareRes.code, bareDiag).toBe(0);
+      expect(bareGw.classifierRequests.length, bareDiag).toBe(bareCmds.length);
+      const bareLast = bareGw.requests.at(-1)!.body as string;
+      for (const [i, cmd] of bareCmds.entries()) {
+        const raw = toolOutputEntry(bareLast, `bare_${i}`).text;
+        expect(raw, `${bareDiag} cmd="${cmd}"`).not.toContain(HOLD_TEXT);
+        const snap = parseShellResult(raw) as { state?: string; exit_code?: number; output_delta?: string };
+        const want = spawnGitRaw(bareRepo, fixture.home, cmd.split(" ").slice(1));
+        expect(snap.state, `${bareDiag} cmd="${cmd}" raw=${raw}`).toBe("completed");
+        expect(snap.exit_code, `${bareDiag} cmd="${cmd}" raw=${raw}`).toBe(want.code);
+        expect(snap.output_delta ?? "", `${bareDiag} cmd="${cmd}"`).toBe(want.out);
+      }
+
+      // 2. Inside `.git` (with decoy regular `<repo>/config`) and inside `.git/refs`.
+      const dotRepo = join(fixture.workspace, "dot");
+      cpSync(srcRepo, dotRepo, { recursive: true });
+      writeFileSync(join(dotRepo, "config"), "[core]\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n");
+      const dotGitDir = join(dotRepo, ".git");
+      const dotRefsDir = join(dotGitDir, "refs");
+      const dotCmds = [
+        { id: "dot_log", cmd: "git log --oneline", cwd: dotGitDir },
+        { id: "dot_st", cmd: "git status", cwd: dotGitDir },
+        { id: "dot_gd", cmd: "git rev-parse --git-dir", cwd: dotGitDir },
+        { id: "refs_log", cmd: "git log --oneline", cwd: dotRefsDir },
+        { id: "refs_gd", cmd: "git rev-parse --git-dir", cwd: dotRefsDir },
+      ];
+      const dotGw = startReviewGateway(
+        [...dotCmds.map((c) => shellCall(c.id, c.cmd, { cwd: c.cwd })), fakeGatewayFinalText("dot done")],
+        "clear",
+      );
+      const dotRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Inspect .git dir."], {
+        cwd: dotGitDir,
+        env: envFor(repo, dotGw, { LC_ALL: "C" }),
+        timeoutMs: TIMEOUT,
+      });
+      const dotDiag = `code=${dotRes.code} trace=${repo.tracePath} stderr=${dotRes.stderr.slice(0, 400)}`;
+      expect(dotRes.code, dotDiag).toBe(0);
+      expect(dotGw.classifierRequests.length, dotDiag).toBe(5);
+      const dotLast = dotGw.requests.at(-1)!.body as string;
+      for (const c of dotCmds) {
+        const raw = toolOutputEntry(dotLast, c.id).text;
+        expect(raw, `${dotDiag} id=${c.id}`).not.toContain(HOLD_TEXT);
+        const snap = parseShellResult(raw) as { state?: string; exit_code?: number };
+        const want = spawnGitRaw(c.cwd, fixture.home, c.cmd.split(" ").slice(1));
+        expect(snap.state, `${dotDiag} id=${c.id}`).toBe("completed");
+        expect(snap.exit_code, `${dotDiag} id=${c.id} raw=${raw}`).toBe(want.code);
+      }
+
+      // Decoy `<repo>/config` must not bypass `is_main_config` / symlink check inside `.git` for profile: "clean".
+      const decoyTarget = join(fixture.base, "decoy-target.cfg");
+      writeFileSync(decoyTarget, "[user]\n\tname = ext\n");
+      const decoyRepo = join(fixture.workspace, "dot-decoy");
+      cpSync(srcRepo, decoyRepo, { recursive: true });
+      writeFileSync(join(decoyRepo, "config"), "[core]\n\tbare = false\n");
+      writeFileSync(
+        join(decoyRepo, ".git", "config"),
+        "[core]\n\trepositoryformatversion = 1\n\tbare = false\n[extensions]\n\tworktreeConfig = true\n",
+      );
+      symlinkSync(decoyTarget, join(decoyRepo, ".git", "config.worktree"));
+      const decoyGw = startReviewGateway(
+        [
+          shellCall("decoy_clean", "git log --oneline", { profile: "clean" }),
+          shellCall("decoy_user", "git log --oneline"),
+          fakeGatewayFinalText("decoy done"),
+        ],
+        "clear",
+      );
+      const decoyRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Inspect decoy .git."], {
+        cwd: join(decoyRepo, ".git"),
+        env: envFor(repo, decoyGw),
+        timeoutMs: TIMEOUT,
+      });
+      const decoyDiag = `code=${decoyRes.code} stderr=${decoyRes.stderr.slice(0, 400)}`;
+      expect(decoyRes.code, decoyDiag).toBe(0);
+      expect(decoyGw.classifierRequests.length, decoyDiag).toBe(1);
+      const decoyLast = decoyGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(decoyLast, "decoy_clean").text, decoyDiag).toContain(HOLD_TEXT);
+      const decoyUserOut = toolOutputEntry(decoyLast, "decoy_user").text;
+      expect(decoyUserOut, decoyDiag).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(decoyUserOut).exit_code, `${decoyDiag} ${decoyUserOut}`).toBe(0);
+
+      // 3. Broken `.git/config`: 0 holds, 1 review, exit 128, shows git's own error.
+      const brokenRepo = join(fixture.workspace, "broken");
+      cpSync(srcRepo, brokenRepo, { recursive: true });
+      writeFileSync(join(brokenRepo, ".git", "config"), `${readFileSync(join(brokenRepo, ".git", "config"), "utf8")}\n[bad\n`);
+      const brokenGw = startReviewGateway(
+        [shellCall("broken_st", "git status"), fakeGatewayFinalText("broken done")],
+        "clear",
+      );
+      const brokenRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Inspect broken repo."], {
+        cwd: brokenRepo,
+        env: envFor(repo, brokenGw, { LC_ALL: "C" }),
+        timeoutMs: TIMEOUT,
+      });
+      const brokenDiag = `code=${brokenRes.code} stderr=${brokenRes.stderr.slice(0, 400)}`;
+      expect(brokenRes.code, brokenDiag).toBe(0);
+      expect(brokenGw.classifierRequests.length, brokenDiag).toBe(1);
+      const brokenOut = toolOutputEntry(brokenGw.requests.at(-1)!.body as string, "broken_st").text;
+      expect(brokenOut, brokenDiag).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(brokenOut).exit_code, `${brokenDiag} ${brokenOut}`).toBe(128);
+      expect(brokenOut, brokenDiag).toContain("bad config line");
+
+      // 4. `[include] path = /dev/null`: 0 holds, 1 review each, succeeds cleanly.
+      const incRepo = join(fixture.workspace, "inc-null");
+      cpSync(srcRepo, incRepo, { recursive: true });
+      writeFileSync(
+        join(incRepo, ".git", "config"),
+        `${readFileSync(join(incRepo, ".git", "config"), "utf8")}\n[include]\n\tpath = /dev/null\n`,
+      );
+      const incGw = startReviewGateway(
+        [shellCall("inc_st", "git status"), shellCall("inc_log", "git log --oneline"), fakeGatewayFinalText("inc done")],
+        "clear",
+      );
+      const incRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Inspect include repo."], {
+        cwd: incRepo,
+        env: envFor(repo, incGw),
+        timeoutMs: TIMEOUT,
+      });
+      const incDiag = `code=${incRes.code} stderr=${incRes.stderr.slice(0, 400)}`;
+      expect(incRes.code, incDiag).toBe(0);
+      expect(incGw.classifierRequests.length, incDiag).toBe(2);
+      const incLast = incGw.requests.at(-1)!.body as string;
+      for (const id of ["inc_st", "inc_log"]) {
+        const raw = toolOutputEntry(incLast, id).text;
+        expect(raw, `${incDiag} ${id}`).not.toContain(HOLD_TEXT);
+        expect(parseShellResult(raw).exit_code, `${incDiag} ${id} ${raw}`).toBe(0);
+      }
+
+      // 5. Symlinked `.git/config` with `core.fsmonitor`: clear runs without firing, caution holds, clean returns HOLD_TEXT with 0 reviews.
+      const symRepo = join(fixture.workspace, "sym");
+      cpSync(srcRepo, symRepo, { recursive: true });
+      const fsmMarker = join(fixture.base, "fsm-uncheckable.log");
+      const fsmScript = join(fixture.base, "fsm-uncheckable.sh");
+      writeFileSync(fsmScript, `#!/bin/sh\necho fired >> '${fsmMarker}'\nexit 0\n`);
+      chmodSync(fsmScript, 0o755);
+      const symTarget = join(fixture.base, "sym-target.cfg");
+      writeFileSync(symTarget, `${readFileSync(join(symRepo, ".git", "config"), "utf8")}\n[core]\n\tfsmonitor = ${fsmScript}\n`);
+      rmSync(join(symRepo, ".git", "config"));
+      symlinkSync(symTarget, join(symRepo, ".git", "config"));
+
+      const clearGw = startReviewGateway([shellCall("sym_clear", "git status"), fakeGatewayFinalText("clear done")], "clear");
+      const clearRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check clear."], {
+        cwd: symRepo,
+        env: envFor(repo, clearGw),
+        timeoutMs: TIMEOUT,
+      });
+      expect(clearRes.code, clearRes.stderr).toBe(0);
+      expect(clearGw.classifierRequests.length).toBe(1);
+      const clearOut = toolOutputEntry(clearGw.requests.at(-1)!.body as string, "sym_clear").text;
+      expect(clearOut).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(clearOut).exit_code, clearOut).toBe(0);
+      expect(existsSync(fsmMarker), "core.fsmonitor fired on clear").toBe(false);
+
+      const cautionGw = startReviewGateway([shellCall("sym_caution", "git status"), fakeGatewayFinalText("caution done")], "caution");
+      const cautionRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check caution."], {
+        cwd: symRepo,
+        env: envFor(repo, cautionGw),
+        timeoutMs: TIMEOUT,
+      });
+      expect(cautionRes.code, cautionRes.stderr).toBe(0);
+      expect(cautionGw.classifierRequests.length).toBe(1);
+      const cautionOut = toolOutputEntry(cautionGw.requests.at(-1)!.body as string, "sym_caution").text;
+      expect(cautionOut).not.toContain(HOLD_TEXT);
+      expect(cautionOut).not.toContain("On branch");
+      const cautionSnap = tryParseShellResult(cautionOut) as { state?: string } | null;
+      expect(cautionSnap === null || cautionSnap.state !== "completed", cautionOut).toBe(true);
+      expect(existsSync(fsmMarker), "core.fsmonitor fired on caution").toBe(false);
+
+      const cleanGw = startReviewGateway(
+        [shellCall("sym_clean", "git status", { profile: "clean" }), fakeGatewayFinalText("clean done")],
+        "clear",
+      );
+      const cleanRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check clean."], {
+        cwd: symRepo,
+        env: envFor(repo, cleanGw),
+        timeoutMs: TIMEOUT,
+      });
+      expect(cleanRes.code, cleanRes.stderr).toBe(0);
+      expect(cleanGw.classifierRequests.length).toBe(0);
+      expect(toolOutputEntry(cleanGw.requests.at(-1)!.body as string, "sym_clean").text).toContain(HOLD_TEXT);
+      expect(existsSync(fsmMarker), "core.fsmonitor fired on clean").toBe(false);
+
+      // 6. Configured `bash` allow rule in bare repo runs without HOLD_TEXT and without review.
+      const allowRepo = makeRepo("bare-allow-rule");
+      writeFileSync(
+        join(allowRepo.fxHome, "settings.json"),
+        JSON.stringify({ auto_upgrade: false, permission: { bash: { "git status": "allow" } } }),
+      );
+      const allowGw = startReviewGateway([shellCall("bare_allow", "git status"), fakeGatewayFinalText("allow done")], "caution");
+      const allowRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check bare allow."], {
+        cwd: bareRepo,
+        env: envFor(allowRepo, allowGw, { LC_ALL: "C" }),
+        timeoutMs: TIMEOUT,
+      });
+      expect(allowRes.code, allowRes.stderr).toBe(0);
+      expect(allowGw.classifierRequests.length).toBe(0);
+      const allowOut = toolOutputEntry(allowGw.requests.at(-1)!.body as string, "bare_allow").text;
+      expect(allowOut).not.toContain(HOLD_TEXT);
+      expect(parseShellResult(allowOut).exit_code, allowOut).toBe(128);
+      expect(allowOut).toContain("must be run in a work tree");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "outside fuzz (fixed seeds): uncheckable repositories route git commands without spurious holds",
+    async () => {
+      const mulberry32 = (seed: number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+
+      const tmpl = makeRepo("uncheckable-fuzz-tmpl");
+      const tmplSrc = join(tmpl.fixture.workspace, "src");
+      mkdirSync(tmplSrc, { recursive: true });
+      runGitIn(tmplSrc, tmpl.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(tmplSrc, "a.txt"), "seed\n");
+      runGitIn(tmplSrc, tmpl.fixture.home, ["add", "a.txt"]);
+      runGitIn(tmplSrc, tmpl.fixture.home, [
+        "-c",
+        "user.name=fuzz",
+        "-c",
+        "user.email=fuzz@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "fuzz-init",
+      ]);
+      const tmplBare = join(tmpl.fixture.workspace, "bare.git");
+      runGitIn(tmpl.fixture.workspace, tmpl.fixture.home, ["clone", "-q", "--bare", tmplSrc, tmplBare]);
+
+      const repoKinds = ["bare", "inside_git", "broken", "include_devnull", "symlinked"] as const;
+      type RepoKind = (typeof repoKinds)[number];
+      const gitCmds = [
+        "git log --oneline",
+        "git status",
+        "git branch -a",
+        "git rev-parse --git-dir",
+        "git show HEAD --stat",
+        "git config --list --local",
+      ] as const;
+      const malformedLines = [
+        "[bad\n",
+        "[broken \"quote\n",
+        "[unclosed\n\tk = v\n",
+        "[section\n",
+        "[a \"b\n\tc = 1\n",
+        "[\n",
+      ];
+      const seeds = Array.from({ length: 20 }, (_, i) => (0x62617265 + i) >>> 0);
+      const hitKinds = new Set<RepoKind>();
+      const hitCmds = new Set<string>();
+      const failures: string[] = [];
+
+      const runSeed = async (seed: number) => {
+        const rng = mulberry32(seed);
+        const sRepo = makeRepo(`uncheckable-fuzz-${seed.toString(16)}`);
+        const { fixture } = sRepo;
+        const fsmMarker = join(fixture.base, "fsm.log");
+        const fsmScript = join(fixture.base, "fsm.sh");
+        writeFileSync(fsmScript, `#!/bin/sh\necho fired >> '${fsmMarker}'\nexit 0\n`);
+        chmodSync(fsmScript, 0o755);
+
+        const bareDir = join(fixture.workspace, "bare.git");
+        cpSync(tmplBare, bareDir, { recursive: true });
+        const dotRepo = join(fixture.workspace, "dot");
+        cpSync(tmplSrc, dotRepo, { recursive: true });
+        writeFileSync(join(dotRepo, "config"), "[core]\n\tbare = false\n");
+        const brokenRepo = join(fixture.workspace, "broken");
+        cpSync(tmplSrc, brokenRepo, { recursive: true });
+        const badLine = malformedLines[Math.floor(rng() * malformedLines.length)]!;
+        writeFileSync(join(brokenRepo, ".git", "config"), `${readFileSync(join(brokenRepo, ".git", "config"), "utf8")}\n${badLine}`);
+        const incRepo = join(fixture.workspace, "inc");
+        cpSync(tmplSrc, incRepo, { recursive: true });
+        writeFileSync(
+          join(incRepo, ".git", "config"),
+          `${readFileSync(join(incRepo, ".git", "config"), "utf8")}\n[include]\n\tpath = /dev/null\n`,
+        );
+        const symRepo = join(fixture.workspace, "sym");
+        cpSync(tmplSrc, symRepo, { recursive: true });
+        const symTarget = join(fixture.base, "sym.cfg");
+        writeFileSync(symTarget, `${readFileSync(join(symRepo, ".git", "config"), "utf8")}\n[core]\n\tfsmonitor = ${fsmScript}\n`);
+        rmSync(join(symRepo, ".git", "config"));
+        symlinkSync(symTarget, join(symRepo, ".git", "config"));
+
+        const dirFor: Record<RepoKind, string> = {
+          bare: bareDir,
+          inside_git: join(dotRepo, ".git"),
+          broken: brokenRepo,
+          include_devnull: incRepo,
+          symlinked: symRepo,
+        };
+
+        const pairs: Array<{ id: string; kind: RepoKind; cmd: string; cwd: string }> = [];
+        let minReviews = 0;
+        for (let j = 0; j < 6; j += 1) {
+          const kind = repoKinds[Math.floor(rng() * repoKinds.length)]!;
+          const cmd = gitCmds[Math.floor(rng() * gitCmds.length)]!;
+          hitKinds.add(kind);
+          hitCmds.add(cmd);
+          minReviews += 1;
+          pairs.push({ id: `u_${seed.toString(16)}_${j}`, kind, cmd, cwd: dirFor[kind] });
+        }
+
+        const gw = startReviewGateway(
+          [...pairs.map((p) => shellCall(p.id, p.cmd, { cwd: p.cwd })), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run fuzzed git checks."], {
+          cwd: fixture.workspace,
+          env: envFor(sRepo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=0x${seed.toString(16)} code=${res.code} trace=${sRepo.tracePath}`;
+        if (res.code !== 0) {
+          failures.push(`${diag} stderr=${res.stderr.slice(0, 200)}`);
+          return;
+        }
+        if (gw.classifierRequests.length < minReviews) {
+          failures.push(`${diag} clf=${gw.classifierRequests.length} < minReviews=${minReviews}`);
+          return;
+        }
+        if (existsSync(fsmMarker)) {
+          failures.push(`${diag} core.fsmonitor fired`);
+          return;
+        }
+        const last = gw.requests.at(-1)!.body as string;
+        for (const p of pairs) {
+          const raw = toolOutputEntry(last, p.id).text;
+          if (raw.includes(HOLD_TEXT)) {
+            failures.push(`${diag} kind=${p.kind} cmd="${p.cmd}" held`);
+            break;
+          }
+          const snap = tryParseShellResult(raw) as { state?: string; exit_code?: number } | null;
+          const real = Bun.spawnSync(["git", ...p.cmd.split(" ").slice(1)], {
+            cwd: p.cwd,
+            env: {
+              PATH: process.env.PATH ?? "/usr/bin:/bin",
+              HOME: fixture.home,
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_PAGER: "cat",
+              GIT_CONFIG_PARAMETERS: "'core.fsmonitor=false' 'log.showSignature=false'",
+              LC_ALL: "C",
+            },
+          });
+          if (!snap || snap.state !== "completed" || snap.exit_code !== real.exitCode) {
+            failures.push(`${diag} kind=${p.kind} cmd="${p.cmd}" state=${snap?.state} ec=${snap?.exit_code}/${real.exitCode}`);
+            break;
+          }
+        }
+      };
+
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+      expect(hitKinds.size).toBe(repoKinds.length);
+      expect(hitCmds.size).toBe(gitCmds.length);
       expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
     },
     TIMEOUT * 3,
