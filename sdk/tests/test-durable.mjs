@@ -303,18 +303,9 @@ const listingsOf = (durability) => {
   }, listed];
 };
 
-// A memory() durability whose session logs the test can reach into: `hold`
-// holds the next log read until `release`, and `onAppend`, `slowReads` and
-// `onUiWrite` watch or slow the rest.
+// A memory() durability whose session logs the test can watch or slow.
 const probeLogs = (durability) => {
-  const probe = { armed: false, held: null, reached: null, slowReadsMs: 0, onAppend: null, onUiWrite: null };
-  probe.hold = () => {
-    probe.armed = true;
-    let reached;
-    probe.reached = new Promise((resolve) => { reached = resolve; });
-    probe.held = new Promise((resolve) => { probe.release = resolve; });
-    probe.arrive = reached;
-  };
+  const probe = { slowReadsMs: 0, onAppend: null, onUiWrite: null };
   const create = durability.create;
   const wrapped = new WeakMap();
   return [{
@@ -329,11 +320,6 @@ const probeLogs = (durability) => {
             return {
               ...log,
               async read() {
-                if (probe.armed) {
-                  probe.armed = false;
-                  probe.arrive();
-                  await probe.held;
-                }
                 if (probe.slowReadsMs) await new Promise((resolve) => setTimeout(resolve, probe.slowReadsMs));
                 return log.read();
               },
@@ -1012,18 +998,15 @@ if (durabilityKind === "memory") {
     const agent = createFxAgent(agentOptions(durability));
     const session = agent.session();
     assert.equal((await session.prompt("before").result).stopReason, "end_turn");
-    // The route's check of the log is held; the prompt is accepted anyway.
-    probe.hold();
+    // startTurn() reuses send()'s single pre-write log.read() instead of issuing
+    // a second concurrent read, so there is no separate route log check to stall.
+    let sentAt = null;
+    probe.onAppend = (entry) => {
+      if (entry.k === "input" && entry.key === "prompt:first-try" && sentAt === null) sentAt = Date.now();
+    };
     const turn = session.prompt("first try", { messageId: "first-try" });
-    await probe.reached;
-    await Promise.race([
-      turn.accepted,
-      new Promise((_, fail) => setTimeout(() => fail(new Error("accepted waited for the log check")), 2000 * timeScale)),
-    ]);
-    // The turn runs to its end while the check is held, so the check finds
-    // it already ended.
-    await until(async () => (await readLines(session.stream(0), 64, 100)).some((line) => line.type === "turn_end" && line.messageId === "first-try"), "the turn's end");
-    probe.release();
+    await turn.accepted;
+    assert.ok(sentAt !== null, "input was stored before accepted resolved");
     const { text, result } = await collect(turn);
     assert.equal(text, "echo: first try");
     assert.equal(result.stopReason, "end_turn");

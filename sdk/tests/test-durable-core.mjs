@@ -9673,6 +9673,43 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("follow-up prompt with messageId issues only one events.list before turn.accepted", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-dedup-read-"));
+    dirs.push(dir);
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    let lists = 0;
+    let counting = false;
+    const durability = {
+      ...base,
+      world: async () => {
+        const w = await base.world();
+        const list = w.events.list.bind(w.events);
+        return Object.assign(Object.create(w), {
+          events: Object.assign(Object.create(w.events), {
+            list(...args) {
+              if (counting) lists += 1;
+              return list(...args);
+            },
+          }),
+        });
+      },
+    };
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    await session.prompt("first", { messageId: "m1" }).result;
+    await untilIdle(agent);
+    lists = 0;
+    counting = true;
+    const second = session.prompt("second", { messageId: "m2" });
+    await second.accepted;
+    counting = false;
+    assert.equal(lists, 1, "startTurn() reuses send()'s pre-write log.read() instead of issuing a second identical events.list");
+    await second.result;
+    await agent.close();
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
