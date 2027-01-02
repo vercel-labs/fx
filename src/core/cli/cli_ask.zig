@@ -20424,7 +20424,7 @@ test "cli_ask prompt stderr deferral: 100 MB flood stays bounded to 64 KiB valid
     debug_trace.shutdown();
     const trace = try tmp.dir.readFileAlloc(io, "flood-trace.log", alloc, .limited(1 << 20));
     defer alloc.free(trace);
-    const expected_trace = try std.fmt.allocPrint(alloc, "deferred stderr dropped during prompt bytes={d}", .{total_sent - expected_kept});
+    const expected_trace = try alloc.print("deferred stderr dropped during prompt bytes={d}", .{total_sent - expected_kept});
     defer alloc.free(expected_trace);
     try std.testing.expect(std.mem.find(u8, trace, expected_trace) != null);
 
@@ -20646,24 +20646,34 @@ test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadl
 
         var stop_workers: std.atomic.Value(bool) = .init(false);
         var req_cancel: std.atomic.Value(bool) = .init(false);
+        var ops: std.atomic.Value(usize) = .init(0);
         const Worker = struct {
-            fn run(c: *AskContext, stop: *std.atomic.Value(bool), seed: u64) void {
+            fn run(c: *AskContext, stop: *std.atomic.Value(bool), count: *std.atomic.Value(usize), seed: u64, allow_blocking_line: bool) void {
                 var r = std.Random.DefaultPrng.init(seed);
                 while (!stop.load(.acquire)) {
                     const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c_s" };
-                    switch (r.random().uintLessThan(u8, 6)) {
+                    if (allow_blocking_line) {
+                        writeStderrLine(c, "", "BG_MARK_LINE") catch {};
+                        continue;
+                    }
+                    switch (r.random().uintLessThan(u8, 5)) {
                         0 => onCommandOutputChunk(c, id, .stdout, "BG_MARK\n") catch {},
                         1 => pushCommandOutputComplete(c, id) catch {},
                         2 => _ = resolveShellCutLatch(c, "c_s", "", "plain"),
                         3 => publishPendingToolProgress(c, "c_s", "BG_MARK_PROG") catch {},
-                        4 => writeCommandStatusLine(c, "c_s", "BG_MARK_STAT") catch {},
-                        else => writeStderrLine(c, "", "BG_MARK_LINE") catch {},
+                        else => writeCommandStatusLine(c, "c_s", "BG_MARK_STAT") catch {},
                     }
+                    _ = count.fetchAdd(1, .release);
                 }
             }
+            fn waitOps(count: *std.atomic.Value(usize), n: usize) void {
+                const start = count.load(.acquire);
+                while (count.load(.acquire) -% start < n) std.Thread.yield() catch {};
+            }
         };
-        const w1 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, rng.int(u64) });
-        const w2 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, rng.int(u64) });
+        const w1 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, &ops, rng.int(u64), false });
+        const w2 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, &ops, rng.int(u64), false });
+        const w3 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, &ops, rng.int(u64), true });
 
         // Hold a BridgeAsker prompt open on a thread while another thread finishes and cancels it.
         var asker: BridgeAsker = .{ .ctx = &ctx, .cancel = &req_cancel };
@@ -20676,7 +20686,7 @@ test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadl
         }.run, .{ &asker, alloc, &b_res, &prompt_active });
         try H.waitEvent(&gated.opened);
         prompt_active.store(true, .release);
-        std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 25)), .awake) catch {};
+        Worker.waitOps(&ops, rng.intRangeAtMost(usize, 64, 256));
         prompt_active.store(false, .release);
         req_cancel.store(true, .seq_cst);
         bt.join();
@@ -20691,7 +20701,7 @@ test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadl
             const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "main_act", &p_res });
             try H.waitEvent(&gated.opened);
             prompt_active.store(true, .release);
-            std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 20)), .awake) catch {};
+            Worker.waitOps(&ops, rng.intRangeAtMost(usize, 64, 256));
             prompt_active.store(false, .release);
             gated.release.set(io);
             pt.join();
@@ -20720,7 +20730,7 @@ test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadl
             }.run, .{ &ctx, alloc, &entries, &q_res });
             try H.waitEvent(&qs.opened);
             prompt_active.store(true, .release);
-            std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 20)), .awake) catch {};
+            Worker.waitOps(&ops, rng.intRangeAtMost(usize, 64, 256));
             prompt_active.store(false, .release);
             qs.go.set(io);
             qt.join();
@@ -20733,6 +20743,7 @@ test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadl
         stop_workers.store(true, .release);
         w1.join();
         w2.join();
+        w3.join();
         try std.testing.expect(!interleaved.load(.seq_cst));
     }
 }
