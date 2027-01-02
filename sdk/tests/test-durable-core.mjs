@@ -9673,6 +9673,59 @@ test("agent.close() unlistens before draining active work and refuses late deliv
   assert.equal(closeCalls, 1, "backend must still close once start() resolves");
 });
 
+if (durabilityKind === "queue") {
+  test("createRun passes skipPreload on run_started without batching lifecycle events, and appendBatch batches unfenced seed+input", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-batch-"));
+    dirs.push(dir);
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const startParams = [];
+    const batches = [];
+    const durability = {
+      ...base,
+      world: async () => {
+        const w = await base.world();
+        const create = w.events.create.bind(w.events);
+        return Object.assign(Object.create(w), {
+          events: Object.assign(Object.create(w.events), {
+            create(runId, data, params) {
+              if (data?.eventType === "run_started") startParams.push(params);
+              return create(runId, data, params);
+            },
+            async createBatch(runId, items) {
+              batches.push(items.map(({ event }) => event.eventType));
+              const results = [];
+              for (const { event } of items) {
+                if (event.eventType === "run_created" || event.eventType === "run_started") {
+                  throw new Error(`Unsupported eventType '${event.eventType}'`);
+                }
+                try {
+                  const res = await create(runId, event);
+                  results.push({ status: 200, event: res.event });
+                } catch (error) {
+                  results.push({ status: error?.status ?? 500, error: "err", message: String(error?.message ?? error) });
+                }
+              }
+              return { results };
+            },
+          }),
+        });
+      },
+    };
+    const createSeeded = createDurableAgentFactory({
+      harness: () => ({ ...scriptedHarness()(), seed: Buffer.from("[]").toString("base64") }),
+      defaultDurability: async () => durability,
+      name: "createSeededBatchAgent",
+    });
+    const agent = createSeeded({ durability });
+    const turn = agent.session().prompt("batched");
+    await turn.accepted;
+    assert.deepEqual(startParams, [{ skipPreload: true }], "run_started passes skipPreload: true even when createBatch exists");
+    assert.deepEqual(batches, [["step_created", "step_created"]], "seed + input coalesce into one createBatch while lifecycle events stay single-POST");
+    await turn.result;
+    await agent.close();
+  });
+}
+
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
 const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
