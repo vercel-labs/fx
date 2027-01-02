@@ -4971,9 +4971,8 @@ const App = struct {
             .position => |position| {
                 const pending = self.terminal_input_runtime.native_clear_probe.takePending(now_ms);
                 // A clear leaves the cursor in the first row. Any other row is a
-                // resize that moved it before fx heard of the new size. A clear
-                // under the `Ctrl+O` view leaves the main screen as it was.
-                const mismatch = position.row != pending.expected_row and position.row == 1 and pending.target == .primary;
+                // resize that moved it before fx heard of the new size.
+                const mismatch = position.row != pending.expected_row and position.row == 1;
                 switch (pending.target) {
                     .primary => {
                         // A frame cut or active history catch-up while the probe waited
@@ -9714,7 +9713,7 @@ test "native clear during local streaming probes before autonomous frame" {
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 }
 
-test "a clear under the Ctrl+O view never resets the main screen" {
+test "native clear while Ctrl+O is open redraws that view and the main screen after it" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -9742,10 +9741,22 @@ test "a clear under the Ctrl+O view never resets the main screen" {
     try app.handleAfterLaunchCursorByte('j');
     try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
 
+    // A clear under Ctrl+O redraws that view and is remembered for its close.
+    const probe = &app.terminal_input_runtime.native_clear_probe;
+    app.shell.render_requests = .{};
     for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
-    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
-    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.takeClearedOnAlt());
+    try std.testing.expect(!probe.active());
+    try std.testing.expect(app.shell.render_requests.hasPending());
+    try std.testing.expect(probe.takeClearedOnAlt());
     try std.testing.expect(!app.shell.terminal_reset_pending);
+
+    // An answer that arrives after Ctrl+O closed still resets the main screen.
+    probe.noteFrameCommitted(io_mod.milliTimestamp());
+    app.beginNativeClearProbe('j');
+    try std.testing.expect(probe.active());
+    app.terminal.alternate_screen_owner = .none;
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
 }
 
 test "only a cursor in the first row means the screen was cleared" {

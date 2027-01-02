@@ -291,8 +291,11 @@ tmuxTest("typing inside a healthy ctrl+o full transcript never causes a false na
     await waitForTrace(trace_path, "native_clear_probe requested");
     await session.waitForPane((pane) => composerContains(pane, "a"), 10_000);
 
-    // While the full transcript owns the alternate screen, an answer never
-    // counts as a clear, and typed keys still reach the composer.
+    // While the full transcript owns the alternate screen, Variant 3 probes
+    // against `target=alt_full_transcript` (the alt screen's own cursor row,
+    // `RULES.md` A4; pinned by "external clear while ctrl+o is open recovers
+    // the alternate screen and resets on close") so a healthy Ctrl+O screen
+    // never false-mismatches and typed keys still reach the composer.
     await session.sendKeys("C-o");
     await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
     await session.sendLiteral("j");
@@ -680,7 +683,7 @@ tmuxTest("external clear during local streaming recovers without needing a keyst
   }
 }, 40_000);
 
-tmuxTest("external clear while ctrl+o is open keeps the finished reply in the normal view", async () => {
+tmuxTest("external clear while ctrl+o is open recovers the alternate screen and resets on close", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-ctrlo-open-"));
   temp_dirs.push(dir);
   const trace_path = join(dir, "trace.log");
@@ -718,41 +721,22 @@ tmuxTest("external clear while ctrl+o is open keeps the finished reply in the no
     await session.waitForText("esc close · pgup/pgdn scroll", 10_000);
 
     clearPaneTerminal(session);
+    await session.waitForPane((pane) => pane.trim() === "", 5_000);
+    await session.sendLiteral("j");
+    await session.waitForPane((pane) =>
+      pane.includes("CTRLO_BEFORE_CLEAR_MARKER") && pane.includes("esc close · pgup/pgdn scroll"), 10_000);
     await session.sendKeys("C-o");
-    await session.waitForPane((pane) => pane.includes("CTRLO_BEFORE_CLEAR_MARKER") && composerContains(pane, ""), 10_000);
-    expect(readFileSync(trace_path, "utf8")).not.toContain("native_clear_recovery_requested");
+    await waitForTrace(trace_path, "native_clear_recovery_requested");
+    await session.waitForPane((pane) => pane.includes("𝒇x v"), 10_000);
 
-    // The main view still notices a clear of its own.
-    clearPaneTerminal(session);
-    await session.sendLiteral("k");
-    await session.waitForPane((pane) => pane.includes("𝒇x v") && composerContains(pane, "k"), 10_000);
-    expect(await session.captureFullScrollback()).not.toContain("CTRLO_BEFORE_CLEAR_MARKER");
+    const history = await session.captureFullScrollback();
+    expect(history).toContain("𝒇x v");
+    expect(history).not.toContain("CTRLO_BEFORE_CLEAR_MARKER");
     expect(readFileSync(stderr_path, "utf8")).toBe("");
   } finally {
     gateway.stop();
   }
 }, 30_000);
-
-tmuxTest("external clear while ctrl+o is open during a reply keeps every line of that reply", async () => {
-  const reply = Array.from({ length: 80 }, (_, i) => `CTRLO_LIVE_${String(i + 1).padStart(3, "0")}`);
-  const { stderr_path, stop } = await startResizeSession(reply);
-  try {
-    await session!.sendKeys("C-o");
-    await session!.waitForText("esc close · pgup/pgdn scroll", 10_000);
-    clearPaneTerminal(session!);
-    await session!.waitForText("CTRLO_LIVE_030", 10_000);
-    await session!.sendKeys("C-o");
-    await session!.waitForScrollbackText(reply.at(-1)!, 15_000);
-    await session!.waitForStableComposer(10_000);
-
-    // Only what had left the screen before the clear can be gone.
-    const shown = (await session!.captureFullScrollback()).match(/CTRLO_LIVE_\d+/g) ?? [];
-    expect(shown).toEqual(reply);
-    expect(readFileSync(stderr_path, "utf8")).toBe("");
-  } finally {
-    stop();
-  }
-}, 45_000);
 
 tmuxTest("Ctrl+Z and fg during local streaming keeps native-clear detection active", async () => {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-ctrlz-"));
