@@ -1,5 +1,6 @@
 const std = @import("std");
 const build_options = @import("build_options");
+const fmt_rt = @import("fmt_rt.zig");
 const io_mod = @import("io.zig");
 const mem_utils = @import("mem_utils.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -22,6 +23,7 @@ const State = struct {
     configured: bool = false,
     enabled: bool = false,
     stderr_enabled: bool = false,
+    lock_dropped: u64 = 0,
     scope_filter: ?[]u8 = null,
     file_path: ?[]u8 = null,
 };
@@ -1138,20 +1140,39 @@ fn writeLine(line: []const u8) void {
         std.debug.print("{s}", .{line});
     }
     if (state.file_path) |path| {
-        appendLineToFile(zio, path, line);
+        appendLineToFile(zio, path, line, &state.lock_dropped);
     }
 }
 
-fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
+fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8, lock_dropped: *u64) void {
     // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
     // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
     const before = zio.swapCancelProtection(.blocked);
     defer _ = zio.swapCancelProtection(before);
     var file = io_mod.openRegularFileForAppendAbsolute(path, .follow) catch return;
     defer file.close(zio);
-    file.lock(zio, .exclusive) catch return;
+    if (!(file.tryLock(zio, .exclusive) catch return)) {
+        if (lock_dropped.* > 0) {
+            lock_dropped.* +|= 1;
+            return;
+        }
+        const deadline = io_mod.awakeMilliTimestamp() +| 20;
+        while (!(file.tryLock(zio, .exclusive) catch return)) {
+            if (io_mod.awakeMilliTimestamp() >= deadline) {
+                lock_dropped.* = 1;
+                return;
+            }
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+    }
     defer file.unlock(zio);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
+    if (lock_dropped.* > 0) {
+        var buf: [128]u8 = undefined;
+        const note = fmt_rt.bufPrint(&buf, "{d} [trace] event=trace_lines_dropped count={d} reason=lock_busy\n", .{ io_mod.milliTimestamp(), lock_dropped.* }) catch "";
+        if (note.len > 0) file.writeStreamingAll(zio, note) catch {};
+        lock_dropped.* = 0;
+    }
     // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
 }
@@ -2176,4 +2197,136 @@ test "single_url_rule: debug trace masks URLs without recursing" {
     try std.testing.expect(std.mem.find(u8, content, "https://[redacted]@example.com/y") != null);
     try std.testing.expect(std.mem.find(u8, content, "tok_test_DT1") == null);
     try std.testing.expect(std.mem.find(u8, content, "secret_redacted_v1") == null);
+}
+
+test "debug_trace appendLineToFile skips without blocking when trace log flock is held" {
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "trace.log");
+    defer alloc.free(path);
+
+    var holder = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
+    defer holder.close(zio);
+    try holder.lock(zio, .exclusive);
+    var unlocked = false;
+    defer if (!unlocked) holder.unlock(zio);
+
+    var lock_dropped: u64 = 0;
+    const started_ms = io_mod.awakeMilliTimestamp();
+    appendLineToFile(zio, path, "dropped-while-locked\n", &lock_dropped);
+    const first_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(first_ms >= 20 and first_ms < 1_500);
+    try std.testing.expectEqual(@as(u64, 1), lock_dropped);
+
+    const latched_started_ms = io_mod.awakeMilliTimestamp();
+    for (0..199) |_| {
+        appendLineToFile(zio, path, "dropped-while-latched\n", &lock_dropped);
+    }
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - latched_started_ms < 1_000);
+    try std.testing.expectEqual(@as(u64, 200), lock_dropped);
+
+    const while_locked = try readFileForTest(alloc, path);
+    defer alloc.free(while_locked);
+    try std.testing.expectEqual(@as(usize, 0), while_locked.len);
+
+    holder.unlock(zio);
+    unlocked = true;
+    appendLineToFile(zio, path, "written-after-unlock\n", &lock_dropped);
+    try std.testing.expectEqual(@as(u64, 0), lock_dropped);
+    const after_unlock = try readFileForTest(alloc, path);
+    defer alloc.free(after_unlock);
+    const expected_tail = " [trace] event=trace_lines_dropped count=200 reason=lock_busy\nwritten-after-unlock\n";
+    try std.testing.expect(std.mem.endsWith(u8, after_unlock, expected_tail));
+    _ = try std.fmt.parseInt(i64, after_unlock[0 .. after_unlock.len - expected_tail.len], 10);
+}
+
+test "debug_trace appendLineToFile preserves 500 lines across 10 concurrent threads" {
+    const worker_count = 10;
+    const lines_per_worker = 50;
+    const Worker = struct {
+        zio: std.Io,
+        path: []const u8,
+        id: usize,
+        ready: *std.atomic.Value(usize),
+        go: *const std.atomic.Value(bool),
+        lock_dropped: u64 = 0,
+
+        fn run(self: *@This()) void {
+            _ = self.ready.fetchAdd(1, .acq_rel);
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+            var buf: [64]u8 = undefined;
+            for (0..lines_per_worker) |seq| {
+                const line = std.mem.print(&buf, "w{d:0>2}-s{d:0>2}-trace-payload-0123456789abcdef\n", .{ self.id, seq }) catch unreachable;
+                appendLineToFile(self.zio, self.path, line, &self.lock_dropped);
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "contention.log");
+    defer alloc.free(path);
+
+    var ready = std.atomic.Value(usize).init(0);
+    var go = std.atomic.Value(bool).init(false);
+    var workers: [worker_count]Worker = undefined;
+    var threads: [worker_count]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&workers, &threads, 0..) |*worker, *thread, id| {
+        worker.* = .{ .zio = zio, .path = path, .id = id, .ready = &ready, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
+        started += 1;
+    }
+    while (ready.load(.acquire) < worker_count) std.atomic.spinLoopHint();
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    var dropped: u64 = 0;
+    for (workers) |worker| dropped += worker.lock_dropped;
+
+    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    defer file.close(zio);
+    const content = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(content);
+    try std.testing.expect(content.len > 0 and content[content.len - 1] == '\n');
+
+    const note_mid = " [trace] event=trace_lines_dropped count=";
+    const note_end = " reason=lock_busy";
+    var seen: [worker_count][lines_per_worker]bool = @splat(@splat(false));
+    var total: usize = 0;
+    var lines = std.mem.splitScalar(u8, content[0 .. content.len - 1], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, note_mid)) |pos| {
+            _ = try std.fmt.parseInt(i64, line[0..pos], 10);
+            try std.testing.expect(std.mem.endsWith(u8, line, note_end));
+            const count = try std.fmt.parseInt(u64, line[pos + note_mid.len .. line.len - note_end.len], 10);
+            try std.testing.expect(count >= 1);
+            dropped += count;
+            continue;
+        }
+        try std.testing.expectEqual(@as(usize, 38), line.len);
+        const id = try std.fmt.parseInt(usize, line[1..3], 10);
+        const seq = try std.fmt.parseInt(usize, line[5..7], 10);
+        try std.testing.expect(id < worker_count and seq < lines_per_worker);
+        var expected_buf: [64]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "w{d:0>2}-s{d:0>2}-trace-payload-0123456789abcdef", .{ id, seq });
+        try std.testing.expectEqualStrings(expected, line);
+        try std.testing.expect(!seen[id][seq]);
+        seen[id][seq] = true;
+        total += 1;
+    }
+    try std.testing.expect(total > 0);
+    try std.testing.expectEqual(@as(u64, worker_count * lines_per_worker), @as(u64, total) + dropped);
 }
