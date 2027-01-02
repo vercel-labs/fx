@@ -77,6 +77,7 @@ pub const LiveSessionWait = union(enum) {
     worker: u64,
     geometry: u64,
 };
+pub const PendingLiveSessionTarget = union(enum) { fresh, picked_resume, fork: struct { menu: ForkMenu, bring: ?bool } };
 
 /// Where the picker's next page starts: an owned copy of the listing's
 /// continuation.
@@ -2986,6 +2987,7 @@ pub const Persistence = struct {
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
     pending_live_session_wait: ?LiveSessionWait = null,
+    pending_live_session_target: PendingLiveSessionTarget = .fresh,
     /// The request the resumed session's newest turn left unfinished, which
     /// `startPendingResume` sends again once the worker runs.
     pending_request_resume: ?types.RecoveryResume = null,
@@ -3012,7 +3014,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 62) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 63) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3071,6 +3073,7 @@ pub const Persistence = struct {
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
         storage.pending_live_session_wait = null;
+        storage.pending_live_session_target = .fresh;
         storage.pending_request_resume = null;
         storage.pending_resume_yielded = false;
         storage.interrupted_turn_hint_pending = false;
@@ -3196,6 +3199,7 @@ pub const Persistence = struct {
         self.session_picker_open.deinit();
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
+        if (self.pending_live_session_target == .fork) self.pending_live_session_target.fork.menu.close(alloc);
         self.title_generation.deinit();
         // Before the store, which the readers read through: a read that
         // still runs takes the store with it (`handed_off`).
