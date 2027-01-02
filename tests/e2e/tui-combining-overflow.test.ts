@@ -147,14 +147,24 @@ function makePtyEnv(
 }
 
 function paneStatus(session: TmuxSession): { dead: boolean; code: string } {
-  const raw = session
-    .run(["display-message", "-p", "-t", session.name, "#{pane_dead} #{pane_dead_status}"], {
-      encoding: "utf8",
-      stdio: "pipe",
-    })
-    .trim();
-  const [dead = "1", code = ""] = raw.split(" ");
-  return { dead: dead !== "0", code };
+  const st = session.paneStatus();
+  return { dead: st.dead, code: st.status === null ? "" : String(st.status) };
+}
+
+async function waitForExitStatus(session: TmuxSession, label: string): Promise<number | null> {
+  let last = session.paneStatus();
+  await waitForCondition(() => {
+    last = session.paneStatus();
+    return last.dead;
+  }, label, TIMEOUT);
+  if (last.status === null) {
+    // On Linux tmux, pane_dead can flip on PTY EOF briefly before SIGCHLD populates pane_dead_status.
+    await waitForCondition(() => {
+      last = session.paneStatus();
+      return last.status !== null;
+    }, `${label} status`, 2_000).catch(() => {});
+  }
+  return last.status;
 }
 
 function makeFiller(lines: number): string {
@@ -260,7 +270,7 @@ async function runPtyScrollCase(opts: PtyScrollCase): Promise<{
   tracePath: string;
 }> {
   const ownHome = opts.home === undefined;
-  const home = opts.home ?? createIsolatedTestHome("fx-comb-pty-");
+  const home = opts.home ?? createIsolatedTestHome();
   const { workspace, tmpDir, tracePath } = initProfile(home);
   const ptyDir = join(home, "pty");
   mkdirSync(ptyDir, { recursive: true });
@@ -366,7 +376,7 @@ async function runTmuxScrollCase(opts: {
   tracePath: string;
 }> {
   const ownHome = opts.home === undefined;
-  const home = opts.home ?? createIsolatedTestHome("fx-comb-tmux-");
+  const home = opts.home ?? createIsolatedTestHome();
   const { workspace, tracePath, stderrPath } = initProfile(home);
   writeFileSync(stderrPath, "");
   const gateway = startDynamicFakeGateway((body) => {
@@ -409,9 +419,8 @@ async function runTmuxScrollCase(opts: {
 
     expect(paneStatus(session).dead, `${opts.label}: alive before exit (trace: ${tracePath})`).toBe(false);
     await session.sendKeys("C-d");
-    await waitForCondition(() => paneStatus(session!).dead, `${opts.label}: clean exit`, TIMEOUT);
-    const exitSt = paneStatus(session);
-    expect(exitSt.code, `${opts.label}: exit code (stderr: ${readFileOrEmpty(stderrPath)}, trace: ${tracePath})`).toBe("0");
+    const exitCode = await waitForExitStatus(session, `${opts.label}: clean exit`);
+    expect(exitCode, `${opts.label}: exit code (stderr: ${readFileOrEmpty(stderrPath)}, trace: ${tracePath})`).toBe(0);
 
     return {
       stderr: readFileOrEmpty(stderrPath).trim(),
@@ -478,7 +487,7 @@ describe("shadow VT over_limit survives provisional launch", () => {
   }, 60_000);
 
   test.skipIf(!hasTmux)("Path B: tmux resume of 100-mark reply survives resize 80x24 -> 50x16 and accepts typing", async () => {
-    const home = createIsolatedTestHome("fx-comb-resume-");
+    const home = createIsolatedTestHome();
     const { workspace, tracePath, stderrPath } = initProfile(home);
     writeFileSync(stderrPath, "");
     const gateway = startDynamicFakeGateway((body) => {
@@ -534,8 +543,8 @@ describe("shadow VT over_limit survives provisional launch", () => {
 
       await session.sendKeys("C-u");
       await session.sendKeys("C-d");
-      await waitForCondition(() => paneStatus(session!).dead, "path-b clean exit", TIMEOUT);
-      expect(paneStatus(session).code, `path-b exit code`).toBe("0");
+      const exitCode = await waitForExitStatus(session, "path-b clean exit");
+      expect(exitCode, `path-b exit code`).toBe(0);
     } finally {
       if (session) await session.kill();
       gateway.stop();
@@ -544,7 +553,7 @@ describe("shadow VT over_limit survives provisional launch", () => {
   }, 45_000);
 
   test.skipIf(!hasTmux)("Path C: fx -c after scrolling over-limit reply survives resize 80x24 -> 50x16", async () => {
-    const home = createIsolatedTestHome("fx-comb-continue-");
+    const home = createIsolatedTestHome();
     let session: TmuxSession | undefined;
     let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
     try {
@@ -597,8 +606,8 @@ describe("shadow VT over_limit survives provisional launch", () => {
       expect(readCrashReport(home), `path-c crash`).toBe("");
 
       await session.sendKeys("C-d");
-      await waitForCondition(() => paneStatus(session!).dead, "path-c clean exit", TIMEOUT);
-      expect(paneStatus(session).code, `path-c exit code`).toBe("0");
+      const exitCode = await waitForExitStatus(session, "path-c clean exit");
+      expect(exitCode, `path-c exit code`).toBe(0);
     } finally {
       if (session) await session.kill();
       gateway?.stop();
