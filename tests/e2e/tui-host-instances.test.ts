@@ -733,10 +733,15 @@ const errOf = (workspace: string, n: number) => {
 // the command whose file `mcp-exit-<n>.txt` it names.
 const mainPromptOf = (pane: string) => (pane.includes("Allow this MCP tool call?") ? "mcp" : (pane.match(/mcp-exit-(\d)/)?.[1] ?? "?"));
 
+// fx drops a yes that comes within 300 ms of an answer to another agent's
+// question. Nobody reads a question in that time, so the test rests as long.
+const readQuestion = () => Bun.sleep(350);
+
 // Answers the approval open on screen with option 1, which takes effect at
 // once, and waits until that prompt is gone, whether or not another follows.
 async function allowOnce(session: TmuxSession, pane: string) {
   const prompt = mainPromptOf(pane);
+  await readQuestion();
   await session.sendKeys("1");
   await waitShows(session, "the prompt answered", (value) => !approvalOpen(value) || mainPromptOf(value) !== prompt, 15_000);
 }
@@ -3019,6 +3024,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // The subagent's approval comes while that command runs.
         gates.child.release();
         await session.waitForText("Subagent alpha needs permission", 45_000);
+        await readQuestion();
         await session.sendKeys("2");
         await waitUntil("the subagent's two calls", () => finished.has("2"), 45_000, session);
         await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));

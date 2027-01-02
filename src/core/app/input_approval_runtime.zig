@@ -81,9 +81,13 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     }
                     const request_id = if (agent.approval_prompt.request) |r| r.id else 0;
                     const now_ms = io_mod.awakeMilliTimestamp();
-                    if (action == .submit and decision != .deny and agent.approval_prompt.rule_management == null and agent.approval_prompt.isTrailingEnterAfterDigit(request_id, now_ms)) {
+                    // The prompt remembers its own agent's last digit. Another
+                    // agent's question can take its place on this screen.
+                    const asker: ?u64 = if (comptime @hasField(App, "last_answer")) @as(*AppAgent, @alignCast(@fieldParentPtr("worker", app.approvalWorker(agent)))).screen_id else null;
+                    const other_asker = if (comptime @hasField(App, "last_answer")) app.last_answer.asker != null and app.last_answer.asker != asker and now_ms - app.last_answer.ms <= 300 else false;
+                    if (decision != .deny and (other_asker or (action == .submit and agent.approval_prompt.rule_management == null and agent.approval_prompt.isTrailingEnterAfterDigit(request_id, now_ms)))) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
-                        traceBlockedAnswer(request_id, decision, "trailing_enter_after_digit");
+                        traceBlockedAnswer(request_id, decision, if (other_asker) "another_agent_just_answered" else "trailing_enter_after_digit");
                         return .consumed;
                     }
                     // A digit that picks and answers at once moves the choice
@@ -91,6 +95,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     // person saw.
                     const picked = agent.approval_prompt.decision.choice_index;
                     const submit_result = try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys);
+                    if (comptime @hasField(App, "last_answer")) app.last_answer = if (submit_result == .submitted) .{ .asker = asker, .ms = now_ms } else app.last_answer;
                     if (submit_result == .blocked) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
                     } else if (submit_result == .submitted and action == .number) {
@@ -433,6 +438,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
         }
 
         pub fn cancelApprovalOperation(app: *App, agent: *AppAgent) !void {
+            if (comptime @hasField(App, "last_answer")) app.last_answer = .{ .asker = @as(*AppAgent, @alignCast(@fieldParentPtr("worker", app.approvalWorker(agent)))).screen_id, .ms = io_mod.awakeMilliTimestamp() };
             // A subagent's approval main's screen shows is cancelled in that
             // subagent's context, as its own screen would cancel it.
             if (comptime @hasDecl(App, "answerLentApproval")) {
@@ -612,4 +618,88 @@ test "submitExternalDecision withdraws answered approval before waking worker" {
     try std.testing.expectEqual(Event.withdraw, log.items[0]);
     try std.testing.expectEqual(Event.submit, log.items[1]);
     try std.testing.expectEqual(@as(?u64, 42), app.withdrawn_request_id);
+}
+
+test "a yes within 300 ms of an answer never goes to another agent's question (32 seeds)" {
+    const Worker = struct {
+        answers: usize = 0,
+        pub fn submitPermissionResponse(self: *@This(), _: u64, response: permission_request.OwnedPermissionResponse) enum { accepted, stale, no_pending } {
+            var owned = response;
+            owned.deinit();
+            self.answers += 1;
+            return .accepted;
+        }
+    };
+    const Agent = struct {
+        approval_prompt: approval_prompt.ApprovalPrompt = .{},
+        worker: Worker = .{},
+        screen_id: u64 = 0,
+    };
+    // One screen; `asker` owns the question it shows.
+    const ScreenApp = struct {
+        alloc: std.mem.Allocator,
+        main_agent: Agent = .{},
+        child: Agent = .{ .screen_id = 1 },
+        asker: ?*Agent = null,
+        last_answer: struct { asker: ?u64 = null, ms: i64 = 0 } = .{},
+        approval_screen: interaction_state.ApprovalScreenState = .{},
+        input_runtime: struct {
+            input_limit_rejection: input_limit_rejection.State = .{},
+        } = .{},
+        shell: struct {
+            render_requests: render_request.RenderRequestState = .{},
+        } = .{},
+
+        pub fn approvalWorker(self: *@This(), agent: anytype) *Worker {
+            return if (self.asker) |asker| &asker.worker else &agent.worker;
+        }
+    };
+    const Approvals = ApprovalRuntime(ScreenApp);
+    const alloc = std.testing.allocator;
+    var app: ScreenApp = .{ .alloc = alloc };
+    defer app.main_agent.approval_prompt.deinit(alloc);
+    const askers = [_]*Agent{ &app.main_agent, &app.child };
+    // The digits count from 0: 1, 2, and below 3, which is No.
+    const yes = [_]approval_decision.Action{ .submit, .{ .number = 0 }, .{ .number = 1 } };
+    for (0..32) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        for (0..100) |_| {
+            const asker = askers[random.uintLessThan(usize, askers.len)];
+            // Number 2 is an agent that closed, whose memory the asker may
+            // have now.
+            const last = random.uintLessThan(u64, 3);
+            const key = yes[random.uintLessThan(usize, yes.len)];
+            const ago: i64 = switch (random.uintLessThan(u8, 4)) {
+                0 => 300,
+                1 => 301,
+                else => random.intRangeAtMost(i64, 0, 600),
+            };
+            // Every agent's first request is number 1.
+            _ = try app.main_agent.approval_prompt.syncRequest(alloc, .{ .id = 1, .label = "shell ls" });
+            app.main_agent.approval_prompt.last_digit_request_id = 0;
+            app.asker = asker;
+            const set_ms = io_mod.awakeMilliTimestamp();
+            app.last_answer = .{ .asker = last, .ms = set_ms - ago };
+            const before = app.last_answer;
+            _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, key, 1024);
+            const latest = ago + io_mod.awakeMilliTimestamp() - set_ms;
+            // No frame showed this one, so even a yes that counts is not taken
+            // here; only the one that waits leaves no trace of a frame asked for.
+            const waited = !app.shell.render_requests.hasReason(.modal);
+            // A clock that passed the edge during the key proves nothing.
+            if ((ago <= 300) == (latest <= 300)) try std.testing.expectEqual(asker.screen_id != last and ago <= 300, waited);
+            try std.testing.expectEqual(@as(u8, 0), app.main_agent.approval_prompt.decision.choice_index);
+            try std.testing.expectEqual(before, app.last_answer);
+            try std.testing.expectEqual(@as(usize, 0), asker.worker.answers);
+            app.shell.render_requests = .{};
+            // A no is never held back, and starts the time for the next question.
+            _ = try Approvals.handlePermissionActionBounded(&app, &app.main_agent, .{ .number = 2 }, 1024);
+            try std.testing.expectEqual(@as(usize, 1), asker.worker.answers);
+            try std.testing.expectEqual(@as(?u64, asker.screen_id), app.last_answer.asker);
+            asker.worker.answers = 0;
+            app.shell.render_requests = .{};
+        }
+    }
 }

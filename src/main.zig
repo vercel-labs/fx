@@ -839,6 +839,9 @@ const App = struct {
     /// The Enter that answers a card is followed by one more, which must not
     /// submit the draft the card hid. Owned by `app_input_runtime.zig`.
     wait_card_enter_guard: gesture_state.EnterGuard = .{},
+    /// The last permission answer by key on this screen, and the `screen_id`
+    /// of the agent it went to. Owned by `input_approval_runtime.zig`.
+    last_answer: struct { asker: ?u64 = null, ms: i64 = 0 } = .{},
     /// Stamp of the lent `question_prompt` committed on the last frame, or 0.
     /// Blocks `.submit` / `.select_ordinal` until a frame shows the prompt.
     question_committed_stamp: u64 = 0,
@@ -5487,9 +5490,12 @@ const App = struct {
         InputAppRuntime.syncDecisionPasteEvents(self);
     }
 
-    /// Gives a subagent's question lent to main's prompt back to it, before
-    /// main's own question or session change takes the prompt.
+    /// Gives a subagent's question or approval lent to main's screen back to
+    /// it, before main's own question or session change takes the screen. A
+    /// lent approval would hide main's question while that took the keys.
+    /// Another instance's screen keeps the approval it shows.
     pub fn returnLentQuestion(self: *App) void {
+        if (self.lentApproval() != null) _ = AgentsAppRuntime.returnApproval(self);
         _ = AgentsAppRuntime.returnQuestion(self);
     }
 
@@ -25964,6 +25970,54 @@ test "a subagent's fx mcp call approval lent to main's screen in a run main star
     App.AgentsAppRuntime.reportSubagentStatus(&app);
     try std.testing.expectEqual(true, writer.status_slot);
     try std.testing.expectEqual(blocked.last_hash, writer.status_record.last_hash);
+}
+
+test "a lent approval goes back before main's own question takes the screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const writer = try addTestChildAgent(&app, "writer-id");
+    writer.name = try alloc.dupe(u8, "writer");
+    defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+    _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+
+    app.returnLentQuestion();
+    try std.testing.expect(app.approval_lender == null);
+    try std.testing.expect(!app.main_agent.approval_prompt.isActive());
+    // Main's own approval may come next, so the time starts here too.
+    try std.testing.expectEqual(@as(?u64, writer.agent.screen_id), app.last_answer.asker);
+    try std.testing.expect(writer.agent.approval_prompt.isActive());
+    // While main's question is open, the approval stays with the subagent.
+    const options = [_]types.QuestionOption{.{ .label = "Green", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Which color?", .options = &options }};
+    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == null);
+    app.main_agent.question_prompt.discard(alloc, "test");
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == writer);
+
+    // A question of another instance, off screen, leaves main's screen alone.
+    const second = try addTestChildAgent(&app, "");
+    second.agent.role = .instance;
+    const InSecond = struct {
+        fn run(_: void, a: *App, _: *agents.Agent) anyerror!void {
+            a.returnLentQuestion();
+        }
+    };
+    try App.AgentsAppRuntime.visit(&app, second, {}, InSecond.run);
+    try std.testing.expect(app.approval_lender == writer);
+    try std.testing.expect(app.main_agent.approval_prompt.isActive());
 }
 
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
