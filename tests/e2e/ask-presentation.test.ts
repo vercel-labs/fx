@@ -7435,3 +7435,77 @@ test("single_url_rule: outside seeded fuzz checks random path escapes, parens, a
   expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_u");
   expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
 }, TIMEOUT * 3);
+
+test("single_url_rule: ask --json preserves lockfile integrity hashes across escaped whitespace while masking same-line credentials", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "url-json-newline-trace.log");
+  const lockfile = [
+    "foo@^1.0.0:",
+    '  version "1.0.0"',
+    "  integrity sha512-AAAA//BBBB==",
+    "",
+    '"@scope/pkg@^2.0.0":',
+    '  version "2.0.0"',
+    "",
+    "bar@^1.0.0:",
+    '  integrity "sha512-CCCC//DDDD=="',
+    "",
+    '"@scope/pkg2@^3.0.0":',
+    '  version "3.0.0"',
+    "",
+    "baz@^1.0.0:",
+    '  integrity sha512-EEEE//FFFF==\r',
+    '"@scope/pkg3@^4.0.0":',
+    '  version "4.0.0"',
+    "",
+    "qux@^1.0.0:",
+    '  integrity sha512-GGGG//HHHH==\t"@scope/pkg4@^5.0.0":',
+    '  version "5.0.0"',
+    "",
+    "same-line //u:tok_test_SAME@host/p",
+    "",
+  ].join("\n");
+  writeFileSync(join(workspace, "yarn.lock"), lockfile);
+  const srv = startFakeGateway([
+    fakeShellRun("c_cat", "cat yarn.lock"),
+    fakeGatewayToolCall("c_read", "read_file", { path: "yarn.lock" }),
+    fakeGatewayFinalText("done\n"),
+  ]);
+  gateways.push(srv);
+  const env = { ...gatewayEnv(home, srv), FX_PERMISSION_MODE: "yolo", FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  const res = await runFx(["ask", "--json", "--no-save", "--no-color", "inspect yarn.lock"], {
+    cwd: workspace,
+    env,
+    timeoutMs: TIMEOUT,
+  });
+  expect(res.code, `stderr=${res.stderr}; trace=${tracePath}`).toBe(0);
+  const parsed = JSON.parse(res.stdout) as {
+    tool_calls?: Array<{ call_id?: string; result?: { text?: string } }>;
+  };
+  const catText = parsed.tool_calls?.find((c) => c.call_id === "c_cat")?.result?.text ?? "";
+  const readText = parsed.tool_calls?.find((c) => c.call_id === "c_read")?.result?.text ?? "";
+  const mustKeep = [
+    "sha512-AAAA//BBBB==",
+    "@scope/pkg@^2.0.0",
+    "sha512-CCCC//DDDD==",
+    "@scope/pkg2@^3.0.0",
+    "sha512-EEEE//FFFF==",
+    "@scope/pkg3@^4.0.0",
+    "sha512-GGGG//HHHH==",
+    "@scope/pkg4@^5.0.0",
+  ];
+  for (const label of [
+    ["shell", catText],
+    ["read_file", readText],
+  ] as const) {
+    for (const needle of mustKeep) {
+      expect(label[1], `${label[0]} dropped ${needle}\n${label[1]}\ntrace: ${tracePath}`).toContain(needle);
+    }
+    expect(label[1], `${label[0]} leaked same-line credential; trace: ${tracePath}`).not.toContain("tok_test_SAME");
+    expect(label[1], `${label[0]} missing redaction marker; trace: ${tracePath}`).toContain("[redacted]");
+  }
+  expect(res.stdout + res.stderr, `trace: ${tracePath}`).not.toContain("tok_test_SAME");
+  expect(readFileSync(tracePath, "utf8"), `trace: ${tracePath}`).not.toContain("tok_test_SAME");
+}, TIMEOUT * 2);
