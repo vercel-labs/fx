@@ -355,7 +355,7 @@ async function answer(host: Host, name: string, step: number, key: string) {
       return;
     }
     if (Date.now() > deadline) throw new Error(`${key} did not answer ${name}'s question ${step}:\n${await session.capturePane()}`);
-    if (!open || Date.now() - pressed < 2_500) continue;
+    if (!open || Date.now() - pressed < 600) continue;
     await session.sendKeys(key);
     pressed = Date.now();
   }
