@@ -267,7 +267,7 @@ async function withAskingSubagents(
   try {
     session = await TmuxSession.create({
       cmd: shellQuote(FX_BIN), cwd: ws, stderrPath, width: 110, height: 40,
-      env: { ...fxEnv(home, fxHome, gw, proxy.url, tracePath, mode), FX_TRACE_SCOPES: "host,input,permission" },
+      env: { ...fxEnv(home, fxHome, gw, proxy.url, tracePath, mode), FX_TRACE_SCOPES: "host,input,permission,frame_schedule" },
     });
     await session.waitForComposer(20_000);
     if (launched) {
@@ -416,14 +416,20 @@ async function showAgent(session: TmuxSession, name: string) {
 
 const KEY_BYTES: Record<string, string> = { "1": "31", "2": "32", "3": "33", Enter: "0d", Escape: "1b" };
 
+/// The trace has the wall clock's times, and fx counts on a steady one.
+const wallDrift = () => Date.now() - performance.now();
+const REST_MS = 300;
+
 type Keys = { first: string; second: string; gap: number; sameAgent?: boolean };
 
 /// Answers one question with `first`, and presses `second` about `gap` ms
 /// later, once the next question is on screen. Says what the second key did and
 /// then answers what is left, so a question that stayed open still takes a yes.
 /// fx counts the 300 ms from key to key as it reads them, and a busy machine
-/// can read one late. So the time comes from fx's trace: a run whose second key
-/// counted only after that time, or whose first did not count, is done again.
+/// can read one late, so the times come from fx's trace. "left open" needs fx's
+/// own word that it dropped the key for this rule. A key that counted within the
+/// 300 ms is "answered" at once. Only a run that says neither is done again: the
+/// first key did not count, fx read the second one later, or the clock jumped.
 async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promise<"answered" | "left open"> {
   const write: Step = { tool: "write", key: "1", done: true };
   const isNo = (key: string) => key === "3" || key === "Escape";
@@ -444,6 +450,7 @@ async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promi
       work[top]![0] = isNo(first) ? no : write;
       work[other]![step] = isNo(second) ? no : write;
       // The helper sends at once and then rests, which these keys must not.
+      const drift = wallDrift();
       const began = performance.now();
       const pressed = [session.sendHexBytes([KEY_BYTES[first]!])];
       // fx drops a yes while it still draws the question; such a run tells
@@ -455,9 +462,13 @@ async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promi
       await Promise.all(pressed);
       await Bun.sleep(700);
       const answered = (results[other] ?? []).length > step + 1 || askingName(await session.capturePane()) !== other;
-      const [from, to] = tracedAt(/event=approval_answered|cancel approval operation/);
-      if (!answered) did = "left open";
-      else if (to! - from! < 280) did = "answered";
+      const [from, to] = tracedAt(/approval response submitted|cancel approval operation/);
+      const reason = sameAgent ? "trailing_enter_after_digit" : "another_agent_just_answered";
+      const dropped = tracedAt(new RegExp(`approval_answer_blocked .*reason=${reason}`)).length > 0;
+      if (Math.abs(wallDrift() - drift) < 3) {
+        if (!answered && dropped) did = "left open";
+        else if (answered && to! - from! <= REST_MS) did = "answered";
+      }
       if (!answered) {
         expect(existsSync(file)).toBe(false);
         work[other]![step] = write;
@@ -469,7 +480,7 @@ async function quickKeys({ first, second, gap, sameAgent = false }: Keys): Promi
     });
     if (did) return did;
   }
-  throw new Error("in no run did fx read the two keys within 280 ms");
+  throw new Error("in no run did fx read the two keys within the time");
 }
 
 describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unanswered parent approval (24 fixed seeds)", () => {
@@ -950,7 +961,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
 
   test("main's own permission question that takes a subagent's place waits a moment for a yes, too", async () => {
     const write: Step = { tool: "write", key: "1", done: true };
-    // Whether fx read the early key in time, on its own clock (`quickKeys`).
+    // Whether the run says something about the early key (see `quickKeys`).
     const run = async () => {
       const other = deferred();
       let inTime = false;
@@ -962,12 +973,19 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
           onDone("beta", (body) => body.includes('"main_writes"') ? null : toolCall("main_writes", "write_file", { path: "main.txt", content: "main\n" }));
           other.resolve();
           await session.waitForPane((pane) => pane.includes("main.txt") && pane.includes("Apply this change") && askingName(pane) === null, 15_000);
-          // Nobody answered alpha's question, so no key started the time.
+          // Nobody answered alpha's question, so no key started the time. It
+          // started before the first frame with main's question.
+          const drift = wallDrift();
           await session.sendHexBytes([KEY_BYTES["1"]!]);
           await Bun.sleep(500);
           const asked = tracedAt(/event=permission_requested .*call_id=main_writes/)[0]!;
+          const shown = tracedAt(/attempt_end outcome=committed reasons=\S*modal/).find((at) => at >= asked)!;
           const yes = tracedAt(/approval response submitted/)[0];
-          inTime = yes === undefined || yes - asked < 280;
+          const dropped = tracedAt(/approval_answer_blocked .*reason=another_agent_just_answered/).length > 0;
+          if (Math.abs(wallDrift() - drift) < 3) {
+            if (yes !== undefined && yes - shown <= REST_MS) throw new Error(`main's question took a yes ${yes - shown} ms after it showed`);
+            inTime = yes === undefined && dropped;
+          }
           if (inTime) expect(existsSync(file)).toBe(false);
           if (yes === undefined) await session.sendKeys("1");
           await session.waitForPane(() => existsSync(file), 15_000);
@@ -980,7 +998,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       return inTime;
     };
     for (let attempt = 0; attempt < 12; attempt += 1) if (await run()) return;
-    throw new Error("in no run did fx read the early key within 280 ms");
+    throw new Error("in no run did fx read the early key within the time");
   }, TIMEOUT_MS);
 
   for (const first of ["3", "1", "Enter", "Escape"]) {
