@@ -182,15 +182,16 @@ type Host = {
   onDone: (name: string, act: (body: string) => Response | null) => void;
 };
 
-/// Main starts subagents in `ask` mode and ends its turn without an answer, so
-/// each of their questions is lent to main's screen.
+/// The person types each subagent's task on its own screen, so its questions
+/// come to main's screen. Main starts the ones in `byMain` itself and never
+/// answers them, so theirs stay on their own screen. All ask in `ask` mode.
 async function withAskingSubagents(
   work: Record<string, Step[]>,
   run: (host: Host) => Promise<void>,
   // `hold` holds a subagent's model before a step, and `review` every safety
   // review. With `launched`, the subagents belong to a second instance.
   // `otherAsks` holds a question of a second instance that stays off screen.
-  { hold = {}, review, mode = "ask", launched = false, otherAsks }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean; otherAsks?: Promise<void> } = {},
+  { hold = {}, review, mode = "ask", launched = false, otherAsks, byMain = [] }: { byMain?: string[]; hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean; otherAsks?: Promise<void> } = {},
 ) {
   const proxy = await startWatchProxy();
   const home = createIsolatedTestHome();
@@ -214,11 +215,22 @@ async function withAskingSubagents(
   const acts: Record<string, (body: string) => Response | null> = {};
   let stopped = false;
   let secondAsked = false;
+  const typed = names.filter((name) => !byMain.includes(name));
+  const ready = new Set<string>(), begun = new Set<string>();
+  const back = deferred();
   const gw = startDynamicFakeGateway(async (body) => {
     const child = subagentName(body);
     if (child) {
       const seen = toolResults(body);
       results[child] = seen;
+      if (typed.includes(child)) {
+        if (!body.includes(`TYPED_${child}`)) {
+          ready.add(child);
+          return sseText(`${child}_ready`, "READY");
+        }
+        begun.add(child);
+        await back.promise;
+      }
       const steps = work[child]!;
       // An edit needs a read of its file first, which asks nothing.
       if (seen.length === 0) return toolCall(`${child}_read`, "read_file", { path: `${child}-edit.txt` });
@@ -284,6 +296,17 @@ async function withAskingSubagents(
       await session.waitForComposer(15_000);
     }
     await session.sendText("START_LENT");
+    if (typed.length > 0) {
+      await session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT") && typed.every((name) => ready.has(name)), 25_000);
+      for (const name of typed) {
+        await showAgent(session, name);
+        await session.waitForComposer(15_000);
+        await session.sendText(`TYPED_${name}`);
+        await session.waitForPane(() => begun.has(name), 15_000);
+      }
+      await showAgent(session, launched ? "fx 2" : otherAsks ? "fx 1" : "main");
+      back.resolve();
+    }
     await run({
       session, ws, results, next, statuses,
       reviews: () => gw.classifierRequests.length,
@@ -309,6 +332,7 @@ async function withAskingSubagents(
   } finally {
     if (session) await session.kill().catch(() => {});
     stopped = true;
+    back.resolve();
     gw.stop();
     proxy.close();
     rmSync(ws, { recursive: true, force: true });
@@ -321,6 +345,15 @@ function toolCall(id: string, toolName: string, input: object): Response {
     { type: "tool-call", toolCallId: id, toolName, input },
     { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
   ]);
+}
+
+/// Waits until main's line, not its screen, says that `name` asks, and goes to
+/// `name`'s own screen with the key the line names.
+async function goToAsking({ session }: Pick<Host, "session">, name: string) {
+  const pane = await session.waitForPane((value) => new RegExp(`${name} needs approval · .*↓`).test(stripAnsi(value)), 25_000);
+  expect(askingName(pane)).toBe(null);
+  await showAgent(session, name, "Down");
+  await session.waitForPane((value) => askingName(value) === name, 10_000);
 }
 
 const askingName = (pane: string) => /Subagent (\w+) needs permission/.exec(stripAnsi(pane))?.[1] ?? null;
@@ -402,8 +435,8 @@ function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean
 }
 
 /// Opens the agent list and shows `name`.
-async function showAgent(session: TmuxSession, name: string) {
-  await session.sendKeys("C-x");
+async function showAgent(session: TmuxSession, name: string, key = "C-x") {
+  await session.sendKeys(key);
   await session.waitForText("enter switch", 10_000);
   await session.waitForPane((pane) => agentRows(pane).some((row) => row.name === name), 20_000);
   const rows = agentRows(await session.capturePaneEscapes());
@@ -645,7 +678,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     }
   }, TIMEOUT_MS);
 
-  test("unanswered parentRoutedApproval lends approval prompt to main once main finishes without answering", async () => {
+  test("a permission question main leaves unanswered stays on the subagent's screen, and main's line names it", async () => {
     const proxy = await startWatchProxy();
     const home = createIsolatedTestHome();
     const fxHome = join(home, ".fx");
@@ -705,6 +738,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       await session.waitForComposer(20_000);
       await session.sendText("START_UNANSWERED_PERM");
       await session.waitForPane((p) => stripAnsi(p).includes("MAIN_IGNORED_PERM"), 25_000);
+      await goToAsking({ session }, "permw");
       const pane = await session.waitForPane((p) => {
         const plain = stripAnsi(p);
         return plain.includes("perm-ran.txt") && /Allow once|Run this command|Yes/i.test(plain);
@@ -741,12 +775,11 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
   test("a subagent asks again after each answer given on its own screen", async () => {
     await withAskingSubagents({ asker: EVERY_ANSWER }, async (host) => {
       const { session, ws } = host;
-      await session.waitForPane((pane) => askingName(pane) === "asker", 25_000);
-      await showAgent(session, "asker");
+      await goToAsking(host, "asker");
       for (const [n, step] of EVERY_ANSWER.entries()) await answer(host, "asker", n, step.key);
       await session.waitForPane((pane) => stripAnsi(pane).includes("ASKER_DONE"), 25_000);
       expectWorkDone(ws, "asker", EVERY_ANSWER);
-    });
+    }, { byMain: ["asker"] });
   }, TIMEOUT_MS);
 
   test("two subagents that ask at once each get their own answers on main's screen", async () => {
@@ -792,7 +825,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       await session.waitForPane((pane) => closed && !askingName(pane) && stripAnsi(pane).includes("MAIN_LEAVES_IT"), 25_000);
       expect(existsSync(join(ws, "alpha-1.txt"))).toBe(false);
       expect(existsSync(join(ws, "beta-1.txt"))).toBe(true);
-    }, { hold: { beta0: other.promise } });
+    }, { hold: { beta0: other.promise }, byMain: ["beta"] });
   }, TIMEOUT_MS);
 
   test("a second instance's subagent asks again after an answer on that instance's screen", async () => {
@@ -811,6 +844,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       await withAskingSubagents({ alpha: [write, write], beta: [] }, async (host) => {
         const { session, ws, results, onDone } = host;
         try {
+          await goToAsking(host, "alpha");
           await answer(host, "alpha", 0, "1");
           await nextQuestion(host, { alpha: 1 });
           let told = "";
@@ -828,7 +862,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         } finally {
           other.resolve();
         }
-      }, { hold: { beta0: other.promise }, mode: "auto", launched });
+      }, { hold: { beta0: other.promise }, mode: "auto", launched, byMain: ["alpha", "beta"] });
     }, TIMEOUT_MS);
   }
 
@@ -840,6 +874,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       await withAskingSubagents({ alpha: steps, beta: [] }, async (host) => {
         const { session, ws, reviews, asked, onDone } = host;
         try {
+          await goToAsking(host, "alpha");
           await nextQuestion(host, { alpha: 0 });
           // Beta's report starts the turn in which main approves alpha's
           // question; main's safety review of it hangs.
@@ -865,13 +900,14 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
           other.resolve();
           review.resolve();
         }
-      }, { hold: { beta0: other.promise }, review: review.promise, mode: "auto" });
+      }, { hold: { beta0: other.promise }, review: review.promise, mode: "auto", byMain: ["alpha", "beta"] });
     }, TIMEOUT_MS);
   }
 
   // One fx for each seed: one or two subagents, and for each a random order of
-  // tools and answers. "2" allows the rest of its kind, so it comes last.
-  test("random orders of questions and answers on main's screen never end a question by themselves (20 seeds)", async () => {
+  // tools and answers. "2" allows the rest of its kind, so it comes last. Two
+  // ask on main's screen. One that main started asks on its own.
+  test("random orders of questions and answers never end a question by themselves (20 seeds)", async () => {
     const run = async (seed: number) => {
       const random = mulberry32(seed);
       const pick = <T>(from: readonly T[]) => from[Math.floor(random() * from.length)]!;
@@ -884,8 +920,10 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         if (random() < 0.4) work[name]!.push({ tool: pick(["write", "shell"] as const), key: "2", done: true });
       }
       try {
+        const byMain = work.beta ? [] : ["alpha"];
         await withAskingSubagents(work, async (host) => {
           const { ws } = host;
+          if (byMain.length > 0) await goToAsking(host, "alpha");
           const at: Record<string, number> = Object.fromEntries(Object.keys(work).map((name) => [name, 0]));
           for (let left = Object.values(work).flat().length; left > 0; left -= 1) {
             const name = await nextQuestion(host, at);
@@ -896,7 +934,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
             if (allowsRest) return;
           }
           for (const [name, steps] of Object.entries(work)) expectWorkDone(ws, name, steps);
-        });
+        }, { byMain });
       } catch (error) {
         throw new Error(`seed ${seed.toString(16)} ${JSON.stringify(work)}: ${error}`);
       }
@@ -932,7 +970,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       } finally {
         other.resolve();
       }
-    }, { hold: { beta0: other.promise } });
+    }, { hold: { beta0: other.promise }, byMain: ["beta"] });
   }, TIMEOUT_MS);
 
   test("a second instance's question off screen leaves a subagent's question where it is", async () => {
@@ -994,7 +1032,7 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
         } finally {
           other.resolve();
         }
-      }, { hold: { beta0: other.promise } });
+      }, { hold: { beta0: other.promise }, byMain: ["beta"] });
       return inTime;
     };
     for (let attempt = 0; attempt < 12; attempt += 1) if (await run()) return;
@@ -1031,6 +1069,47 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       expect(await quickKeys(keys), `seed ${seed.toString(16)} ${JSON.stringify(keys)}`).toBe(waits ? "left open" : "answered");
     };
     const seeds = Array.from({ length: 20 }, (_, n) => 0x0300_0001 + n);
+    for (let n = 0; n < seeds.length; n += 4) await Promise.all(seeds.slice(n, n + 4).map(run));
+  }, TIMEOUT_MS);
+
+  // One fx for each seed: main leaves the question unanswered while the person
+  // has a draft, which then ends, and a message follows at a random speed.
+  test("random messages typed around a question main left unanswered never answer it (20 seeds)", async () => {
+    const run = async (seed: number) => {
+      const random = mulberry32(seed);
+      const pick = <T>(from: readonly T[]) => from[Math.floor(random() * from.length)]!;
+      const draft = pick(["", "ab", "typo"]);
+      const end = draft ? pick([["15"], ["17"], ["03"], ["0d"], Array.from(draft, () => "7f")]) : [];
+      const text = Array.from({ length: Math.floor(random() * 10) }, () => pick(Array.from("abx12 "))).join("");
+      const keys = [...Buffer.from(text)].map((byte) => byte.toString(16)).concat(pick(["0d", "31", "32"]));
+      const rests = [Math.floor(random() * 1_500), ...keys.map(() => Math.floor(random() * 200))];
+      const gate = deferred();
+      const about = `seed ${seed.toString(16)} ${JSON.stringify({ draft, end, text, keys, rests })}`;
+      await withAskingSubagents({ alpha: [{ tool: "write", key: "1", done: true }] }, async (host) => {
+        const { session, ws, asked } = host;
+        try {
+          await session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT"), 15_000);
+          await session.waitForComposer(15_000);
+          if (draft) await session.sendLiteral(draft);
+          gate.resolve();
+          await session.waitForPane(() => asked() > 0, 15_000);
+          if (end.length > 0) await session.sendHexBytes(end);
+          for (const [n, rest] of rests.entries()) {
+            await Bun.sleep(rest);
+            if (keys[n]) await session.sendHexBytes([keys[n]!]);
+          }
+          await Bun.sleep(300);
+          expect(existsSync(join(ws, "alpha-0.txt")), about).toBe(false);
+          await session.sendHexBytes(["15"]);
+          await goToAsking(host, "alpha");
+          await answer(host, "alpha", 0, "1");
+          expectWorkDone(ws, "alpha", [{ tool: "write", key: "1", done: true }]);
+        } finally {
+          gate.resolve();
+        }
+      }, { byMain: ["alpha"], hold: { alpha0: gate.promise } });
+    };
+    const seeds = Array.from({ length: 20 }, (_, n) => 0x2000_0001 + n);
     for (let n = 0; n < seeds.length; n += 4) await Promise.all(seeds.slice(n, n + 4).map(run));
   }, TIMEOUT_MS);
 });
