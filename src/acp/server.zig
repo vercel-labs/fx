@@ -1261,6 +1261,13 @@ noinline fn makeCredentialForRoute(
     )) orelse error.ProviderCredentialUnavailable;
 }
 
+fn diagnosticCauseName(cause: config_runtime.ConfigDiagnosticCause) []const u8 {
+    return switch (cause) {
+        .invalid_credential_source_override => if (comptime experiment_build.native) "invalid_credential_source_override" else unreachable,
+        inline else => |c| @tagName(c),
+    };
+}
+
 test "a second initialize keeps the sandbox policy the first one loaded" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: ServerState = undefined;
@@ -1289,6 +1296,24 @@ test "ACP credential preparation preserves the existing borrowed credential" {
     try std.testing.expectEqualStrings("active-token", borrowed);
     try std.testing.expect(state.api_key.ptr == borrowed.ptr);
     try std.testing.expectEqual(types.CredentialSource.configured, state.credential_source.?);
+}
+
+test "credential_source_env acp credential_override beats env" {
+    var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(std.testing.allocator);
+    defer home.deinit();
+    try home.store("tok_login", "team_1", @import("../core/auth/stored_login_testing.zig").far_future_ms);
+    try home.map.put("FX_CREDENTIAL_SOURCE", "fx_login");
+    var state: ServerState = undefined;
+    state.cfg.secret_store = @import("../core/hosts/host.zig").unavailable_secret_store;
+    state.cfg.credential_override = null;
+    state.gateway_source_preference = config_runtime.resolveCredentialSource(.ai_gateway_api_key);
+    var base = try makeCredentialForRoute(&state, std.testing.allocator, @import("../core/auth/oauth_transport.zig").unavailable_provider, .gateway, null);
+    defer base.deinit(std.testing.allocator);
+    state.cfg.credential_override = "host-override-token";
+    var cred = try makeCredentialForRoute(&state, std.testing.allocator, @import("../core/auth/oauth_transport.zig").unavailable_provider, .gateway, null);
+    defer cred.deinit(std.testing.allocator);
+    try std.testing.expect(state.gateway_source_preference == .fx_login and base.source == .fx_login and std.mem.eql(u8, "tok_login", base.token) and cred.source == .ai_gateway_api_key and std.mem.eql(u8, "host-override-token", cred.token));
 }
 
 test "ACP provider routes are host-managed only when configured and never leak into Gateway" {
@@ -5152,12 +5177,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
                 @tagName(diagnostic.layer),
-                @tagName(diagnostic.cause),
+                diagnosticCauseName(diagnostic.cause),
             });
         } else {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s}", .{
                 @tagName(diagnostic.layer),
-                @tagName(diagnostic.cause),
+                diagnosticCauseName(diagnostic.cause),
             });
         }
     }

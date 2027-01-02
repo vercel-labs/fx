@@ -614,10 +614,8 @@ pub fn Runtime(comptime App: type) type {
             if ((provider == .gateway or provider == .google) and !host_target.is_wasm) {
                 var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
                 defer settings.deinit(app.alloc);
-                preferred = if (model_provider.authorizesCredential(provider, settings.credential_source))
-                    settings.credential_source
-                else
-                    null;
+                const resolved = config_runtime.resolveCredentialSource(settings.credential_source);
+                preferred = if (model_provider.authorizesCredential(provider, resolved)) resolved else null;
             }
             return app.auth.selectForProvider(app.alloc, provider, preferred);
         }
@@ -2224,10 +2222,10 @@ pub fn Runtime(comptime App: type) type {
                     source
                 else if (target == .google and intent == .post_oauth)
                     .google_subscription
-                else if ((target == .gateway or target == .google) and model_provider.authorizesCredential(target, settings.credential_source))
-                    settings.credential_source
-                else
-                    null,
+                else if (target == .gateway or target == .google) blk: {
+                    const resolved = config_runtime.resolveCredentialSource(settings.credential_source);
+                    break :blk if (model_provider.authorizesCredential(target, resolved)) resolved else null;
+                } else null,
                 .primary_model = if (intent == .post_oauth and provider_runtime.providerOf(app, agent).eql(target)) provider_runtime.modelOf(app, agent) else null,
                 .preferred_model = if (intent == .post_oauth) settings.models.get(target) else config_runtime.modelEnvOverride() orelse settings.models.get(target),
             });

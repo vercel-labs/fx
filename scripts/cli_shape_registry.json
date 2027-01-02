@@ -32,6 +32,11 @@
       "job": "diagnostics",
       "stability": "internal"
     },
+    "FX_CREDENTIAL_SOURCE": {
+      "job": "setting-override",
+      "stability": "experimental",
+      "reader": "src/core/config/config_runtime.zig"
+    },
     "FX_DEBUG_RECORD": {
       "job": "diagnostics",
       "stability": "stable"

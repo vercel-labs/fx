@@ -185,6 +185,7 @@ fn postCommitResolutionError(
             .invalid_permission_mode_override,
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
+            .invalid_credential_source_override,
             => return error.InvalidSettingsFormat,
             .retired_skill_match_fuzzy,
             .invalid_context_limits,
@@ -327,7 +328,7 @@ pub fn Commands(comptime App: type) type {
                 if (config_runtime.loadMergedSettings(app.alloc, app.workspace_root)) |loaded| {
                     var settings = loaded;
                     defer settings.deinit(app.alloc);
-                    preferred = settings.credential_source;
+                    preferred = config_runtime.resolveCredentialSource(settings.credential_source);
                 } else |err| {
                     settings_error = @errorName(err);
                 }

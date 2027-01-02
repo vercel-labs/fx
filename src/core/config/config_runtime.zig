@@ -367,6 +367,7 @@ pub const ConfigDiagnosticCause = enum {
     unsupported_proxy,
     refused_gateway_base_url,
     removed_review_model,
+    invalid_credential_source_override,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -413,6 +414,7 @@ pub const ConfigDiagnostic = struct {
             .invalid_permission_mode_override,
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
+            .invalid_credential_source_override,
             => false,
         };
     }
@@ -447,6 +449,7 @@ pub const ConfigDiagnostic = struct {
     /// something else, such as a settings file.
     pub fn refusedEnvOverride(self: ConfigDiagnostic) ?types.RefusedEnvOverride {
         inline for (comptime std.enums.values(types.RefusedEnvOverride)) |override| {
+            if (comptime !experiment_build.native and override == .credential_source) continue;
             if (self.cause == comptime refusedCause(override)) return override;
         }
         return null;
@@ -463,7 +466,7 @@ pub const ConfigDiagnostic = struct {
 /// The diagnostic cause that records a refused `FX_*` override.
 fn refusedCause(override: types.RefusedEnvOverride) ConfigDiagnosticCause {
     return switch (override) {
-        inline else => |known| @field(ConfigDiagnosticCause, "invalid_" ++ @tagName(known) ++ "_override"),
+        inline else => |known| if (comptime !experiment_build.native and known == .credential_source) unreachable else @field(ConfigDiagnosticCause, "invalid_" ++ @tagName(known) ++ "_override"),
     };
 }
 
@@ -545,6 +548,7 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
         .invalid_max_agent_steps_override,
         .invalid_auto_compact_percent_override,
         => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
+        .invalid_credential_source_override => if (comptime experiment_build.native) try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()) else unreachable,
     }
     if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
@@ -1238,6 +1242,14 @@ pub fn loadMergedSettingsDetailedFor(
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
     }
+    if (comptime experiment_build.native) switch (credentialSourceEnvOverride()) {
+        .source => |source| debug_trace.eventf("config", "credential_source_override", .{}, "v=1 outcome=applied source={t}", .{source}),
+        .invalid => {
+            debug_trace.eventf("config", "credential_source_override", .{}, "v=1 outcome=refused", .{});
+            refused.insert(.credential_source);
+        },
+        .unset => {},
+    };
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {
         try diagnostics.append(alloc, .{ .layer = .user, .cause = refusedCause(override) });
@@ -1946,6 +1958,28 @@ pub fn resolvePermissionMode(configured: ?types.PermissionMode) types.Permission
         .mode => |mode| mode,
         .unset, .invalid => configured orelse default_permission_mode,
     };
+}
+
+pub const CredentialSourceEnv = union(enum) { unset, source: types.CredentialSource, invalid };
+pub fn parseCredentialSourceOverride(raw: ?[]const u8) CredentialSourceEnv {
+    const trimmed = io_mod.overrideText(raw orelse return .unset) orelse return .unset;
+    return if (types.parseCredentialSource(trimmed)) |source| .{ .source = source } else .invalid;
+}
+pub fn credentialSourceEnvOverrideFor(comptime enabled: bool) CredentialSourceEnv {
+    if (comptime !enabled) return .unset;
+    return parseCredentialSourceOverride(envOverrideText("FX_CREDENTIAL_SOURCE"));
+}
+pub fn credentialSourceEnvOverride() CredentialSourceEnv {
+    return credentialSourceEnvOverrideFor(experiment_build.native);
+}
+pub fn resolveCredentialSourceFor(comptime enabled: bool, configured: ?types.CredentialSource) ?types.CredentialSource {
+    return switch (credentialSourceEnvOverrideFor(enabled)) {
+        .source => |source| source,
+        .unset, .invalid => configured,
+    };
+}
+pub fn resolveCredentialSource(configured: ?types.CredentialSource) ?types.CredentialSource {
+    return resolveCredentialSourceFor(experiment_build.native, configured);
 }
 
 fn parsePermissionAction(raw: []const u8) ?types.PermissionAction {

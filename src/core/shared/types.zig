@@ -5,6 +5,7 @@ const durable_model = @import("durable_model.zig");
 const provider_order = @import("provider_order.zig");
 const agent_steps = @import("../config/agent_steps.zig");
 const auto_compact_percent = @import("../config/auto_compact_percent.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
@@ -152,6 +153,8 @@ pub const CredentialSource = enum {
     google_subscription,
     host_managed,
     configured,
+
+    pub const names = "vercel_oidc_token, ai_gateway_api_key, fx_login, stored_key, chatgpt_subscription, grok_subscription, gemini_api_key, or google_subscription";
 };
 
 /// The billing mode a request's credential implies, or null when fx cannot
@@ -746,6 +749,7 @@ pub const RefusedEnvOverride = enum {
     permission_mode,
     max_agent_steps,
     auto_compact_percent,
+    credential_source,
 
     const Error = error{
         InvalidProviderOrderOverride,
@@ -755,7 +759,7 @@ pub const RefusedEnvOverride = enum {
         InvalidPermissionModeOverride,
         InvalidMaxAgentStepsOverride,
         InvalidAutoCompactPercentOverride,
-    };
+    } || (if (experiment_build.native) error{InvalidCredentialSourceOverride} else error{});
 
     pub fn variable(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
@@ -766,6 +770,7 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => "FX_PERMISSION_MODE",
             .max_agent_steps => "FX_MAX_AGENT_STEPS",
             .auto_compact_percent => "FX_AUTO_COMPACT_PERCENT",
+            .credential_source => if (comptime experiment_build.native) "FX_CREDENTIAL_SOURCE" else unreachable,
         };
     }
 
@@ -773,6 +778,7 @@ pub const RefusedEnvOverride = enum {
     /// auto, or full-access".
     pub fn rule(self: RefusedEnvOverride) []const u8 {
         return switch (self) {
+            .credential_source => if (comptime experiment_build.native) comptime RefusedEnvOverride.variable(.credential_source) ++ " accepts " ++ RefusedEnvOverride.accepts(.credential_source) else unreachable,
             inline else => |override| comptime override.variable() ++ " accepts " ++ override.accepts(),
         };
     }
@@ -786,6 +792,7 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => PermissionMode.names,
             .max_agent_steps => agent_steps.rule,
             .auto_compact_percent => auto_compact_percent.rule,
+            .credential_source => if (comptime experiment_build.native) CredentialSource.names else unreachable,
         };
     }
 
@@ -799,12 +806,14 @@ pub const RefusedEnvOverride = enum {
             .permission_mode => error.InvalidPermissionModeOverride,
             .max_agent_steps => error.InvalidMaxAgentStepsOverride,
             .auto_compact_percent => error.InvalidAutoCompactPercentOverride,
+            .credential_source => if (comptime experiment_build.native) error.InvalidCredentialSourceOverride else unreachable,
         };
     }
 
     /// The override a startup error name refuses, or null for another name.
     pub fn fromErrorName(name: []const u8) ?RefusedEnvOverride {
         inline for (comptime std.enums.values(RefusedEnvOverride)) |override| {
+            if (comptime !experiment_build.native and override == .credential_source) continue;
             if (std.mem.eql(u8, name, @errorName(override.startupError()))) return override;
         }
         return null;
