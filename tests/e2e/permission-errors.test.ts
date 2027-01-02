@@ -2325,7 +2325,7 @@ describe("generic permission typed errors", () => {
         };
         const modes = ["raw", "json", "quiet"] as const;
         const answers = ["y", "n", "maybe", "eof"] as const;
-        for (let t = 0; t < 4; t += 1) {
+        for (let t = 0; t < 20; t += 1) {
           const mode = modes[nextRand() % modes.length]!;
           const answer = answers[nextRand() % answers.length]!;
           const usePartial = (nextRand() & 1) === 1;
@@ -2333,7 +2333,7 @@ describe("generic permission typed errors", () => {
           await runDeferredScenario({
             mode,
             prePartial: usePartial ? `PRE_${t}: ` : undefined,
-            bgBody: `printf '%s\\n' ${shellQuote(token)}`,
+            bgBody: `printf '${usePartial ? "\\n" : ""}%s\\n' ${shellQuote(token)}`,
             answer,
             expectedExit: 0,
             checkAfterBg: (after) => expect(after).toContain(token),
