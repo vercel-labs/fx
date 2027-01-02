@@ -60,7 +60,7 @@ pub const McpTool = struct {
     tags: []const []u8,
 };
 
-pub fn digestTools(tools: []const McpTool) catalog_freshness.Digest {
+fn digestTools(tools: []const McpTool) catalog_freshness.Digest {
     const Sha256 = std.crypto.hash.sha2.Sha256;
     var hasher = Sha256.init(.{});
     for (tools) |tool| {
