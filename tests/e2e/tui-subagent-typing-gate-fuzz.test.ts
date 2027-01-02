@@ -157,6 +157,11 @@ function fxEnv(home: string, fxHome: string, gw: { baseUrl: string; chatUrl: str
 
 type Step = { tool: "write" | "edit" | "shell"; key: string; done: boolean };
 
+function userTexts(body: string): string {
+  const prompt = JSON.parse(body).prompt as Array<{ role: string; content: unknown }>;
+  return prompt.filter((message) => message.role === "user").map((message) => partText(message.content)).join("\n");
+}
+
 function toolResults(body: string): string[] {
   const prompt = JSON.parse(body).prompt as Array<{ role: string; content: unknown }>;
   return prompt.filter((message) => message.role === "tool").map((message) => JSON.stringify(message.content));
@@ -190,7 +195,7 @@ async function withAskingSubagents(
   // `hold` holds a subagent's model before a step, and `review` every safety
   // review. With `launched`, the subagents belong to a second instance.
   // `otherAsks` holds a question of a second instance that stays off screen.
-  { hold = {}, review, mode = "ask", launched = false, otherAsks }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean; otherAsks?: Promise<void> } = {},
+  { hold = {}, review, mode = "ask", launched = false, otherAsks, onMain }: { onMain?: (body: string) => void; hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean; otherAsks?: Promise<void> } = {},
 ) {
   const proxy = await startWatchProxy();
   const home = createIsolatedTestHome();
@@ -241,6 +246,7 @@ async function withAskingSubagents(
         ? sseText("second_done", "SECOND_DONE")
         : toolCall("second_asks", "ask_user_question", { questions: [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }] });
     }
+    onMain?.(body);
     for (const [name, act] of Object.entries(acts)) {
       if (!body.includes(`${name.toUpperCase()}_DONE`)) continue;
       const reply = act(body);
@@ -1033,4 +1039,162 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
     const seeds = Array.from({ length: 20 }, (_, n) => 0x0300_0001 + n);
     for (let n = 0; n < seeds.length; n += 4) await Promise.all(seeds.slice(n, n + 4).map(run));
   }, TIMEOUT_MS);
+
+  /// Holds alpha's question behind the draft `typo`, and hands over once the
+  /// footer says so.
+  async function heldBehindDraft(run: (host: Host, said: () => string) => Promise<void>, mode = "ask") {
+    const gate = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    let typed = "";
+    await withAskingSubagents({ alpha: [write] }, async (host) => {
+      try {
+        await host.session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT"), 15_000);
+        await host.session.waitForComposer(15_000);
+        await host.session.sendLiteral("typo");
+        await host.session.waitForPane((pane) => stripAnsi(pane).includes("typo"), 10_000);
+        gate.resolve();
+        await host.session.waitForPane(() => host.asked() > 0, 15_000);
+        await Bun.sleep(300);
+        expect(askingName(await host.session.capturePane())).toBe(null);
+        await run(host, () => typed);
+      } finally {
+        gate.resolve();
+      }
+    }, { hold: { alpha0: gate.promise }, mode, onMain: (body) => { typed = userTexts(body); } });
+  }
+
+  const wrote = (ws: string) => existsSync(join(ws, "alpha-0.txt"));
+  const CLEARS: Record<string, string[]> = { "Ctrl+U": ["15"], "Ctrl+W": ["17"], Backspace: ["7f", "7f", "7f", "7f"], "Ctrl+C": ["03"] };
+
+  for (const [name, bytes] of Object.entries(CLEARS)) {
+    test(`a message typed right after ${name} cleared the draft is sent, and answers no question`, async () => {
+      await heldBehindDraft(async (host, said) => {
+        const { session, ws } = host;
+        await session.sendHexBytes(bytes);
+        for (const letter of "fix v2 1") await session.sendLiteral(letter);
+        await session.sendHexBytes(["0d"]);
+        await session.waitForPane(() => said().includes("fix v2 1"), 15_000);
+        expect(wrote(ws)).toBe(false);
+        // The question was not lost: it comes by itself and takes a yes.
+        await answer(host, "alpha", 0, "1");
+        expect(wrote(ws)).toBe(true);
+      });
+    }, TIMEOUT_MS);
+  }
+
+  test("a question comes by itself after the draft is cleared, and takes a yes at once", async () => {
+    await heldBehindDraft(async ({ session, ws }) => {
+      await session.sendHexBytes(["15"]);
+      const cleared = Date.now();
+      await session.waitForPane((pane) => askingName(pane) === "alpha" && stripAnsi(pane).includes("choose now"), 5_000);
+      expect(Date.now() - cleared).toBeGreaterThan(900);
+      await session.sendKeys("1");
+      await session.waitForPane(() => wrote(ws), 5_000);
+    });
+  }, TIMEOUT_MS);
+
+  test("two questions held behind a draft both come, across a resize and a look at another agent", async () => {
+    const gate = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    await withAskingSubagents({ alpha: [write], beta: [write] }, async (host) => {
+      const { session, ws } = host;
+      await session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT"), 15_000);
+      await session.sendLiteral("typo");
+      await session.waitForPane((pane) => stripAnsi(pane).includes("typo"), 10_000);
+      gate.resolve();
+      await session.waitForPane(() => host.asked() > 1, 15_000);
+      await session.sendHexBytes(["15"]);
+      await session.resizeWindow(90, 30);
+      await session.resizeWindow(120, 40);
+      const first = (await session.waitForPane((pane) => askingName(pane) !== null, 5_000), askingName(await session.capturePane()))!;
+      // The agent list over the question, and back.
+      await session.sendHexBytes(["18"]);
+      await session.waitForPane((pane) => askingName(pane) === null, 5_000);
+      await session.sendHexBytes(["1b"]);
+      await answer(host, first, 0, "1");
+      const second = first === "alpha" ? "beta" : "alpha";
+      await answer(host, second, 0, "1");
+      await session.waitForPane(() => existsSync(join(ws, "alpha-0.txt")) && existsSync(join(ws, "beta-0.txt")), 10_000);
+    }, { hold: { alpha0: gate.promise, beta0: gate.promise } });
+  }, TIMEOUT_MS);
+
+  test("letters typed over a question hold back a yes until the keyboard rests", async () => {
+    // A sentence takes longer than any single rest, with digits in it. Letters
+    // past ASCII take another way in.
+    const sentence = "please fix 2 bugs and 1 more";
+    for (const [yes, text] of [["0d", sentence], ["31", sentence], ["32", "äöü"]] as const) {
+      await heldBehindDraft(async (host) => {
+        const { session, ws } = host;
+        await session.sendHexBytes(["15"]);
+        await session.waitForPane((pane) => askingName(pane) === "alpha" && stripAnsi(pane).includes("choose now"), 5_000);
+        for (const letter of text) await session.sendLiteral(letter);
+        await session.sendHexBytes([yes]);
+        await Bun.sleep(400);
+        expect(wrote(ws), yes).toBe(false);
+        expect(askingName(await session.capturePane())).toBe("alpha");
+        await Bun.sleep(1_100);
+        await session.sendKeys("1");
+        await session.waitForPane(() => wrote(ws), 5_000);
+      });
+    }
+  }, TIMEOUT_MS);
+
+  test("a no over typed letters, and Ctrl+X during the rest, work at once", async () => {
+    await heldBehindDraft(async ({ session, ws, results }) => {
+      await session.sendHexBytes(["15"]);
+      const cleared = Date.now();
+      await session.sendHexBytes(["18"]);
+      await session.waitForPane((pane) => askingName(pane) === "alpha", 800);
+      expect(Date.now() - cleared).toBeLessThan(1_000);
+      await session.sendLiteral("no");
+      await session.sendHexBytes(["1b"]);
+      await session.waitForPane((pane) => askingName(pane) === null, 3_000);
+      expect(wrote(ws)).toBe(false);
+      expect(results.alpha?.length).toBe(1);
+    });
+    // On purpose over a kept draft: a yes counts at once, and the draft stays.
+    await heldBehindDraft(async ({ session, ws }) => {
+      await session.sendHexBytes(["18"]);
+      await session.waitForPane((pane) => askingName(pane) === "alpha" && stripAnsi(pane).includes("choose now"), 3_000);
+      await session.sendKeys("1");
+      await session.waitForPane((pane) => wrote(ws) && stripAnsi(pane).includes("typo"), 5_000);
+    });
+  }, TIMEOUT_MS);
+
+  // One fx for each seed: a random way to end the draft, a random pause, and a
+  // message of letters and digits at a random speed with a yes at its end. No
+  // 3 in it: that is No, which works at once.
+  test("random messages typed after a draft never answer a held question (20 seeds)", async () => {
+    const run = async (seed: number) => {
+      const random = mulberry32(seed);
+      const ends = [...Object.values(CLEARS), ["0d"]];
+      const end = ends[Math.floor(random() * ends.length)]!;
+      const pause = Math.floor(random() * 2_500);
+      const text = Array.from({ length: 4 + Math.floor(random() * 12) }, (_, n) => "abxy1212 "[Math.floor(random() * (n ? 9 : 4))]!).join("");
+      const gaps = Array.from(text, () => Math.floor(random() * 500));
+      const yes = ["0d", "31", "32"][Math.floor(random() * 3)]!;
+      const mode = random() < 0.5 ? "ask" : "auto";
+      const about = `seed ${seed.toString(16)} ${JSON.stringify({ end, pause, text, yes, mode })}`;
+      await heldBehindDraft(async (host) => {
+        const { session, ws } = host;
+        await session.sendHexBytes(end);
+        await Bun.sleep(pause);
+        for (const [n, letter] of Array.from(text).entries()) {
+          await session.sendLiteral(letter);
+          await Bun.sleep(gaps[n]!);
+        }
+        await session.sendHexBytes([yes]);
+        await Bun.sleep(300);
+        expect(wrote(ws), about).toBe(false);
+        // A yes that went to the draft leaves one behind; end it, then the
+        // question comes by itself and takes an answer.
+        if (askingName(await session.capturePane()) === null) await session.sendHexBytes(["15"]);
+        await Bun.sleep(1_100);
+        await answer(host, "alpha", 0, "1");
+        expect(wrote(ws), about).toBe(true);
+      }, mode);
+    };
+    const seeds = Array.from({ length: 20 }, (_, n) => 0x1000_0001 + n);
+    for (let n = 0; n < seeds.length; n += 4) await Promise.all(seeds.slice(n, n + 4).map(run));
+  }, TIMEOUT_MS * 2);
 });
