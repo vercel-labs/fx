@@ -64,6 +64,7 @@ pub fn resumeFailureText(failure: ResumeFailure) []const u8 {
 }
 
 pub fn filteredCount(summaries: []const session_store.SessionSummary, query: []const u8) usize {
+    if (fuzzy_match.isEmptyQuery(query)) return summaries.len;
     return pickerFilter(summaries, null, query, .any).count();
 }
 
@@ -72,6 +73,7 @@ pub fn summaryAt(
     query: []const u8,
     display_index: usize,
 ) ?*const session_store.SessionSummary {
+    if (fuzzy_match.isEmptyQuery(query)) return if (display_index < summaries.len) &summaries[display_index] else null;
     return &summaries[pickerFilter(summaries, null, query, .any).at(display_index) orelse return null];
 }
 

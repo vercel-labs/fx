@@ -390,16 +390,11 @@ noinline fn composeFooterFrameInto(
                 try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .sessions and ctx.session_menu.active) {
-            frame.loading_marker_visible = input.picker_rows > 0 and ctx.session_menu.showsOpening();
+            const prepared = resume_menu_presentation.prepareSessionMenu(ctx.session_menu, shell.layout.cols, input.picker_rows);
+            frame.loading_marker_visible = prepared.shows_opening;
             var menu_row_index: u16 = 0;
             while (menu_row_index < input.picker_rows) : (menu_row_index += 1) {
-                var menu_row = try resume_menu_presentation.composeSessionMenuRow(
-                    alloc,
-                    ctx.session_menu,
-                    menu_row_index,
-                    shell.layout.cols,
-                    input.picker_rows,
-                );
+                var menu_row = try resume_menu_presentation.composePreparedSessionMenuRow(alloc, &prepared, menu_row_index);
                 try pushFooterBandRow(alloc, frame, plan, rows.picker_start + menu_row_index, &menu_row);
             }
         } else if (input.picker_kind == .fork and ctx.fork_menu.active()) {
