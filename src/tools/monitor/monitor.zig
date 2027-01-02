@@ -204,7 +204,7 @@ fn cleanLabel(alloc: Allocator, scratch: Allocator, raw: []const u8) Allocator.E
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
     const registry = ctx.monitors orelse return .{
-        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only terminal UI instances run monitors."),
+        .failure = try ctx.allocator.dupe(u8, tool_dispatch.monitor_unavailable_message),
     };
     return switch (input.action) {
         .start => callStart(ctx, registry, input),
