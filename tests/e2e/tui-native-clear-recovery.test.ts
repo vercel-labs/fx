@@ -441,14 +441,17 @@ tmuxTest("bracketed paste comes back after the terminal turns it off under fx", 
   expect(readFileSync(stderr_path, "utf8")).toBe("");
 }, 60_000);
 
-async function startResizeSession(reply: string[]): Promise<{ trace_path: string; stderr_path: string; stop: () => void }> {
+async function startResizeSession(...replies: string[][]): Promise<{ trace_path: string; stderr_path: string; stop: () => void }> {
   const dir = mkdtempSync(join(tmpdir(), "fx-native-clear-resize-"));
   temp_dirs.push(dir);
   const trace_path = join(dir, "trace.log");
   const stderr_path = join(dir, "stderr.log");
   mkdirSync(join(dir, ".fx"), { recursive: true });
   writeFileSync(join(dir, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
-  const gateway = startFakeGateway([fakeGatewayFinalText(FINISHED_LINES.join("\n\n")), pacedStream(reply, 25)]);
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText(FINISHED_LINES.join("\n\n")),
+    ...replies.map((reply) => pacedStream(reply, 25)),
+  ]);
   session = await TmuxSession.create({
     cwd: dir,
     width: 100,
@@ -472,9 +475,6 @@ async function startResizeSession(reply: string[]): Promise<{ trace_path: string
   await session.sendLiteral("first");
   await session.sendKeys("Enter");
   await session.waitForReplyAndTurnEnd(FINISHED_LINES.at(-1)!, 10_000);
-  await session.sendLiteral("second");
-  await session.sendKeys("Enter");
-  await session.waitForScrollbackText(reply[4], 10_000);
   return { trace_path, stderr_path, stop: () => gateway.stop() };
 }
 
@@ -487,6 +487,9 @@ tmuxTest("dragging the window while a reply streams keeps the finished reply abo
   const reply = Array.from({ length: 100 }, (_, i) => `DRAGGED_${String(i + 1).padStart(3, "0")}`);
   const { trace_path, stderr_path, stop } = await startResizeSession(reply);
   try {
+    await session!.sendLiteral("second");
+    await session!.sendKeys("Enter");
+    await session!.waitForScrollbackText(reply[4], 10_000);
     for (let step = 0; step <= 24; step += 1) {
       const shrink = step < 12 ? step : 24 - step;
       await session!.resizeWindow(100 - 3 * shrink, 30 - shrink, 20);
@@ -504,20 +507,24 @@ tmuxTest("dragging the window while a reply streams keeps the finished reply abo
   }
 }, 45_000);
 
-tmuxTest("random window sizes, letters, focus changes and arrow keys while a reply streams keep the finished reply", async () => {
+tmuxTest("20 random orders of window sizes, letters, focus changes and arrow keys keep the finished reply", async () => {
   let state = 0x7443;
   const random = (limit: number) => {
     state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
     return Math.floor((state / 2 ** 32) * limit);
   };
-  for (let round = 1; round <= 4; round += 1) {
-    const reply = Array.from({ length: 100 }, (_, i) => `RANDOM_${String(i + 1).padStart(3, "0")}`);
-    const { trace_path, stderr_path, stop } = await startResizeSession(reply);
-    const steps: string[] = [];
-    try {
-      let rows = 30;
-      let cols = 100;
-      for (let step = 0; step < 30; step += 1) {
+  const replies = Array.from({ length: 20 }, (_, round) =>
+    Array.from({ length: 40 }, (_, i) => `RANDOM_${round + 1}_${String(i + 1).padStart(2, "0")}`));
+  const { trace_path, stderr_path, stop } = await startResizeSession(...replies);
+  try {
+    let rows = 30;
+    let cols = 100;
+    for (const [index, reply] of replies.entries()) {
+      await session!.sendLiteral("next");
+      await session!.sendKeys("Enter");
+      await session!.waitForScrollbackText(reply[1], 10_000);
+      const steps: string[] = [];
+      for (let step = 0; step < 14; step += 1) {
         const pick = random(8);
         if (pick === 0) {
           await session!.sendHexBytes(["1b", "5b", random(2) === 0 ? "49" : "4f"]);
@@ -529,25 +536,23 @@ tmuxTest("random window sizes, letters, focus changes and arrow keys while a rep
           await session!.sendKeys(["Left", "Right", "Home", "End"][random(4)]);
           steps.push("key");
         } else {
-          rows = Math.max(14, Math.min(36, rows + random(7) - 3));
+          rows = Math.max(14, Math.min(36, rows + random(9) - 4));
           cols = Math.max(60, Math.min(120, cols + random(13) - 6));
-          await session!.resizeWindow(cols, rows, random(60));
+          await session!.resizeWindow(cols, rows, random(50));
           steps.push(`${cols}x${rows}`);
         }
       }
       await session!.waitForScrollbackText(reply.at(-1)!, 15_000);
       await session!.waitForPane(turnSettled, 10_000);
-      const label = `round ${round} ${steps.join(" ")}`;
+      const label = `round ${index + 1} ${steps.join(" ")}`;
       const history = await session!.captureFullScrollback();
       expect(history.match(/FINISHED_\d+/g), label).toEqual(FINISHED_LINES);
       expect(history.split(reply.at(-1)!).length - 1, label).toBe(1);
       expect(readFileSync(trace_path, "utf8"), label).not.toContain("native_clear_probe mismatch");
-        expect(readFileSync(stderr_path, "utf8"), label).toBe("");
-    } finally {
-      stop();
-      await session?.kill();
-      session = null;
     }
+    expect(readFileSync(stderr_path, "utf8")).toBe("");
+  } finally {
+    stop();
   }
 }, 120_000);
 
