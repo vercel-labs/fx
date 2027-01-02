@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   shellQuote,
   startDynamicFakeGateway,
@@ -152,6 +153,239 @@ function fxEnv(home: string, fxHome: string, gw: { baseUrl: string; chatUrl: str
     HTTPS_PROXY: proxyUrl,
     NO_PROXY: "127.0.0.1,localhost",
   };
+}
+
+type Step = { tool: "write" | "edit" | "shell"; key: string; done: boolean };
+
+function toolResults(body: string): string[] {
+  const prompt = JSON.parse(body).prompt as Array<{ role: string; content: unknown }>;
+  return prompt.filter((message) => message.role === "tool").map((message) => JSON.stringify(message.content));
+}
+
+type Host = {
+  session: TmuxSession;
+  ws: string;
+  /// What each subagent's model has read so far, one for each tool call.
+  results: Record<string, string[]>;
+  /// How many of its steps each subagent may take after its first.
+  next: Record<string, number>;
+  statuses: string[];
+  reviews: () => number;
+  /// How many questions fx has opened.
+  asked: () => number;
+  onDone: (name: string, act: (body: string) => Response | null) => void;
+};
+
+/// Main starts subagents in `ask` mode and ends its turn without an answer, so
+/// each of their questions is lent to main's screen.
+async function withAskingSubagents(
+  work: Record<string, Step[]>,
+  run: (host: Host) => Promise<void>,
+  // `hold` holds a subagent's model before a step, and `review` every safety
+  // review. With `launched`, the subagents belong to a second instance.
+  { hold = {}, review, mode = "ask", launched = false }: { hold?: Record<string, Promise<void>>; review?: Promise<void>; mode?: string; launched?: boolean } = {},
+) {
+  const proxy = await startWatchProxy();
+  const home = createIsolatedTestHome();
+  const fxHome = join(home, ".fx");
+  const ws = mkdtempSync(join(tmpdir(), "fx-lent-"));
+  const stderrPath = join(home, "stderr.log");
+  const tracePath = join(home, "trace.log");
+  const names = Object.keys(work);
+  mkdirSync(join(fxHome, "agents", "asker"), { recursive: true });
+  writeFileSync(stderrPath, "");
+  writeFileSync(join(fxHome, "settings.json"), JSON.stringify({ sandbox: "none" }));
+  writeFileSync(join(fxHome, "agents", "asker", "profile.json"), JSON.stringify({
+    description: "Asks before each change",
+    tools: ["shell", "write_file", "edit_file", "read_file"],
+    permission_mode: "ask",
+  }));
+  for (const name of names) writeFileSync(join(ws, `${name}-edit.txt`), "0\n");
+  const results: Record<string, string[]> = {};
+  const next: Record<string, number> = {};
+  const statuses: string[] = [];
+  const acts: Record<string, (body: string) => Response | null> = {};
+  let stopped = false;
+  const gw = startDynamicFakeGateway(async (body) => {
+    const child = subagentName(body);
+    if (child) {
+      const seen = toolResults(body);
+      results[child] = seen;
+      const steps = work[child]!;
+      // An edit needs a read of its file first, which asks nothing.
+      if (seen.length === 0) return toolCall(`${child}_read`, "read_file", { path: `${child}-edit.txt` });
+      const n = seen.length - 1;
+      await hold[`${child}${n}`];
+      while (n > (next[child] ?? 0) && !stopped) await Bun.sleep(10);
+      const step = steps[n];
+      if (!step) return sseText(`${child}_done`, `${child.toUpperCase()}_DONE`);
+      const edits = steps.slice(0, n).filter((each) => each.tool === "edit" && each.done).length;
+      const id = `${child}_${n}`;
+      if (step.tool === "write") return toolCall(id, "write_file", { path: `${child}-${n}.txt`, content: `${n}\n` });
+      if (step.tool === "edit") return toolCall(id, "edit_file", { path: `${child}-edit.txt`, old_string: `${edits}\n`, new_string: `${edits + 1}\n` });
+      // The same command each time: only the answered question tells them apart.
+      return toolCall(id, "shell", { action: "run", command: `echo RAN >> ${child}-shell.txt` });
+    }
+    for (const [name, act] of Object.entries(acts)) {
+      if (!body.includes(`${name.toUpperCase()}_DONE`)) continue;
+      const reply = act(body);
+      if (reply) return reply;
+    }
+    if (body.includes("LENT_STATUS")) {
+      const status = toolResults(body).find((result) => result.includes('"lent_status"'));
+      if (!status) return toolCall("lent_status", "subagent", { request: { action: "status" } });
+      statuses.push(status);
+      return sseText("status_done", "LENT_STATUS_DONE");
+    }
+    if (!body.includes('"lent_start_')) {
+      return fakeGatewaySse([
+        ...names.map((name) => ({ type: "tool-call", toolCallId: `lent_start_${name}`, toolName: "subagent", input: { request: { action: "message", agent: name, message: `WORK_${name}`, profile: "asker" } } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]);
+    }
+    return sseText(`main_${Math.random()}`, "MAIN_LEAVES_IT");
+  }, {
+    models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+    classifierResponses: review ? [async () => { await review; return fakeGatewayPermissionDecision("clear"); }] : [],
+  });
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN), cwd: ws, stderrPath, width: 110, height: 40,
+      env: fxEnv(home, fxHome, gw, proxy.url, tracePath, mode),
+    });
+    await session.waitForComposer(20_000);
+    if (launched) {
+      await session.sendText("/launch");
+      await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+      await session.waitForComposer(15_000);
+    }
+    await session.sendText("START_LENT");
+    await run({
+      session, ws, results, next, statuses,
+      reviews: () => gw.classifierRequests.length,
+      asked: () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("event=approval_requested").length - 1 : 0),
+      onDone: (name, act) => { acts[name] = act; },
+    });
+    for (const [name, steps] of Object.entries(work)) {
+      const said = results[name]!.filter((result) => result.includes("user_denied")).length;
+      // Past the last answer, an "allow for this session" answered the rest.
+      const answered = Math.min(next[name] ?? 0, results[name]!.length - 1);
+      expect(said, `${name} reads a no only where the person gave one`).toBe(steps.slice(0, answered).filter((step) => !step.done).length);
+    }
+    expect(proxy.hits).toEqual([]);
+  } catch (error) {
+    if (existsSync(tracePath)) {
+      const lines = readFileSync(tracePath, "utf8").split("\n").filter((line) => /approval/.test(line));
+      console.log(`approval trace:\n${lines.slice(-25).join("\n")}`);
+    }
+    throw error;
+  } finally {
+    if (session) await session.kill().catch(() => {});
+    stopped = true;
+    gw.stop();
+    proxy.close();
+    rmSync(ws, { recursive: true, force: true });
+    cleanupIsolatedTestHome(home);
+  }
+}
+
+function toolCall(id: string, toolName: string, input: object): Response {
+  return fakeGatewaySse([
+    { type: "tool-call", toolCallId: id, toolName, input },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+const askingName = (pane: string) => /Subagent (\w+) needs permission/.exec(stripAnsi(pane))?.[1] ?? null;
+
+/// Waits until one of `names` asks its next question, and returns its name. A
+/// question refused without asking fails here at once, with what the subagent read.
+async function nextQuestion({ session, results }: Host, at: Record<string, number>): Promise<string> {
+  const deadline = Date.now() + 25_000;
+  for (;;) {
+    for (const [asker, step] of Object.entries(at)) {
+      const unasked = results[asker]?.[step + 1];
+      if (unasked) throw new Error(`${asker}'s step ${step} ended before the person answered it: ${unasked.slice(0, 500)}`);
+    }
+    const pane = await session.capturePane();
+    const name = askingName(pane);
+    if (name && at[name] !== undefined && stripAnsi(pane).includes("choose now") && (results[name] ?? []).length === at[name]! + 1) return name;
+    if (Date.now() > deadline) throw new Error(`no question from ${Object.keys(at)} at ${JSON.stringify(at)}:\n${pane}`);
+    await Bun.sleep(25);
+  }
+}
+
+/// Answers `name`'s question `step` with `key`. fx ignores a yes that comes
+/// before the question is drawn whole, so the key goes again, as a person's
+/// would. The subagent goes on once its question has left the screen, so the
+/// old one is never taken for the next.
+async function answer(host: Host, name: string, step: number, key: string) {
+  const { session, results, next } = host;
+  await nextQuestion(host, { [name]: step });
+  const deadline = Date.now() + 25_000;
+  for (let pressed = 0; ; await Bun.sleep(25)) {
+    const open = askingName(await session.capturePane()) === name;
+    if ((results[name] ?? []).length > step + 1) {
+      if (open) continue;
+      next[name] = step + 1;
+      return;
+    }
+    if (Date.now() > deadline) throw new Error(`${key} did not answer ${name}'s question ${step}:\n${await session.capturePane()}`);
+    if (!open || Date.now() - pressed < 2_500) continue;
+    await session.sendKeys(key);
+    pressed = Date.now();
+  }
+}
+
+// Every tool twice or more, and every way to answer: once, a second question of
+// the same tool in the same task had the same identity as the first
+// (`approval_registry.stableApprovalId`).
+const EVERY_ANSWER: Step[] = [
+  { tool: "write", key: "1", done: true },
+  { tool: "write", key: "Enter", done: true },
+  { tool: "write", key: "3", done: false },
+  { tool: "write", key: "1", done: true },
+  { tool: "edit", key: "1", done: true },
+  { tool: "edit", key: "3", done: false },
+  { tool: "edit", key: "Enter", done: true },
+  { tool: "shell", key: "1", done: true },
+  { tool: "shell", key: "3", done: false },
+  { tool: "shell", key: "Enter", done: true },
+  { tool: "shell", key: "2", done: true },
+  { tool: "write", key: "2", done: true },
+];
+
+function expectWorkDone(ws: string, name: string, steps: Step[]) {
+  steps.forEach((step, n) => {
+    if (step.tool === "write") expect(existsSync(join(ws, `${name}-${n}.txt`)), `${name}'s write ${n}`).toBe(step.done);
+  });
+  const edits = steps.filter((step) => step.tool === "edit" && step.done).length;
+  expect(readFileSync(join(ws, `${name}-edit.txt`), "utf8")).toBe(`${edits}\n`);
+  const runs = steps.filter((step) => step.tool === "shell" && step.done).length;
+  const log = join(ws, `${name}-shell.txt`);
+  expect(existsSync(log) ? readFileSync(log, "utf8") : "").toBe("RAN\n".repeat(runs));
+}
+
+/// The agent list's rows in order; the selected one is bold.
+function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  return paneEscapes.split("\n").flatMap((line) => {
+    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(stripAnsi(line));
+    return row ? [{ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") }] : [];
+  });
+}
+
+/// Opens the agent list and shows `name`.
+async function showAgent(session: TmuxSession, name: string) {
+  await session.sendKeys("C-x");
+  await session.waitForText("enter switch", 10_000);
+  await session.waitForPane((pane) => agentRows(pane).some((row) => row.name === name), 20_000);
+  const rows = agentRows(await session.capturePaneEscapes());
+  const from = rows.findIndex((row) => row.selected);
+  const to = rows.findIndex((row) => row.name === name);
+  for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => !pane.includes("enter switch"), 10_000);
 }
 
 describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unanswered parent approval (24 fixed seeds)", () => {
@@ -394,4 +628,185 @@ describe.skipIf(!tmuxAvailable())("outside fuzz: subagent typing gate and unansw
       cleanupIsolatedTestHome(home);
     }
   }, 90_000);
+
+  test("a subagent asks again after each answer given on main's screen", async () => {
+    await withAskingSubagents({ asker: EVERY_ANSWER }, async (host) => {
+      const { session, ws, statuses } = host;
+      for (const [n, step] of EVERY_ANSWER.entries()) await answer(host, "asker", n, step.key);
+      await session.waitForPane((pane) => stripAnsi(pane).includes("MAIN_LEAVES_IT") && !askingName(pane), 25_000);
+      expectWorkDone(ws, "asker", EVERY_ANSWER);
+      await session.waitForComposer(20_000);
+      await session.sendText("LENT_STATUS");
+      await session.waitForPane(() => statuses.length > 0, 25_000);
+      expect(statuses[0]).toContain("asker");
+      expect(statuses[0]).not.toMatch(/approval|permission/);
+    });
+  }, TIMEOUT_MS);
+
+  test("a subagent asks again after each answer given on its own screen", async () => {
+    await withAskingSubagents({ asker: EVERY_ANSWER }, async (host) => {
+      const { session, ws } = host;
+      await session.waitForPane((pane) => askingName(pane) === "asker", 25_000);
+      await showAgent(session, "asker");
+      for (const [n, step] of EVERY_ANSWER.entries()) await answer(host, "asker", n, step.key);
+      await session.waitForPane((pane) => stripAnsi(pane).includes("ASKER_DONE"), 25_000);
+      expectWorkDone(ws, "asker", EVERY_ANSWER);
+    });
+  }, TIMEOUT_MS);
+
+  test("two subagents that ask at once each get their own answers on main's screen", async () => {
+    const steps: Step[] = [
+      { tool: "write", key: "1", done: true },
+      { tool: "write", key: "3", done: false },
+      { tool: "write", key: "Enter", done: true },
+      { tool: "shell", key: "1", done: true },
+      { tool: "shell", key: "1", done: true },
+    ];
+    await withAskingSubagents({ alpha: steps, beta: steps }, async (host) => {
+      const { ws } = host;
+      const at: Record<string, number> = { alpha: 0, beta: 0 };
+      for (let answered = 0; answered < steps.length * 2; answered += 1) {
+        const name = await nextQuestion(host, at);
+        await answer(host, name, at[name]!, steps[at[name]!]!.key);
+        at[name] = at[name]! + 1;
+      }
+      for (const name of ["alpha", "beta"]) expectWorkDone(ws, name, steps);
+    });
+  }, TIMEOUT_MS);
+
+  test("a subagent closed while main's screen shows its question leaves the next one to ask", async () => {
+    const other = deferred();
+    const write: Step = { tool: "write", key: "1", done: true };
+    await withAskingSubagents({ alpha: [write, write, write], beta: [write, write] }, async (host) => {
+      const { session, ws, onDone } = host;
+      // Beta finishes first, so its report starts the turn in which main
+      // closes alpha while alpha's second question is on screen.
+      await answer(host, "alpha", 0, "1");
+      await nextQuestion(host, { alpha: 1 });
+      let closed = false;
+      onDone("beta", (body) => {
+        if (closed) return null;
+        closed = true;
+        return toolCall("close_alpha", "subagent", { request: { action: "close", agent: "alpha" } });
+      });
+      await showAgent(session, "beta");
+      other.resolve();
+      await answer(host, "beta", 0, "1");
+      await answer(host, "beta", 1, "1");
+      await showAgent(session, "main");
+      await session.waitForPane((pane) => closed && !askingName(pane) && stripAnsi(pane).includes("MAIN_LEAVES_IT"), 25_000);
+      expect(existsSync(join(ws, "alpha-1.txt"))).toBe(false);
+      expect(existsSync(join(ws, "beta-1.txt"))).toBe(true);
+    }, { hold: { beta0: other.promise } });
+  }, TIMEOUT_MS);
+
+  test("a second instance's subagent asks again after an answer on that instance's screen", async () => {
+    const steps = EVERY_ANSWER.slice(0, 4);
+    await withAskingSubagents({ asker: steps }, async (host) => {
+      const { ws } = host;
+      for (const [n, step] of steps.entries()) await answer(host, "asker", n, step.key);
+      expectWorkDone(ws, "asker", steps);
+    }, { launched: true });
+  }, TIMEOUT_MS);
+
+  for (const launched of [false, true]) {
+    test(`main's approve reaches the question that waits, not the one the person answered${launched ? ", in a second instance" : ""}`, async () => {
+      const other = deferred();
+      const write: Step = { tool: "write", key: "1", done: true };
+      await withAskingSubagents({ alpha: [write, write], beta: [] }, async (host) => {
+        const { session, ws, results, onDone } = host;
+        try {
+          await answer(host, "alpha", 0, "1");
+          await nextQuestion(host, { alpha: 1 });
+          let told = "";
+          onDone("beta", (body) => {
+            const result = toolResults(body).find((each) => each.includes('"approve_alpha"'));
+            if (!result) return toolCall("approve_alpha", "subagent", { request: { action: "approve", agent: "alpha" } });
+            told = result;
+            return null;
+          });
+          other.resolve();
+          await session.waitForPane(() => told !== "", 25_000);
+          expect(told).toContain("Allowed alpha's request");
+          await session.waitForPane(() => (results.alpha ?? []).length === 3, 25_000);
+          expectWorkDone(ws, "alpha", [write, write]);
+        } finally {
+          other.resolve();
+        }
+      }, { hold: { beta0: other.promise }, mode: "auto", launched });
+    }, TIMEOUT_MS);
+  }
+
+  for (const key of ["1", "3"]) {
+    test(`main's approve of a question the person answered first with ${key} never allows the next one`, async () => {
+      const review = deferred(), other = deferred();
+      // A command, since main's own check of it needs the reviewer.
+      const steps: Step[] = [{ tool: "shell", key, done: key === "1" }, { tool: "shell", key: "3", done: false }];
+      await withAskingSubagents({ alpha: steps, beta: [] }, async (host) => {
+        const { session, ws, reviews, asked, onDone } = host;
+        try {
+          await nextQuestion(host, { alpha: 0 });
+          // Beta's report starts the turn in which main approves alpha's
+          // question; main's safety review of it hangs.
+          let approved = false;
+          let told = "";
+          onDone("beta", (body) => {
+            told = toolResults(body).find((result) => result.includes('"approve_alpha"')) ?? told;
+            if (approved) return null;
+            approved = true;
+            return toolCall("approve_alpha", "subagent", { request: { action: "approve", agent: "alpha" } });
+          });
+          other.resolve();
+          await session.waitForPane(() => reviews() > 0, 25_000);
+          await answer(host, "alpha", 0, key);
+          // The second question waits before main's check of the first ends.
+          await session.waitForPane(() => asked() === 2, 10_000);
+          review.resolve();
+          await session.waitForPane(() => told !== "", 25_000);
+          expect(told).toContain("no longer waiting");
+          await answer(host, "alpha", 1, "3");
+          expectWorkDone(ws, "alpha", steps);
+        } finally {
+          other.resolve();
+          review.resolve();
+        }
+      }, { hold: { beta0: other.promise }, review: review.promise, mode: "auto" });
+    }, TIMEOUT_MS);
+  }
+
+  // One fx for each seed: one or two subagents, and for each a random order of
+  // tools and answers. "2" allows the rest of its kind, so it comes last.
+  test("random orders of questions and answers on main's screen never end a question by themselves (20 seeds)", async () => {
+    const run = async (seed: number) => {
+      const random = mulberry32(seed);
+      const pick = <T>(from: readonly T[]) => from[Math.floor(random() * from.length)]!;
+      const work: Record<string, Step[]> = {};
+      for (const name of random() < 0.5 ? ["alpha"] : ["alpha", "beta"]) {
+        work[name] = Array.from({ length: 3 + Math.floor(random() * 3) }, () => {
+          const key = pick(["1", "3", "Enter"]);
+          return { tool: pick(["write", "edit", "shell"] as const), key, done: key !== "3" };
+        });
+        if (random() < 0.4) work[name]!.push({ tool: pick(["write", "shell"] as const), key: "2", done: true });
+      }
+      try {
+        await withAskingSubagents(work, async (host) => {
+          const { ws } = host;
+          const at: Record<string, number> = Object.fromEntries(Object.keys(work).map((name) => [name, 0]));
+          for (let left = Object.values(work).flat().length; left > 0; left -= 1) {
+            const name = await nextQuestion(host, at);
+            const allowsRest = work[name]![at[name]!]!.key === "2";
+            await answer(host, name, at[name]!, work[name]![at[name]!]!.key);
+            at[name] = at[name]! + 1;
+            // The other one's questions of that kind need no answer any more.
+            if (allowsRest) return;
+          }
+          for (const [name, steps] of Object.entries(work)) expectWorkDone(ws, name, steps);
+        });
+      } catch (error) {
+        throw new Error(`seed ${seed.toString(16)} ${JSON.stringify(work)}: ${error}`);
+      }
+    };
+    const seeds = Array.from({ length: 20 }, (_, n) => 0x4c45_0001 + n);
+    for (let n = 0; n < seeds.length; n += 5) await Promise.all(seeds.slice(n, n + 5).map(run));
+  }, TIMEOUT_MS);
 });

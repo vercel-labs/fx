@@ -650,11 +650,14 @@ pub const Registry = struct {
     }!void {}
 };
 
+/// Holds the request's number, so an answer checked for one request never
+/// reaches the subagent's next one of the same kind.
 pub fn preparedRequestFingerprint(
     request: permission_request.PermissionRequest,
 ) [32]u8 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx.subagent.approval.v1\x00");
+    hash.update(std.mem.asBytes(&request.id));
     hashString(&hash, request.label);
     hashOptional(&hash, request.explanation);
     hashOptional(&hash, request.tool_arguments_preview);
@@ -695,6 +698,9 @@ test "approval identity is deterministic" {
         stableApprovalId("child", "work", prepared),
         stableApprovalId("child", "work", prepared),
     );
+    // The next request of the same kind is another one.
+    const next = preparedRequestFingerprint(.{ .id = request.id + 1, .label = request.label });
+    try std.testing.expect(!std.mem.eql(u8, &stableApprovalId("child", "work", prepared), &stableApprovalId("child", "work", next)));
 }
 
 test "a command approval's identity and grant target keep the bytes an earlier fx gave them" {
@@ -939,4 +945,42 @@ test "withdrawChild removes only the matching worker_request_id" {
     try std.testing.expectEqual(@as(usize, 0), registry.withdrawChild("child", 7));
     try std.testing.expect(!registry.waitsNoted("child", 7));
     try std.testing.expect(registry.waitsNoted("child", 8));
+}
+
+test "random requests and withdrawals: a withdrawal takes exactly its subagent's request, and no two requests share a name (64 seeds)" {
+    const alloc = std.testing.allocator;
+    const children = [_][]const u8{ "alpha", "beta", "gamma" };
+    const numbers = 6;
+    for (0..64) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var registry = Registry{ .alloc = alloc };
+        defer registry.deinit();
+        var worker = TestWorker{};
+        // What must wait: each subagent's worker counts its requests from 1,
+        // and every request here is of one kind.
+        var waits: [children.len][numbers]bool = @splat(@splat(false));
+        const active = random.intRangeAtMost(usize, 2, children.len);
+        for (0..80) |_| {
+            const c = random.uintLessThan(usize, active);
+            const n = random.uintLessThan(usize, numbers);
+            if (random.boolean()) {
+                const request: permission_request.PermissionRequest = .{ .id = n + 1, .label = "file_mutation" };
+                const name = stableApprovalId(children[c], "work", preparedRequestFingerprint(request));
+                try registry.registerTool(&name, children[c], "root", "work", request, .{ .id = "call", .name = "write_file", .arguments_json = "{}" }, &.{}, worker.route(), 0);
+                registry.markNoted(&name);
+                waits[c][n] = true;
+            } else {
+                try std.testing.expectEqual(@intFromBool(waits[c][n]), registry.withdrawChild(children[c], n + 1));
+                waits[c][n] = false;
+            }
+            var total: usize = 0;
+            for (children, waits) |child, of_child| for (of_child, 1..) |waiting, number| {
+                try std.testing.expectEqual(waiting, registry.waitsNoted(child, number));
+                total += @intFromBool(waiting);
+            };
+            try std.testing.expectEqual(total, registry.bindings.items.len);
+        }
+    }
 }
