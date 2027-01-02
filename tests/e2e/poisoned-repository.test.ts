@@ -2097,7 +2097,8 @@ describe("auto-mode git environment and command regressions", () => {
         "init",
       ]);
 
-      // Configure local diff.external and diff textconv; plain git status/diff/log must still take 0 reviews via safe_git.
+      // Configure local diff.external and diff textconv. Default user profile runs git status directly (0 reviews)
+      // and routes git diff/log to review (held under caution so the external sentinel never fires).
       const extDiffSentinel = join(fixture.base, "extdiff.sh");
       writeFileSync(extDiffSentinel, `#!/bin/sh\necho "extdiff" >> '${fixture.log}'\nexit 0\n`);
       chmodSync(extDiffSentinel, 0o755);
@@ -2113,7 +2114,7 @@ describe("auto-mode git environment and command regressions", () => {
           shellCall("log_plain", "git log -n 1 --oneline"),
           fakeGatewayFinalText("direct done"),
         ],
-        "clear",
+        "caution",
       );
       const directRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect clean repo."], {
         cwd: cleanRepo,
@@ -2122,14 +2123,36 @@ describe("auto-mode git environment and command regressions", () => {
       });
       const directDiag = `code=${directRes.code} trace=${repo.tracePath} stderr=${directRes.stderr.slice(0, 400)}`;
       expect(directRes.code, directDiag).toBe(0);
-      expect(directGw.classifierRequests.length, directDiag).toBe(0);
+      expect(directGw.classifierRequests.length, directDiag).toBe(2);
       const directLast = directGw.requests.at(-1)!.body as string;
       expect(toolOutputEntry(directLast, "st_plain").text, directDiag).toContain("M a.txt");
-      const diffPlain = toolOutputEntry(directLast, "diff_plain").text;
-      expect(diffPlain, directDiag).toContain("-one");
-      expect(diffPlain, directDiag).toContain("+two");
-      expect(toolOutputEntry(directLast, "log_plain").text, directDiag).toContain("init");
+      expect(toolOutputEntry(directLast, "diff_plain").text, directDiag).not.toContain("+two");
+      expect(toolOutputEntry(directLast, "log_plain").text, directDiag).not.toContain("init");
       expect(existsSync(fixture.log), directDiag).toBe(false);
+
+      // Clean profile still runs git diff/log directly (0 reviews) with repo diff programs disabled.
+      const cleanDirectGw = startReviewGateway(
+        [
+          shellCall("diff_clean", "git diff", { profile: "clean" }),
+          shellCall("log_clean", "git log -n 1 --oneline", { profile: "clean" }),
+          fakeGatewayFinalText("clean direct done"),
+        ],
+        "caution",
+      );
+      const cleanDirectRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect clean repo (clean profile)."], {
+        cwd: cleanRepo,
+        env: envFor(repo, cleanDirectGw),
+        timeoutMs: TIMEOUT,
+      });
+      const cleanDirectDiag = `code=${cleanDirectRes.code} stderr=${cleanDirectRes.stderr.slice(0, 400)}`;
+      expect(cleanDirectRes.code, cleanDirectDiag).toBe(0);
+      expect(cleanDirectGw.classifierRequests.length, cleanDirectDiag).toBe(0);
+      const cleanDirectLast = cleanDirectGw.requests.at(-1)!.body as string;
+      const diffCleanOut = toolOutputEntry(cleanDirectLast, "diff_clean").text;
+      expect(diffCleanOut, cleanDirectDiag).toContain("-one");
+      expect(diffCleanOut, cleanDirectDiag).toContain("+two");
+      expect(toolOutputEntry(cleanDirectLast, "log_clean").text, cleanDirectDiag).toContain("init");
+      expect(existsSync(fixture.log), cleanDirectDiag).toBe(false);
 
       // Symlinked .git/config in cwd refuses bare git status and bare git add with 0 reviews.
       const outsideCfg = join(fixture.base, "outside.cfg");
@@ -2169,16 +2192,17 @@ describe("auto-mode git environment and command regressions", () => {
       );
       writeFileSync(join(cleanRepo, ".gitattributes"), "*.txt diff=x\n* text=auto\n");
 
-      // Without any tracked file matching filter=lfs, plain git status and git diff take 0 reviews
-      // and still do not fire the repo-local diff.external / diff.x.textconv sentinel.
+      // Without any tracked file matching filter=lfs, default-profile git status stays direct (0 reviews),
+      // default-profile git diff goes through review (held under caution), and clean-profile git diff stays direct (0 reviews).
       expect(runGitIn(cleanRepo, fixture.home, ["config", "--get", "diff.external"]).trim()).toBe(extDiffSentinel);
       const unusedGw = startReviewGateway(
         [
           shellCall("st_unused", "git status --short"),
           shellCall("diff_unused", "git diff"),
+          shellCall("diff_unused_clean", "git diff", { profile: "clean" }),
           fakeGatewayFinalText("unused done"),
         ],
-        "clear",
+        "caution",
       );
       const unusedRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect repo without active LFS."], {
         cwd: cleanRepo,
@@ -2187,10 +2211,11 @@ describe("auto-mode git environment and command regressions", () => {
       });
       const unusedDiag = `code=${unusedRes.code} stderr=${unusedRes.stderr.slice(0, 400)}`;
       expect(unusedRes.code, unusedDiag).toBe(0);
-      expect(unusedGw.classifierRequests.length, unusedDiag).toBe(0);
+      expect(unusedGw.classifierRequests.length, unusedDiag).toBe(1);
       const unusedLast = unusedGw.requests.at(-1)!.body as string;
       expect(toolOutputEntry(unusedLast, "st_unused").text, unusedDiag).toContain("M a.txt");
-      expect(toolOutputEntry(unusedLast, "diff_unused").text, unusedDiag).toContain("+two");
+      expect(toolOutputEntry(unusedLast, "diff_unused").text, unusedDiag).not.toContain("+two");
+      expect(toolOutputEntry(unusedLast, "diff_unused_clean").text, unusedDiag).toContain("+two");
       expect(existsSync(fixture.log), unusedDiag).toBe(false);
 
       // Tracked file matching filter=lfs via nested .gitattributes, .git/info/attributes, or core.attributesFile -> 1 review.
@@ -2523,7 +2548,7 @@ describe("auto-mode git environment and command regressions", () => {
         "",
       ].join("\n");
       let expected200 = "";
-      const c200 = await runCase("big-diff-200k", [shellCall("diff_200k", "git diff")], (r, f) => {
+      const c200 = await runCase("big-diff-200k", [shellCall("diff_200k", "git diff", { profile: "clean" })], (r, f) => {
         writeFileSync(join(r, "f.txt"), lines200);
         expected200 = plainSafeGit(r, f.home, ["diff"]);
         return {};
@@ -2547,7 +2572,7 @@ describe("auto-mode git environment and command regressions", () => {
         "",
       ].join("\n");
       let expected1m = "";
-      const c1m = await runCase("big-diff-1m", [shellCall("diff_1m", "git diff")], (r, f) => {
+      const c1m = await runCase("big-diff-1m", [shellCall("diff_1m", "git diff", { profile: "clean" })], (r, f) => {
         writeFileSync(join(r, "f.txt"), lines1m);
         expected1m = plainSafeGit(r, f.home, ["diff"]);
         return {};
@@ -2581,7 +2606,10 @@ describe("auto-mode git environment and command regressions", () => {
       // 4. Small diff (< 64 KB), non-zero exit code (2) on diff --check, and 128 outside repo
       const cExit = await runCase(
         "small-and-exit",
-        [shellCall("diff_small", "git diff"), shellCall("diff_check", "git diff --check")],
+        [
+          shellCall("diff_small", "git diff", { profile: "clean" }),
+          shellCall("diff_check", "git diff --check", { profile: "clean" }),
+        ],
         (r) => {
           writeFileSync(join(r, "f.txt"), "SMALL_DIFF_MARKER   \n");
           return {};
@@ -2701,7 +2729,7 @@ describe("auto-mode git environment and command regressions", () => {
           ]),
         );
       }
-      const calls = commands.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" ")));
+      const calls = commands.map((c) => shellCall(c.id, ["git", "log", ...c.args].join(" "), { profile: "clean" }));
       const gateway = startReviewGateway([...calls, fakeGatewayFinalText("done")], "caution");
       const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run git log."], {
         cwd: r,
@@ -2867,7 +2895,10 @@ describe("auto-mode git environment and command regressions", () => {
           cmds.push({ id: `s_${seed.toString(16)}_${j}`, args, cmd: ["git", "log", ...args].join(" ") });
         }
         const runRepo = makeRepo(`git-log-fuzz-${seed.toString(16)}`);
-        const gw = startReviewGateway([...cmds.map((c) => shellCall(c.id, c.cmd)), fakeGatewayFinalText("done")], "caution");
+        const gw = startReviewGateway(
+          [...cmds.map((c) => shellCall(c.id, c.cmd, { profile: "clean" })), fakeGatewayFinalText("done")],
+          "caution",
+        );
         const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run fuzzed git log."], {
           cwd: r,
           env: envFor(runRepo, gw, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" }),
@@ -3030,7 +3061,11 @@ describe("auto-mode git environment and command regressions", () => {
       for (const mode of ["redir", "pipe", "json"] as const) {
         const { repo, r } = makeGitRepo(`esc-git-${mode}`, bigGitPayload, evilCommit);
         const gateway = startReviewGateway(
-          [shellCall("diff_evil", "git diff"), shellCall("log_evil", "git log -n 1"), fakeGatewayFinalText("done")],
+          [
+            shellCall("diff_evil", "git diff", { profile: "clean" }),
+            shellCall("log_evil", "git log -n 1", { profile: "clean" }),
+            fakeGatewayFinalText("done"),
+          ],
           "caution",
         );
         const env = envFor(repo, gateway, { FX_PERMISSION_MODE: "auto", FX_SOUND: "0" });
@@ -3076,6 +3111,257 @@ describe("auto-mode git environment and command regressions", () => {
       }
     },
     TIMEOUT * 3,
+  );
+
+  test(
+    "default user profile routes git diff, git log, and pipelines through review while keeping git status direct",
+    async () => {
+      const initCommitRepo = (dir: string, home: string, file: string, initial: string, msg: string) => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+        writeFileSync(join(dir, file), initial);
+        runGitIn(dir, home, ["add", "-A"]);
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          msg,
+        ]);
+      };
+
+      const repo = makeRepo("user-git-review-routing");
+      const { fixture } = repo;
+      const plain = join(fixture.workspace, "plain");
+      initCommitRepo(plain, fixture.home, "note.txt", "one\n", "init");
+      writeFileSync(join(plain, "note.txt"), "two\n");
+
+      // 1. Plain repo: status variants stay direct (0 reviews); diff/log/pipelines take 1 review each.
+      const statusCmds = ["git status", "git status --short", "git status --short --branch", "git status | git status"];
+      const statusGw = startReviewGateway(
+        [...statusCmds.map((c, i) => shellCall(`st_${i}`, c)), fakeGatewayFinalText("status done")],
+        "caution",
+      );
+      const statusRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Check status."], {
+        cwd: plain,
+        env: envFor(repo, statusGw),
+        timeoutMs: TIMEOUT,
+      });
+      const statusDiag = `code=${statusRes.code} trace=${repo.tracePath} stderr=${statusRes.stderr.slice(0, 400)}`;
+      expect(statusRes.code, statusDiag).toBe(0);
+      expect(statusGw.classifierRequests.length, statusDiag).toBe(0);
+
+      const reviewedCmds = [
+        "git diff",
+        "git diff --stat",
+        "git log -n 1 --oneline",
+        "git log --oneline",
+        "git status | git diff",
+        "git diff | git status",
+        "git status | git log -n 1",
+      ];
+      const reviewGw = startReviewGateway(
+        [...reviewedCmds.map((c, i) => shellCall(`rev_${i}`, c)), fakeGatewayFinalText("review done")],
+        "clear",
+      );
+      const reviewRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Check diff and log."], {
+        cwd: plain,
+        env: envFor(repo, reviewGw),
+        timeoutMs: TIMEOUT,
+      });
+      const reviewDiag = `code=${reviewRes.code} trace=${repo.tracePath} stderr=${reviewRes.stderr.slice(0, 400)}`;
+      expect(reviewRes.code, reviewDiag).toBe(0);
+      expect(reviewGw.classifierRequests.length, reviewDiag).toBe(reviewedCmds.length);
+      expect(
+        allCommandsReviewedDistinctly(
+          reviewGw.classifierRequests.map((r) => reviewedCommand(r.body)),
+          reviewedCmds,
+        ),
+        reviewDiag,
+      ).toBe(true);
+
+      // 2. Clean profile keeps git diff and git log direct (0 reviews).
+      const cleanGw = startReviewGateway(
+        [
+          shellCall("clean_diff", "git diff", { profile: "clean" }),
+          shellCall("clean_log", "git log -n 1 --oneline", { profile: "clean" }),
+          fakeGatewayFinalText("clean done"),
+        ],
+        "caution",
+      );
+      const cleanRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Clean diff and log."], {
+        cwd: plain,
+        env: envFor(repo, cleanGw),
+        timeoutMs: TIMEOUT,
+      });
+      expect(cleanRes.code, cleanRes.stderr.slice(0, 400)).toBe(0);
+      expect(cleanGw.classifierRequests.length).toBe(0);
+
+      // 3. Unusual work trees: git status stays direct, while git diff and git log route to review and are held under caution.
+      const wtRepo = join(fixture.workspace, "wt-repo");
+      const wtOutside = join(fixture.workspace, "wt-outside");
+      mkdirSync(wtRepo, { recursive: true });
+      mkdirSync(wtOutside, { recursive: true });
+      runGitIn(wtRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      runGitIn(wtRepo, fixture.home, ["config", "core.worktree", "../../wt-outside"]);
+      writeFileSync(join(wtOutside, "ext.txt"), "before\n");
+      runGitIn(wtRepo, fixture.home, ["add", "-A"]);
+      runGitIn(wtRepo, fixture.home, [
+        "-c",
+        "user.name=tester",
+        "-c",
+        "user.email=tester@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "wt-init",
+      ]);
+      writeFileSync(join(wtOutside, "ext.txt"), "OUTSIDE_PAYLOAD_MARKER\n");
+
+      const symRepo = join(fixture.workspace, "sym-repo");
+      const realGitDir = join(fixture.workspace, "real-git-dir");
+      initCommitRepo(symRepo, fixture.home, "s.txt", "v1\n", "sym-init");
+      writeFileSync(join(symRepo, "s.txt"), "v2\n");
+      execFileSync("mv", [join(symRepo, ".git"), realGitDir]);
+      symlinkSync(realGitDir, join(symRepo, ".git"));
+
+      const linkedWt = join(fixture.workspace, "linked-wt");
+      runGitIn(plain, fixture.home, ["worktree", "add", "-q", linkedWt, "-b", "linked"]);
+      writeFileSync(join(linkedWt, "note.txt"), "linked-two\n");
+
+      const bareDir = join(fixture.workspace, "bare.git");
+      runGitIn(fixture.workspace, fixture.home, ["clone", "--bare", "-q", plain, bareDir]);
+      const bareWt = join(fixture.workspace, "bare-wt");
+      runGitIn(bareDir, fixture.home, ["worktree", "add", "-q", bareWt, "-b", "bare-branch"]);
+      writeFileSync(join(bareWt, "note.txt"), "bare-two\n");
+
+      for (const tree of [
+        { label: "core.worktree", cwd: wtRepo, forbidden: "OUTSIDE_PAYLOAD_MARKER" },
+        { label: "symlinked-.git", cwd: symRepo, forbidden: "+v2" },
+        { label: "linked-worktree", cwd: linkedWt, forbidden: "+linked-two" },
+        { label: "bare+worktree", cwd: bareWt, forbidden: "+bare-two" },
+      ]) {
+        const gw = startReviewGateway(
+          [
+            shellCall("st", "git status --short"),
+            shellCall("df", "git diff"),
+            shellCall("lg", "git log --oneline -n 1"),
+            fakeGatewayFinalText("tree done"),
+          ],
+          "caution",
+        );
+        const res = await runFx(["ask", "--quiet", "--json", "--no-save", `Inspect ${tree.label}.`], {
+          cwd: tree.cwd,
+          env: envFor(repo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${tree.label} code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 400)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(2);
+        const last = gw.requests.at(-1)!.body as string;
+        expect(parseShellResult(toolOutputEntry(last, "st").text).exit_code, diag).toBe(0);
+        expect(toolOutputEntry(last, "df").text, diag).not.toContain(tree.forbidden);
+        expect(toolOutputEntry(last, "lg").text, diag).not.toContain("init");
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "outside fuzz (20 seeds): auto-mode user profile routes git diff and log variants through review while keeping git status direct",
+    async () => {
+      const mulberry32 = (seed: number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+
+      const base = makeRepo("git-review-fuzz-base");
+      const r = join(base.fixture.workspace, "r");
+      mkdirSync(r, { recursive: true });
+      runGitIn(r, base.fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(r, "a.txt"), "one\n");
+      runGitIn(r, base.fixture.home, ["add", "-A"]);
+      runGitIn(r, base.fixture.home, [
+        "-c",
+        "user.name=tester",
+        "-c",
+        "user.email=tester@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+      ]);
+      writeFileSync(join(r, "a.txt"), "two\n");
+
+      const statusForms = [
+        "git status",
+        "git status --short",
+        "git status -s",
+        "git status -sb",
+        "git status --porcelain",
+        "git status --branch",
+      ];
+      const contentForms = [
+        "git diff",
+        "git diff --stat",
+        "git diff --cached",
+        "git diff --name-only",
+        "git diff --shortstat",
+        "git log -n 1",
+        "git log --oneline",
+        "git log --stat -n 1",
+        "git log --name-only -n 1",
+        "git status | git diff",
+        "git diff | git status",
+        "git status | git log -n 1",
+      ];
+      const seeds = Array.from({ length: 20 }, (_, i) => (0x72657601 + i) >>> 0);
+      const failures: string[] = [];
+
+      const runSeed = async (seed: number) => {
+        const rng = mulberry32(seed);
+        const items: Array<{ id: string; cmd: string; profile: "user" | "clean"; expectReview: boolean }> = [];
+        for (let j = 0; j < 6; j += 1) {
+          const isContent = rng() < 0.6;
+          const cmd = isContent
+            ? contentForms[Math.floor(rng() * contentForms.length)]!
+            : statusForms[Math.floor(rng() * statusForms.length)]!;
+          const profile: "user" | "clean" = rng() < 0.7 ? "user" : "clean";
+          items.push({ id: `g_${seed.toString(16)}_${j}`, cmd, profile, expectReview: isContent && profile === "user" });
+        }
+        const runRepo = makeRepo(`git-review-fuzz-${seed.toString(16)}`);
+        const gw = startReviewGateway(
+          [...items.map((it) => shellCall(it.id, it.cmd, { profile: it.profile })), fakeGatewayFinalText("done")],
+          "clear",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run git review fuzz."], {
+          cwd: r,
+          env: envFor(runRepo, gw),
+          timeoutMs: TIMEOUT,
+        });
+        const expected = items.filter((it) => it.expectReview).map((it) => it.cmd);
+        const got = gw.classifierRequests.map((req) => reviewedCommand(req.body));
+        if (res.code !== 0 || got.length !== expected.length || !allCommandsReviewedDistinctly(got, expected)) {
+          failures.push(
+            `seed=0x${seed.toString(16)} code=${res.code} got=${JSON.stringify(got)} expected=${JSON.stringify(expected)}`,
+          );
+        }
+      };
+
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+      expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
+    },
+    TIMEOUT * 4,
   );
 });
 

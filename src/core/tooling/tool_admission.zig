@@ -20501,9 +20501,11 @@ test "auto mode admission reviews non-direct shell commands" {
         try Helper.expectReviewed(input, arena, &fake, command, null);
     }
 
-    for ([_][]const u8{ "git status", "git diff", "git log -n 5" }) |command| {
+    try Helper.expectDirectOnly(input, arena, &fake, "git status", "clean");
+    try Helper.expectDirectOnly(input, arena, &fake, "git status", null);
+    for ([_][]const u8{ "git diff", "git log -n 5" }) |command| {
         try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
-        try Helper.expectDirectOnly(input, arena, &fake, command, null);
+        try Helper.expectReviewed(input, arena, &fake, command, null);
     }
 
     var deny_rules = [_]types.PermissionRule{
@@ -20606,8 +20608,8 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
     const Entry = struct { command: []const u8, kind: Kind };
     const base = [_]Entry{
         .{ .command = "git status", .kind = .git_read },
-        .{ .command = "git diff", .kind = .git_read },
-        .{ .command = "git log -n 5", .kind = .git_read },
+        .{ .command = "git diff", .kind = .clean_read },
+        .{ .command = "git log -n 5", .kind = .clean_read },
         .{ .command = "pwd", .kind = .clean_read },
         .{ .command = "ls", .kind = .clean_read },
         .{ .command = "cat", .kind = .clean_read },

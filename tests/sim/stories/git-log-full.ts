@@ -1,12 +1,12 @@
-// Direct read-only git log without an explicit count in auto mode returns all
-// commits without review (not silently capped at 100) while keeping repo git
-// programs disabled.
+// Direct read-only git log without an explicit count in auto mode (clean profile)
+// returns all commits without review (not silently capped at 100) while keeping
+// repo git programs disabled.
 import { parseShellResult } from "../../e2e/tool-result-json";
 import type { Story } from "../run";
 
 export default [
   {
-    name: "GITLOG-1: auto mode returns all 150 commits for plain git log without review",
+    name: "GITLOG-1: auto mode clean profile returns all 150 commits for plain git log without review",
     setup: { mode: "auto", saveRequests: true },
     async run(fx, check) {
       await fx.box.run(
@@ -20,7 +20,7 @@ export default [
           'cd "$WS" && git config format.pretty "format:%G? %s"',
         ].join(" && "),
       );
-      fx.model.runs("git log --oneline");
+      fx.model.calls("shell", { request: { action: "run", command: "git log --oneline", profile: "clean" } });
       fx.model.says("GITLOG DONE");
       await fx.open();
       await fx.type("Show git log.");

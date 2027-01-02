@@ -5747,7 +5747,17 @@ describe("auto mode shell admission", () => {
       const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 
       const pools = {
-        reviewed_default: ["zig build --help", "npm test", "node -v", "which sh", "ls", "pwd", "printf 'hi\\n'"],
+        reviewed_default: [
+          "zig build --help",
+          "npm test",
+          "node -v",
+          "which sh",
+          "ls",
+          "pwd",
+          "printf 'hi\\n'",
+          "git diff",
+          "git log -n 1",
+        ],
         reviewed_clean: [
           "zig build --help",
           "npm test",
@@ -5773,7 +5783,7 @@ describe("auto mode shell admission", () => {
           "git diff",
           "git log -n 1",
         ],
-        direct_default: ["git status", "git diff", "git log -n 1"],
+        direct_default: ["git status"],
       } as const;
       const kinds = ["reviewed_default", "reviewed_clean", "direct_clean", "direct_default"] as const;
 

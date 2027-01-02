@@ -1,11 +1,11 @@
-// Large direct read-only git diff in auto mode completes without review, saves
-// the full output, and keeps repo-local diff.external disabled.
+// Large direct read-only git diff in auto mode (clean profile) completes without
+// review, saves the full output, and keeps repo-local diff.external disabled.
 import { parseShellResult } from "../../e2e/tool-result-json";
 import type { Story } from "../run";
 
 export default [
   {
-    name: "GITBIG-1: auto mode runs a 200 KB git diff without review and keeps diff.external off",
+    name: "GITBIG-1: auto mode clean profile runs a 200 KB git diff without review and keeps diff.external off",
     setup: { mode: "auto", saveRequests: true },
     async run(fx, check) {
       await fx.box.run(
@@ -18,7 +18,7 @@ export default [
           'awk \'BEGIN { print "START_200"; for (i = 0; i < 3400; i++) printf "row-%05d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n", i; print "END_200" }\' > "$WS/f.txt"',
         ].join(" && "),
       );
-      fx.model.runs("git diff");
+      fx.model.calls("shell", { request: { action: "run", command: "git diff", profile: "clean" } });
       fx.model.says("GITBIG DONE");
       await fx.open();
       await fx.type("Show git diff.");
