@@ -14,6 +14,7 @@ import {
   modelInput,
   MONITOR_PROBES,
   numberIn,
+  parseStreamCost,
   parseStreamUsage,
   rescoreResults,
   reusableRun,
@@ -26,6 +27,7 @@ import {
   transformStream,
   usageOf,
   usageTotals,
+  type CostBudget,
   type RecordedRequest,
   type RunResult,
   type Task,
@@ -49,6 +51,10 @@ describe("tool schema A/B helpers", () => {
     expect(callFailure(call("shell", true, "state=lost"))).toBe("exited");
     expect(callFailure(call("shell", false, "state=completed exit_code=0 duration_ms=1"))).toBe(null);
     expect(callFailure(call("shell", true, "shell run cwd is invalid: FileNotFound"))).toBe("rejected");
+    expect(callFailure(call("shell", true, "state=completed exit_code=1\n\nboom"))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=stopped timed_out=true"))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=lost"))).toBe("exited");
+    expect(callFailure(call("shell", true, "state=completedx"))).toBe("rejected");
   });
 
   test("a transform that throws fails the stream and reports why", async () => {
@@ -119,7 +125,7 @@ describe("tool schema A/B helpers", () => {
       'data: {"type":"finish","usage":{"inputTokens":{"total":50,"cacheRead":40,"cacheWrite":5},"outputTokens":{"total":7}}}',
       "data: [DONE]",
     ].join("\n");
-    expect(parseStreamUsage(stream)).toEqual({ input: 50, cacheRead: 40, cacheWrite: 5, output: 7 });
+    expect(parseStreamUsage(stream)).toEqual({ input: 50, noCache: null, cacheRead: 40, cacheWrite: 5, output: 7, reasoning: null });
     expect(parseStreamUsage('data: {"type":"text-delta"}')).toBeNull();
   });
 
@@ -127,17 +133,21 @@ describe("tool schema A/B helpers", () => {
     expect(parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}')).toBeNull();
     expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200}}}')).toEqual({
       input: 200,
+      noCache: null,
       cacheRead: null,
       cacheWrite: null,
       output: null,
+      reasoning: null,
     });
     expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200,"cacheRead":0,"cacheWrite":0},"outputTokens":{"total":3}}}')).toEqual({
       input: 200,
+      noCache: null,
       cacheRead: 0,
       cacheWrite: 0,
       output: 3,
+      reasoning: null,
     });
-    expect(usageOf({ inputTokens: { total: 9 }, outputTokens: 2 })).toEqual({ input: 9, cacheRead: null, cacheWrite: null, output: 2 });
+    expect(usageOf({ inputTokens: { total: 9 }, outputTokens: 2 })).toEqual({ input: 9, noCache: null, cacheRead: null, cacheWrite: null, output: 2, reasoning: null });
     expect(usageOf(undefined)).toBeNull();
   });
 
@@ -154,20 +164,38 @@ describe("tool schema A/B helpers", () => {
       status: 200,
     });
     const noUsage = parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}');
+    const emptyEntry = { input: null, noCache: null, cacheRead: null, cacheWrite: null, output: null, reasoning: null, costUsd: null, bodyBytes: 0 };
     expect(usageTotals([request(noUsage), request(noUsage)])).toEqual({
       inputTokens: null,
+      noCacheTokens: null,
       cacheReadTokens: null,
       cacheWriteTokens: null,
       outputTokens: null,
+      reasoningTokens: null,
+      costUsd: null,
+      costMissing: false,
+      costMissingCount: 0,
       usageMissing: 2,
+      perRequestUsage: [emptyEntry, emptyEntry],
+      prefixBreaks: 0,
     });
-    const full = { input: 50, cacheRead: 40, cacheWrite: 5, output: 7 };
+    const full = { input: 50, noCache: 5, cacheRead: 40, cacheWrite: 5, output: 7, reasoning: 2 };
     expect(usageTotals([request(full), request({ ...full, cacheRead: null })])).toEqual({
       inputTokens: 100,
+      noCacheTokens: 10,
       cacheReadTokens: null,
       cacheWriteTokens: 10,
       outputTokens: 14,
+      reasoningTokens: 4,
+      costUsd: null,
+      costMissing: false,
+      costMissingCount: 0,
       usageMissing: 0,
+      perRequestUsage: [
+        { ...full, costUsd: null, bodyBytes: 0 },
+        { ...full, cacheRead: null, costUsd: null, bodyBytes: 0 },
+      ],
+      prefixBreaks: 0,
     });
   });
 
@@ -1070,4 +1098,273 @@ describe("monitor probes", () => {
     expect(ids.filter((id) => id.startsWith("route-")).length).toBe(8);
     expect(ids.filter((id) => id.startsWith("until-")).length).toBe(3);
   });
+});
+
+describe("cost guard and cache metrics", () => {
+  const sseFinish = (finish: Record<string, unknown>) =>
+    new Response(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop" }, ...finish })}\n\ndata: [DONE]\n\n`, {
+      headers: { "content-type": "text/event-stream" },
+    });
+
+  const post = (url: string, body: unknown) =>
+    fetch(`${url}/v4/ai/language-model`, {
+      method: "POST",
+      headers: { authorization: "Bearer key", "content-type": "application/json" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    });
+
+  test("parseStreamCost reads gateway.cost with gatewayCost fallback and rejects invalid values", () => {
+    const line = (gateway: unknown) => `data: ${JSON.stringify({ type: "finish", providerMetadata: { gateway } })}\n`;
+    expect(parseStreamCost(line({ cost: "0.015" }))).toBe(0.015);
+    expect(parseStreamCost(line({ cost: 0.02 }))).toBe(0.02);
+    expect(parseStreamCost(line({ cost: "0" }))).toBe(0);
+    expect(parseStreamCost(line({ gatewayCost: "0.012" }))).toBe(0.012);
+    expect(parseStreamCost(line({ cost: "0.011", gatewayCost: "0.012" }))).toBe(0.011);
+    expect(parseStreamCost(line({ cost: "-0.01" }))).toBeNull();
+    expect(parseStreamCost(line({ cost: "abc" }))).toBeNull();
+    expect(parseStreamCost(line({ cost: " " }))).toBeNull();
+    expect(parseStreamCost(line({}))).toBeNull();
+    expect(parseStreamCost('data: {"type":"text-delta"}\n')).toBeNull();
+  });
+
+  test("max-cost-usd blocks upstream with 501 once cumulative shared spend reaches the cap", async () => {
+    let upstreamCalls = 0;
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        upstreamCalls++;
+        const cost = upstreamCalls === 2 ? { gatewayCost: "0.02" } : { cost: "0.01" };
+        return sseFinish({ usage: { inputTokens: { total: 10 }, outputTokens: { total: 2 } }, providerMetadata: { gateway: cost } });
+      },
+    });
+    const budget: CostBudget = { maxCostUsd: 0.03, spentUsd: 0, missingCost: false };
+    const proxyA = startProxy({}, "key", undefined, { upstream: `http://127.0.0.1:${upstream.port}`, budget });
+    const proxyB = startProxy({}, "key", undefined, { upstream: `http://127.0.0.1:${upstream.port}`, budget });
+    const zeroCap = startProxy({}, "key", undefined, { upstream: `http://127.0.0.1:${upstream.port}`, maxCostUsd: 0 });
+    try {
+      expect((await (await post(proxyA.url, { prompt: [] })).text())).toContain("[DONE]");
+      expect(budget.spentUsd).toBe(0.01);
+      expect((await (await post(proxyB.url, { prompt: [] })).text())).toContain("[DONE]");
+      expect(budget.spentUsd).toBe(0.03);
+      const blocked = await post(proxyA.url, { prompt: [] });
+      expect(blocked.status).toBe(501);
+      expect(await blocked.json()).toMatchObject({ error: { code: "max_cost_usd_exceeded", spentUsd: 0.03, maxCostUsd: 0.03 } });
+      const blockedZero = await post(zeroCap.url, { prompt: [] });
+      expect(blockedZero.status).toBe(501);
+      expect(upstreamCalls).toBe(2);
+    } finally {
+      await proxyA.stop();
+      await proxyB.stop();
+      await zeroCap.stop();
+      upstream.stop(true);
+    }
+  });
+
+  test("max-body-bytes rejects oversized UTF-8 bodies with 501 without forwarding upstream", async () => {
+    let upstreamCalls = 0;
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        upstreamCalls++;
+        return sseFinish({ providerMetadata: { gateway: { cost: "0.001" } } });
+      },
+    });
+    const small = JSON.stringify({ text: "ok" });
+    const multiByte = JSON.stringify({ text: "éééé" });
+    const proxy = startProxy({}, "key", undefined, {
+      upstream: `http://127.0.0.1:${upstream.port}`,
+      maxBodyBytes: Buffer.byteLength(small, "utf8"),
+    });
+    try {
+      expect(multiByte.length).toBeLessThanOrEqual(Buffer.byteLength(small, "utf8") + 2);
+      expect(Buffer.byteLength(multiByte, "utf8")).toBeGreaterThan(Buffer.byteLength(small, "utf8"));
+      const okRes = await post(proxy.url, small);
+      expect(okRes.status).toBe(200);
+      await okRes.text();
+      const bigRes = await post(proxy.url, multiByte);
+      expect(bigRes.status).toBe(501);
+      expect(await bigRes.json()).toMatchObject({
+        error: { code: "max_body_bytes_exceeded", bodyBytes: Buffer.byteLength(multiByte, "utf8") },
+      });
+      expect(upstreamCalls).toBe(1);
+    } finally {
+      await proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
+  test("max-output-tokens clamps 128000 to 4096, preserves 1024, and sets 4096 when absent", async () => {
+    const seen: Array<unknown> = [];
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        seen.push((await req.json()).maxOutputTokens);
+        return sseFinish({ providerMetadata: { gateway: { cost: "0.001" } } });
+      },
+    });
+    const proxy = startProxy({}, "key", undefined, {
+      upstream: `http://127.0.0.1:${upstream.port}`,
+      maxOutputTokens: 4096,
+    });
+    try {
+      for (const body of [{ maxOutputTokens: 128000 }, { maxOutputTokens: 1024 }, {}]) {
+        const res = await post(proxy.url, body);
+        expect(res.status).toBe(200);
+        await res.text();
+      }
+      expect(seen).toEqual([4096, 1024, 4096]);
+    } finally {
+      await proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
+  test("missing gateway cost records costMissing and fails safe under max-cost-usd", async () => {
+    let upstreamCalls = 0;
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        upstreamCalls++;
+        if (new URL(req.url).searchParams.get("err") === "1") return new Response("boom", { status: 500 });
+        return sseFinish({ usage: { inputTokens: { total: 5 }, outputTokens: { total: 1 } } });
+      },
+    });
+    const unguarded = startProxy({}, "key", undefined, { upstream: `http://127.0.0.1:${upstream.port}` });
+    const guarded = startProxy({}, "key", undefined, { upstream: `http://127.0.0.1:${upstream.port}`, maxCostUsd: 1 });
+    try {
+      await (await post(unguarded.url, { prompt: [] })).text();
+      await (await post(unguarded.url, { prompt: [] })).text();
+      expect(unguarded.requests.map((r) => r.costMissing)).toEqual([true, true]);
+
+      const errRes = await fetch(`${guarded.url}/v4/ai/language-model?err=1`, {
+        method: "POST",
+        headers: { authorization: "Bearer key" },
+        body: "{}",
+      });
+      expect(errRes.status).toBe(500);
+      await errRes.text();
+      expect(guarded.requests[0].costMissing).toBe(false);
+      expect(guarded.budget?.missingCost).toBe(false);
+
+      await (await post(guarded.url, { prompt: [] })).text();
+      expect(guarded.requests[1].costMissing).toBe(true);
+      expect(guarded.budget?.missingCost).toBe(true);
+      const blocked = await post(guarded.url, { prompt: [] });
+      expect(blocked.status).toBe(501);
+      expect(upstreamCalls).toBe(4);
+    } finally {
+      await unguarded.stop();
+      await guarded.stop();
+      upstream.stop(true);
+    }
+  });
+
+  test("usageTotals aggregates noCache, reasoning, costUsd, perRequestUsage, and prefixBreaks", () => {
+    const req = (
+      prompt: Array<Record<string, unknown>>,
+      usage: RecordedRequest["usage"],
+      costUsd: number | null,
+      bodyBytes: number,
+      costMissing = false,
+    ): RecordedRequest => ({
+      seq: 1,
+      agent: true,
+      toolsHash: null,
+      toolsBytes: 0,
+      bodyBytes,
+      toolProps: {},
+      prompt,
+      usage,
+      costUsd,
+      costMissing,
+      providerSearch: false,
+      status: 200,
+    });
+    const openai1 = usageOf({ inputTokens: { total: 100, noCache: 60, cacheRead: 40 }, outputTokens: { total: 20, reasoning: 12 } });
+    const openai2 = usageOf({ inputTokens: { total: 150, noCache: 50, cacheRead: 100, cacheWrite: null }, outputTokens: { total: 10, reasoning: 0 } });
+    const intact = usageTotals([
+      req([user("hi")], openai1, 0.01, 400),
+      req([user("hi"), user("next")], openai2, 0.02, 520),
+    ]);
+    expect(intact).toEqual({
+      inputTokens: 250,
+      noCacheTokens: 110,
+      cacheReadTokens: 140,
+      cacheWriteTokens: null,
+      outputTokens: 30,
+      reasoningTokens: 12,
+      costUsd: 0.03,
+      costMissing: false,
+      costMissingCount: 0,
+      usageMissing: 0,
+      perRequestUsage: [
+        { input: 100, noCache: 60, cacheRead: 40, cacheWrite: null, output: 20, reasoning: 12, costUsd: 0.01, bodyBytes: 400 },
+        { input: 150, noCache: 50, cacheRead: 100, cacheWrite: null, output: 10, reasoning: 0, costUsd: 0.02, bodyBytes: 520 },
+      ],
+      prefixBreaks: 0,
+    });
+    const broken = usageTotals([
+      req([user("hi")], openai1, 0.01, 400),
+      req([user("changed"), user("next")], openai2, null, 520, true),
+    ]);
+    expect(broken.prefixBreaks).toBe(1);
+    expect(broken.costUsd).toBeNull();
+    expect(broken.costMissing).toBe(true);
+    expect(broken.costMissingCount).toBe(1);
+  });
+
+  test("runOne stops fx without retrying when max-cost-usd trips and passes effort", async () => {
+    const toolCall = fakeGatewaySse([
+      { type: "tool-call", toolCallId: "c1", toolName: "read_file", input: { path: "notes.txt" } },
+      {
+        type: "finish",
+        finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        usage: { inputTokens: { total: 40, noCache: 40, cacheRead: 0 }, outputTokens: { total: 8, reasoning: 3 } },
+        providerMetadata: { gateway: { cost: "0.05" } },
+      },
+    ]);
+    const upstream = startFakeGateway([toolCall, fakeGatewayFinalText("should not run")], {
+      models: [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["reasoning", "tool-use"],
+        reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+      }],
+    });
+    const budget: CostBudget = { maxCostUsd: 0.05, spentUsd: 0, missingCost: false };
+    const task: Task = {
+      id: "cost-guard-stop",
+      tool: "read_file",
+      setup: (repo) => writeFileSync(join(repo, "notes.txt"), "hello\n"),
+      prompt: () => "Read notes.txt.",
+      check: () => ({ pass: true, reason: "ok" }),
+    };
+    const savedKey = process.env.AI_GATEWAY_API_KEY;
+    process.env.AI_GATEWAY_API_KEY = "fake-key";
+    try {
+      const arm = { name: "a", bin: FX_BIN, variant: {}, variantPath: "none" };
+      const result = await runOne(arm, FAKE_GATEWAY_MODEL, task, 1, "fake-key", true, upstream.baseUrl, {
+        budget,
+        maxSteps: 4,
+        effort: "low",
+      });
+      expect(upstream.requests.length).toBe(1);
+      expect((JSON.parse(upstream.requests[0].body) as { reasoning?: string }).reasoning).toBe("low");
+      expect(result.pass).toBe(false);
+      expect(result.reason).toContain("cost cap reached");
+      expect(result.costUsd).toBe(0.05);
+      expect(result.noCacheTokens).toBe(40);
+      expect(result.reasoningTokens).toBe(3);
+      expect(result.perRequestUsage.length).toBe(1);
+      expect(result.perRequestUsage[0].bodyBytes).toBeGreaterThan(0);
+    } finally {
+      if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+      else process.env.AI_GATEWAY_API_KEY = savedKey;
+      upstream.stop();
+    }
+  }, 60_000);
 });
