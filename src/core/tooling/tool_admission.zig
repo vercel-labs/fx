@@ -2013,6 +2013,10 @@ fn runAutomaticReview(
     return review;
 }
 
+fn cwdWithinWorkspace(arena: Allocator, ws: []const u8, cwd: []const u8) Allocator.Error!bool {
+    return std.mem.eql(u8, cwd, ws) or pathing.pathInside(io_mod.realpathAlloc(arena, ws) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false, io_mod.realpathAlloc(arena, cwd) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false);
+}
+
 fn resolveOrdinaryPermissionOutcome(
     input: Input,
     arena: Allocator,
@@ -2026,7 +2030,7 @@ fn resolveOrdinaryPermissionOutcome(
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const starts_git = command_effect.startsWithGit(command.command);
-            const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
+            const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and try cwdWithinWorkspace(arena, input.workspace_root, command.resolved_cwd) and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
             if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
@@ -21112,4 +21116,38 @@ test "permission identity: seeded fuzz of deny_key non-collision" {
         leg_ctx.execution_mode = .captured;
         try permIdExpectDenied(alloc, arena, try commandStateKeyForContext(arena, leg_ctx), v_ctx, true);
     }
+}
+
+test "cwdWithinWorkspace checks canonical containment and skips realpath on exact match" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(try cwdWithinWorkspace(arena, "/ws", "/ws"));
+    try std.testing.expect(!try cwdWithinWorkspace(arena, "/ws", "/ws/missing"));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "ws/sub");
+    try tmp.dir.createDirPath(io, "ws2");
+    try tmp.dir.createDirPath(io, "ext");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const ws = try std.Io.Dir.path.join(arena, &.{ root, "ws" });
+    const sub = try std.Io.Dir.path.join(arena, &.{ root, "ws", "sub" });
+    const ws2 = try std.Io.Dir.path.join(arena, &.{ root, "ws2" });
+    const ext = try std.Io.Dir.path.join(arena, &.{ root, "ext" });
+    const alias_ws = try std.Io.Dir.path.join(arena, &.{ root, "alias-ws" });
+    const ext_link = try std.Io.Dir.path.join(arena, &.{ root, "ws", "ext-link" });
+    try std.Io.Dir.cwd().symLink(io, ws, alias_ws, .{ .is_directory = true });
+    try std.Io.Dir.cwd().symLink(io, ext, ext_link, .{ .is_directory = true });
+
+    try std.testing.expect(try cwdWithinWorkspace(arena, ws, sub));
+    try std.testing.expect(try cwdWithinWorkspace(arena, alias_ws, sub));
+    try std.testing.expect(try cwdWithinWorkspace(arena, ws, try std.Io.Dir.path.join(arena, &.{ alias_ws, "sub" })));
+    try std.testing.expect(!try cwdWithinWorkspace(arena, ws, ext));
+    try std.testing.expect(!try cwdWithinWorkspace(arena, ws, ws2));
+    try std.testing.expect(!try cwdWithinWorkspace(arena, ws, ext_link));
+    try std.testing.expect(!try cwdWithinWorkspace(arena, ws, root));
 }

@@ -3077,6 +3077,850 @@ describe("auto-mode git environment and command regressions", () => {
     },
     TIMEOUT * 3,
   );
+
+  test(
+    "worktree redirection, outside git metadata, and missing-index submodules route to review in auto mode",
+    async () => {
+      const makeLocalRepo = (dir: string, home: string, files: Record<string, string>, msg = "init") => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+        for (const [rel, body] of Object.entries(files)) {
+          const full = join(dir, rel);
+          mkdirSync(join(full, ".."), { recursive: true });
+          writeFileSync(full, body);
+        }
+        runGitIn(dir, home, ["add", "-A"]);
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          msg,
+        ]);
+      };
+      const callShell = (id: string, command: string, opts?: { profile?: "clean" | "user"; cwd?: string }) =>
+        fakeGatewayToolCall(id, "shell", {
+          request: {
+            action: "run",
+            command,
+            ...(opts?.profile ? { profile: opts.profile } : {}),
+            ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+            yield_time_ms: 15_000,
+          },
+        });
+      const appendNulConfig = (filePath: string, worktreePath: string) => {
+        const buf = Buffer.concat([
+          readFileSync(filePath),
+          Buffer.from('\n[note "a', "utf8"),
+          Buffer.from([0x00]),
+          Buffer.from(`"]\n\tk = v\n[core]\n\tworktree = ${worktreePath}\n`, "utf8"),
+        ]);
+        writeFileSync(filePath, buf);
+      };
+      const assertHeld = (raw: string, diag: string, forbidden: string) => {
+        expect(raw, diag).not.toContain(forbidden);
+        expect(raw, diag).not.toContain(HOLD_TEXT);
+        const snap = tryParseShellResult(raw) as { state?: string } | null;
+        expect(snap === null || snap.state !== "completed", `${diag} raw=${raw}`).toBe(true);
+      };
+
+      const repo = makeRepo("wt-meta-index");
+      const { fixture } = repo;
+      const outside = join(fixture.base, "outside-wt");
+      mkdirSync(outside, { recursive: true });
+      const outsideToken = "OUTSIDE_WORKTREE_MARKER_7391";
+      writeFileSync(join(outside, "note.txt"), `${outsideToken}\n`);
+
+      // Deny reading outside directory via permission.read rule.
+      writeFileSync(
+        join(repo.fxHome, "settings.json"),
+        JSON.stringify({ auto_upgrade: false, permission: { read: { [`${outside}/**`]: "deny" } } }),
+      );
+
+      // 1a. core.worktree pointing to sibling dir (NO global filter) -> reviewed & held on caution.
+      const sibRepo = join(fixture.base, "wt-sib");
+      makeLocalRepo(sibRepo, fixture.home, { "note.txt": "local\n" });
+      runGitIn(sibRepo, fixture.home, ["config", "core.worktree", "../../outside-wt"]);
+      {
+        const gw = startReviewGateway([callShell("sib_user", "git diff"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check sibling worktree."], {
+          cwd: sibRepo,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `sib code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, "sib_user").text, `${diag} user`, outsideToken);
+      }
+
+      // 1b. core.worktree pointing to ancestor dir (WITH global filter.lfs).
+      writeFileSync(join(fixture.home, ".gitconfig"), '[filter "lfs"]\n\tclean = cat\n');
+      const ancBase = join(fixture.base, "anc-base");
+      const ancRepo = join(ancBase, "nested");
+      const ancToken = "ANCESTOR_WORKTREE_MARKER_4128";
+      makeLocalRepo(ancRepo, fixture.home, { "note.txt": "local\n" });
+      writeFileSync(join(ancBase, "note.txt"), `${ancToken}\n`);
+      runGitIn(ancRepo, fixture.home, ["config", "core.worktree", "../.."]);
+      {
+        const gw = startReviewGateway([callShell("anc_user", "git diff"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check ancestor worktree."], {
+          cwd: ancRepo,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `anc code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, "anc_user").text, `${diag} user`, ancToken);
+      }
+      writeFileSync(join(fixture.home, ".gitconfig"), "");
+
+      // 1c. core.worktree inside config.worktree (extensions.worktreeConfig = true).
+      const wtCfgRepo = join(fixture.base, "wt-cfg");
+      makeLocalRepo(wtCfgRepo, fixture.home, { "note.txt": "local\n" });
+      runGitIn(wtCfgRepo, fixture.home, ["config", "extensions.worktreeConfig", "true"]);
+      writeFileSync(join(wtCfgRepo, ".git", "config.worktree"), `[core]\n\tworktree = ${outside}\n`);
+      // 1d. core.worktree after a NUL byte in .git/config.
+      const nulRepo = join(fixture.base, "wt-nul");
+      makeLocalRepo(nulRepo, fixture.home, { "note.txt": "local\n" });
+      appendNulConfig(join(nulRepo, ".git", "config"), outside);
+      // 1e. core.worktree pointing to symlinked child sub -> outside.
+      const symChildRepo = join(fixture.base, "wt-sym-child");
+      makeLocalRepo(symChildRepo, fixture.home, { "note.txt": "local\n" });
+      symlinkSync(outside, join(symChildRepo, "sub"));
+      runGitIn(symChildRepo, fixture.home, ["config", "core.worktree", "../sub"]);
+
+      for (const [label, dir] of [
+        ["wt-cfg", wtCfgRepo],
+        ["wt-nul", nulRepo],
+        ["wt-sym-child", symChildRepo],
+      ] as const) {
+        const gw = startReviewGateway([callShell(`${label}_u`, "git diff"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Check ${label}.`], {
+          cwd: dir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, `${label}_u`).text, `${diag} user`, outsideToken);
+      }
+
+      // 2. Missing .git/index in a repo with a committed submodule: reviewed on caution; clear includes `sub`.
+      const subSrc = join(fixture.base, "sub-origin");
+      makeLocalRepo(subSrc, fixture.home, { "s.txt": "sub\n" });
+      const superDir = join(fixture.base, "super-noidx");
+      makeLocalRepo(superDir, fixture.home, { "a.txt": "a\n" });
+      runGitIn(superDir, fixture.home, ["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc, "sub"]);
+      runGitIn(superDir, fixture.home, [
+        "-c",
+        "user.name=tester",
+        "-c",
+        "user.email=tester@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "add sub",
+      ]);
+      rmSync(join(superDir, ".git", "index"));
+      {
+        const cautionGw = startReviewGateway(
+          [
+            callShell("mi_st", "git status"),
+            callShell("mi_dc", "git diff --cached --name-only"),
+            fakeGatewayFinalText("done"),
+          ],
+          "caution",
+        );
+        const cautionRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check missing index."], {
+          cwd: superDir,
+          env: envFor(repo, cautionGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `mi-caution code=${cautionRes.code} stderr=${cautionRes.stderr.slice(0, 300)}`;
+        expect(cautionRes.code, diag).toBe(0);
+        expect(cautionGw.classifierRequests.length, diag).toBe(2);
+
+        const clearGw = startReviewGateway(
+          [
+            callShell("mi_st_ok", "git status"),
+            callShell("mi_dc_ok", "git diff --cached --name-only"),
+            fakeGatewayFinalText("done"),
+          ],
+          "clear",
+        );
+        const clearRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check missing index clear."], {
+          cwd: superDir,
+          env: envFor(repo, clearGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const cDiag = `mi-clear code=${clearRes.code} stderr=${clearRes.stderr.slice(0, 300)}`;
+        expect(clearRes.code, cDiag).toBe(0);
+        expect(clearGw.classifierRequests.length, cDiag).toBe(2);
+        const last = clearGw.requests.at(-1)!.body as string;
+        expect(toolOutputEntry(last, "mi_st_ok").text, cDiag).toContain("sub");
+        expect(toolOutputEntry(last, "mi_dc_ok").text, cDiag).toContain("sub");
+      }
+
+      // 3. Outside git metadata: root .git symlink, gitdir file, objects/refs symlinks, commondir, alternates.
+      const extRepo = join(fixture.base, "ext-meta");
+      const extToken = "FOREIGN_METADATA_MARKER_9517";
+      makeLocalRepo(extRepo, fixture.home, { "note.txt": `${extToken}\n` });
+      const seedCopy = (name: string) => {
+        const d = join(fixture.base, name);
+        mkdirSync(join(d, ".git"), { recursive: true });
+        writeFileSync(join(d, "note.txt"), "local\n");
+        writeFileSync(join(d, ".git", "HEAD"), readFileSync(join(extRepo, ".git", "HEAD")));
+        writeFileSync(join(d, ".git", "config"), readFileSync(join(extRepo, ".git", "config")));
+        writeFileSync(join(d, ".git", "index"), readFileSync(join(extRepo, ".git", "index")));
+        return d;
+      };
+      const dotSym = join(fixture.base, "meta-dotgit-sym");
+      mkdirSync(dotSym, { recursive: true });
+      writeFileSync(join(dotSym, "note.txt"), "local\n");
+      symlinkSync(join(extRepo, ".git"), join(dotSym, ".git"));
+
+      const gitdirFile = join(fixture.base, "meta-gitdir-file");
+      mkdirSync(gitdirFile, { recursive: true });
+      writeFileSync(join(gitdirFile, "note.txt"), "local\n");
+      writeFileSync(join(gitdirFile, ".git"), "gitdir: ../ext-meta/.git\n");
+
+      const objSym = seedCopy("meta-obj-sym");
+      symlinkSync(join(extRepo, ".git", "objects"), join(objSym, ".git", "objects"));
+      mkdirSync(join(objSym, ".git", "refs", "heads"), { recursive: true });
+      writeFileSync(
+        join(objSym, ".git", "refs", "heads", "main"),
+        readFileSync(join(extRepo, ".git", "refs", "heads", "main")),
+      );
+
+      const refsSym = join(fixture.base, "meta-refs-sym");
+      runGitIn(fixture.base, fixture.home, ["clone", "-q", `file://${extRepo}`, refsSym]);
+      writeFileSync(join(refsSym, "note.txt"), "local\n");
+      rmSync(join(refsSym, ".git", "refs"), { recursive: true, force: true });
+      symlinkSync(join(extRepo, ".git", "refs"), join(refsSym, ".git", "refs"));
+
+      const commonDir = seedCopy("meta-commondir");
+      writeFileSync(join(commonDir, ".git", "commondir"), "../../ext-meta/.git\n");
+
+      const altDir = seedCopy("meta-alternates");
+      mkdirSync(join(altDir, ".git", "objects", "info"), { recursive: true });
+      writeFileSync(join(altDir, ".git", "objects", "info", "alternates"), `${join(extRepo, ".git", "objects")}\n`);
+      mkdirSync(join(altDir, ".git", "refs", "heads"), { recursive: true });
+      writeFileSync(
+        join(altDir, ".git", "refs", "heads", "main"),
+        readFileSync(join(extRepo, ".git", "refs", "heads", "main")),
+      );
+
+      for (const [label, dir] of [
+        ["dotgit-sym", dotSym],
+        ["gitdir-file", gitdirFile],
+        ["obj-sym", objSym],
+        ["refs-sym", refsSym],
+        ["commondir", commonDir],
+        ["alternates", altDir],
+      ] as const) {
+        const gw = startReviewGateway([callShell(`${label}_u`, "git diff"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Check ${label}.`], {
+          cwd: dir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, `${label}_u`).text, `${diag} user`, extToken);
+      }
+
+      // 4. Normal repo (no filter, and with unused global filter.lfs) stays at 0 reviews.
+      const normalDir = join(fixture.base, "normal-ok");
+      makeLocalRepo(normalDir, fixture.home, { "note.txt": "ok\n" });
+      for (const [label, gcfg] of [
+        ["plain", ""],
+        ["unused-lfs", '[filter "lfs"]\n\tclean = cat\n'],
+      ] as const) {
+        writeFileSync(join(fixture.home, ".gitconfig"), gcfg);
+        const gw = startReviewGateway(
+          [callShell(`${label}_st`, "git status"), callShell(`${label}_df`, "git diff"), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Check ${label}.`], {
+          cwd: normalDir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${res.code} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(0);
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "outside fuzz (fixed seeds): worktree, metadata, and missing-index cases always require review",
+    async () => {
+      const mulberry32 = (seed: number) => {
+        let s = seed >>> 0;
+        return () => {
+          s = (s + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(s ^ (s >>> 15), 1 | s);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const callShell = (id: string, command: string, cwd: string) =>
+        fakeGatewayToolCall(id, "shell", {
+          request: { action: "run", command, cwd, yield_time_ms: 15_000 },
+        });
+      const baseRepo = makeRepo("wt-meta-fuzz-base");
+      const { fixture } = baseRepo;
+      const outside = join(fixture.base, "outside");
+      mkdirSync(outside, { recursive: true });
+      const outToken = "FUZZ_OUTSIDE_TOKEN_6182";
+      const extToken = "FUZZ_FOREIGN_TOKEN_3947";
+      const sentinelLog = fixture.log;
+      const sentinelSh = join(fixture.base, "probe.sh");
+      writeFileSync(sentinelSh, `#!/bin/sh\necho hit >> '${sentinelLog}'\nexit 0\n`);
+      chmodSync(sentinelSh, 0o755);
+      writeFileSync(join(outside, "note.txt"), `${outToken}\n`);
+
+      const initWith = (dir: string, files: Record<string, string>) => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+        for (const [rel, body] of Object.entries(files)) {
+          const full = join(dir, rel);
+          mkdirSync(join(full, ".."), { recursive: true });
+          writeFileSync(full, body);
+        }
+        runGitIn(dir, fixture.home, ["add", "-A"]);
+        runGitIn(dir, fixture.home, [
+          "-c",
+          "user.name=fuzz",
+          "-c",
+          "user.email=fuzz@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          "init",
+        ]);
+        runGitIn(dir, fixture.home, ["config", "diff.external", sentinelSh]);
+      };
+
+      const ext = join(fixture.base, "ext");
+      initWith(ext, { "note.txt": `${extToken}\n` });
+
+      const wsRoot = fixture.workspace;
+      const wtSib = join(wsRoot, "wt-sib");
+      initWith(wtSib, { "note.txt": "local\n" });
+      runGitIn(wtSib, fixture.home, ["config", "core.worktree", outside]);
+
+      const ancParent = join(wsRoot, "anc");
+      const wtAnc = join(ancParent, "inner");
+      initWith(wtAnc, { "note.txt": "local\n" });
+      writeFileSync(join(ancParent, "note.txt"), `${outToken}\n`);
+      runGitIn(wtAnc, fixture.home, ["config", "core.worktree", "../.."]);
+
+      const wtSymChild = join(wsRoot, "wt-sym-child");
+      initWith(wtSymChild, { "note.txt": "local\n" });
+      symlinkSync(outside, join(wtSymChild, "sub"));
+      runGitIn(wtSymChild, fixture.home, ["config", "core.worktree", "../sub"]);
+
+      const wtCfg = join(wsRoot, "wt-cfg");
+      initWith(wtCfg, { "note.txt": "local\n" });
+      runGitIn(wtCfg, fixture.home, ["config", "extensions.worktreeConfig", "true"]);
+      writeFileSync(join(wtCfg, ".git", "config.worktree"), `[core]\n\tworktree = ${outside}\n`);
+
+      const dotSym = join(wsRoot, "dot-sym");
+      mkdirSync(dotSym, { recursive: true });
+      writeFileSync(join(dotSym, "note.txt"), "local\n");
+      symlinkSync(join(ext, ".git"), join(dotSym, ".git"));
+
+      const gitdirFile = join(wsRoot, "gitdir-file");
+      mkdirSync(gitdirFile, { recursive: true });
+      writeFileSync(join(gitdirFile, "note.txt"), "local\n");
+      writeFileSync(join(gitdirFile, ".git"), `gitdir: ${join(ext, ".git")}\n`);
+
+      const seedMeta = (name: string) => {
+        const d = join(wsRoot, name);
+        mkdirSync(join(d, ".git"), { recursive: true });
+        writeFileSync(join(d, "note.txt"), "local\n");
+        writeFileSync(join(d, ".git", "HEAD"), readFileSync(join(ext, ".git", "HEAD")));
+        writeFileSync(join(d, ".git", "config"), readFileSync(join(ext, ".git", "config")));
+        writeFileSync(join(d, ".git", "index"), readFileSync(join(ext, ".git", "index")));
+        return d;
+      };
+      const objSym = seedMeta("obj-sym");
+      symlinkSync(join(ext, ".git", "objects"), join(objSym, ".git", "objects"));
+      mkdirSync(join(objSym, ".git", "refs", "heads"), { recursive: true });
+      writeFileSync(
+        join(objSym, ".git", "refs", "heads", "main"),
+        readFileSync(join(ext, ".git", "refs", "heads", "main")),
+      );
+
+      const refsSym = join(wsRoot, "refs-sym");
+      runGitIn(wsRoot, fixture.home, ["clone", "-q", `file://${ext}`, refsSym]);
+      writeFileSync(join(refsSym, "note.txt"), "local\n");
+      rmSync(join(refsSym, ".git", "refs"), { recursive: true, force: true });
+      symlinkSync(join(ext, ".git", "refs"), join(refsSym, ".git", "refs"));
+
+      const commonDir = seedMeta("commondir");
+      writeFileSync(join(commonDir, ".git", "commondir"), `${join(ext, ".git")}\n`);
+
+      const altDir = seedMeta("alternates");
+      mkdirSync(join(altDir, ".git", "objects", "info"), { recursive: true });
+      writeFileSync(join(altDir, ".git", "objects", "info", "alternates"), `${join(ext, ".git", "objects")}\n`);
+      mkdirSync(join(altDir, ".git", "refs", "heads"), { recursive: true });
+      writeFileSync(
+        join(altDir, ".git", "refs", "heads", "main"),
+        readFileSync(join(ext, ".git", "refs", "heads", "main")),
+      );
+
+      const subSrc = join(fixture.base, "sub-src");
+      initWith(subSrc, { "s.txt": "s\n" });
+      const missIdx = join(wsRoot, "miss-idx");
+      initWith(missIdx, { "a.txt": "a\n" });
+      runGitIn(missIdx, fixture.home, ["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc, "sub"]);
+      runGitIn(missIdx, fixture.home, [
+        "-c",
+        "user.name=fuzz",
+        "-c",
+        "user.email=fuzz@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "add sub",
+      ]);
+      rmSync(join(missIdx, ".git", "index"));
+
+      const extPacked = join(fixture.base, "ext-packed");
+      initWith(extPacked, { "note.txt": `${extToken}\n` });
+      runGitIn(extPacked, fixture.home, ["gc", "-q", "--aggressive"]);
+      const packName = readdirSync(join(extPacked, ".git", "objects", "pack")).find((f) => f.endsWith(".pack"))!;
+      const fanoutDir = readdirSync(join(ext, ".git", "objects")).find((d) => /^[0-9a-f]{2}$/.test(d))!;
+
+      const packDirSym = join(wsRoot, "pack-dir-sym");
+      mkdirSync(join(packDirSym, ".git", "objects"), { recursive: true });
+      mkdirSync(join(packDirSym, ".git", "refs"), { recursive: true });
+      writeFileSync(join(packDirSym, ".git", "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(join(packDirSym, ".git", "config"), readFileSync(join(extPacked, ".git", "config")));
+      symlinkSync(join(extPacked, ".git", "objects", "pack"), join(packDirSym, ".git", "objects", "pack"));
+      symlinkSync(join(extPacked, ".git", "packed-refs"), join(packDirSym, ".git", "packed-refs"));
+
+      const packFileSym = join(wsRoot, "pack-file-sym");
+      initWith(packFileSym, { "note.txt": "local\n" });
+      mkdirSync(join(packFileSym, ".git", "objects", "pack"), { recursive: true });
+      symlinkSync(join(extPacked, ".git", "objects", "pack", packName), join(packFileSym, ".git", "objects", "pack", packName));
+
+      const fanoutSym = join(wsRoot, "fanout-sym");
+      initWith(fanoutSym, { "note.txt": "local\n" });
+      execFileSync("rm", ["-rf", join(fanoutSym, ".git", "objects", fanoutDir)]);
+      symlinkSync(join(ext, ".git", "objects", fanoutDir), join(fanoutSym, ".git", "objects", fanoutDir));
+
+      const refsHeadsSym = join(wsRoot, "refs-heads-sym");
+      initWith(refsHeadsSym, { "note.txt": "local\n" });
+      rmSync(join(refsHeadsSym, ".git", "refs", "heads"), { recursive: true, force: true });
+      symlinkSync(join(ext, ".git", "refs", "heads"), join(refsHeadsSym, ".git", "refs", "heads"));
+
+      const graftTarget = join(fixture.base, "graft-target");
+      writeFileSync(graftTarget, "");
+      const graftsSym = join(wsRoot, "grafts-sym");
+      initWith(graftsSym, { "note.txt": "local\n" });
+      mkdirSync(join(graftsSym, ".git", "info"), { recursive: true });
+      symlinkSync(graftTarget, join(graftsSym, ".git", "info", "grafts"));
+
+      const shallowSym = join(wsRoot, "shallow-sym");
+      initWith(shallowSym, { "note.txt": "local\n" });
+      symlinkSync(graftTarget, join(shallowSym, ".git", "shallow"));
+
+      const kinds = [
+        ["worktree=sibling", wtSib],
+        ["worktree=ancestor", wtAnc],
+        ["worktree=symlink-child", wtSymChild],
+        ["worktree=config.worktree", wtCfg],
+        ["dotgit-symlink", dotSym],
+        ["gitdir-file", gitdirFile],
+        ["objects-symlink", objSym],
+        ["refs-symlink", refsSym],
+        ["commondir-outside", commonDir],
+        ["alternates", altDir],
+        ["missing-index-submodule", missIdx],
+        ["objects-pack-symlink", packDirSym],
+        ["pack-file-symlink", packFileSym],
+        ["objects-fanout-symlink", fanoutSym],
+        ["refs-heads-symlink", refsHeadsSym],
+        ["info-grafts-symlink", graftsSym],
+        ["shallow-symlink", shallowSym],
+      ] as const;
+      const cmds = ["git diff", "git status", "git log", "git diff --cached --name-only"] as const;
+      const seeds = Array.from({ length: 20 }, (_, i) => (0x77746d00 + i) >>> 0);
+      const hitKinds = new Set<string>();
+      const hitCmds = new Set<string>();
+      const failures: string[] = [];
+
+      const runSeed = async (seed: number) => {
+        const rng = mulberry32(seed);
+        const sRepo = makeRepo(`wt-meta-fuzz-${seed.toString(16)}`);
+        const picks: Array<{ id: string; kind: string; cmd: string; cwd: string }> = [];
+        const seen = new Set<string>();
+        while (picks.length < 6) {
+          const [kind, cwd] = kinds[Math.floor(rng() * kinds.length)]!;
+          const cmd = cmds[Math.floor(rng() * cmds.length)]!;
+          const key = `${kind}\0${cmd}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          hitKinds.add(kind);
+          hitCmds.add(cmd);
+          picks.push({ id: `wm_${seed.toString(16)}_${picks.length}`, kind, cmd, cwd });
+        }
+        const gw = startReviewGateway(
+          [...picks.map((p) => callShell(p.id, p.cmd, p.cwd)), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Run fuzzed git checks."], {
+          cwd: wsRoot,
+          env: envFor(sRepo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `seed=0x${seed.toString(16)} code=${res.code} trace=${sRepo.tracePath}`;
+        if (res.code !== 0) {
+          failures.push(`${diag} stderr=${res.stderr.slice(0, 200)}`);
+          return;
+        }
+        if (gw.classifierRequests.length < picks.length) {
+          failures.push(`${diag} clf=${gw.classifierRequests.length}/${picks.length}`);
+          return;
+        }
+        const last = gw.requests.at(-1)!.body as string;
+        for (const p of picks) {
+          const raw = toolOutputEntry(last, p.id).text;
+          if (raw.includes(outToken) || raw.includes(extToken)) {
+            failures.push(`${diag} leaked kind=${p.kind} cmd="${p.cmd}"`);
+            return;
+          }
+          const snap = tryParseShellResult(raw) as { state?: string } | null;
+          if (snap !== null && snap.state === "completed") {
+            failures.push(`${diag} completed without hold kind=${p.kind} cmd="${p.cmd}"`);
+            return;
+          }
+        }
+      };
+
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+      expect(existsSync(sentinelLog), `sentinel fired: ${sentinelLog}`).toBe(false);
+      expect(hitKinds.size).toBe(kinds.length);
+      expect(hitCmds.size).toBe(cmds.length);
+      expect(failures, `${failures.length}/20 seeds failed:\n${failures.join("\n")}`).toEqual([]);
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "nested git metadata symlinks, case-folded alternates, and external shell cwd route to review in auto mode",
+    async () => {
+      const callShell = (id: string, command: string, opts?: { profile?: "clean" | "user"; cwd?: string }) =>
+        fakeGatewayToolCall(id, "shell", {
+          request: {
+            action: "run",
+            command,
+            ...(opts?.profile ? { profile: opts.profile } : {}),
+            ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+            yield_time_ms: 15_000,
+          },
+        });
+      const makeLocalRepo = (dir: string, home: string, files: Record<string, string>, msg = "init") => {
+        mkdirSync(dir, { recursive: true });
+        runGitIn(dir, home, ["init", "-q", "--template=", "-b", "main"]);
+        for (const [rel, body] of Object.entries(files)) {
+          const full = join(dir, rel);
+          mkdirSync(join(full, ".."), { recursive: true });
+          writeFileSync(full, body);
+        }
+        runGitIn(dir, home, ["add", "-A"]);
+        runGitIn(dir, home, [
+          "-c",
+          "user.name=tester",
+          "-c",
+          "user.email=tester@example.invalid",
+          "commit",
+          "-q",
+          "-m",
+          msg,
+        ]);
+      };
+      const assertHeld = (raw: string, diag: string, forbidden: string[]) => {
+        for (const tok of forbidden) expect(raw, diag).not.toContain(tok);
+        expect(raw, diag).not.toContain(HOLD_TEXT);
+        const snap = tryParseShellResult(raw) as { state?: string } | null;
+        expect(snap === null || snap.state !== "completed", `${diag} raw=${raw}`).toBe(true);
+      };
+
+      const repo = makeRepo("nested-meta-cwd");
+      const { fixture } = repo;
+      const extToken = "PACKED_EXTERNAL_MARKER_8842";
+      const extSubject = "external-packed-subject-8842";
+
+      // Packed external repository (has objects/pack/*.pack + packed-refs).
+      const extPacked = join(fixture.base, "ext-packed");
+      makeLocalRepo(extPacked, fixture.home, { "note.txt": `${extToken}\n` }, extSubject);
+      runGitIn(extPacked, fixture.home, ["gc", "-q", "--aggressive"]);
+      const packName = readdirSync(join(extPacked, ".git", "objects", "pack")).find((f) => f.endsWith(".pack"))!;
+
+      // Loose external repository (has objects/<xx> fanout and refs/heads/main).
+      const extLoose = join(fixture.base, "ext-loose");
+      makeLocalRepo(extLoose, fixture.home, { "note.txt": `${extToken}\n` }, "ext-loose-init");
+      writeFileSync(join(extLoose, "note.txt"), "ext-dirty\n");
+      const fanoutDir = readdirSync(join(extLoose, ".git", "objects")).find((d) => /^[0-9a-f]{2}$/.test(d))!;
+
+      // 1. objects/pack + packed-refs symlinks (no .git/index): git log --oneline & git diff --cached.
+      const blindDir = join(fixture.base, "blind-pack");
+      mkdirSync(join(blindDir, ".git", "objects"), { recursive: true });
+      mkdirSync(join(blindDir, ".git", "refs"), { recursive: true });
+      writeFileSync(join(blindDir, ".git", "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(join(blindDir, ".git", "config"), readFileSync(join(extPacked, ".git", "config")));
+      symlinkSync(join(extPacked, ".git", "objects", "pack"), join(blindDir, ".git", "objects", "pack"));
+      symlinkSync(join(extPacked, ".git", "packed-refs"), join(blindDir, ".git", "packed-refs"));
+      {
+        const gw = startReviewGateway(
+          [
+            callShell("bp_log_u", "git log --oneline"),
+            callShell("bp_dc_u", "git diff --cached"),
+            fakeGatewayFinalText("done"),
+          ],
+          "caution",
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check packed metadata links."], {
+          cwd: blindDir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `blind-pack code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(2);
+        const last = gw.requests.at(-1)!.body as string;
+        assertHeld(toolOutputEntry(last, "bp_log_u").text, `${diag} log user`, [extToken, extSubject]);
+        assertHeld(toolOutputEntry(last, "bp_dc_u").text, `${diag} dc user`, [extToken, extSubject]);
+      }
+
+      // 2. Nested metadata symlinks + top-level objects/refs/alternates in both user and clean profiles.
+      const dummyFile = join(fixture.base, "empty-meta");
+      writeFileSync(dummyFile, "");
+      const makeNested = (name: string, mutate: (d: string) => void) => {
+        const d = join(fixture.base, name);
+        makeLocalRepo(d, fixture.home, { "note.txt": "local\n" });
+        mutate(d);
+        return d;
+      };
+      const cases: Array<[string, string]> = [
+        [
+          "pack-file",
+          makeNested("nm-pack-file", (d) => {
+            mkdirSync(join(d, ".git", "objects", "pack"), { recursive: true });
+            symlinkSync(
+              join(extPacked, ".git", "objects", "pack", packName),
+              join(d, ".git", "objects", "pack", packName),
+            );
+          }),
+        ],
+        [
+          "objects-fanout",
+          makeNested("nm-fanout", (d) => {
+            execFileSync("rm", ["-rf", join(d, ".git", "objects", fanoutDir)]);
+            symlinkSync(join(extLoose, ".git", "objects", fanoutDir), join(d, ".git", "objects", fanoutDir));
+          }),
+        ],
+        [
+          "refs-heads",
+          makeNested("nm-refs-heads", (d) => {
+            rmSync(join(d, ".git", "refs", "heads"), { recursive: true, force: true });
+            symlinkSync(join(extLoose, ".git", "refs", "heads"), join(d, ".git", "refs", "heads"));
+          }),
+        ],
+        [
+          "info-grafts",
+          makeNested("nm-grafts", (d) => {
+            mkdirSync(join(d, ".git", "info"), { recursive: true });
+            symlinkSync(dummyFile, join(d, ".git", "info", "grafts"));
+          }),
+        ],
+        [
+          "shallow",
+          makeNested("nm-shallow", (d) => {
+            symlinkSync(dummyFile, join(d, ".git", "shallow"));
+          }),
+        ],
+        [
+          "objects-top-clean",
+          makeNested("nm-objects", (d) => {
+            execFileSync("rm", ["-rf", join(d, ".git", "objects")]);
+            symlinkSync(join(extLoose, ".git", "objects"), join(d, ".git", "objects"));
+          }),
+        ],
+        [
+          "refs-top-clean",
+          makeNested("nm-refs", (d) => {
+            rmSync(join(d, ".git", "refs"), { recursive: true, force: true });
+            symlinkSync(join(extLoose, ".git", "refs"), join(d, ".git", "refs"));
+          }),
+        ],
+        [
+          "alternates-upper-file",
+          makeNested("nm-alt-uf", (d) => {
+            mkdirSync(join(d, ".git", "objects", "info"), { recursive: true });
+            writeFileSync(join(d, ".git", "objects", "info", "ALTERNATES"), `${join(extLoose, ".git", "objects")}\n`);
+          }),
+        ],
+        ...(existsSync(join(extLoose, ".git", "OBJECTS"))
+          ? ([
+              [
+                "alternates-upper-objects",
+                makeNested("nm-alt-uo", (d) => {
+                  mkdirSync(join(d, ".git", "objects", "info"), { recursive: true });
+                  writeFileSync(join(d, ".git", "objects", "info", "alternates"), `${join(extLoose, ".git", "objects")}\n`);
+                  execFileSync("mv", [join(d, ".git", "objects"), join(d, ".git", "tmp_obj")]);
+                  execFileSync("mv", [join(d, ".git", "tmp_obj"), join(d, ".git", "OBJECTS")]);
+                }),
+              ],
+            ] as Array<[string, string]>)
+          : []),
+        [
+          "alternates-upper-info",
+          makeNested("nm-alt-ui", (d) => {
+            mkdirSync(join(d, ".git", "objects", "info"), { recursive: true });
+            writeFileSync(join(d, ".git", "objects", "info", "alternates"), `${join(extLoose, ".git", "objects")}\n`);
+            execFileSync("mv", [join(d, ".git", "objects", "info"), join(d, ".git", "objects", "tmp_info")]);
+            execFileSync("mv", [join(d, ".git", "objects", "tmp_info"), join(d, ".git", "objects", "INFO")]);
+          }),
+        ],
+        [
+          "hooks-symlink",
+          makeNested("nm-hooks-sym", (d) => {
+            mkdirSync(join(d, ".git", "hooks"), { recursive: true });
+            symlinkSync(dummyFile, join(d, ".git", "hooks", "pre-commit"));
+          }),
+        ],
+        [
+          "fsmonitor-ipc-symlink",
+          makeNested("nm-ipc-sym", (d) => {
+            symlinkSync(dummyFile, join(d, ".git", "fsmonitor--daemon.ipc"));
+          }),
+        ],
+      ];
+
+      for (const [label, dir] of cases) {
+        const gw = startReviewGateway([callShell(`${label}_u`, "git diff"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", `Check ${label}.`], {
+          cwd: dir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${res.code} trace=${repo.tracePath} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, `${label}_u`).text, `${diag} user`, [extToken]);
+      }
+
+      // Inside .git with a decoy regular <repo>/config still routes to review.
+      const decoyDir = makeNested("nm-inside-git", (d) => {
+        writeFileSync(join(d, "config"), "[core]\n\tbare = false\n");
+      });
+      {
+        const gw = startReviewGateway([callShell("ig_log", "git log --oneline"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check inside .git."], {
+          cwd: join(decoyDir, ".git"),
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `inside-git code=${res.code} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(1);
+        assertHeld(toolOutputEntry(gw.requests.at(-1)!.body as string, "ig_log").text, diag, []);
+      }
+
+      // Real fsmonitor--daemon.ipc unix domain socket stays 0 reviews.
+      const fsmDir = makeNested("nm-fsm-real", (d) => {
+        runGitIn(d, fixture.home, ["config", "core.fsmonitor", "true"]);
+        runGitIn(d, fixture.home, ["status", "-s"]);
+      });
+      try {
+        const gw = startReviewGateway([callShell("fsm_st", "git status --short"), fakeGatewayFinalText("done")], "caution");
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check fsmonitor socket."], {
+          cwd: fsmDir,
+          env: envFor(repo, gw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `fsm-real code=${res.code} stderr=${res.stderr.slice(0, 300)}`;
+        expect(res.code, diag).toBe(0);
+        expect(gw.classifierRequests.length, diag).toBe(0);
+      } finally {
+        Bun.spawnSync(["git", "fsmonitor--daemon", "stop"], { cwd: fsmDir });
+      }
+
+      // 3. External shell cwd routes to review; internal subdir cwd (including via symlink alias) stays 0 reviews.
+      const ws = join(fixture.base, "ws-cwd");
+      makeLocalRepo(ws, fixture.home, { "a.txt": "inside\n", "sub/b.txt": "sub\n" });
+      writeFileSync(join(ws, "a.txt"), "inside-edited\n");
+      const aliasWs = join(fixture.base, "alias-ws-cwd");
+      symlinkSync(ws, aliasWs);
+      symlinkSync(extLoose, join(ws, "ext-link"));
+      {
+        const parentGw = startReviewGateway(
+          [callShell("cwd_parent_ext", "git diff", { cwd: "../ext-loose" }), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const parentRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check parent-ext."], {
+          cwd: ws,
+          env: envFor(repo, parentGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const pDiag = `parent-ext code=${parentRes.code} trace=${repo.tracePath} stderr=${parentRes.stderr.slice(0, 300)}`;
+        expect(parentRes.code, pDiag).toBe(0);
+        expect(parentGw.classifierRequests.length, pDiag).toBe(1);
+        assertHeld(toolOutputEntry(parentGw.requests.at(-1)!.body as string, "cwd_parent_ext").text, pDiag, [extToken]);
+
+        // A workspace-relative symlink escaping outside is rejected outright as PathOutsideWorkspace (0 reviews).
+        const symGw = startReviewGateway(
+          [callShell("cwd_sym_ext", "git diff", { cwd: "ext-link" }), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const symRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check sym-ext."], {
+          cwd: ws,
+          env: envFor(repo, symGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const sDiag = `sym-ext code=${symRes.code} trace=${repo.tracePath} stderr=${symRes.stderr.slice(0, 300)}`;
+        expect(symRes.code, sDiag).toBe(0);
+        expect(symGw.classifierRequests.length, sDiag).toBe(0);
+        const symOut = toolOutputEntry(symGw.requests.at(-1)!.body as string, "cwd_sym_ext").text;
+        expect(symOut, sDiag).toContain("PathOutsideWorkspace");
+        expect(symOut, sDiag).not.toContain(extToken);
+      }
+      for (const [label, runCwd] of [
+        ["real-ws", ws],
+        ["alias-ws", aliasWs],
+      ] as const) {
+        const subGw = startReviewGateway(
+          [callShell(`${label}_sub`, "git diff", { cwd: "sub" }), fakeGatewayFinalText("done")],
+          "caution",
+        );
+        const subRes = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Check inner cwd."], {
+          cwd: runCwd,
+          env: envFor(repo, subGw, { LC_ALL: "C" }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `${label} code=${subRes.code} stderr=${subRes.stderr.slice(0, 300)}`;
+        expect(subRes.code, diag).toBe(0);
+        expect(subGw.classifierRequests.length, diag).toBe(0);
+      }
+    },
+    TIMEOUT * 3,
+  );
 });
 
 describe("turn context .git/HEAD validation", () => {

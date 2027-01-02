@@ -251,21 +251,34 @@ fn prepareWith(arena: Allocator, cwd: []const u8, checks: CheckRunner) CheckErro
     }
     ready.filter_names = config_names.filter_names;
     ready.hook_names = config_names.hook_names;
-    ready.has_filter = try requiresReview(arena, executable, cwd, dirs.git_dir, config_names, checks);
+    ready.has_filter = try requiresReview(arena, executable, cwd, dirs, config_names, checks);
     return .{ .ready = ready };
 }
 
 /// Fast path is only for a repository where plain git without any program gives
 /// the same answer; when unsure, review.
-fn requiresReview(arena: Allocator, executable: []const u8, cwd: []const u8, git_dir: ?[]const u8, cfg: anytype, checks: CheckRunner) CheckError!bool {
-    if (cfg.filter_names.len > 0 or cfg.review.object_format) return true;
-    var it = std.mem.splitScalar(u8, if (try indexer.indexHasGitlink(arena, git_dir orelse return false)) |has_link| (if (has_link) return true else (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff-index", "--cached", "--diff-filter=DT", "--raw", "-z", "HEAD" }, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) orelse return true) else "", 0);
+fn requiresReview(arena: Allocator, executable: []const u8, cwd: []const u8, dirs: RepoDirs, cfg: anytype, checks: CheckRunner) CheckError!bool {
+    const git_dir = dirs.git_dir orelse return false;
+    if (cfg.filter_names.len > 0 or cfg.review.object_format or cfg.review.core_worktree or (dirs.common_dir != null and !std.mem.eql(u8, dirs.common_dir.?, git_dir)) or (io_mod.statFile(std.Io.Dir.cwd(), try std.Io.Dir.path.join(arena, &.{ dirs.worktree_root orelse return true, ".git" }), .{ .follow_symlinks = false }) catch return true).kind != .directory) return true;
+    const gd_r = trimTrailingSep(try realpathOrNull(arena, git_dir) orelse return true);
+    if (std.mem.cutPrefix(u8, trimTrailingSep(try realpathOrNull(arena, cwd) orelse return true), gd_r)) |rest| if (rest.len == 0 or isPathSep(rest[0])) return true;
+    const head = if (try scanGitDir(arena, git_dir, 16_384)) return true else if (try indexer.indexHasGitlink(arena, git_dir)) |h| (if (h) return true else CheckOutput{ .exited = .{ .code = 0, .stdout = "" } }) else checks.run(checks.context, arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", "HEAD" }, cwd, 128) catch |e| if (e == error.TimeoutExpired) return true else return e;
+    var it = std.mem.splitScalar(u8, if (head != .exited or head.exited.code > 1) return true else if (head.exited.code == 1) "" else (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff-index", "--cached", "--diff-filter=DT", "--raw", "-z", "HEAD" }, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) orelse return true, 0);
     while (it.next()) |meta| if (std.mem.startsWith(u8, meta, ":160000 ") or (it.next() == null and meta.len > 0)) return true;
     if ((cfg.review.global_filters orelse return true).len == 0) return false;
-    if (cfg.review.core_worktree and !std.mem.eql(u8, (checks.runOk(arena, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "rev-parse", "--is-inside-work-tree" }, cwd, 16) catch |e| if (e == error.TimeoutExpired) null else return e) orelse "", "true\n")) return true;
     var argv: std.ArrayList([]const u8) = .fromOwnedSlice(try arena.dupe([]const u8, &.{ executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "ls-files", "-z", "--" }));
     for (cfg.review.global_filters.?) |name| try argv.append(arena, try fmt_rt.allocPrint(arena, ":(top,attr:filter={s})", .{name}));
     return if (checks.runOk(arena, argv.items, cwd, max_config_output) catch |e| if (e == error.TimeoutExpired) null else return e) |o| o.len > 0 else true;
+}
+
+fn scanGitDir(arena: Allocator, dir_path: []const u8, max_entries: usize) Allocator.Error!bool {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{ .iterate = true, .follow_symlinks = false }) catch return true;
+    defer dir.close(io_mod.getIo());
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var i: usize = 0;
+    while (walker.next(io_mod.getIo()) catch return true) |e| : (i += 1) if (i == max_entries or std.ascii.eqlIgnoreCase(e.path, "objects/info/alternates") or (e.kind != .directory and e.kind != .file and !(e.kind == .unix_domain_socket and (std.mem.eql(u8, e.path, "fsmonitor--daemon.ipc") or (e.path.len > 32 and std.mem.startsWith(u8, e.path, "worktrees/") and std.mem.endsWith(u8, e.path, "/fsmonitor--daemon.ipc") and std.mem.findScalar(u8, e.path[10 .. e.path.len - 22], '/') == null))))) return true;
+    return false;
 }
 
 fn refuse(reason: Refusal, cwd: []const u8) Prepared {
@@ -5240,7 +5253,7 @@ test "safe git requiresReview routes submodules, core.worktree, objectformat, an
         try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_trunc, .run = Mock.run })).ready.has_filter);
     }
 
-    // `core.worktree`: outside (`false\n`) or timeout -> review without calling `ls-files`; inside (`true\n`) -> proceeds to `ls-files`.
+    // `core.worktree`: always routes to review without calling `rev-parse` or `ls-files`.
     const wt_sub = try repo.path("repo/sub");
     try std.Io.Dir.cwd().createDirPath(std.testing.io, wt_sub);
     try repo.write("repo/.git/config", try arena.print("{s}\n[core]\n\tworktree = ../sub\n", .{base_cfg}));
@@ -5254,8 +5267,8 @@ test "safe git requiresReview routes submodules, core.worktree, objectformat, an
         try std.testing.expectEqual(@as(usize, 0), m_to.ls_calls);
 
         var m_in: Mock = .{ .repo = &repo, .wt_reply = .{ .exited = .{ .code = 0, .stdout = "true\n" } }, .ls_reply = .{ .exited = .{ .code = 0, .stdout = "" } } };
-        try std.testing.expect(!(try prepareWith(arena, repo.repo, .{ .context = &m_in, .run = Mock.run })).ready.has_filter);
-        try std.testing.expectEqual(@as(usize, 1), m_in.ls_calls);
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m_in, .run = Mock.run })).ready.has_filter);
+        try std.testing.expectEqual(@as(usize, 0), m_in.ls_calls);
     }
 
     // `extensions.objectformat` (e.g. sha256) routes to review.
@@ -5290,4 +5303,282 @@ test "safe git requiresReview routes submodules, core.worktree, objectformat, an
         try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
         try std.testing.expectEqual(@as(usize, 1), m.diff_calls);
     }
+}
+
+test "safe git requiresReview restricts direct reads to plain repositories" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena, tmp.dir);
+    const base_cfg = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try repo.path("repo/.git/config"), arena, .limited(64 * 1024));
+    const io = std.testing.io;
+
+    const Mock = struct {
+        repo: *const SentinelRepo,
+        head_reply: ?CheckError!CheckOutput = null,
+        wt_calls: usize = 0,
+        ls_calls: usize = 0,
+        fn has(argv: []const []const u8, arg: []const u8) bool {
+            for (argv) |a| if (std.mem.eql(u8, a, arg)) return true;
+            return false;
+        }
+        fn run(ctx: ?*const anyopaque, alloc: Allocator, argv: []const []const u8, cwd: []const u8, limit: usize) CheckError!CheckOutput {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ctx.?)));
+            if (has(argv, "--is-inside-work-tree")) self.wt_calls += 1;
+            if (has(argv, "ls-files")) self.ls_calls += 1;
+            if (has(argv, "--verify")) if (self.head_reply) |r| return r;
+            var real_argv = try alloc.dupe([]const u8, argv);
+            real_argv[0] = self.repo.git;
+            var env = try self.repo.childEnvironment(.{ .safe = null });
+            const res = std.process.run(alloc, std.testing.io, .{ .argv = real_argv, .cwd = .{ .path = cwd }, .environ_map = &env, .stdout_limit = .limited(limit), .stderr_limit = .limited(limit) }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .failed,
+            };
+            return switch (res.term) {
+                .exited => |code| .{ .exited = .{ .code = code, .stdout = res.stdout } },
+                else => .failed,
+            };
+        }
+    };
+
+    const outside = try repo.path("outside");
+    try std.Io.Dir.cwd().createDirPath(io, outside);
+    try std.Io.Dir.cwd().createDirPath(io, try repo.path("repo/sub"));
+    try std.Io.Dir.cwd().symLink(io, outside, try repo.path("repo/sym_sub"), .{ .is_directory = true });
+
+    // Any core.worktree (with or without global filters) yields has_filter = true with 0 extra probes.
+    for ([_][]const u8{ "", "[filter \"lfs\"]\n\tclean = cat\n" }) |gcfg| {
+        try repo.write("home/.gitconfig", gcfg);
+        for ([_][]const u8{ "..", "../../outside", "../..", "../sub", "../sym_sub" }) |wt| {
+            try repo.write("repo/.git/config", try arena.print("{s}\n[core]\n\tworktree = {s}\n", .{ base_cfg, wt }));
+            var m: Mock = .{ .repo = &repo };
+            try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+            try std.testing.expectEqual(@as(usize, 0), m.wt_calls);
+            try std.testing.expectEqual(@as(usize, 0), m.ls_calls);
+        }
+    }
+    try repo.write("home/.gitconfig", "");
+    try repo.write("repo/.git/config", try arena.print("{s}\n[note \"a\x00\"]\n\tk = v\n[core]\n\tworktree = {s}\n", .{ base_cfg, outside }));
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, repo.repo, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+    try repo.write("repo/.git/config", base_cfg);
+
+    // cwd inside .git (even with decoy repo/config) or .git/refs routes to review.
+    try repo.write("repo/config", "[core]\n\tbare = false\n");
+    for ([_][]const u8{ try repo.path("repo/.git"), try repo.path("repo/.git/refs") }) |d| {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, d, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+    // Sibling prefix `.git2` stays review-free.
+    try std.Io.Dir.cwd().createDirPath(io, try repo.path("repo/.git2"));
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect(!(try prepareWith(arena, try repo.path("repo/.git2"), .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+
+    // Missing .git/index: committed without submodule -> false; with submodule -> true; head probe timeout -> true.
+    const plain_dir = try repo.path("plain-noidx");
+    try std.Io.Dir.cwd().createDirPath(io, plain_dir);
+    try repo.plain(plain_dir, &.{ "init", "-q", "-b", "main" });
+    try repo.write("plain-noidx/f.txt", "x\n");
+    try repo.plain(plain_dir, &.{ "add", "f.txt" });
+    try repo.commit(plain_dir);
+    try std.Io.Dir.cwd().deleteFile(io, try repo.path("plain-noidx/.git/index"));
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect(!(try prepareWith(arena, plain_dir, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+        var m_to: Mock = .{ .repo = &repo, .head_reply = error.TimeoutExpired };
+        try std.testing.expect((try prepareWith(arena, plain_dir, .{ .context = &m_to, .run = Mock.run })).ready.has_filter);
+    }
+
+    const sub_src = try repo.path("sub-src-mi");
+    try std.Io.Dir.cwd().createDirPath(io, sub_src);
+    try repo.plain(sub_src, &.{ "init", "-q", "-b", "main" });
+    try repo.write("sub-src-mi/s.txt", "s\n");
+    try repo.plain(sub_src, &.{ "add", "s.txt" });
+    try repo.commit(sub_src);
+    const super_dir = try repo.path("super-mi");
+    try std.Io.Dir.cwd().createDirPath(io, super_dir);
+    try repo.plain(super_dir, &.{ "init", "-q", "-b", "main" });
+    try repo.write("super-mi/a.txt", "a\n");
+    try repo.plain(super_dir, &.{ "add", "a.txt" });
+    try repo.commit(super_dir);
+    try repo.plain(super_dir, &.{ "-c", "protocol.file.allow=always", "submodule", "-q", "add", sub_src, "lib" });
+    try repo.commit(super_dir);
+    try std.Io.Dir.cwd().deleteFile(io, try repo.path("super-mi/.git/index"));
+    {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, super_dir, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+        try std.testing.expect((try prepareWith(arena, try repo.path("super-mi/lib"), .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+
+    // Root .git symlink, gitdir file, commondir outside, objects/refs symlinks, alternates, and hooks symlink stay .ready with has_filter = true.
+    const dot_sym = try repo.path("dot-sym");
+    try std.Io.Dir.cwd().createDirPath(io, dot_sym);
+    try std.Io.Dir.cwd().symLink(io, try repo.path("repo/.git"), try repo.path("dot-sym/.git"), .{ .is_directory = true });
+
+    const gd_file = try repo.path("gd-file");
+    try std.Io.Dir.cwd().createDirPath(io, gd_file);
+    try repo.write("gd-file/.git", "gitdir: ../repo/.git\n");
+
+    const cd_dir = try repo.path("cd-dir");
+    try std.Io.Dir.cwd().createDirPath(io, cd_dir);
+    try repo.plain(cd_dir, &.{ "init", "-q", "-b", "main" });
+    try repo.write("cd-dir/.git/commondir", "../../repo/.git\n");
+
+    const obj_dir = try repo.path("obj-dir");
+    try std.Io.Dir.cwd().createDirPath(io, obj_dir);
+    try repo.plain(obj_dir, &.{ "init", "-q", "-b", "main" });
+    try std.Io.Dir.cwd().deleteTree(io, try repo.path("obj-dir/.git/objects"));
+    try std.Io.Dir.cwd().symLink(io, try repo.path("repo/.git/objects"), try repo.path("obj-dir/.git/objects"), .{ .is_directory = true });
+
+    const ref_dir = try repo.path("ref-dir");
+    try std.Io.Dir.cwd().createDirPath(io, ref_dir);
+    try repo.plain(ref_dir, &.{ "init", "-q", "-b", "main" });
+    try std.Io.Dir.cwd().deleteTree(io, try repo.path("ref-dir/.git/refs"));
+    try std.Io.Dir.cwd().symLink(io, try repo.path("repo/.git/refs"), try repo.path("ref-dir/.git/refs"), .{ .is_directory = true });
+
+    const alt_dir = try repo.path("alt-dir");
+    try std.Io.Dir.cwd().createDirPath(io, alt_dir);
+    try repo.plain(alt_dir, &.{ "init", "-q", "-b", "main" });
+    try repo.write("alt-dir/.git/objects/info/ALTERNATES", try arena.print("{s}\n", .{try repo.path("repo/.git/objects")}));
+
+    const hook_dir = try repo.path("hook-dir");
+    try std.Io.Dir.cwd().createDirPath(io, hook_dir);
+    try repo.plain(hook_dir, &.{ "init", "-q", "-b", "main" });
+    try std.Io.Dir.cwd().createDirPath(io, try repo.path("hook-dir/.git/hooks"));
+    try repo.write("ext-hook", "#!/bin/sh\n");
+    try std.Io.Dir.cwd().symLink(io, try repo.path("ext-hook"), try repo.path("hook-dir/.git/hooks/pre-commit"), .{});
+
+    for ([_][]const u8{ dot_sym, gd_file, cd_dir, obj_dir, ref_dir, alt_dir, hook_dir }) |d| {
+        var m: Mock = .{ .repo = &repo };
+        try std.testing.expect((try prepareWith(arena, d, .{ .context = &m, .run = Mock.run })).ready.has_filter);
+    }
+}
+
+test "safe git scanGitDir detects nested symlinks, case-folded alternates, FIFOs, and entry limits" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const io = std.testing.io;
+
+    const clean_dir = try std.Io.Dir.path.join(arena, &.{ root, "clean-git" });
+    try std.Io.Dir.cwd().createDirPath(io, try std.Io.Dir.path.join(arena, &.{ clean_dir, "objects", "pack" }));
+    try std.Io.Dir.cwd().createDirPath(io, try std.Io.Dir.path.join(arena, &.{ clean_dir, "objects", "info" }));
+    try std.Io.Dir.cwd().createDirPath(io, try std.Io.Dir.path.join(arena, &.{ clean_dir, "hooks" }));
+    try tmp.dir.writeFile(io, .{ .sub_path = "clean-git/HEAD", .data = "ref: refs/heads/main\n" });
+    try std.testing.expect(!try scanGitDir(arena, clean_dir, 16_384));
+    try std.testing.expect(try scanGitDir(arena, clean_dir, 2));
+
+    // Symlinked git_dir root itself is flagged (NOFOLLOW).
+    const root_link = try std.Io.Dir.path.join(arena, &.{ root, "git-link" });
+    try std.Io.Dir.cwd().symLink(io, clean_dir, root_link, .{ .is_directory = true });
+    try std.testing.expect(try scanGitDir(arena, root_link, 16_384));
+
+    // hooks/* symlink and symlinked fsmonitor--daemon.ipc are both flagged.
+    try tmp.dir.writeFile(io, .{ .sub_path = "ext", .data = "x" });
+    const hook_link = try std.Io.Dir.path.join(arena, &.{ clean_dir, "hooks", "pre-commit" });
+    try std.Io.Dir.cwd().symLink(io, try std.Io.Dir.path.join(arena, &.{ root, "ext" }), hook_link, .{});
+    try std.testing.expect(try scanGitDir(arena, clean_dir, 16_384));
+    try std.Io.Dir.cwd().deleteFile(io, hook_link);
+
+    const ipc_link = try std.Io.Dir.path.join(arena, &.{ clean_dir, "fsmonitor--daemon.ipc" });
+    try std.Io.Dir.cwd().symLink(io, try std.Io.Dir.path.join(arena, &.{ root, "ext" }), ipc_link, .{});
+    try std.testing.expect(try scanGitDir(arena, clean_dir, 16_384));
+    try std.Io.Dir.cwd().deleteFile(io, ipc_link);
+
+    // Symlink inside objects/pack is flagged.
+    const pack_link = try std.Io.Dir.path.join(arena, &.{ clean_dir, "objects", "pack", "p.pack" });
+    try std.Io.Dir.cwd().symLink(io, try std.Io.Dir.path.join(arena, &.{ root, "ext" }), pack_link, .{});
+    try std.testing.expect(try scanGitDir(arena, clean_dir, 16_384));
+    try std.Io.Dir.cwd().deleteFile(io, pack_link);
+
+    // Case-folded alternates variants (for case-insensitive filesystems) are flagged.
+    for ([_][]const u8{ "objects/info/alternates", "objects/info/ALTERNATES", "OBJECTS/info/alternates", "objects/INFO/alternates" }) |rel| {
+        const sub = try std.Io.Dir.path.join(arena, &.{ "case-git", rel });
+        try tmp.dir.createDirPath(io, std.Io.Dir.path.dirname(sub).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "/tmp/other\n" });
+        try std.testing.expect(try scanGitDir(arena, try std.Io.Dir.path.join(arena, &.{ root, "case-git" }), 16_384));
+        try tmp.dir.deleteTree(io, "case-git");
+    }
+
+    // FIFO (including index and arbitrary names) is flagged.
+    const testing_fifo = @import("../shared/testing_fifo.zig");
+    for ([_][]const u8{ "hang.fifo", "index" }) |name| {
+        const fifo_path = try std.Io.Dir.path.join(arena, &.{ clean_dir, name });
+        const fifo_z = try arena.dupeSentinel(u8, fifo_path, 0);
+        if (testing_fifo.makeFifo(fifo_z.ptr)) |_| {
+            try std.testing.expect(try scanGitDir(arena, clean_dir, 16_384));
+            try std.Io.Dir.cwd().deleteFile(io, fifo_path);
+        } else |_| {}
+    }
+
+    // Real unix domain socket at fsmonitor--daemon.ipc and worktrees/<x>/fsmonitor--daemon.ipc is allowed;
+    // nested worktrees/a/b/fsmonitor--daemon.ipc and worktrees/fsmonitor--daemon.ipc are flagged.
+    const sock_rel = [_]struct { path: []const u8, allowed: bool }{
+        .{ .path = "fsmonitor--daemon.ipc", .allowed = true },
+        .{ .path = "worktrees/wt1/fsmonitor--daemon.ipc", .allowed = true },
+        .{ .path = "worktrees/fsmonitor--daemon.ipc", .allowed = false },
+        .{ .path = "worktrees/a/b/fsmonitor--daemon.ipc", .allowed = false },
+    };
+    const sock_base = try std.Io.Dir.path.join(arena, &.{ root, "s" });
+    try std.Io.Dir.cwd().createDirPath(io, sock_base);
+    for (sock_rel, 0..) |c, idx| {
+        const full = try std.Io.Dir.path.join(arena, &.{ sock_base, c.path });
+        if (std.Io.Dir.path.dirname(full)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+        var rand_bytes: [8]u8 = undefined;
+        io.random(&rand_bytes);
+        var sbuf: [64]u8 = undefined;
+        const bound = try std.mem.print(&sbuf, "/tmp/fx-b2-sg-{d}-{x}", .{ idx, std.mem.readInt(u64, &rand_bytes, .little) });
+        defer std.Io.Dir.cwd().deleteFile(io, bound) catch {};
+        const addr: std.Io.net.UnixAddress = .{ .path = bound };
+        if (addr.listen(io, .{})) |srv_val| {
+            var s = srv_val;
+            s.deinit(io);
+            try std.Io.Dir.cwd().rename(bound, std.Io.Dir.cwd(), full, io);
+            try std.testing.expectEqual(!c.allowed, try scanGitDir(arena, sock_base, 16_384));
+        } else |_| return error.SkipZigTest;
+        try std.Io.Dir.cwd().deleteFile(io, full);
+    }
+
+    try std.testing.expect(!try scanGitDir(arena, clean_dir, 16_384));
+}
+
+test "safe git prefix and fsmonitor socket allowlist fuzz invariants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x6232_6675_7a7a_3031);
+    const rng = prng.random();
+    const gds = [_][]const u8{ "/r/.git", "/a/b/.git", "/.git" };
+    const tails = [_][]const u8{ "", "/", "/refs", "/objects/pack", "2", "2/refs", ".bak" };
+    const wt_names = [_][]const u8{ "", "a", "wt1", "feature-x", "a/b", "fsmonitor--daemon.ipc", ".." };
+    var hits: usize = 0;
+    var misses: usize = 0;
+    for (0..240) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const gd = gds[rng.uintLessThan(usize, gds.len)];
+        const tail = tails[rng.uintLessThan(usize, tails.len)];
+        const cand = trimTrailingSep(try arena.print("{s}{s}", .{ gd, tail }));
+        const got = if (std.mem.cutPrefix(u8, cand, gd)) |rest| rest.len == 0 or isPathSep(rest[0]) else false;
+        const want = std.mem.eql(u8, cand, gd) or (cand.len > gd.len and std.mem.startsWith(u8, cand, gd) and cand[gd.len] == '/');
+        try std.testing.expectEqual(want, got);
+        if (got) hits += 1 else misses += 1;
+
+        const name = wt_names[rng.uintLessThan(usize, wt_names.len)];
+        const sock = try arena.print("worktrees/{s}/fsmonitor--daemon.ipc", .{name});
+        const allow = sock.len > 32 and std.mem.startsWith(u8, sock, "worktrees/") and std.mem.endsWith(u8, sock, "/fsmonitor--daemon.ipc") and std.mem.findScalar(u8, sock[10 .. sock.len - 22], '/') == null;
+        try std.testing.expectEqual(name.len > 0 and std.mem.findScalar(u8, name, '/') == null, allow);
+    }
+    try std.testing.expect(hits > 0 and misses > 0);
 }
