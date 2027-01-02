@@ -7285,3 +7285,1243 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     90_000,
   );
 });
+
+describe("ssh_fence: decision prompt orphan-fence, theme, and hint handling", () => {
+  const IDLE_OSC = "\x1b]7501;state=idle:app=fx\x1b\\";
+  const SETTLING_HINT = "Input ignored while settling. Press an arrow key to continue.";
+  const ORPHAN_HINT = "Ignoring terminal data. Press an arrow key to continue.";
+  const FENCE_DECRQM = "\x1b[?5522$p";
+  const SSH_CONN = "10.0.0.2 54321 10.0.0.1 22";
+
+  function countToken(text: string, token: string): number {
+    let count = 0;
+    let index = 0;
+    while (true) {
+      const next = text.indexOf(token, index);
+      if (next === -1) return count;
+      count += 1;
+      index = next + token.length;
+    }
+  }
+
+  function shortQuestionCall(id: string, prompt: string) {
+    return outerToolCalls([
+      {
+        id,
+        name: "ask_user_question",
+        input: {
+          questions: [
+            {
+              question: prompt,
+              options: [
+                { label: "Alpha", description: "First." },
+                { label: "Beta", description: "Second." },
+                { label: "Gamma", description: "Third." },
+              ],
+            },
+          ],
+        },
+      },
+    ]);
+  }
+
+  function createProbeResponder(
+    pty: PtySession,
+    opts: { da1Reply?: string; holdDa1?: boolean; holdOsc11?: boolean; holdDecrqm?: boolean } = {},
+  ) {
+    const seen = { cpr: 0, osc11: 0, da1: 0, dsr996: 0, decrqm: 0 };
+    const offsets = { cpr: 0, osc11: 0, da1: 0, dsr996: 0, decrqm: 0 };
+    const tokens: Array<[keyof typeof seen, string]> = [
+      ["cpr", "\x1b[6n"],
+      ["osc11", "\x1b]11;?"],
+      ["da1", "\x1b[c"],
+      ["dsr996", "\x1b[?996n"],
+      ["decrqm", FENCE_DECRQM],
+    ];
+    const state = {
+      da1Reply: opts.da1Reply ?? "\x1b[?62;22c",
+      holdDa1: opts.holdDa1 ?? false,
+      holdOsc11: opts.holdOsc11 ?? false,
+      holdDecrqm: opts.holdDecrqm ?? false,
+    };
+
+    function counts() {
+      const out = pty.output();
+      return {
+        cpr: countToken(out, "\x1b[6n"),
+        osc11: countToken(out, "\x1b]11;?"),
+        da1: countToken(out, "\x1b[c"),
+        dsr996: countToken(out, "\x1b[?996n"),
+        decrqm: countToken(out, FENCE_DECRQM),
+      };
+    }
+
+    function pending(): boolean {
+      const c = counts();
+      return (
+        c.cpr > seen.cpr ||
+        (!state.holdOsc11 && c.osc11 > seen.osc11) ||
+        (!state.holdDecrqm && c.decrqm > seen.decrqm) ||
+        (!state.holdDa1 && c.da1 > seen.da1) ||
+        c.dsr996 > seen.dsr996
+      );
+    }
+
+    async function flush(separateReads = true): Promise<number> {
+      let sent = 0;
+      const writeReply = async (reply: string) => {
+        pty.write(reply);
+        sent += 1;
+        if (separateReads) await Bun.sleep(15);
+      };
+      // Answer unheld queries in FIFO wire order, matching a real terminal stream.
+      while (true) {
+        const out = pty.output();
+        let nextKind: keyof typeof seen | null = null;
+        let nextToken = "";
+        let nextPos = Number.POSITIVE_INFINITY;
+        for (const [kind, token] of tokens) {
+          if (
+            (kind === "osc11" && state.holdOsc11) ||
+            (kind === "decrqm" && state.holdDecrqm) ||
+            (kind === "da1" && state.holdDa1)
+          ) {
+            continue;
+          }
+          const pos = out.indexOf(token, offsets[kind]);
+          if (pos !== -1 && pos < nextPos) {
+            nextPos = pos;
+            nextKind = kind;
+            nextToken = token;
+          }
+        }
+        if (nextKind === null) break;
+        offsets[nextKind] = nextPos + nextToken.length;
+        seen[nextKind] += 1;
+        if (nextKind === "cpr") {
+          await writeReply(seen.cpr % 2 === 1 ? "\x1b[1;1R" : "\x1b[1;2R");
+        } else if (nextKind === "osc11") {
+          await writeReply("\x1b]11;rgb:0000/0000/0000\x1b\\");
+        } else if (nextKind === "decrqm") {
+          await writeReply("\x1b[?5522;2$y");
+        } else if (nextKind === "da1") {
+          await writeReply(state.da1Reply);
+        } else {
+          await writeReply("\x1b[?997;1n");
+        }
+      }
+      return sent;
+    }
+
+    async function settle(timeoutMs = TIMEOUT, quietMs = 100): Promise<void> {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await flush(true);
+        if (!pending() && (await pty.waitForQuietOutput(quietMs, Math.max(300, quietMs + 200))) && !pending()) return;
+      }
+    }
+
+    return { seen, state, counts, pending, flush, settle };
+  }
+
+  async function waitForOutputWithProbes(
+    pty: PtySession,
+    responder: ReturnType<typeof createProbeResponder>,
+    ready: (out: string) => boolean,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await responder.flush(true);
+      if (ready(pty.output())) return true;
+      await Bun.sleep(15);
+    }
+    return ready(pty.output());
+  }
+
+  function makePrng(seed: number) {
+    let state = seed >>> 0;
+    return () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+  }
+
+  test(
+    "ssh_fence: phone resize late DECXCPR (200-800ms) outside tmux at 45x20 keeps 1, 2, 3, Enter, y/n working",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "phone-resize-decxcpr.log");
+      const gateway = startFakeGateway([
+        shortQuestionCall("q1", "Pick 1?"),
+        outerText("done-1"),
+        shortQuestionCall("q2", "Pick 2?"),
+        outerText("done-2"),
+        shortQuestionCall("q3", "Pick 3?"),
+        outerText("done-3"),
+        shortQuestionCall("q4", "Pick 4?"),
+        outerText("done-4"),
+        shortQuestionCall("q5", "Pick 5?"),
+        outerText("done-5"),
+        shortQuestionCall("q5b", "Pick 5b?"),
+        outerText("done-5b"),
+        outerCommandCall(),
+        outerText("done-6"),
+        outerCommandCall(),
+        outerText("done-7"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty-phone-resize");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 45,
+        rows: 20,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          SSH_CONNECTION: SSH_CONN,
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme,resize",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        const responder = createProbeResponder(pty);
+        expect(
+          await waitForOutputWithProbes(pty, responder, (out) => out.includes(IDLE_OSC), TIMEOUT),
+        ).toBe(true);
+        await responder.settle(5_000);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent", 5_000);
+
+        const injectLateResize = async (rowsAfter: number, delayMs: number, reply: string) => {
+          const beforePriv = countToken(pty.output(), "\x1b[?6n");
+          pty.resize(45, rowsAfter);
+          // The PTY is not the controlling terminal, so also send SIGWINCH.
+          process.kill(pty.pid, "SIGWINCH");
+          const sawPriv = await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) => countToken(out, "\x1b[?6n") > beforePriv,
+            4_000,
+          );
+          expect(sawPriv).toBe(true);
+          // Wait past cursor_probe's 200 ms window, send a wake character so the
+          // loop expires the probe, then deliver the intact late DECXCPR reply.
+          const wakeWait = Math.max(250, delayMs - 80);
+          await Bun.sleep(wakeWait);
+          pty.write("A");
+          await Bun.sleep(80);
+          pty.write(reply);
+          await responder.settle(2_000);
+        };
+
+        const openAndCheckQuestion = async (
+          promptText: string,
+          submitTail: string,
+          expectedIdleCountBefore: number,
+        ) => {
+          const preOut = pty.output().length;
+          const preTraceLen = readTrace(tracePath).length;
+          const preFenceCount = countToken(pty.output(), FENCE_DECRQM);
+          pty.write(submitTail);
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) =>
+                stripAnsi(out.slice(preOut)).includes(promptText) &&
+                countToken(out, FENCE_DECRQM) > preFenceCount,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(3_000);
+          await waitForTraceAfter(tracePath, preTraceLen, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+          const slice = stripAnsi(pty.output().slice(preOut));
+          if (slice.includes(ORPHAN_HINT) || slice.includes(SETTLING_HINT)) {
+            throw new Error(
+              `unexpected decision hint on ${promptText} (idle=${expectedIdleCountBefore}, trace=${tracePath})`,
+            );
+          }
+          return preOut;
+        };
+
+        const waitForReplyAndAnswer = async (
+          doneMarker: string,
+          expectedAnswer: string,
+          reqIndex: number,
+          label: string,
+        ) => {
+          const answered = await waitForCondition(
+            () => gateway.requests.length > reqIndex,
+            3_000,
+          );
+          if (!answered) {
+            throw new Error(
+              `key for ${label} was ignored on first press (requests=${gateway.requests.length}, trace=${tracePath})`,
+            );
+          }
+          expect(gateway.requests[reqIndex]!.body).toContain(expectedAnswer);
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes(doneMarker),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+        };
+
+        // Turn 1: 300 ms late 2-param DECXCPR -> '1' selects Alpha immediately.
+        await injectLateResize(12, 300, "\x1b[?12;1R\x1b[?12;2R");
+        await openAndCheckQuestion("Pick 1?", "sk 1\r", 1);
+        pty.write("1");
+        await waitForReplyAndAnswer("done-1", "Alpha", 1, "q1-digit-1");
+
+        // Turn 2: 800 ms late 3-param DECXCPR -> '2' selects Beta immediately.
+        await injectLateResize(14, 800, "\x1b[?14;1;1R\x1b[?14;2;1R");
+        await openAndCheckQuestion("Pick 2?", "sk 2\r", 2);
+        pty.write("2");
+        await waitForReplyAndAnswer("done-2", "Beta", 3, "q2-digit-2");
+
+        // Turn 3: '3' selects Gamma immediately.
+        await openAndCheckQuestion("Pick 3?", "Ask 3\r", 3);
+        pty.write("3");
+        await waitForReplyAndAnswer("done-3", "Gamma", 5, "q3-digit-3");
+
+        // Turn 4: Enter selects default Alpha immediately.
+        await openAndCheckQuestion("Pick 4?", "Ask 4\r", 4);
+        pty.write("\r");
+        await waitForReplyAndAnswer("done-4", "Alpha", 7, "q4-enter");
+
+        // Turn 5: resize while question is open with a late 300 ms DECXCPR pair
+        // settles cleanly and accepts the first key ('1') without SETTLING/ORPHAN.
+        await openAndCheckQuestion("Pick 5?", "Ask 5\r", 5);
+        const openResizeMark = pty.output().length;
+        const openResizeTraceLen = readTrace(tracePath).length;
+        const privBeforeOpenResize = countToken(pty.output(), "\x1b[?6n");
+        pty.resize(45, 16);
+        process.kill(pty.pid, "SIGWINCH");
+        expect(
+          await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) => countToken(out, "\x1b[?6n") >= privBeforeOpenResize + 2,
+            4_000,
+          ),
+        ).toBe(true);
+        await Bun.sleep(300);
+        pty.write("\x1b[?16;1R\x1b[?16;2R");
+        await waitForTraceAfter(tracePath, openResizeTraceLen, "cursor_measure_late_response_discarded", 4_000);
+        await responder.settle(1_000);
+        const openResizeOut = stripAnsi(pty.output().slice(openResizeMark));
+        expect(openResizeOut).not.toContain(SETTLING_HINT);
+        expect(openResizeOut).not.toContain(ORPHAN_HINT);
+        pty.write("1");
+        await waitForReplyAndAnswer("done-5", "Alpha", 9, "q5-open-resize-digit-1");
+
+        // Turn 5b: '4' + typing 'y'/'n' + Enter submits freeform text cleanly.
+        await openAndCheckQuestion("Pick 5b?", "Ask 5b\r", 6);
+        pty.write("4yn\r");
+        await waitForReplyAndAnswer("done-5b", "yn", 11, "q5b-freeform-yn");
+
+        // Turn 6: command approval -> '3' (No) denies without creating marker.
+        await openAndCheckQuestion("Would you like", "Ask 6\r", 6);
+        pty.write("3");
+        expect(
+          await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) => stripAnsi(out).includes("done-6"),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(false);
+
+        // Turn 7: command approval -> '1' (Yes) approves and creates marker.
+        await openAndCheckQuestion("Would you like", "Ask 7\r", 7);
+        pty.write("1");
+        expect(
+          await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) => stripAnsi(out).includes("done-7"),
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        expect(existsSync(join(root.workspace, "generic-preview-accepted.txt"))).toBe(true);
+
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "ssh_fence: FX_THEME values, NO_COLOR=1, and settings.json themes do not lock clean questions",
+    async () => {
+      const cases: Array<{
+        label: string;
+        fxTheme?: string;
+        noColor?: boolean;
+        settingsTheme?: string;
+        expectNoOsc11?: boolean;
+      }> = [
+        { label: "fx-dark", fxTheme: "dark", expectNoOsc11: true },
+        { label: "fx-light", fxTheme: "light", expectNoOsc11: true },
+        { label: "fx-off", fxTheme: "off", expectNoOsc11: true },
+        { label: "fx-default", fxTheme: "fx" },
+        { label: "fx-custom-missing", fxTheme: "custom-missing-theme" },
+        { label: "no-color-1", noColor: true },
+        { label: "settings-dark", settingsTheme: "dark", expectNoOsc11: true },
+        { label: "settings-light", settingsTheme: "light", expectNoOsc11: true },
+        { label: "settings-off", settingsTheme: "off", expectNoOsc11: true },
+      ];
+      for (const c of cases) {
+        const root = createIsolatedRoot("ask", {}, c.settingsTheme ? { theme: c.settingsTheme } : {});
+        const tracePath = join(root.root, `theme-${c.label}.log`);
+        const gateway = startFakeGateway([
+          shortQuestionCall(`q_${c.label}`, "Pick theme?"),
+          outerText(`theme-${c.label}-ok`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, `pty-theme-${c.label}`);
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            SSH_CONNECTION: SSH_CONN,
+            FX_THEME: c.fxTheme,
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: c.noColor ? "1" : undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty);
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => out.includes(IDLE_OSC) && responder.seen.da1 >= 1,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          if (!c.expectNoOsc11) {
+            expect(
+              await waitForOutputWithProbes(
+                pty,
+                responder,
+                () =>
+                  existsSync(tracePath) &&
+                  countToken(readTrace(tracePath), "theme_update_settled") >= 2 &&
+                  responder.seen.da1 >= 3,
+                TIMEOUT,
+              ),
+            ).toBe(true);
+            await responder.settle(5_000, 150);
+          } else {
+            // Pinned themes emit no trace line on launch DA1 completion; let the
+            // event loop finish reading `\x1b[?62;22c` before typing into the composer.
+            await responder.settle(5_000, 400);
+          }
+
+          if (c.expectNoOsc11) {
+            expect(pty.output()).not.toContain("\x1b]11;?");
+          }
+
+          const preFenceCount = countToken(pty.output(), FENCE_DECRQM);
+          pty.write("Ask themed.\r");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) =>
+                stripAnsi(out).includes("Pick theme?") &&
+                countToken(out, FENCE_DECRQM) > preFenceCount,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(3_000);
+          await waitForInputTrace(tracePath, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+
+          const rawOut = pty.output();
+          if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-20).join("\n")
+              : "<missing>";
+            throw new Error(`${c.label} showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+          }
+
+          pty.write("1");
+          const answered = await waitForCondition(() => gateway.requests.length >= 2, 5_000);
+          if (!answered) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-20).join("\n")
+              : "<missing>";
+            throw new Error(
+              `${c.label} blocked '1' on clean question (requests=${gateway.requests.length}, trace=${tracePath})\n${tail}`,
+            );
+          }
+          expect(gateway.requests[1]!.body).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes(`theme-${c.label}-ok`),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+    },
+    120_000,
+  );
+
+  test(
+    "ssh_fence: question directly after start under FX_THEME=dark and default plus tmux",
+    async () => {
+      // (a) Direct-start question under FX_THEME=dark and default where DA1 arrives
+      //     only after the question surface is already visible (no composer input).
+      for (const theme of ["dark", undefined] as const) {
+        const label = theme ?? "default";
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, `direct-start-${label}.log`);
+        const gateway = startFakeGateway([
+          shortQuestionCall(`q_start_${label}`, "Pick start?"),
+          outerText(`start-${label}-ok`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, `pty-start-${label}`);
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          args: ["Ask immediately."],
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            SSH_CONNECTION: SSH_CONN,
+            FX_THEME: theme,
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty, { holdDa1: true, holdDecrqm: true });
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) =>
+                stripAnsi(out).includes("Pick start?") &&
+                out.includes(FENCE_DECRQM) &&
+                (theme !== undefined ||
+                  (existsSync(tracePath) && readTrace(tracePath).includes("theme_update_settled"))),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          // Snapshot after any in-flight OSC 11 finishes so a transient
+          // `osc11_active_decision_guard` footer draw during OSC 11 arrival does
+          // not mask the post-DA1 check; pressing '1' below proves no guard stayed latched.
+          expect(await pty.waitForQuietOutput(50, 2_000)).toBe(true);
+          const afterOsc11Offset = pty.output().length;
+
+          responder.state.holdDecrqm = false;
+          responder.state.holdDa1 = false;
+          await responder.settle(5_000);
+          await waitForInputTrace(tracePath, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+
+          const rawOut = pty.output().slice(afterOsc11Offset);
+          if (theme === "dark") {
+            // Standalone launch DA1 arriving while the question surface is already
+            // focused must fail closed rather than learning canonical_da1.
+            if (!rawOut.includes(SETTLING_HINT) && !rawOut.includes(ORPHAN_HINT)) {
+              const tail = existsSync(tracePath)
+                ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+                : "<missing>";
+              throw new Error(`direct-start (${label}, held) missed expected lock hint (trace=${tracePath})\n${tail}`);
+            }
+            expect(existsSync(tracePath) && readTrace(tracePath).includes("decision_dropped_input_guard")).toBe(true);
+            pty.write("1");
+            expect(await waitForCondition(() => gateway.requests.length >= 2, 400)).toBe(false);
+            pty.write("\x1b[B");
+            expect(await pty.waitForQuietOutput(50, 2_000)).toBe(true);
+            pty.write("1");
+          } else {
+            if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+              const tail = existsSync(tracePath)
+                ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+                : "<missing>";
+              throw new Error(`direct-start (${label}) showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+            }
+            pty.write("1");
+          }
+          const answered = await waitForCondition(() => gateway.requests.length >= 2, 3_000);
+          if (!answered) {
+            throw new Error(
+              `direct-start (${label}) blocked '1' (trace=${tracePath})`,
+            );
+          }
+          expect(gateway.requests[1]!.body).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes(`start-${label}-ok`),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+
+      // (a2) Direct-start question under FX_THEME=dark when launch DA1 is answered
+      //      normally before the question surface opens: stays unlocked with no hint.
+      {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "direct-start-dark-settled.log");
+        let releaseQuestion!: () => void;
+        const launchDa1Settled = new Promise<void>((resolve) => {
+          releaseQuestion = resolve;
+        });
+        const turnBodies: string[] = [];
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+          turnBodies.push(body);
+          if (turnBodies.length === 1) {
+            await launchDa1Settled;
+            return shortQuestionCall("q_start_dark_settled", "Pick start?");
+          }
+          return outerText("start-dark-settled-ok");
+        });
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty-start-dark-settled");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          args: ["Ask immediately."],
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            SSH_CONNECTION: SSH_CONN,
+            FX_THEME: "dark",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty, { holdDa1: false, holdDecrqm: false });
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              () => responder.seen.da1 >= 1 && turnBodies.length >= 1,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await waitForInputTrace(tracePath, "launch_prompt_submit", TIMEOUT);
+          // Pinned themes emit no trace line on launch DA1 completion; let fx
+          // consume the launch DA1 before releasing the question tool call.
+          await responder.settle(5_000, 400);
+          releaseQuestion();
+
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("Pick start?") && out.includes(FENCE_DECRQM),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(5_000);
+          await waitForInputTrace(tracePath, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+
+          const rawOut = pty.output();
+          if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+              : "<missing>";
+            throw new Error(`direct-start (dark, settled) showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+          }
+
+          pty.write("1");
+          const answered = await waitForCondition(() => turnBodies.length >= 2, 3_000);
+          if (!answered) {
+            throw new Error(`direct-start (dark, settled) blocked '1' (trace=${tracePath})`);
+          }
+          expect(turnBodies[1]!).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("start-dark-settled-ok"),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          releaseQuestion();
+          await pty.dispose();
+        }
+      }
+
+      // (b) Inside tmux + SSH_CONNECTION.
+      {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "direct-start-tmux.log");
+        const gateway = startFakeGateway([
+          shortQuestionCall("q_tmux", "Pick tmux?"),
+          outerText("start-tmux-ok"),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty-start-tmux");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "tmux-256color",
+            TMUX: "/tmp/tmux-1000/default,123,0",
+            SSH_CONNECTION: SSH_CONN,
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty);
+          expect(
+            await waitForOutputWithProbes(pty, responder, (out) => out.includes(IDLE_OSC), TIMEOUT),
+          ).toBe(true);
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              () =>
+                existsSync(tracePath) &&
+                countToken(readTrace(tracePath), "theme_update_settled") >= 2 &&
+                responder.seen.da1 >= 3,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(5_000, 150);
+
+          pty.write("Ask under tmux.\r");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("Pick tmux?"),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(2_000);
+
+          const rawOut = pty.output();
+          expect(rawOut).not.toContain(SETTLING_HINT);
+          expect(rawOut).not.toContain(ORPHAN_HINT);
+
+          pty.write("1");
+          expect(await waitForCondition(() => gateway.requests.length >= 2, 3_000)).toBe(true);
+          expect(gateway.requests[1]!.body).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes("start-tmux-ok"),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+    },
+    90_000,
+  );
+
+  test(
+    "ssh_fence: stale footer hint redraws from settling to orphan",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "stale-hint-redraw.log");
+      const gateway = startFakeGateway([
+        shortQuestionCall("q_hint", "Pick hint?"),
+        outerText("hint-done"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty-stale-hint");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          SSH_CONNECTION: SSH_CONN,
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        const responder = createProbeResponder(pty, { da1Reply: "\x1b[?62;22c" });
+        expect(
+          await waitForOutputWithProbes(pty, responder, (out) => out.includes(IDLE_OSC), TIMEOUT),
+        ).toBe(true);
+        await responder.settle(5_000);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent", 5_000);
+
+        // Hold DA1 on the question fence so we can answer with a mismatched DA1.
+        responder.state.holdDa1 = true;
+        const preFenceCount = countToken(pty.output(), FENCE_DECRQM);
+        const preDa1Count = countToken(pty.output(), "\x1b[c");
+        pty.write("Ask hint.\r");
+        expect(
+          await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) =>
+              stripAnsi(out).includes("Pick hint?") &&
+              countToken(out, FENCE_DECRQM) > preFenceCount &&
+              countToken(out, "\x1b[c") > preDa1Count,
+            TIMEOUT,
+          ),
+        ).toBe(true);
+
+        // Mismatched DA1 (`\x1b[?62;4c` vs canonical `\x1b[?62;22c`) enters SETTLING.
+        responder.state.da1Reply = "\x1b[?62;4c";
+        responder.state.holdDa1 = false;
+        await responder.settle(3_000);
+        expect(
+          await pty.waitForOutput((out) => out.includes("Input ignored while settling."), 5_000),
+        ).toBe(true);
+        expect(await pty.waitForQuietOutput(120, TIMEOUT)).toBe(true);
+
+        const afterSettlingOffset = pty.output().length;
+        // Inject a cut OSC 11 reply, stall past 75 ms, then press '1' so orphan discard
+        // drops a byte and transitions the hint text from SETTLING to ORPHAN.
+        pty.write("\x1b]11;rgb:1a1a/");
+        await Bun.sleep(150);
+        pty.write("1");
+
+        const sawOrphanRedraw = await pty.waitForOutput(
+          (out) => out.slice(afterSettlingOffset).includes(ORPHAN_HINT),
+          3_000,
+        );
+        if (!sawOrphanRedraw) {
+          throw new Error(
+            `footer hint did not redraw from settling to orphan (trace=${tracePath})`,
+          );
+        }
+        expect(gateway.requests).toHaveLength(1);
+
+        pty.write("\x1b\\\x03/quit\r");
+        await pty.waitForExit(TIMEOUT);
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "ssh_fence: attack and seeded fuzz late replies containing 1 split at every byte and pastes never answer",
+    async () => {
+      const root = createIsolatedRoot("ask");
+      const tracePath = join(root.root, "attack-fuzz-late-replies.log");
+      const answeredBodies: string[] = [];
+      let questionSeq = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        const parsed = JSON.parse(body) as {
+          prompt?: Array<{ role?: string; content?: unknown }>;
+        };
+        const lastMsg = parsed.prompt?.at(-1);
+        if (lastMsg?.role === "tool") {
+          answeredBodies.push(JSON.stringify(lastMsg.content ?? ""));
+          return outerText("unexpected-answer");
+        }
+        questionSeq += 1;
+        return shortQuestionCall(`q_atk_${questionSeq}`, `Pick atk ${questionSeq}?`);
+      });
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty-attack-fuzz");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 120,
+        rows: 36,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-ghostty",
+          TERM_PROGRAM: "ghostty",
+          TERM_PROGRAM_VERSION: "1.3.1",
+          SSH_CONNECTION: SSH_CONN,
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "input,permission,theme",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      try {
+        const responder = createProbeResponder(pty);
+        expect(
+          await waitForOutputWithProbes(pty, responder, (out) => out.includes(IDLE_OSC), TIMEOUT),
+        ).toBe(true);
+        await responder.settle(5_000);
+        await waitForInputTrace(tracePath, "theme_held_writes_sent", 5_000);
+
+        let activeQuestionOffset = pty.output().length;
+        const openQuestion = async (label = "reopen") => {
+          const nextSeq = questionSeq + 1;
+          const preFence = countToken(pty.output(), FENCE_DECRQM);
+          activeQuestionOffset = pty.output().length;
+          pty.write(`\x15Attack ${nextSeq}\r`);
+          const opened = await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) =>
+              stripAnsi(out.slice(activeQuestionOffset)).includes(`Pick atk ${nextSeq}?`) &&
+              countToken(out, FENCE_DECRQM) > preFence,
+            10_000,
+          );
+          if (!opened) {
+            const tail = stripAnsi(pty.output().slice(activeQuestionOffset)).slice(-300);
+            throw new Error(
+              `openQuestion(${label}) failed: nextSeq=${nextSeq} questionSeq=${questionSeq} fence=${countToken(pty.output(), FENCE_DECRQM)}/${preFence} answered=${answeredBodies.length} tail=${JSON.stringify(tail)}`,
+            );
+          }
+          await responder.settle(3_000);
+        };
+
+        await openQuestion();
+        const nextRand = makePrng(0x7c4e91b3);
+
+        const runSplitAttack = async (seq: string, splitAt: number, gapMs: number) => {
+          pty.write(seq.slice(0, splitAt));
+          await Bun.sleep(gapMs);
+          pty.write(seq.slice(splitAt));
+          await Bun.sleep(20);
+          await responder.flush(false);
+          if (answeredBodies.length > 0) {
+            const traceTail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-25).join("\n")
+              : "<missing>";
+            throw new Error(
+              `late reply ${JSON.stringify(seq)} split@${splitAt} gap=${gapMs}ms answered question: ${JSON.stringify(answeredBodies)} (trace=${tracePath})\n${traceTail}`,
+            );
+          }
+          // If a bare-ESC split at offset 1 timed out and cancelled (fail-closed),
+          // reopen a fresh question; otherwise clear any latched guard via trusted arrows.
+          if (stripAnsi(pty.output().slice(activeQuestionOffset)).includes("Cancelled")) {
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => out.slice(activeQuestionOffset).includes(IDLE_OSC),
+              TIMEOUT,
+            );
+            await openQuestion();
+          } else {
+            pty.write("\x1b[B\x1b[A");
+          }
+        };
+
+        // 1. Exhaustive every-byte split sweep on core replies containing '1'.
+        const exhaustiveSeqs = [
+          "\x1b]11;rgb:1/1/1\x07",
+          "\x1b[12;1R",
+          "\x1b[?12;1R",
+        ];
+        let step = 0;
+        for (const seq of exhaustiveSeqs) {
+          for (let splitAt = 1; splitAt < seq.length; splitAt += 1) {
+            step += 1;
+            const gapMs =
+              splitAt === 1 || (splitAt === 2 && seq.startsWith("\x1b]"))
+                ? 20 + (nextRand() % 20)
+                : step % 7 === 0
+                  ? 250
+                  : 20 + (nextRand() % 40);
+            await runSplitAttack(seq, splitAt, gapMs);
+          }
+        }
+
+        // 2. Bracketed pastes containing '1' and 'y' (intact and split).
+        //    Wait for each paste drop before the next write so a slow read cannot
+        //    coalesce one paste's end marker with the following attack sequence.
+        let expectedPasteDrops = existsSync(tracePath)
+          ? countToken(readTrace(tracePath), "decision prompt paste dropped")
+          : 0;
+        const waitPasteDrop = async () => {
+          expectedPasteDrops += 1;
+          await waitForCondition(
+            () =>
+              existsSync(tracePath) &&
+              countToken(readTrace(tracePath), "decision prompt paste dropped") >= expectedPasteDrops,
+            2_000,
+          );
+        };
+        for (const paste of ["\x1b[200~1\x1b[201~", "\x1b[200~y\x1b[201~"]) {
+          pty.write(paste);
+          await waitPasteDrop();
+          expect(answeredBodies).toHaveLength(0);
+        }
+        await runSplitAttack("\x1b[200~1\x1b[201~", 5, 45);
+        await waitPasteDrop();
+        await runSplitAttack("\x1b[200~y\x1b[201~", 6, 45);
+        await waitPasteDrop();
+
+        // 3. Seeded random splits of longer replies including 250 ms and 500 ms gaps.
+        //    After `decision_fence_cleared` with no control-string query in flight,
+        //    bare 2-byte `ESC P` / `ESC ]` past the escape timeout are intentionally
+        //    decoded as legacy Alt+P / Alt+] (`app_input_runtime.zig`), so post-fence
+        //    slow splits start at offset 3 (unambiguous reply introducer) and bare
+        //    offset-2 slow splits are checked under an active decision fence below.
+        const longerSeqs = [
+          "\x1b]11;rgb:1234/1234/1234\x1b\\",
+          "\x1b[?62;1;22c",
+          "\x1b[?2004;1$y",
+          "\x1bP>|1y\x1b\\",
+        ];
+        for (let i = 0; i < 12; i += 1) {
+          const seq = longerSeqs[nextRand() % longerSeqs.length]!;
+          const minSplit = seq.startsWith("\x1bP") || seq.startsWith("\x1b]") ? 3 : 2;
+          const splitAt = minSplit + (nextRand() % (seq.length - minSplit));
+          const gapMs = i === 0 ? 250 : i === 1 ? 500 : 20 + (nextRand() % 81);
+          await runSplitAttack(seq, splitAt, gapMs);
+        }
+
+        // 4. Slow bare-ESC split at offset 1 must fail closed (never answer).
+        await runSplitAttack("\x1b[?12;1R", 1, 250);
+
+        // 5. While a decision fence is pending (strict control-string window), even
+        //    slow bare offset-2 splits of `ESC P` and `ESC ]` must never answer.
+        pty.write("\x03");
+        await waitForOutputWithProbes(
+          pty,
+          responder,
+          (out) => out.slice(activeQuestionOffset).includes(IDLE_OSC),
+          TIMEOUT,
+        );
+        responder.state.holdDa1 = true;
+        responder.state.holdDecrqm = true;
+        const fenceSeq = questionSeq + 1;
+        const preFence = countToken(pty.output(), FENCE_DECRQM);
+        activeQuestionOffset = pty.output().length;
+        pty.write(`\x15Attack fence ${fenceSeq}\r`);
+        expect(
+          await waitForOutputWithProbes(
+            pty,
+            responder,
+            (out) =>
+              stripAnsi(out.slice(activeQuestionOffset)).includes(`Pick atk ${fenceSeq}?`) &&
+              countToken(out, FENCE_DECRQM) > preFence,
+            TIMEOUT,
+          ),
+        ).toBe(true);
+        for (const seq of ["\x1bP>|1y\x1b\\", "\x1b]11;rgb:1/1/1\x07"]) {
+          pty.write(seq.slice(0, 2));
+          await Bun.sleep(150);
+          pty.write(seq.slice(2));
+          await Bun.sleep(20);
+          expect(answeredBodies).toHaveLength(0);
+        }
+        responder.state.holdDecrqm = false;
+        responder.state.holdDa1 = false;
+
+        expect(await pty.waitForQuietOutput(150, TIMEOUT)).toBe(true);
+        expect(answeredBodies).toHaveLength(0);
+
+        pty.write("\x03/quit\r");
+        await pty.waitForExit(TIMEOUT);
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "ssh_fence: real-terminal DA1s (Kitty empty param, WT 39B, Contour 35B/40B, VT525 54B, exact 64B) unlock questions",
+    async () => {
+      const synth64 = `\x1b[?65;${"1;".repeat(28)}1c`;
+      expect(synth64.length).toBe(64);
+      const cases = [
+        { label: "kitty-empty", da1: "\x1b[?62;c" },
+        { label: "kitty-52-empty", da1: "\x1b[?62;52;c" },
+        { label: "wt-39b", da1: "\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c" },
+        { label: "contour-35b", da1: "\x1b[?65;1;3;4;7;9;18;21;22;29;52;314c" },
+        { label: "contour-40b", da1: "\x1b[?65;1;2;4;6;8;9;15;18;21;22;28;29;314c" },
+        { label: "vt525-54b", da1: "\x1b[?65;1;2;6;7;8;9;12;15;18;19;21;22;23;24;42;44;45;46c" },
+        { label: "synth-64b", da1: synth64 },
+      ];
+      for (const c of cases) {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, `da1-${c.label}.log`);
+        const gateway = startFakeGateway([
+          shortQuestionCall(`q_${c.label}`, "Pick DA1?"),
+          outerText(`da1-${c.label}-ok`),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, `pty-da1-${c.label}`);
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 100,
+          rows: 30,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            SSH_CONNECTION: SSH_CONN,
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "input,permission,theme",
+            ...fakeGatewayEnv(root, gateway, { NO_COLOR: undefined }),
+          }),
+        });
+        try {
+          const responder = createProbeResponder(pty, { da1Reply: c.da1 });
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              () =>
+                existsSync(tracePath) &&
+                countToken(readTrace(tracePath), "theme_update_settled") >= 2 &&
+                responder.seen.da1 >= 3,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(5_000, 150);
+
+          const preFenceCount = countToken(pty.output(), FENCE_DECRQM);
+          pty.write("Ask DA1.\r");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) =>
+                stripAnsi(out).includes("Pick DA1?") &&
+                countToken(out, FENCE_DECRQM) > preFenceCount,
+              TIMEOUT,
+            ),
+          ).toBe(true);
+          await responder.settle(3_000);
+          await waitForInputTrace(tracePath, "decision_fence_cleared", 5_000);
+          expect(await pty.waitForQuietOutput(100, TIMEOUT)).toBe(true);
+
+          const rawOut = pty.output();
+          if (rawOut.includes(SETTLING_HINT) || rawOut.includes(ORPHAN_HINT)) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-20).join("\n")
+              : "<missing>";
+            throw new Error(`${c.label} showed unexpected lock hint (trace=${tracePath})\n${tail}`);
+          }
+
+          pty.write("1");
+          const answered = await waitForCondition(() => gateway.requests.length >= 2, 5_000);
+          if (!answered) {
+            const tail = existsSync(tracePath)
+              ? readTrace(tracePath).trim().split("\n").slice(-20).join("\n")
+              : "<missing>";
+            throw new Error(`${c.label} blocked '1' on clean question (trace=${tracePath})\n${tail}`);
+          }
+          expect(gateway.requests[1]!.body).toContain("Alpha");
+          expect(
+            await waitForOutputWithProbes(
+              pty,
+              responder,
+              (out) => stripAnsi(out).includes(`da1-${c.label}-ok`),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+    },
+    120_000,
+  );
+});

@@ -4297,11 +4297,11 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// The person answered a subagent's request on its own screen, so the
-        /// registry binding goes with it. An agent that is not a hosted child
-        /// does nothing.
+        /// The person answered a subagent's request on its own screen, or on
+        /// the instance's screen it was lent to, so the registry binding goes
+        /// with it. An agent with no subagent's request does nothing.
         pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent, request_id: u64) void {
-            const child = hostedOf(app, agent) orelse return;
+            const child = lentApproval(app, agent) orelse hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
             _ = host.withdrawAnsweredApproval(child.id, request_id);
         }
@@ -7012,9 +7012,13 @@ const ApprovalAttentionTest = struct {
     /// does before it posts the note; `markNoted` then counts the note.
     fn register(self: *ApprovalAttentionTest, id: u64) !void {
         var key: [32]u8 = undefined;
+        try self.registerFor(self.child.id, try keyOf(&key, id), id);
+    }
+
+    fn registerFor(self: *ApprovalAttentionTest, child_id: []const u8, key: []const u8, id: u64) !void {
         try self.host.approvals.registerTool(
-            try keyOf(&key, id),
-            self.child.id,
+            key,
+            child_id,
             self.host.root_id,
             work_id,
             .{ .id = id, .label = "run ls" },
@@ -7091,6 +7095,38 @@ test "an approval main is to answer signals the person only after its note is po
     try std.testing.expect(t.app.main_agent.worker.beginDirectProcessing(6));
     defer t.app.main_agent.worker.finishProcessing();
     try std.testing.expect(!ApprovalAttentionTest.Agents.approvalLendable(&t.app, &t.child));
+}
+
+test "an answer on main's screen withdraws the lent request, and only that one" {
+    var t: ApprovalAttentionTest = undefined;
+    try t.init(.parent);
+    defer t.deinit();
+    const Agents = ApprovalAttentionTest.Agents;
+    const approvals = &t.host.approvals;
+    for ([_]u64{ 1, 2 }) |id| {
+        try t.register(id);
+        try t.markNoted(id);
+    }
+    // Another subagent's worker counts its requests from 1 too.
+    try t.registerFor("child-2", "other-1", 1);
+    approvals.markNoted("other-1");
+
+    // Main's own answer, with nothing lent, leaves the subagent's requests.
+    Agents.withdrawAnsweredApproval(&t.app, &t.app.main_agent, 1);
+    try std.testing.expect(approvals.waitsNoted(t.child.id, 1));
+
+    t.app.approval_lender = &t.child;
+    Agents.withdrawAnsweredApproval(&t.app, &t.app.main_agent, 1);
+    try std.testing.expect(!approvals.waitsNoted(t.child.id, 1));
+    try std.testing.expect(approvals.waitsNoted(t.child.id, 2));
+    try std.testing.expect(approvals.waitsNoted("child-2", 1));
+    // The subagent's next request with the same identity is held again.
+    try t.register(1);
+
+    // Its own screen withdraws it as before.
+    t.app.approval_lender = null;
+    Agents.withdrawAnsweredApproval(&t.app, &t.child.agent, 2);
+    try std.testing.expect(!approvals.waitsNoted(t.child.id, 2));
 }
 
 test "an approval whose note was never posted gives no signal" {

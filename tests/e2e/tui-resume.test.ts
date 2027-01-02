@@ -12904,6 +12904,123 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
 }
 
 test.skipIf(!tmuxAvailable())(
+  "idle auto-upgrade restart jitter spreads concurrent idle restarts",
+  async () => {
+    const count = 6;
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upgrade-jitter-")));
+    const argv = join(root, "argv");
+    let published = false;
+    let polls = 0;
+    const update = startUpgradeServer(root, argv, {
+      relaunchEnv: { FX_AUTO_UPGRADE: "0" },
+      override: (_, path) => {
+        if (!published && (path === "/dev.json" || path === "/latest.txt")) {
+          polls += 1;
+          return new Response("not ready", { status: 404 });
+        }
+        return null;
+      },
+    });
+    const gateway = startFakeGateway([]);
+    const instances = Array.from({ length: count }, (_, idx) => {
+      const home = createIsolatedTestHome();
+      const dir = join(root, `inst-${idx}`);
+      mkdirSync(dir, { recursive: true });
+      const exe = join(dir, "fx");
+      copyFileSync(FX_BIN, exe);
+      chmodSync(exe, 0o755);
+      return {
+        idx,
+        home,
+        dir,
+        exe,
+        trace: join(dir, "trace.log"),
+        stderr: join(dir, "stderr.log"),
+        session: undefined as TmuxSession | undefined,
+      };
+    });
+    try {
+      await Promise.all(
+        instances.map(async (inst) => {
+          inst.session = await TmuxSession.create({
+            cmd: shellQuote(inst.exe),
+            cwd: inst.dir,
+            stderrPath: inst.stderr,
+            remainOnExit: true,
+            env: {
+              ...gatewayEnv(inst.home, gateway),
+              FX_AUTO_UPGRADE: "1",
+              FX_TEST_UPGRADE_BASE_URL: update.baseUrl,
+              FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200",
+              // FX_TEST_UPGRADE_IDLE_QUIET_MS intentionally unset so production idle jitter applies.
+              FX_TRACE_LOG: inst.trace,
+              FX_TRACE_SCOPES: "upgrade,app",
+            },
+          });
+          await inst.session.waitForComposer(TIMEOUT);
+        }),
+      );
+
+      // Wait past the 10 s initial upgrade check delay so all 6 instances are actively polling every 200 ms.
+      const pastInitialDelayAt = Date.now() + 11_000;
+      await waitForCondition(
+        () => polls >= count && Date.now() >= pastInitialDelayAt,
+        `all ${count} idle instances polling the upgrade server`,
+        UPGRADE_TIMEOUT,
+      );
+
+      const publishAt = Date.now();
+      published = true;
+      const exeSet = new Set(instances.map((inst) => inst.exe));
+      const relaunchedAt = new Map<string, number>();
+      const deadline = publishAt + 60_000;
+      while (relaunchedAt.size < count && Date.now() < deadline) {
+        if (existsSync(argv)) {
+          const now = Date.now();
+          const raw = readFileSync(argv, "utf8");
+          const completeLines = raw.endsWith("\n") ? raw.slice(0, -1).split("\n") : raw.split("\n").slice(0, -1);
+          for (const line of completeLines) {
+            const fields = line.split("\t");
+            const exePath = fields[0] ?? "";
+            if (exeSet.has(exePath) && !relaunchedAt.has(exePath)) {
+              expect(fields, `unexpected relaunch argv: ${line}`).toContain("--upgrade-relaunch");
+              relaunchedAt.set(exePath, now);
+            }
+          }
+        }
+        if (relaunchedAt.size < count) await Bun.sleep(25);
+      }
+
+      const elapsed = instances
+        .map((inst) => (relaunchedAt.has(inst.exe) ? relaunchedAt.get(inst.exe)! - publishAt : null))
+        .filter((ms): ms is number => ms !== null);
+      const ctx = `relaunched=${relaunchedAt.size}/${count} elapsedMs=${JSON.stringify(elapsed)} root=${root}`;
+      expect(relaunchedAt.size, ctx).toBe(count);
+
+      for (const inst of instances) {
+        expect(inst.session!.paneStatus().dead, `inst-${inst.idx} died (${ctx})`).toBe(false);
+        await inst.session!.waitForComposer(TIMEOUT);
+        expect(readFileSync(inst.stderr, "utf8"), `inst-${inst.idx} stderr (${ctx})`).not.toMatch(
+          /panic|Segmentation fault|reached unreachable|relaunch failed/,
+        );
+      }
+
+      const minElapsed = Math.min(...elapsed);
+      const maxElapsed = Math.max(...elapsed);
+      expect(maxElapsed - minElapsed, `spread=${maxElapsed - minElapsed} ${ctx}`).toBeGreaterThan(1_500);
+      expect(maxElapsed, `max=${maxElapsed} ${ctx}`).toBeGreaterThan(3_500);
+    } finally {
+      await Promise.allSettled(instances.map((inst) => inst.session?.kill()));
+      gateway.stop();
+      update.stop();
+      for (const inst of instances) cleanupIsolatedTestHome(inst.home);
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "idle update auto-restart restarts without ctrl+g and resumes with the screen in place",
   async () => {
     const size = { cols: 110, rows: 32 };
