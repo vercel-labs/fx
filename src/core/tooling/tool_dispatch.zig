@@ -538,7 +538,9 @@ pub const PendingCall = struct {
     run: managed_execution.PendingRun,
     reason_line: ?[]const u8 = null,
     bridge_registration: ?*anyopaque = null,
+    await_fn: ?AwaitDeferredFn = null,
 };
+pub const AwaitDeferredFn = *const fn (*const DispatchContext, *const AwaitCall) anyerror!ToolResult;
 pub const AwaitCall = struct {
     call: *PendingCall,
     action: enum { poll, wait, cancel } = .poll,

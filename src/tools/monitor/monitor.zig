@@ -37,7 +37,7 @@ const Input = struct {
     command: []u8 = &.{},
     label: []u8 = &.{},
     id: []u8 = &.{},
-    until: []u8 = &.{},
+    until: []const u8 = &.{},
     every: []u8 = &.{},
     prompt: []u8 = &.{},
     raw_args_json: []u8 = &.{},
@@ -232,6 +232,8 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     // command's output is kept here instead of in this call's result.
     var shell_commit: ?result_commit.Token = null;
     start_ctx.result_commit_sink = &shell_commit;
+    start_ctx.defer_wait = false;
+    start_ctx.pending_call_sink = null;
     const started = runShell(start_ctx, shell_args) catch |err| {
         if (shell_commit) |token| token.cancel();
         return err;
@@ -254,7 +256,6 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
             // Give back what the shell read, so the first look and the
             // monitor's first event see all of the command's output.
             if (shell_commit) |token| token.cancel();
-            if (try firstLook(ctx, exec_id)) |ended| return .{ .failure = ended };
             var definition = startDefinition(ctx, input);
             definition.id = reserved_id;
             definition.placement = .local;
@@ -266,25 +267,62 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
                     definition.workspace_root = definition.workspace_root orelse fp.resolved_cwd;
                 }
             }
-            const mon_id = registry.start(ctx.allocator, definition, .{ .stream = exec_id }, io_mod.milliTimestamp()) catch |err| {
-                stopQuietly(ctx, exec_id);
-                return startFailure(ctx, input, err);
-            };
-            defer ctx.allocator.free(mon_id);
-            const persist_note = try formatStartPersistenceNote(
-                ctx.allocator,
-                registry,
-                registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
-            );
-            defer ctx.allocator.free(persist_note);
-            debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ monitor.traceId(mon_id), input.command.len });
-            return .{ .success = try fmt_rt.allocPrint(
-                ctx.allocator,
-                "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.{s}",
-                .{ mon_id, input.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.max_events, mon_id, persist_note },
-            ) };
+            if (ctx.defer_wait and ctx.pending_call_sink != null) return deferFirstLook(ctx, registry, exec_id, definition);
+            return if (try firstLook(ctx, exec_id)) |ended| .{ .failure = ended } else finishStreamStart(ctx, registry, exec_id, definition, null);
         },
     }
+}
+
+const PendingStart = struct { call: tool_dispatch.PendingCall, def: monitor.saved.Entry };
+
+fn keepPending(ctx: *const tool_dispatch.DispatchContext, pending: *tool_dispatch.PendingCall, seq: u64) tool_dispatch.ToolResult {
+    pending.change_seq = seq;
+    if (ctx.pending_call_sink) |sink| sink.* = pending;
+    return .{ .success = &.{} };
+}
+
+noinline fn deferFirstLook(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, exec_id: []const u8, def: monitor.saved.Entry) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const runtime = ctx.managed_executions orelse return finishStreamStart(ctx, registry, exec_id, def, null);
+    var run = runtime.beginWaitDeferred(exec_id, first_look_ms, false) catch |err| return finishStreamStart(ctx, registry, exec_id, def, err);
+    errdefer stopQuietly(ctx, exec_id);
+    errdefer runtime.cancelPendingWait(exec_id, run.waiter_id);
+    run.execution_id = try ctx.allocator.dupe(u8, exec_id);
+    const ps = try ctx.allocator.create(PendingStart);
+    ps.* = .{ .call = .{ .handle_id = run.execution_id, .run = run, .await_fn = awaitDeferred }, .def = def };
+    inline for (.{ "id", "label", "command", "until", "workspace_root", "placement_profile" }) |f| @field(ps.def, f) = if (@typeInfo(@FieldType(monitor.saved.Entry, f)) == .optional) (if (@field(def, f)) |v| try ctx.allocator.dupe(u8, v) else null) else try ctx.allocator.dupe(u8, @field(def, f));
+    return keepPending(&ctx, &ps.call, runtime.waitAnyChanged(0, 0));
+}
+
+noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call: *const tool_dispatch.AwaitCall) anyerror!tool_dispatch.ToolResult {
+    const runtime = ctx.managed_executions orelse return .{ .failure = try ctx.allocator.dupe(u8, "monitor is not available here: no execution runtime.") };
+    if (await_call.action == .wait) return keepPending(ctx, await_call.call, runtime.waitAnyChanged(await_call.since_seq, await_call.timeout_ms));
+    if (await_call.action == .cancel) {
+        runtime.cancelPendingWait(await_call.call.run.execution_id, await_call.call.run.waiter_id);
+        stopQuietly(ctx.*, await_call.call.run.execution_id);
+        return .{ .failure = ctx.allocator.dupe(u8, "command cancelled\n") catch &.{} }; // Empty body on OOM after cancelling.
+    }
+    const registry = ctx.monitors orelse return .{ .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only terminal UI instances run monitors.") };
+    const seq = runtime.waitAnyChanged(0, 0);
+    var polled = runtime.pollPendingRun(ctx.allocator, &await_call.call.run, ctx.cancel_flag, null, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @fieldParentPtr("call", await_call.call)).def, err);
+    if (polled == .still_running) return keepPending(ctx, await_call.call, seq);
+    if (polled == .cancelled) {
+        stopQuietly(ctx.*, await_call.call.run.execution_id);
+        return error.Cancelled;
+    }
+    return if (try checkFirstLook(ctx.*, runtime, await_call.call.run.execution_id, &polled.ready)) |ended| .{ .failure = ended } else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @fieldParentPtr("call", await_call.call)).def, null);
+}
+
+noinline fn finishStreamStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, exec_id: []const u8, def: monitor.saved.Entry, skip_err: ?anyerror) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (skip_err) |err| debug_trace.logf("monitor", "event=first_look_skipped id={s} reason={t}", .{ monitor.traceId(exec_id), err });
+    const mon_id = registry.start(ctx.allocator, def, .{ .stream = exec_id }, io_mod.milliTimestamp()) catch |err| {
+        stopQuietly(ctx, exec_id);
+        return startFailure(ctx, &.{ .action = .start, .until = def.until orelse "" }, err);
+    };
+    defer ctx.allocator.free(mon_id);
+    const persist_note = try formatStartPersistenceNote(ctx.allocator, registry, registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts));
+    defer ctx.allocator.free(persist_note);
+    debug_trace.logf("monitor", "event=start id={s} command_bytes={d}", .{ monitor.traceId(mon_id), def.command.len });
+    return .{ .success = try fmt_rt.allocPrint(ctx.allocator, "Monitor {s} ({s}) started. Its output arrives as messages from it, at most one every {d} seconds, up to {d} events. Read the file each message names with read_file for everything it printed: the newest 4 to 8 MiB. Stop it with action=stop and id={s}.{s}", .{ mon_id, def.label, @divTrunc(monitor.event.min_gap_ms, 1000), monitor.max_events, mon_id, persist_note }) };
 }
 
 fn startDefinition(ctx: tool_dispatch.DispatchContext, input: *const Input) monitor.saved.Entry {
@@ -426,6 +464,10 @@ fn firstLook(ctx: tool_dispatch.DispatchContext, id: []const u8) tool_dispatch.D
             return null;
         },
     };
+    return checkFirstLook(ctx, runtime, id, &prepared);
+}
+
+noinline fn checkFirstLook(ctx: tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, id: []const u8, prepared: *managed_execution.PreparedSnapshot) Allocator.Error!?[]u8 {
     defer prepared.deinit(ctx.allocator);
     const snapshot = prepared.snapshot;
     if (snapshot.state == .running) {
@@ -967,4 +1009,365 @@ test "a quiet stop releases its own hold and leaves the caller's sink empty" {
     stopQuietly(.{ .allocator = alloc, .managed_executions = &runtime, .result_commit_sink = &caller_commit }, "quiet-stop");
     try std.testing.expect(caller_commit == null);
     if (runtime.stateFor("quiet-stop")) |state| try std.testing.expect(state != .running);
+}
+
+fn testStartExec(alloc: Allocator, runtime: *managed_execution.Runtime, id: []const u8, cmd: []const u8) !void {
+    const command_admission = @import("../../core/permissions/command_admission.zig");
+    const command_ctx = command_admission.CommandContext{
+        .command = cmd,
+        .resolved_cwd = "/tmp",
+        .target_os = @import("builtin").target.os.tag,
+        .environment = .legacy,
+    };
+    var prepared = try runtime.startCaptured(alloc, .{
+        .execution_id = id,
+        .command = command_ctx.command,
+        .cwd = command_ctx.resolved_cwd,
+        .environment = command_ctx.environment,
+        .authority = .{ .shell_allowed = .{ .fingerprint = .init(command_ctx), .source = .yolo } },
+        .max_output_bytes = 4096,
+        .timeout_ms = 60_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer prepared.deinit(alloc);
+    runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+}
+
+fn testStopExec(alloc: Allocator, runtime: *managed_execution.Runtime, id: []const u8) void {
+    if (runtime.stop(alloc, id, true)) |s| {
+        var mut = s;
+        mut.deinit(alloc);
+    } else |_| {}
+}
+
+fn testAwaitUntilDone(ctx: *const tool_dispatch.DispatchContext, slot: *?*tool_dispatch.PendingCall) !tool_dispatch.ToolResult {
+    for (0..500) |_| {
+        const pending = slot.* orelse return error.TestUnexpectedResult;
+        slot.* = null;
+        const seq = pending.change_seq;
+        const res = try pending.await_fn.?(ctx, &.{ .call = pending, .action = .poll, .since_seq = seq });
+        if (slot.* == null) return res;
+        const cur = slot.*.?;
+        slot.* = null;
+        _ = try cur.await_fn.?(ctx, &.{ .call = cur, .action = .wait, .since_seq = cur.change_seq, .timeout_ms = 10 });
+    }
+    return error.TestExpectedResult;
+}
+
+test "deferred monitor firstLook parity: long-running starts, dupes outlive caller, immediate exit fails, missing runtime falls back" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var registry: monitor.Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    try testStartExec(alloc, &runtime, "def-run", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "def-run");
+
+    const id_buf = try alloc.dupe(u8, "mon-1");
+    const lbl_buf = try alloc.dupe(u8, "dup-lbl");
+    const cmd_buf = try alloc.dupe(u8, "exec sleep 30");
+    const until_buf = try alloc.dupe(u8, "READY");
+    const ws_buf = try alloc.dupe(u8, "/tmp/mon-ws");
+    const prof_buf = try alloc.dupe(u8, "sandbox-a");
+    var slot: ?*tool_dispatch.PendingCall = null;
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = arena, .scratch_allocator = arena, .managed_executions = &runtime, .monitors = &registry, .defer_wait = true, .pending_call_sink = &slot };
+    _ = try deferFirstLook(ctx, &registry, "def-run", .{
+        .id = id_buf,
+        .label = lbl_buf,
+        .command = cmd_buf,
+        .until = until_buf,
+        .workspace_root = ws_buf,
+        .placement = .isolated,
+        .placement_profile = prof_buf,
+    });
+    // Poison and free caller buffers to verify every definition slice was duped.
+    for ([_][]u8{ id_buf, lbl_buf, cmd_buf, until_buf, ws_buf, prof_buf }) |buf| {
+        @memset(buf, 0xaa);
+        alloc.free(buf);
+    }
+
+    const pending = slot orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?tool_dispatch.AwaitDeferredFn, awaitDeferred), pending.await_fn);
+    try std.testing.expectEqual(first_look_ms, pending.run.yield_time_ms);
+    try std.testing.expect(pending.run.waiter_id != 0);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+
+    slot = null;
+    _ = try awaitDeferred(&ctx, &.{ .call = pending, .action = .poll });
+    try std.testing.expect(slot != null);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+
+    pending.run.quiet_wait.started_ms -= first_look_ms;
+    slot = null;
+    const started = try awaitDeferred(&ctx, &.{ .call = pending, .action = .poll });
+    try std.testing.expect(slot == null);
+    try std.testing.expect(started == .success);
+    try std.testing.expect(std.mem.find(u8, started.success, "Monitor mon-1 (dup-lbl) started.") != null);
+    try std.testing.expect(registry.contains("mon-1"));
+    const listed = try registry.listText(alloc);
+    defer alloc.free(listed);
+    try std.testing.expect(std.mem.find(u8, listed, "until: READY") != null);
+
+    // Immediate exit fails with monitor not started and does not register.
+    try testStartExec(alloc, &runtime, "def-fail", "echo BOOM_UNIT >&2; exit 7");
+    defer testStopExec(alloc, &runtime, "def-fail");
+    slot = null;
+    _ = try deferFirstLook(ctx, &registry, "def-fail", .{ .id = "mon-2", .label = "bad", .command = "echo BOOM_UNIT >&2; exit 7" });
+    try std.testing.expect(slot != null);
+    const failed = try testAwaitUntilDone(&ctx, &slot);
+    try std.testing.expect(failed == .failure);
+    try std.testing.expect(std.mem.find(u8, failed.failure, "monitor not started") != null);
+    try std.testing.expect(std.mem.find(u8, failed.failure, "exited with code 7") != null);
+    try std.testing.expect(std.mem.find(u8, failed.failure, "BOOM_UNIT") != null);
+    try std.testing.expect(!registry.contains("mon-2"));
+
+    // Missing managed_executions falls back to immediate registration.
+    var no_rt_ctx = ctx;
+    no_rt_ctx.managed_executions = null;
+    slot = null;
+    const fb = try deferFirstLook(no_rt_ctx, &registry, "def-nort", .{ .id = "mon-3", .label = "nort", .command = "true" });
+    try std.testing.expect(slot == null);
+    try std.testing.expect(fb == .success);
+    try std.testing.expect(registry.contains("mon-3"));
+}
+
+test "deferred monitor firstLook ignores tool_yield_flag and handles cancel and cancel_flag" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var registry: monitor.Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    try testStartExec(alloc, &runtime, "def-yield", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "def-yield");
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var mail_since = managed_execution.AtomicI64.init(1);
+    var slot: ?*tool_dispatch.PendingCall = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .scratch_allocator = arena,
+        .managed_executions = &runtime,
+        .monitors = &registry,
+        .tool_yield_flag = &yield_flag,
+        .mail_yield_since_ms = &mail_since,
+        .steer_yield_immediate = true,
+        .defer_wait = true,
+        .pending_call_sink = &slot,
+    };
+    _ = try deferFirstLook(ctx, &registry, "def-yield", .{ .id = "mon-1", .label = "y", .command = "exec sleep 30" });
+    const pending = slot orelse return error.TestUnexpectedResult;
+    pending.run.started_ms -= 10_000;
+    slot = null;
+    _ = try awaitDeferred(&ctx, &.{ .call = pending, .action = .poll });
+    try std.testing.expect(slot != null);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+
+    slot = null;
+    const cancelled = try awaitDeferred(&ctx, &.{ .call = pending, .action = .cancel });
+    try std.testing.expect(slot == null);
+    try std.testing.expect(cancelled == .failure);
+    try std.testing.expect(std.mem.find(u8, cancelled.failure, "command cancelled") != null);
+    if (runtime.stateFor("def-yield")) |state| try std.testing.expect(state != .running);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+
+    try testStartExec(alloc, &runtime, "def-cflag", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "def-cflag");
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var c_ctx = ctx;
+    c_ctx.cancel_flag = &cancel_flag;
+    slot = null;
+    _ = try deferFirstLook(c_ctx, &registry, "def-cflag", .{ .id = "mon-2", .label = "c", .command = "exec sleep 30" });
+    const p2 = slot orelse return error.TestUnexpectedResult;
+    cancel_flag.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, awaitDeferred(&c_ctx, &.{ .call = p2, .action = .poll }));
+    if (runtime.stateFor("def-cflag")) |state| try std.testing.expect(state != .running);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
+}
+
+test "deferred monitor firstLook enforces cap at 16, handles OOM errdefer, and falls back on busy runtime" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var registry: monitor.Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+
+    for (0..monitor.max_monitors - 1) |i| {
+        const id = try registry.start(alloc, .{ .label = "r", .command = "true" }, .{ .stream = try fmt_rt.allocPrint(arena, "pre-{d}", .{i}) }, 0);
+        alloc.free(id);
+    }
+    try testStartExec(alloc, &runtime, "cap-a", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "cap-a");
+    try testStartExec(alloc, &runtime, "cap-b", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "cap-b");
+
+    var slot_a: ?*tool_dispatch.PendingCall = null;
+    var slot_b: ?*tool_dispatch.PendingCall = null;
+    var ctx_a: tool_dispatch.DispatchContext = .{ .allocator = arena, .scratch_allocator = arena, .managed_executions = &runtime, .monitors = &registry, .defer_wait = true, .pending_call_sink = &slot_a };
+    var ctx_b = ctx_a;
+    ctx_b.pending_call_sink = &slot_b;
+    _ = try deferFirstLook(ctx_a, &registry, "cap-a", .{ .id = "mon-16", .label = "a", .command = "exec sleep 30" });
+    _ = try deferFirstLook(ctx_b, &registry, "cap-b", .{ .id = "mon-17", .label = "b", .command = "exec sleep 30" });
+    slot_a.?.run.quiet_wait.started_ms -= first_look_ms;
+    slot_b.?.run.quiet_wait.started_ms -= first_look_ms;
+    const ra = try awaitDeferred(&ctx_a, &.{ .call = slot_a.?, .action = .poll });
+    const rb = try awaitDeferred(&ctx_b, &.{ .call = slot_b.?, .action = .poll });
+    try std.testing.expect(ra == .success);
+    try std.testing.expect(rb == .failure);
+    try std.testing.expect(std.mem.find(u8, rb.failure, "monitor limit reached: 16") != null);
+    try std.testing.expectEqual(@as(usize, monitor.max_monitors), registry.totalCount());
+    if (runtime.stateFor("cap-b")) |state| try std.testing.expect(state != .running);
+
+    // OOM at every allocation in deferFirstLook clears the pending waiter.
+    var fresh_reg: monitor.Registry = .{ .alloc = alloc };
+    defer fresh_reg.deinit();
+    try testStartExec(alloc, &runtime, "oom-1", "exec sleep 30");
+    defer testStopExec(alloc, &runtime, "oom-1");
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = fail_index });
+        var oom_slot: ?*tool_dispatch.PendingCall = null;
+        const oom_ctx: tool_dispatch.DispatchContext = .{ .allocator = failing.allocator(), .scratch_allocator = arena, .managed_executions = &runtime, .monitors = &fresh_reg, .defer_wait = true, .pending_call_sink = &oom_slot };
+        if (deferFirstLook(oom_ctx, &fresh_reg, "oom-1", .{ .id = "mon-1", .label = "o", .command = "exec sleep 30", .until = "x", .workspace_root = "/tmp", .placement_profile = "p" })) |_| {
+            try std.testing.expect(oom_slot != null);
+            runtime.cancelPendingWait("oom-1", oom_slot.?.run.waiter_id);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(oom_slot == null);
+            const probe = try runtime.beginWaitDeferred("oom-1", 100, false);
+            runtime.cancelPendingWait("oom-1", probe.waiter_id);
+        }
+    }
+    try std.testing.expect(fail_index > 0 and fail_index < 32);
+
+    // Busy execution skips firstLook and registers immediately.
+    const held = try runtime.reserveExternalWait("oom-1");
+    defer runtime.releaseExternalWait("oom-1", held);
+    var busy_slot: ?*tool_dispatch.PendingCall = null;
+    const busy_ctx: tool_dispatch.DispatchContext = .{ .allocator = arena, .scratch_allocator = arena, .managed_executions = &runtime, .monitors = &fresh_reg, .defer_wait = true, .pending_call_sink = &busy_slot };
+    const busy_res = try deferFirstLook(busy_ctx, &fresh_reg, "oom-1", .{ .id = "mon-9", .label = "busy", .command = "exec sleep 30" });
+    try std.testing.expect(busy_slot == null);
+    try std.testing.expect(busy_res == .success);
+    try std.testing.expect(fresh_reg.contains("mon-9"));
+}
+
+test "deferred monitor firstLook fixed-seed fuzz over poll, wait, preempt, cancel, exit, and OOM" {
+    const builtin = @import("builtin");
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4c6e8a12);
+    const rng = prng.random();
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    for (0..12) |round| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var registry: monitor.Registry = .{ .alloc = alloc };
+        defer registry.deinit();
+
+        const short_exit = (round % 4) == 1;
+        const exec_id = try fmt_rt.allocPrint(arena, "fz-{d}", .{round});
+        const mon_id = try fmt_rt.allocPrint(arena, "mon-{d}", .{round + 1});
+        try testStartExec(alloc, &runtime, exec_id, if (short_exit) "exit 2" else "exec sleep 30");
+        defer testStopExec(alloc, &runtime, exec_id);
+
+        if (rng.boolean() and !short_exit) {
+            var failing = std.testing.FailingAllocator.init(arena, .{ .fail_index = rng.uintLessThan(usize, 6) });
+            var oom_slot: ?*tool_dispatch.PendingCall = null;
+            const oom_ctx: tool_dispatch.DispatchContext = .{ .allocator = failing.allocator(), .scratch_allocator = arena, .managed_executions = &runtime, .monitors = &registry, .defer_wait = true, .pending_call_sink = &oom_slot };
+            if (deferFirstLook(oom_ctx, &registry, exec_id, .{ .id = mon_id, .label = "fz", .command = "exec sleep 30", .until = "ok" })) |_| {
+                runtime.cancelPendingWait(exec_id, oom_slot.?.run.waiter_id);
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                try std.testing.expect(oom_slot == null);
+            }
+        }
+
+        var slot: ?*tool_dispatch.PendingCall = null;
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var yield_flag = std.atomic.Value(bool).init(false);
+        var ctx: tool_dispatch.DispatchContext = .{
+            .allocator = arena,
+            .scratch_allocator = arena,
+            .managed_executions = &runtime,
+            .monitors = &registry,
+            .cancel_flag = &cancel_flag,
+            .tool_yield_flag = &yield_flag,
+            .defer_wait = true,
+            .pending_call_sink = &slot,
+        };
+        _ = try deferFirstLook(ctx, &registry, exec_id, .{ .id = mon_id, .label = "fz", .command = if (short_exit) "exit 2" else "exec sleep 30" });
+        var expired = false;
+        var preempted = false;
+        for (0..80) |step| {
+            const pending = slot orelse break;
+            yield_flag.store(rng.boolean(), .seq_cst);
+            ctx.steer_yield_immediate = rng.boolean();
+            const op = if (step == 70) @as(u8, 4) else rng.uintLessThan(u8, 6);
+            switch (op) {
+                0, 1 => {
+                    slot = null;
+                    if (awaitDeferred(&ctx, &.{ .call = pending, .action = .poll })) |res| {
+                        if (slot == null) {
+                            if (res == .success) {
+                                try std.testing.expect(!short_exit and (expired or preempted));
+                                try std.testing.expect(registry.contains(mon_id));
+                            } else {
+                                try std.testing.expect(!registry.contains(mon_id));
+                            }
+                            break;
+                        }
+                    } else |err| {
+                        try std.testing.expectEqual(error.Cancelled, err);
+                        try std.testing.expect(cancel_flag.load(.seq_cst));
+                        try std.testing.expect(!registry.contains(mon_id));
+                        break;
+                    }
+                },
+                2 => {
+                    slot = null;
+                    _ = try awaitDeferred(&ctx, &.{ .call = pending, .action = .wait, .since_seq = pending.change_seq, .timeout_ms = if (short_exit) 10 else 0 });
+                    try std.testing.expect(slot != null);
+                },
+                3 => if (!short_exit and !expired and rng.boolean()) {
+                    pending.run.quiet_wait.started_ms -= first_look_ms;
+                    expired = true;
+                },
+                4 => if (!short_exit and !preempted and !expired and rng.boolean()) {
+                    runtime.preemptWait(exec_id);
+                    preempted = true;
+                } else {
+                    slot = null;
+                    const res = try awaitDeferred(&ctx, &.{ .call = pending, .action = .cancel });
+                    try std.testing.expect(res == .failure);
+                    try std.testing.expect(!registry.contains(mon_id));
+                    break;
+                },
+                else => if (!short_exit and rng.boolean()) cancel_flag.store(true, .seq_cst),
+            }
+        }
+        if (slot) |pending| {
+            slot = null;
+            _ = try awaitDeferred(&ctx, &.{ .call = pending, .action = .cancel });
+        }
+    }
 }
