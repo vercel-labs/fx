@@ -329,7 +329,7 @@ fn partsFrom(alloc: Allocator, prepared: safe_git.Prepared) !Parts {
     return result;
 }
 
-fn prepareHere(arena: Allocator) Allocator.Error!safe_git.Prepared {
+pub fn prepareHere(arena: Allocator) Allocator.Error!safe_git.Prepared {
     const cwd = io_mod.realpathAlloc(arena, ".") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {

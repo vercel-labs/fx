@@ -4900,4 +4900,302 @@ describe("workflow git snapshot context isolation", () => {
     },
     TIMEOUT * 2,
   );
+
+  const PUBLISH_REFUSED_TEXT = "fx could not read this repository's git config";
+  const PUBLISH_ENV_KEYS = [
+    "AI_GATEWAY_API_KEY",
+    "GEMINI_API_KEY",
+    "VERCEL_OIDC_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "PATH",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_DIR",
+  ] as const;
+
+  function installPublishGhStub(baseDir: string): { binDir: string; argsLog: string; envLog: string } {
+    const binDir = join(baseDir, "bin");
+    mkdirSync(binDir, { recursive: true });
+    const argsLog = join(baseDir, "gh-args.log");
+    const envLog = join(baseDir, "gh-env.log");
+    const ghPath = join(binDir, "gh");
+    const dumpLines = PUBLISH_ENV_KEYS.map(
+      (k) => `if [ "\${${k}+x}" = x ]; then printf '${k}=SET:%s\\n' "\$${k}"; else printf '${k}=UNSET\\n'; fi`,
+    ).join("\n");
+    writeFileSync(
+      ghPath,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsLog}'\n{\n${dumpLines}\n} > '${envLog}'\nprintf 'https://github.com/example/repo/%s/99\\n' "$1"\n`,
+    );
+    chmodSync(ghPath, 0o755);
+    return { binDir, argsLog, envLog };
+  }
+
+  function readCapturedPublishEnv(envLog: string): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {};
+    for (const line of readFileSync(envLog, "utf8").split("\n")) {
+      if (!line) continue;
+      const eq = line.indexOf("=");
+      const key = line.slice(0, eq);
+      const rest = line.slice(eq + 1);
+      out[key] = rest.startsWith("SET:") ? rest.slice(4) : undefined;
+    }
+    return out;
+  }
+
+  function addSymlinkedInclude(fixture: WorkflowFixture): void {
+    writeFileSync(join(fixture.base, "real.inc"), "[user]\n\tname = linked\n");
+    symlinkSync(join(fixture.base, "real.inc"), join(fixture.workspace, ".git", "linked.inc"));
+    git(fixture, ["config", "include.path", "linked.inc"]);
+  }
+
+  test(
+    "fx pr --create and fx issue --create refuse unreadable repos and strip built-in keys before running gh",
+    async () => {
+      let currentWorkflow: "pr" | "issue" = "pr";
+      const gateway = startDynamicFakeGateway(
+        async () => fakeGatewayFinalText(draftReply(currentWorkflow, `Publish ${currentWorkflow}`)),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway as unknown as Gateway);
+
+      // 1. Symlinked include config is refused before gh starts for both pr and issue.
+      for (const workflow of ["pr", "issue"] as const) {
+        currentWorkflow = workflow;
+        const fixture = makeWorkflowFixture(`pub-refuse-sym-${workflow}`, { session_titles: false });
+        initMarkerRepo(fixture, { branch: "main", commitSubject: "init" });
+        addSymlinkedInclude(fixture);
+        const stub = installPublishGhStub(fixture.base);
+        const tracePath = join(fixture.traceDir, `refuse-sym-${workflow}.log`);
+        const res = await runFx([workflow, "--create", "publish"], {
+          cwd: fixture.workspace,
+          env: {
+            ...workflowEnv(fixture, gateway, tracePath, { PATH: `${stub.binDir}:/usr/bin:/bin` }),
+            GEMINI_API_KEY: "fake-pub-gem-key",
+            GH_TOKEN: "fake-pub-gh-token",
+          },
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `refuse-sym ${workflow} trace=${tracePath} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, diag).toBe(1);
+        expect(res.stdout, diag).toBe("");
+        expect(res.stderr, diag).toBe(`fx ${workflow}: ${PUBLISH_REFUSED_TEXT}\n`);
+        expect(existsSync(stub.argsLog), diag).toBe(false);
+        expect(existsSync(stub.envLog), diag).toBe(false);
+      }
+
+      // 2. Running inside the .git directory itself is refused before gh starts.
+      {
+        currentWorkflow = "pr";
+        const fixture = makeWorkflowFixture("pub-refuse-gitdir", { session_titles: false });
+        initMarkerRepo(fixture, { branch: "main", commitSubject: "init" });
+        const stub = installPublishGhStub(fixture.base);
+        const tracePath = join(fixture.traceDir, "refuse-gitdir.log");
+        const res = await runFx(["pr", "--create", "publish"], {
+          cwd: join(fixture.workspace, ".git"),
+          env: workflowEnv(fixture, gateway, tracePath, { PATH: `${stub.binDir}:/usr/bin:/bin` }),
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `refuse-gitdir trace=${tracePath} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, diag).toBe(1);
+        expect(res.stdout, diag).toBe("");
+        expect(res.stderr, diag).toBe(`fx pr: ${PUBLISH_REFUSED_TEXT}\n`);
+        expect(existsSync(stub.argsLog), diag).toBe(false);
+      }
+
+      // 3. Clean repo strips built-in keys and keeps OIDC, gh tokens, PATH, and GIT_* vars.
+      for (const workflow of ["pr", "issue"] as const) {
+        currentWorkflow = workflow;
+        const fixture = makeWorkflowFixture(`pub-clean-${workflow}`, { session_titles: false });
+        initMarkerRepo(fixture, { branch: "main", commitSubject: "init" });
+        const stub = installPublishGhStub(fixture.base);
+        const expectedPath = `${stub.binDir}:/usr/bin:/bin`;
+        const tracePath = join(fixture.traceDir, `clean-${workflow}.log`);
+        const res = await runFx([workflow, "--create", "publish"], {
+          cwd: fixture.workspace,
+          env: {
+            ...workflowEnv(fixture, gateway, tracePath, { PATH: expectedPath }),
+            AI_GATEWAY_API_KEY: "fake-pub-gw-secret",
+            GEMINI_API_KEY: "fake-pub-gem-secret",
+            VERCEL_OIDC_TOKEN: "fake-pub-oidc-token",
+            GH_TOKEN: "fake-pub-gh-token",
+            GITHUB_TOKEN: "fake-pub-github-token",
+            GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+            GIT_ASKPASS: "/usr/bin/true",
+            GIT_DIR: join(fixture.base, "custom.git"),
+          },
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `clean ${workflow} trace=${tracePath} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, diag).toBe(0);
+        expect(res.stdout.trim(), diag).toBe(`https://github.com/example/repo/${workflow}/99`);
+        expect(existsSync(stub.argsLog), diag).toBe(true);
+        const captured = readCapturedPublishEnv(stub.envLog);
+        expect(captured.AI_GATEWAY_API_KEY, diag).toBeUndefined();
+        expect(captured.GEMINI_API_KEY, diag).toBeUndefined();
+        expect(captured.VERCEL_OIDC_TOKEN, diag).toBe("fake-pub-oidc-token");
+        expect(captured.GH_TOKEN, diag).toBe("fake-pub-gh-token");
+        expect(captured.GITHUB_TOKEN, diag).toBe("fake-pub-github-token");
+        expect(captured.PATH, diag).toBe(expectedPath);
+        expect(captured.GIT_SSH_COMMAND, diag).toBe("ssh -o BatchMode=yes");
+        expect(captured.GIT_ASKPASS, diag).toBe("/usr/bin/true");
+        expect(captured.GIT_DIR, diag).toBe(join(fixture.base, "custom.git"));
+      }
+
+      // 4. Clean repo also strips an empty built-in key variable, and issue --create still works outside git.
+      {
+        currentWorkflow = "issue";
+        const fixture = makeWorkflowFixture("pub-nongit-empty", { session_titles: false });
+        const stub = installPublishGhStub(fixture.base);
+        const expectedPath = `${stub.binDir}:/usr/bin:/bin`;
+        const tracePath = join(fixture.traceDir, "nongit-empty.log");
+        const res = await runFx(["issue", "--create", "publish"], {
+          cwd: fixture.workspace,
+          env: {
+            ...workflowEnv(fixture, gateway, tracePath, { PATH: expectedPath }),
+            AI_GATEWAY_API_KEY: "fake-pub-gw-secret",
+            GEMINI_API_KEY: "",
+            VERCEL_OIDC_TOKEN: undefined,
+            GH_TOKEN: "fake-pub-gh-token",
+            GITHUB_TOKEN: undefined,
+            GIT_SSH_COMMAND: "ssh -F /dev/null",
+            GIT_ASKPASS: undefined,
+            GIT_DIR: undefined,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        const diag = `nongit-empty trace=${tracePath} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, diag).toBe(0);
+        expect(res.stdout.trim(), diag).toBe("https://github.com/example/repo/issue/99");
+        const captured = readCapturedPublishEnv(stub.envLog);
+        expect(captured.AI_GATEWAY_API_KEY, diag).toBeUndefined();
+        expect(captured.GEMINI_API_KEY, diag).toBeUndefined();
+        expect(captured.GH_TOKEN, diag).toBe("fake-pub-gh-token");
+        expect(captured.GIT_SSH_COMMAND, diag).toBe("ssh -F /dev/null");
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx pr --create and fx issue --create enforce publish guard across seeded cases (outside fuzz)",
+    async () => {
+      const SEED = 0x5e1f2026 >>> 0;
+      const TRIALS = 24;
+      let state = SEED;
+      const nextU32 = () => {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return state >>> 0;
+      };
+
+      const coverage = {
+        pr: 0,
+        issue: 0,
+        clean: 0,
+        symlink: 0,
+        gitDirCwd: 0,
+        nonGit: 0,
+        geminiSet: 0,
+        geminiEmpty: 0,
+        geminiUnset: 0,
+        oidcSet: 0,
+        ghTokenSet: 0,
+        gitVarSet: 0,
+      };
+
+      let currentWorkflow: "pr" | "issue" = "pr";
+      let currentTrial = 0;
+      const gateway = startDynamicFakeGateway(
+        async () => fakeGatewayFinalText(draftReply(currentWorkflow, `Seeded ${currentTrial}`)),
+        { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+      );
+      gateways.push(gateway as unknown as Gateway);
+
+      for (let i = 0; i < TRIALS; i += 1) {
+        const workflow: "pr" | "issue" = (nextU32() & 1) === 0 ? "pr" : "issue";
+        const kindRoll = nextU32() % (workflow === "issue" ? 4 : 3);
+        const repoKind = (["clean", "symlink", "gitDirCwd", "nonGit"] as const)[kindRoll]!;
+        coverage[workflow] += 1;
+        coverage[repoKind] += 1;
+
+        const fixture = makeWorkflowFixture(`pub-fuzz-${i}`, { session_titles: false });
+        if (repoKind !== "nonGit") {
+          initMarkerRepo(fixture, { branch: "main", commitSubject: `c-${i}` });
+        }
+        if (repoKind === "symlink") addSymlinkedInclude(fixture);
+        const cwd = repoKind === "gitDirCwd" ? join(fixture.workspace, ".git") : fixture.workspace;
+        const stub = installPublishGhStub(fixture.base);
+        const expectedPath = `${stub.binDir}:/usr/bin:/bin`;
+        const tracePath = join(fixture.traceDir, `pub-fuzz-${i}.log`);
+
+        const geminiMode = nextU32() % 3;
+        const geminiVal = geminiMode === 0 ? undefined : geminiMode === 1 ? "" : `fake-gem-${i}`;
+        if (geminiMode === 0) coverage.geminiUnset += 1;
+        else if (geminiMode === 1) coverage.geminiEmpty += 1;
+        else coverage.geminiSet += 1;
+
+        const oidcMode = nextU32() % 3;
+        const oidcVal = oidcMode === 0 ? undefined : oidcMode === 1 ? "" : `fake-oidc-${i}`;
+        if (oidcMode === 2) coverage.oidcSet += 1;
+
+        const ghTokenVal = (nextU32() & 1) === 0 ? undefined : `fake-gh-${i}`;
+        if (ghTokenVal !== undefined) coverage.ghTokenSet += 1;
+        const githubTokenVal = (nextU32() & 1) === 0 ? undefined : `fake-github-${i}`;
+        const gitSshVal = (nextU32() & 1) === 0 ? undefined : `ssh -p ${2200 + i}`;
+        const gitAskpassVal = (nextU32() & 1) === 0 ? undefined : "/usr/bin/false";
+        const gitDirVal = (nextU32() & 1) === 0 ? undefined : join(fixture.base, `alt-${i}.git`);
+        if (gitSshVal !== undefined || gitAskpassVal !== undefined || gitDirVal !== undefined) {
+          coverage.gitVarSet += 1;
+        }
+
+        currentWorkflow = workflow;
+        currentTrial = i;
+        const res = await runFx([workflow, "--create", `note ${i}`], {
+          cwd,
+          env: {
+            ...workflowEnv(fixture, gateway, tracePath, { PATH: expectedPath }),
+            AI_GATEWAY_API_KEY: `fake-gw-${i}`,
+            GEMINI_API_KEY: geminiVal,
+            VERCEL_OIDC_TOKEN: oidcVal,
+            GH_TOKEN: ghTokenVal,
+            GITHUB_TOKEN: githubTokenVal,
+            GIT_SSH_COMMAND: gitSshVal,
+            GIT_ASKPASS: gitAskpassVal,
+            GIT_DIR: gitDirVal,
+          },
+          timeoutMs: TIMEOUT,
+        });
+
+        const diag = `seed=0x${SEED.toString(16)} trial=${i} workflow=${workflow} kind=${repoKind} trace=${tracePath} stdout=${JSON.stringify(res.stdout)} stderr=${JSON.stringify(res.stderr)}`;
+        const refused = repoKind === "symlink" || repoKind === "gitDirCwd";
+        if (refused) {
+          expect(res.code, diag).toBe(1);
+          expect(res.stdout, diag).toBe("");
+          expect(res.stderr, diag).toBe(`fx ${workflow}: ${PUBLISH_REFUSED_TEXT}\n`);
+          expect(existsSync(stub.argsLog), diag).toBe(false);
+        } else {
+          expect(res.code, diag).toBe(0);
+          expect(res.stdout.trim(), diag).toBe(`https://github.com/example/repo/${workflow}/99`);
+          expect(existsSync(stub.argsLog), diag).toBe(true);
+          const captured = readCapturedPublishEnv(stub.envLog);
+          expect(captured.AI_GATEWAY_API_KEY, diag).toBeUndefined();
+          expect(captured.GEMINI_API_KEY, diag).toBeUndefined();
+          expect(captured.VERCEL_OIDC_TOKEN, diag).toBe(oidcVal);
+          expect(captured.GH_TOKEN, diag).toBe(ghTokenVal);
+          expect(captured.GITHUB_TOKEN, diag).toBe(githubTokenVal);
+          expect(captured.PATH, diag).toBe(expectedPath);
+          expect(captured.GIT_SSH_COMMAND, diag).toBe(gitSshVal);
+          expect(captured.GIT_ASKPASS, diag).toBe(gitAskpassVal);
+          expect(captured.GIT_DIR, diag).toBe(gitDirVal);
+        }
+      }
+
+      for (const [label, count] of Object.entries(coverage)) {
+        expect(count, `seed 0x${SEED.toString(16)} missed ${label}`).toBeGreaterThan(0);
+      }
+    },
+    TIMEOUT * 2,
+  );
 });

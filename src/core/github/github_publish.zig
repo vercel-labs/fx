@@ -1,6 +1,11 @@
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
+const command_effect = @import("../shell_command/command_effect.zig");
+const git_context = @import("git_context.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const process_group = @import("../shared/process_group.zig");
+const secret = @import("../auth/secret.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 
 const Allocator = std.mem.Allocator;
@@ -73,6 +78,12 @@ fn plainTitle(line: []const u8) []const u8 {
 }
 
 pub fn publish(alloc: Allocator, workflow: Workflow, draft: Draft) !PublishResult {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer mem_utils.deinit_arena_ref(&arena);
+    const prepared = try git_context.prepareHere(arena.allocator());
+    if (prepared == .refused and command_effect.isRepoUnsafeRefusal(prepared.refused))
+        return .{ .ok = false, .text = try alloc.dupe(u8, "fx could not read this repository's git config") };
+
     var argv = try buildPublishArgv(alloc, workflow, draft.title, draft.body);
     defer argv.deinit(alloc);
 
@@ -100,8 +111,18 @@ fn buildPublishArgv(alloc: Allocator, workflow: Workflow, title: []const u8, bod
 }
 
 fn runPublishCommand(alloc: Allocator, argv: []const []const u8) !CompletedProcess {
-    const result = try process_group.runChild(alloc, io_mod.getIo(), .{
+    return runPublishCommandWith(alloc, argv, io_mod.cloneEnvironMap, process_group.runChild);
+}
+
+fn runPublishCommandWith(alloc: Allocator, argv: []const []const u8, comptime read_env: anytype, comptime run_child: anytype) !CompletedProcess {
+    // `env` stores `wiping`'s pointer, so `wiping` must outlive `defer env.deinit()`.
+    var wiping: secret.Wiping = .init(alloc);
+    var env = try read_env(wiping.allocator());
+    defer env.deinit();
+    _ = child_env.removeOwnCredentials(&env);
+    const result = try run_child(alloc, io_mod.getIo(), .{
         .argv = argv,
+        .environ_map = &env,
     });
     return .{
         .term = result.term,
@@ -336,4 +357,231 @@ test "the publish command holds at the process door once a close saved" {
         }
     };
     try std.testing.expect(try testing_close_hold.heldAfterSave(Publish.run, .{}));
+}
+
+test "publish classifies all five unsafe-repo refusals as blocked and five host refusals as allowed" {
+    const safe_git = @import("../shell_command/safe_git.zig");
+    inline for (@typeInfo(safe_git.Refusal).@"enum".field_values) |field_value| {
+        const reason: safe_git.Refusal = @fromBackingInt(@intCast(field_value));
+        const expected = switch (reason) {
+            .repo_config_unavailable,
+            .repository_mismatch,
+            .unsupported_filter_name,
+            .hook_config_unavailable,
+            .unsupported_hook_name,
+            => true,
+            .git_missing,
+            .git_version_unknown,
+            .git_too_old,
+            .timed_out,
+            .cancelled,
+            => false,
+        };
+        try std.testing.expectEqual(expected, command_effect.isRepoUnsafeRefusal(reason));
+    }
+}
+
+test "publish frees arena cleanly when prepare fails with out of memory" {
+    const alloc = std.testing.allocator;
+    const draft = try parseDraft(alloc, "Title\n\nBody");
+    defer draft.deinit(alloc);
+    for (0..2) |fail_index| {
+        var failing: std.testing.FailingAllocator = .init(alloc, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, publish(failing.allocator(), .pull_request, draft));
+    }
+}
+
+test "publish command strips built-in keys including empty values, preserves caller vars, fails closed, and wipes env" {
+    const ZeroCheckAllocator = struct {
+        watch_len: usize,
+        non_zero_frees: usize = 0,
+        seen_len_zeroed: usize = 0,
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = freeFn,
+        };
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        fn allocFn(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (std.mem.findNone(u8, buf, &.{0}) != null) {
+                self.non_zero_frees += 1;
+            } else if (buf.len == self.watch_len) self.seen_len_zeroed += 1;
+            std.testing.allocator.rawFree(buf, alignment, ret_addr);
+        }
+    };
+    const Entry = struct { k: []const u8, v: []const u8 };
+    const State = struct {
+        var source: []const Entry = &.{};
+        var fail_read: bool = false;
+        var calls: usize = 0;
+        var check_empty: bool = false;
+
+        fn readEnv(alloc: Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
+            if (fail_read) return error.EnvironmentUnavailable;
+            var map = std.process.Environ.Map.init(alloc);
+            errdefer map.deinit();
+            for (source) |entry| try map.put(entry.k, entry.v);
+            return map;
+        }
+
+        fn runChild(alloc: Allocator, _: std.Io, options: std.process.RunOptions) !std.process.RunResult {
+            calls += 1;
+            const env = options.environ_map orelse return error.TestUnexpectedResult;
+            try std.testing.expect(env.get("AI_GATEWAY_API_KEY") == null);
+            try std.testing.expect(env.get("GEMINI_API_KEY") == null);
+            if (!check_empty) {
+                try std.testing.expectEqualStrings("PUB_OIDC_VAL", env.get("VERCEL_OIDC_TOKEN").?);
+                try std.testing.expectEqualStrings("PUB_GH_VAL", env.get("GH_TOKEN").?);
+                try std.testing.expectEqualStrings("PUB_GITHUB_VAL", env.get("GITHUB_TOKEN").?);
+                try std.testing.expectEqualStrings("/usr/bin:/bin", env.get("PATH").?);
+                try std.testing.expectEqualStrings("ssh -o BatchMode=yes", env.get("GIT_SSH_COMMAND").?);
+                try std.testing.expectEqualStrings("/usr/bin/true", env.get("GIT_ASKPASS").?);
+                try std.testing.expectEqualStrings("/tmp/example.git", env.get("GIT_DIR").?);
+                try std.testing.expectEqual(@as(usize, 7), env.count());
+            } else {
+                try std.testing.expectEqual(@as(usize, 1), env.count());
+                try std.testing.expectEqualStrings("/usr/bin:/bin", env.get("PATH").?);
+            }
+            return .{
+                .term = .{ .exited = 0 },
+                .stdout = try alloc.dupe(u8, ""),
+                .stderr = try alloc.dupe(u8, ""),
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    State.source = &.{
+        .{ .k = "AI_GATEWAY_API_KEY", .v = "PUB_GW_SECRET_MARK" },
+        .{ .k = "GEMINI_API_KEY", .v = "PUB_GEM_SECRET_MARK" },
+        .{ .k = "VERCEL_OIDC_TOKEN", .v = "PUB_OIDC_VAL" },
+        .{ .k = "GH_TOKEN", .v = "PUB_GH_VAL" },
+        .{ .k = "GITHUB_TOKEN", .v = "PUB_GITHUB_VAL" },
+        .{ .k = "PATH", .v = "/usr/bin:/bin" },
+        .{ .k = "GIT_SSH_COMMAND", .v = "ssh -o BatchMode=yes" },
+        .{ .k = "GIT_ASKPASS", .v = "/usr/bin/true" },
+        .{ .k = "GIT_DIR", .v = "/tmp/example.git" },
+    };
+    State.fail_read = false;
+    State.check_empty = false;
+
+    for ([_][]const u8{ "PUB_GW_SECRET_MARK", "PUB_GEM_SECRET_MARK", "PUB_OIDC_VAL", "PUB_GH_VAL" }) |needle| {
+        var zc: ZeroCheckAllocator = .{ .watch_len = needle.len };
+        State.calls = 0;
+        const res = try runPublishCommandWith(zc.allocator(), &.{"gh"}, State.readEnv, State.runChild);
+        zc.allocator().free(res.stdout);
+        zc.allocator().free(res.stderr);
+        try std.testing.expectEqual(@as(usize, 1), State.calls);
+        try std.testing.expectEqual(@as(usize, 0), zc.non_zero_frees);
+        try std.testing.expect(zc.seen_len_zeroed >= 1);
+    }
+
+    State.source = &.{
+        .{ .k = "AI_GATEWAY_API_KEY", .v = "" },
+        .{ .k = "GEMINI_API_KEY", .v = "" },
+        .{ .k = "PATH", .v = "/usr/bin:/bin" },
+    };
+    State.check_empty = true;
+    State.calls = 0;
+    const empty_res = try runPublishCommandWith(alloc, &.{"gh"}, State.readEnv, State.runChild);
+    alloc.free(empty_res.stdout);
+    alloc.free(empty_res.stderr);
+    try std.testing.expectEqual(@as(usize, 1), State.calls);
+
+    State.fail_read = true;
+    State.calls = 0;
+    try std.testing.expectError(error.EnvironmentUnavailable, runPublishCommandWith(alloc, &.{"gh"}, State.readEnv, State.runChild));
+    try std.testing.expectEqual(@as(usize, 0), State.calls);
+}
+
+test "publish env preparation invariants (inside fuzz)" {
+    const keys = [_][]const u8{
+        "AI_GATEWAY_API_KEY",
+        "GEMINI_API_KEY",
+        "VERCEL_OIDC_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "PATH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "GIT_DIR",
+        "GIT_CONFIG_COUNT",
+        "ai_gateway_api_key",
+        "AI_GATEWAY_API_KEY_EXTRA",
+        "GEMINI_API_KEY_2",
+        "CUSTOM_ALPHA",
+        "CUSTOM_BETA",
+    };
+    const State = struct {
+        var present: [keys.len]bool = @splat(false);
+        var values: [keys.len][24]u8 = undefined;
+        var lens: [keys.len]usize = @splat(0);
+        var calls: usize = 0;
+        var expected_kept: usize = 0;
+
+        fn val(i: usize) []const u8 {
+            return values[i][0..lens[i]];
+        }
+
+        fn readEnv(alloc: Allocator) io_mod.CloneEnvironMapError!std.process.Environ.Map {
+            var map = std.process.Environ.Map.init(alloc);
+            errdefer map.deinit();
+            for (keys, 0..) |k, i| if (present[i]) try map.put(k, val(i));
+            return map;
+        }
+
+        fn runChild(alloc: Allocator, _: std.Io, options: std.process.RunOptions) !std.process.RunResult {
+            calls += 1;
+            const env = options.environ_map orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(expected_kept, env.count());
+            for (keys, 0..) |k, i| {
+                const is_own = std.mem.eql(u8, k, "AI_GATEWAY_API_KEY") or std.mem.eql(u8, k, "GEMINI_API_KEY");
+                if (is_own or !present[i]) {
+                    try std.testing.expect(env.get(k) == null);
+                } else {
+                    try std.testing.expectEqualStrings(val(i), env.get(k) orelse return error.TestUnexpectedResult);
+                }
+            }
+            return .{
+                .term = .{ .exited = 0 },
+                .stdout = try alloc.dupe(u8, ""),
+                .stderr = try alloc.dupe(u8, ""),
+            };
+        }
+    };
+
+    const seed: u64 = 0x4c91_a7b3_2e85_d019;
+    var prng = std.Random.Xoshiro256.init(seed);
+    const rng = prng.random();
+    const alloc = std.testing.allocator;
+
+    for (0..500) |trial| {
+        errdefer std.debug.print("publish fuzz seed=0x{x} trial={d}\n", .{ seed, trial });
+        State.expected_kept = 0;
+        for (keys, 0..) |k, i| {
+            const mode = rng.uintLessThan(u8, 3);
+            State.present[i] = mode != 0;
+            if (mode == 1) {
+                State.lens[i] = 0;
+            } else if (mode == 2) {
+                const len = 1 + rng.uintLessThan(usize, 16);
+                for (0..len) |j| State.values[i][j] = 'a' + rng.uintLessThan(u8, 26);
+                State.lens[i] = len;
+            }
+            const is_own = std.mem.eql(u8, k, "AI_GATEWAY_API_KEY") or std.mem.eql(u8, k, "GEMINI_API_KEY");
+            if (State.present[i] and !is_own) State.expected_kept += 1;
+        }
+        State.calls = 0;
+        const res = try runPublishCommandWith(alloc, &.{"gh"}, State.readEnv, State.runChild);
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+        try std.testing.expectEqual(@as(usize, 1), State.calls);
+    }
 }
