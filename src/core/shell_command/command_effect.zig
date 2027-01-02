@@ -110,6 +110,8 @@ pub const DirectReadOnlyPlan = struct {
     cwd: []const u8,
     stages: []const DirectStage,
     has_git_filter: bool = false,
+    /// True when any planned git stage reads repository content (`diff` or `log`).
+    has_git_content_read: bool = false,
 
     pub fn deinit(self: *DirectReadOnlyPlan, alloc: std.mem.Allocator) void {
         for (self.stages) |stage| {
@@ -161,6 +163,7 @@ const GitResolver = struct {
     source: GitSource,
     cwd: []const u8,
     prepared: ?safe_git.Prepared = null,
+    has_content_read: bool = false,
 
     /// Prepares at most once per plan, and only for a supported git stage.
     fn get(self: *GitResolver, arena: std.mem.Allocator) std.mem.Allocator.Error!safe_git.Prepared {
@@ -230,6 +233,7 @@ fn planWithGit(
 
     var admission = try ownPlan(alloc, command, resolved_cwd, planned.items);
     admission.direct_read_only.has_git_filter = git.prepared != null and git.prepared.? == .ready and git.prepared.?.ready.has_filter;
+    admission.direct_read_only.has_git_content_read = git.has_content_read;
     return admission;
 }
 
@@ -628,6 +632,7 @@ fn planGit(
         .log
     else
         return .{ .approval_required = .command_owned_input };
+    if (subcommand != .status) git.has_content_read = true;
     const ready = switch (try git.get(alloc)) {
         .ready => |ready| ready,
         .refused => return .{ .approval_required = .unsafe_git },
@@ -2528,4 +2533,64 @@ test "planGitLog omits default max-count and preserves explicit user counts acro
         try std.testing.expectEqual(@as(usize, @intFromBool(expected_n != null)), saw_n);
         try std.testing.expectEqual(@as(usize, @intFromBool(expected_max != null)), saw_max);
     }
+}
+
+test "planWithGit sets has_git_content_read iff any stage is git diff or git log" {
+    const alloc = std.testing.allocator;
+    const Stage = struct { cmd: []const u8, is_content: bool };
+    const stages = [_]Stage{
+        .{ .cmd = "git status", .is_content = false },
+        .{ .cmd = "git status --short", .is_content = false },
+        .{ .cmd = "git status -sb", .is_content = false },
+        .{ .cmd = "git status --porcelain", .is_content = false },
+        .{ .cmd = "git diff", .is_content = true },
+        .{ .cmd = "git diff --stat", .is_content = true },
+        .{ .cmd = "git diff --cached", .is_content = true },
+        .{ .cmd = "git log", .is_content = true },
+        .{ .cmd = "git log -n 3 --oneline", .is_content = true },
+        .{ .cmd = "pwd", .is_content = false },
+        .{ .cmd = "wc -l", .is_content = false },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x6769_7463);
+    const rng = prng.random();
+    var cmd_buf: std.ArrayList(u8) = .empty;
+    defer cmd_buf.deinit(alloc);
+
+    for (0..300) |_| {
+        cmd_buf.clearRetainingCapacity();
+        const count = 1 + rng.uintLessThan(usize, 3);
+        var expect_content = false;
+        for (0..count) |i| {
+            if (i > 0) try cmd_buf.appendSlice(alloc, " | ");
+            const s = stages[rng.uintLessThan(usize, stages.len)];
+            try cmd_buf.appendSlice(alloc, s.cmd);
+            expect_content = expect_content or s.is_content;
+        }
+        const has_filter = rng.boolean();
+        const src: GitSource = .{
+            .fixed = .{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = has_filter } },
+        };
+        var admission = try planWithGit(alloc, cmd_buf.items, "/workspace", false, .linux, src, null);
+        defer admission.deinit(alloc);
+        try std.testing.expect(admission == .direct_read_only);
+        try std.testing.expectEqual(expect_content, admission.direct_read_only.has_git_content_read);
+    }
+
+    // Explicit edge pipelines and refused repository.
+    for ([_]struct { cmd: []const u8, want: bool }{
+        .{ .cmd = "git status | git status", .want = false },
+        .{ .cmd = "git status | git diff", .want = true },
+        .{ .cmd = "git diff | git status", .want = true },
+        .{ .cmd = "git status | git log -n 1", .want = true },
+    }) |case| {
+        var admission = try planWithGit(alloc, case.cmd, "/workspace", false, .linux, test_git, null);
+        defer admission.deinit(alloc);
+        try std.testing.expectEqual(case.want, admission.direct_read_only.has_git_content_read);
+    }
+    const refused: GitSource = .{ .fixed = .{ .refused = .repo_config_unavailable } };
+    try std.testing.expectEqual(
+        ApprovalReason.unsafe_git,
+        (try planWithGit(alloc, "git diff", "/workspace", false, .linux, refused, null)).approval_required,
+    );
 }

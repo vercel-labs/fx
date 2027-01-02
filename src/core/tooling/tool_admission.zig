@@ -2023,13 +2023,15 @@ fn resolveOrdinaryPermissionOutcome(
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     var warning: ?[]const u8 = null;
+    var reviewed_direct: ?command_admission.ToolExecutionAuthority = null;
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const starts_git = command_effect.startsWithGit(command.command);
             const allow_user_git = starts_git and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
-            if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
+            if (default_outcome.decision != .permission_required or default_outcome.tool_failure != null) return default_outcome;
+            reviewed_direct = default_outcome.execution_authority;
             if (starts_git) {
                 if (comptime !host_target.is_wasm) if (permission_mode == .auto and command.placement == .local) {
                     if (!checked_cwd and !try command_effect.isGitRepoSafe(arena, command.resolved_cwd)) return .{ .tool_failure = unsafe_git_hold_output };
@@ -2065,6 +2067,7 @@ fn resolveOrdinaryPermissionOutcome(
             null,
             warning,
         );
+        if (reviewed.decision == .once and reviewed_direct != null) reviewed.execution_authority = reviewed_direct;
         reviewed.warning = warning;
         return reviewed;
     }
@@ -4225,6 +4228,7 @@ fn defaultRunCommandPermissionOutcome(arena: Allocator, command_ctx: command_adm
             .decision = .once,
             .execution_authority = .{ .run_command = .{ .direct_only = fingerprint } },
         },
+        .reviewed_direct_only => |fp| .{ .decision = .permission_required, .execution_authority = .{ .run_command = .{ .direct_only = fp } } },
         // Review cannot see a repository's git config, so an automatic git
         // command that fx could not make safe does not run at all.
         .approval_required => |reason| if (reason == .unsafe_git and permission_mode == .auto)
@@ -20413,6 +20417,28 @@ test "auto mode admission reviews non-direct shell commands" {
             );
         }
 
+        fn expectReviewedDirect(
+            input: Input,
+            arena: Allocator,
+            fake: *FakeAutoClassifier,
+            command: []const u8,
+            profile: ?[]const u8,
+        ) !void {
+            const before = fake.calls;
+            const args = try shellArgs(arena, command, profile);
+            const outcome = try requestPermissionOutcome(
+                input,
+                arena,
+                .{ .id = "probe", .name = "shell", .arguments_json = args },
+                .auto,
+                &.{},
+            );
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+            const auth = outcome.execution_authority orelse return error.TestExpectedEqual;
+            try std.testing.expect(auth.run_command == .direct_only);
+        }
+
         fn expectDirectOnly(
             input: Input,
             arena: Allocator,
@@ -20501,10 +20527,14 @@ test "auto mode admission reviews non-direct shell commands" {
         try Helper.expectReviewed(input, arena, &fake, command, null);
     }
 
-    for ([_][]const u8{ "git status", "git diff", "git log -n 5" }) |command| {
+    try Helper.expectDirectOnly(input, arena, &fake, "git status", "clean");
+    try Helper.expectDirectOnly(input, arena, &fake, "git status", null);
+    for ([_][]const u8{ "git diff", "git log -n 5" }) |command| {
         try Helper.expectDirectOnly(input, arena, &fake, command, "clean");
-        try Helper.expectDirectOnly(input, arena, &fake, command, null);
+        try Helper.expectReviewedDirect(input, arena, &fake, command, null);
     }
+    try Helper.expectDirectOnly(input, arena, &fake, "git diff | wc -l", "clean");
+    try Helper.expectReviewed(input, arena, &fake, "git diff | wc -l", null);
 
     var deny_rules = [_]types.PermissionRule{
         .{ .permission = @constCast("bash"), .pattern = @constCast("pwd"), .action = .deny },
@@ -20602,12 +20632,12 @@ test "auto mode admission reviews non-direct shell commands" {
 
 test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
     const alloc = std.testing.allocator;
-    const Kind = enum { git_read, clean_read, reviewed };
+    const Kind = enum { git_read, git_content, clean_read, reviewed };
     const Entry = struct { command: []const u8, kind: Kind };
     const base = [_]Entry{
         .{ .command = "git status", .kind = .git_read },
-        .{ .command = "git diff", .kind = .git_read },
-        .{ .command = "git log -n 5", .kind = .git_read },
+        .{ .command = "git diff", .kind = .git_content },
+        .{ .command = "git log -n 5", .kind = .git_content },
         .{ .command = "pwd", .kind = .clean_read },
         .{ .command = "ls", .kind = .clean_read },
         .{ .command = "cat", .kind = .clean_read },
@@ -20687,13 +20717,19 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
             1 => is_clean and entry.kind != .reviewed,
             else => switch (entry.kind) {
                 .git_read => true,
-                .clean_read => is_clean,
+                .git_content, .clean_read => is_clean,
                 .reviewed => false,
             },
         };
+        const expect_reviewed_direct = suffix_kind >= 3 and !is_clean and entry.kind == .git_content;
         if (expect_direct) {
             admitted += 1;
             try std.testing.expectEqual(before, fake.calls);
+            try std.testing.expect(outcome.execution_authority.?.run_command == .direct_only);
+        } else if (expect_reviewed_direct) {
+            reviewed += 1;
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
             try std.testing.expect(outcome.execution_authority.?.run_command == .direct_only);
         } else {
             reviewed += 1;
@@ -20705,6 +20741,130 @@ test "auto mode admission fixed-seed fuzz reviews non-direct shell commands" {
         }
     }
     try std.testing.expect(admitted > 0 and reviewed > 0);
+}
+
+test "auto mode admission keeps direct-only authority after clearing plain user git diff and log" {
+    const alloc = std.testing.allocator;
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer command_effect.setGitPreparedForTest(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "home");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/objects");
+    try tmp.dir.createDirPath(std.testing.io, "blocked/.git/refs");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "blocked/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "outside.cfg", .data = "[core]\n\tbare = false\n" });
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const home_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const blocked_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "blocked");
+    const outside_cfg = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside.cfg");
+    try tmp.dir.symLink(std.testing.io, outside_cfg, "blocked/.git/config", .{});
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_dir);
+    try env.put("GIT_CONFIG_NOSYSTEM", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .decision = .clear };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = home_dir;
+
+    const cmds = [_]struct { cmd: []const u8, content: bool, all_git: bool }{
+        .{ .cmd = "git status", .content = false, .all_git = true },
+        .{ .cmd = "git diff", .content = true, .all_git = true },
+        .{ .cmd = "git log -n 5", .content = true, .all_git = true },
+        .{ .cmd = "git status | git diff", .content = true, .all_git = true },
+        .{ .cmd = "git diff | wc -l", .content = true, .all_git = false },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2027_0103);
+    const rng = prng.random();
+    var iter_arena = std.heap.ArenaAllocator.init(alloc);
+    defer iter_arena.deinit();
+
+    for (0..200) |_| {
+        _ = iter_arena.reset(.retain_capacity);
+        const ia = iter_arena.allocator();
+        const item = cmds[rng.uintLessThan(usize, cmds.len)];
+        const has_filter = rng.boolean();
+        const aliased = rng.boolean();
+        const is_clear = rng.uintLessThan(u8, 4) != 0;
+        const is_clean = rng.uintLessThan(u8, 5) == 0;
+
+        shell_snapshot.resetProcessOwnerForTest(if (aliased) gitAliasSnapshotCapture else noNamesSnapshotCapture);
+        command_effect.setGitPreparedForTest(.{
+            .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = has_filter },
+        });
+        fake.decision = if (is_clear) .clear else .caution;
+
+        const args = try ia.print(
+            "{{\"action\":\"run\",\"command\":{f},\"profile\":{f}}}",
+            .{ std.json.fmt(item.cmd, .{}), std.json.fmt(if (is_clean) "clean" else "user", .{}) },
+        );
+        const before = fake.calls;
+        const out = try requestPermissionOutcome(input, ia, .{ .id = "rd", .name = "shell", .arguments_json = args }, .auto, &.{});
+
+        const direct_free = is_clean or (!aliased and !has_filter and item.all_git and !item.content);
+        const reviewed_direct = !is_clean and !aliased and !has_filter and item.all_git and item.content;
+        if (direct_free) {
+            try std.testing.expectEqual(before, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+            try std.testing.expect(out.execution_authority.?.run_command == .direct_only);
+        } else if (!is_clear) {
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.deny, out.decision);
+            try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_caution), out.denial_reason);
+            try std.testing.expect(out.execution_authority == null);
+        } else if (reviewed_direct) {
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+            try std.testing.expect(out.execution_authority.?.run_command == .direct_only);
+        } else {
+            try std.testing.expectEqual(before + 1, fake.calls);
+            try std.testing.expectEqual(ToolPermissionDecision.once, out.decision);
+            try std.testing.expectEqual(
+                command_admission.ShellAuthorizationSource.auto_classifier,
+                out.execution_authority.?.run_command.shell_allowed.source,
+            );
+        }
+    }
+
+    // Disabled reviewer never upgrades reviewed_direct_only to direct_only.
+    shell_snapshot.resetProcessOwnerForTest(noNamesSnapshotCapture);
+    command_effect.setGitPreparedForTest(.{ .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{} } });
+    input.auto_classifier = permission_auto_classifier.Classifier.disabled();
+    for ([_][]const u8{ "git diff", "git log -n 1" }) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
+        const out = try requestPermissionOutcome(input, arena, .{ .id = "unavail", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.deny, out.decision);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_unavailable), out.denial_reason);
+        try std.testing.expect(out.execution_authority == null);
+    }
+
+    // Symlinked .git/config is hard-held with zero reviews.
+    input.auto_classifier = permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify);
+    fake.decision = .clear;
+    command_effect.setGitPreparedForTest(null);
+    input.workspace_root = blocked_dir;
+    const before_blocked = fake.calls;
+    for ([_][]const u8{ "git diff", "git log -n 1" }) |command| {
+        const args = try arena.print("{{\"action\":\"run\",\"command\":{f}}}", .{std.json.fmt(command, .{})});
+        const out = try requestPermissionOutcome(input, arena, .{ .id = "sym", .name = "shell", .arguments_json = args }, .auto, &.{});
+        try std.testing.expectEqualStrings(unsafe_git_hold_output, out.tool_failure orelse return error.TestExpectedHold);
+        try std.testing.expect(out.execution_authority == null);
+    }
+    try std.testing.expectEqual(before_blocked, fake.calls);
 }
 
 test "ask-safe-labels: monitor and vision permission labels stay terminal-safe and bounded" {

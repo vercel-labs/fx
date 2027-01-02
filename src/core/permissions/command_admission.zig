@@ -212,12 +212,15 @@ pub const PermissionRequirement = enum {
 
 const DefaultApproval = union(enum) {
     direct_only: AdmissionFingerprint,
+    reviewed_direct_only: AdmissionFingerprint,
     approval_required: command_effect.ApprovalReason,
 };
 
 /// Out of memory is returned: treating it as a planning failure drops the
 /// plan's refusal reason, such as `unsafe_git`. When `allow_user_git` is true,
-/// local `.user` `.auto` git-only plans are also admitted without shell approval.
+/// local `.user` `.auto` `git status` plans without filters are admitted
+/// directly, while `git diff` and `git log` plans require review and keep
+/// direct-only authority once cleared.
 pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: CommandContext, permission_mode: types.PermissionMode, allow_user_git: bool, checked_cwd: ?*bool) std.mem.Allocator.Error!DefaultApproval {
     const user_git_only = command_ctx.environment == .user and allow_user_git and permission_mode == .auto and command_ctx.placement == .local;
     const requires_shell_authority = command_ctx.execution_mode == .tty or
@@ -234,7 +237,9 @@ pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: Co
     defer admission.deinit(alloc);
 
     return switch (admission) {
-        .direct_read_only => |direct| if (user_git_only and (!allStagesGitReadOnly(direct) or direct.has_git_filter)) .{ .approval_required = .dynamic_shell } else .{ .direct_only = .init(command_ctx) },
+        .direct_read_only => |direct| if (user_git_only and (!allStagesGitReadOnly(direct) or direct.has_git_filter))
+            .{ .approval_required = .dynamic_shell }
+        else if (user_git_only and direct.has_git_content_read) .{ .reviewed_direct_only = .init(command_ctx) } else .{ .direct_only = .init(command_ctx) },
         .approval_required => |reason| .{ .approval_required = reason },
     };
 }
@@ -253,7 +258,7 @@ test "normalized default emits direct-only only for a direct plan" {
     const direct = try defaultForRunCommandWithUserGit(std.testing.allocator, direct_ctx, .ask, false, null);
     switch (direct) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(direct_ctx)),
-        .approval_required => return error.TestExpectedDirectOnly,
+        .approval_required, .reviewed_direct_only => return error.TestExpectedDirectOnly,
     }
 
     const write_ctx = CommandContext{
@@ -292,7 +297,7 @@ test "explicit clean environment is direct only in automatic mode" {
     const automatic = try defaultForRunCommandWithUserGit(std.testing.allocator, clean_ctx, .auto, false, null);
     switch (automatic) {
         .direct_only => |fingerprint| try std.testing.expect(fingerprint.matches(clean_ctx)),
-        .approval_required => return error.TestExpectedDirectOnly,
+        .approval_required, .reviewed_direct_only => return error.TestExpectedDirectOnly,
     }
     try std.testing.expectEqual(
         command_effect.ApprovalReason.dynamic_shell,
@@ -315,7 +320,7 @@ fn checkCleanPlanAllocationFailures(alloc: std.mem.Allocator) !void {
     };
     switch (try defaultForRunCommandWithUserGit(alloc, clean_ctx, .auto, false, null)) {
         .direct_only => {},
-        .approval_required => return error.TestExpectedDirectOnly,
+        .approval_required, .reviewed_direct_only => return error.TestExpectedDirectOnly,
     }
 }
 
@@ -370,4 +375,81 @@ test "harden auto git routing: user profile default allows only local auto git-o
         command_effect.ApprovalReason.dynamic_shell,
         (try defaultForRunCommandWithUserGit(std.testing.allocator, user_pwd, .auto, true, &checked)).approval_required,
     );
+}
+
+test "user auto mode reviews git diff and log while keeping git status and clean profile direct" {
+    const alloc = std.testing.allocator;
+    defer command_effect.setGitPreparedForTest(null);
+
+    const Stage = struct { cmd: []const u8, is_content: bool };
+    const stages = [_]Stage{
+        .{ .cmd = "git status", .is_content = false },
+        .{ .cmd = "git status --short", .is_content = false },
+        .{ .cmd = "git status -sb", .is_content = false },
+        .{ .cmd = "git diff", .is_content = true },
+        .{ .cmd = "git diff --stat", .is_content = true },
+        .{ .cmd = "git log -n 1", .is_content = true },
+        .{ .cmd = "git log --oneline", .is_content = true },
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2027_0102);
+    const rng = prng.random();
+    var cmd_buf: std.ArrayList(u8) = .empty;
+    defer cmd_buf.deinit(alloc);
+
+    for (0..300) |_| {
+        cmd_buf.clearRetainingCapacity();
+        const count: usize = if (rng.boolean()) 1 else 2;
+        var has_content = false;
+        for (0..count) |i| {
+            if (i > 0) try cmd_buf.appendSlice(alloc, " | ");
+            const s = stages[rng.uintLessThan(usize, stages.len)];
+            try cmd_buf.appendSlice(alloc, s.cmd);
+            has_content = has_content or s.is_content;
+        }
+        const mix_non_git = rng.uintLessThan(u8, 5) == 0;
+        if (mix_non_git) try cmd_buf.appendSlice(alloc, " | wc -l");
+        const has_filter = rng.uintLessThan(u8, 4) == 0;
+        command_effect.setGitPreparedForTest(.{
+            .ready = .{ .executable = "/usr/bin/git", .filter_names = &.{}, .has_filter = has_filter },
+        });
+        const env_kind = rng.uintLessThan(u8, 2);
+        const mode: types.PermissionMode = if (rng.boolean()) .auto else .ask;
+        const allow_user_git = rng.uintLessThan(u8, 4) != 0;
+        const ctx: CommandContext = .{
+            .command = cmd_buf.items,
+            .resolved_cwd = "/workspace",
+            .target_os = .macos,
+            .environment = if (env_kind == 0) .{ .user = "/bin/zsh" } else .{ .clean = "/bin/zsh" },
+        };
+        const decision = try defaultForRunCommandWithUserGit(alloc, ctx, mode, allow_user_git, null);
+        if (mode == .auto and env_kind == 1) {
+            try std.testing.expect(decision == .direct_only);
+        } else if (mode == .auto and allow_user_git and !has_filter and !mix_non_git) {
+            if (has_content) {
+                try std.testing.expect(decision == .reviewed_direct_only);
+                try std.testing.expect(decision.reviewed_direct_only.matches(ctx));
+            } else {
+                try std.testing.expect(decision == .direct_only);
+                try std.testing.expect(decision.direct_only.matches(ctx));
+            }
+        } else {
+            try std.testing.expectEqual(command_effect.ApprovalReason.dynamic_shell, decision.approval_required);
+        }
+    }
+
+    // Refused repositories still return unsafe_git regardless of subcommand.
+    command_effect.setGitPreparedForTest(.{ .refused = .repo_config_unavailable });
+    for ([_][]const u8{ "git status", "git diff", "git log -n 1" }) |command| {
+        const ctx: CommandContext = .{
+            .command = command,
+            .resolved_cwd = "/workspace",
+            .target_os = .macos,
+            .environment = .{ .user = "/bin/zsh" },
+        };
+        try std.testing.expectEqual(
+            command_effect.ApprovalReason.unsafe_git,
+            (try defaultForRunCommandWithUserGit(alloc, ctx, .auto, true, null)).approval_required,
+        );
+    }
 }
