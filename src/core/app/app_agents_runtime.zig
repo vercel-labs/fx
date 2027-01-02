@@ -1815,16 +1815,25 @@ pub fn Runtime(comptime App: type) type {
         /// Lends the oldest subagent prompt held solely behind `personTyping(app)`
         /// onto the current instance view without touching the composer draft.
         pub fn openHeldSubagentPrompt(app: *App) bool {
-            if (!personTyping(app)) return false;
+            if (!personTyping(app) and !restsAfterDraft(app)) return false;
             if (!lendPromptIfReady(app, true)) return false;
             setWaitHeldOpened(app, true);
             return true;
         }
 
+        /// Whether the draft ended so lately that the person may type on: a
+        /// prompt now would take their next keys.
+        fn restsAfterDraft(app: *const App) bool {
+            if (comptime !@hasField(App, "draft_ended_ms")) return false;
+            return io_mod.awakeMilliTimestamp() -| app.draft_ended_ms < App.typing_rest_ms;
+        }
+
         fn lendPromptIfReady(app: *App, bypass_typing: bool) bool {
             const borrower = viewFreeForPrompt(app) orelse return false;
+            if (comptime @hasField(App, "draft_ended_ms")) app.draft_ended_ms = if (personTyping(app)) std.math.maxInt(i64) else @min(app.draft_ended_ms, io_mod.awakeMilliTimestamp());
             if (!personTyping(app)) {
                 setWaitHeldOpened(app, false);
+                if (!bypass_typing and restsAfterDraft(app)) return false;
             } else if (!bypass_typing and !waitHeldOpened(app)) {
                 return false;
             }

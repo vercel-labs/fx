@@ -2975,6 +2975,7 @@ pub fn Runtime(comptime App: type) type {
                             &app.input_runtime.text_scalar,
                             "approval_decision_active",
                         );
+                        approval_rt.noteTypedOver(app, agent);
                     }
                     return true;
                 }
