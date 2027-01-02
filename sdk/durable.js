@@ -225,19 +225,22 @@ function jsonCopy(value, key) {
 // with its own error. With `images` null it only names them, for a prompt the
 // log already holds.
 async function storePromptImages(images, input) {
-  const blocks = [];
-  for (const block of input) {
-    if (block?.type !== "image" || block.data === undefined) {
-      blocks.push(block);
-      continue;
-    }
+  const puts = new Map();
+  return Promise.all(input.map(async (block) => {
+    if (block?.type !== "image" || block.data === undefined) return block;
     const { data, ...rest } = block;
     const bytes = fromBase64(data);
     const sha256 = await imageName(bytes);
-    if (images) await images.put(sha256, bytes);
-    blocks.push({ ...rest, data: { sha256 } });
-  }
-  return blocks;
+    if (images) {
+      let pending = puts.get(sha256);
+      if (!pending) {
+        pending = Promise.resolve().then(() => images.put(sha256, bytes));
+        puts.set(sha256, pending);
+      }
+      await pending;
+    }
+    return { ...rest, data: { sha256 } };
+  }));
 }
 
 // A prompt's input with each named image read back from the session's image
@@ -245,6 +248,20 @@ async function storePromptImages(images, input) {
 // `missing` names the first image the store does not hold.
 async function resolvePromptImages(images, input) {
   if (!Array.isArray(input)) return { input };
+  const fetches = new Map();
+  for (const block of input) {
+    const name = block?.type === "image" ? block.data?.sha256 : undefined;
+    if (typeof name === "string" && !fetches.has(name)) {
+      fetches.set(name, (async () => {
+        const bytes = await images.get(name);
+        if (!bytes) return { missing: name };
+        // Bytes that aren't the ones named are not the image its caller sent.
+        if (await imageName(bytes) !== name) return { missing: name, corrupt: true };
+        return { data: toBase64(bytes) };
+      })());
+    }
+  }
+  const resolved = new Map(await Promise.all([...fetches.entries()].map(async ([name, promise]) => [name, await promise])));
   const blocks = [];
   for (const block of input) {
     const name = block?.type === "image" ? block.data?.sha256 : undefined;
@@ -252,11 +269,9 @@ async function resolvePromptImages(images, input) {
       blocks.push(block);
       continue;
     }
-    const bytes = await images.get(name);
-    if (!bytes) return { missing: name };
-    // Bytes that aren't the ones named are not the image its caller sent.
-    if (await imageName(bytes) !== name) return { missing: name, corrupt: true };
-    blocks.push({ ...block, data: toBase64(bytes) });
+    const result = resolved.get(name);
+    if (result.missing) return result;
+    blocks.push({ ...block, data: result.data });
   }
   return { input: blocks };
 }
@@ -1274,6 +1289,20 @@ function createWorldBackend(world, durability) {
   const created = new Set();
   // Runs being created now: writes that go out together create a run once.
   const creating = new Map();
+  // Bounded per-backend set of run-scoped image names already written or
+  // verified present (`${runId}\0${name}`), so fresh `agent.session(id)` handles
+  // skip redundant uploads while `images.get()` still reads and verifies the
+  // authoritative World store against missing or corrupted bytes.
+  const maxKnownImages = 256;
+  const knownImages = new Set();
+  const inFlightPuts = new Map();
+  const imageKey = (runId, name) => `${runId}\0${name}`;
+  const rememberImage = (runId, name) => {
+    const key = imageKey(runId, name);
+    knownImages.delete(key);
+    knownImages.add(key);
+    if (knownImages.size > maxKnownImages) knownImages.delete(knownImages.values().next().value);
+  };
   // Workers in this process hear about each other's entries at once; others
   // poll.
   const watchers = new Map();
@@ -1671,19 +1700,31 @@ function createWorldBackend(world, durability) {
         // its bytes once; a read takes the first chunk that matches the name.
         images: {
           async put(name, bytes) {
-            if (storedImages.has(name)) return;
+            const key = imageKey(runId, name);
+            if (storedImages.has(name) || knownImages.has(key)) {
+              storedImages.add(name);
+              return;
+            }
             // Refused here, before the prompt is stored, rather than by every
             // worker that reads the image back.
             if (typeof world.streams.getChunks !== "function") throw new TypeError("a World needs streams.getChunks() to keep a session's images");
-            await ensureRun();
-            const stream = imageStreamOf(runId, name);
-            let present = false;
-            try {
-              present = Number((await world.streams.getInfo(runId, stream))?.tailIndex ?? -1) >= 0;
-            } catch (error) {
-              if (!missingRun(error)) throw error;
+            let pending = inFlightPuts.get(key);
+            if (!pending) {
+              pending = (async () => {
+                await ensureRun();
+                const stream = imageStreamOf(runId, name);
+                // Skip the pre-write getInfo probe: images.get() scans up to 8
+                // chunks and returns the first SHA-256-matching chunk, and
+                // in-flight + knownImages dedupe suppress redundant uploads in
+                // this process.
+                await world.streams.write(runId, stream, bytes);
+                rememberImage(runId, name);
+              })().finally(() => {
+                if (inFlightPuts.get(key) === pending) inFlightPuts.delete(key);
+              });
+              inFlightPuts.set(key, pending);
             }
-            if (!present) await world.streams.write(runId, stream, bytes);
+            await pending;
             storedImages.add(name);
           },
           async get(name) {
@@ -1698,6 +1739,7 @@ function createWorldBackend(world, durability) {
               const bytes = byteView(chunk?.data);
               if (bytes && bytes.byteLength > 0 && await imageName(bytes) === name) {
                 storedImages.add(name);
+                rememberImage(runId, name);
                 return bytes.slice();
               }
             }
@@ -3520,16 +3562,21 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           over,
           start: async () => {
             try {
-              const read = input === undefined || ready === null || aborted() ? input : await ready();
+              let freshState = null;
+              let resolvedSession = null;
+              let openedLog = null;
+              const read = input === undefined || ready === null || aborted() ? input : await ready(async () => {
+                if (freshState === null) {
+                  resolvedSession ??= await resolved();
+                  openedLog ??= await resolvedSession.created.session(resolvedSession.id);
+                  freshState = type === "prompt" && !aborted() && minted.delete(resolvedSession.id) && typeof openedLog.fresh === "function" && await openedLog.fresh();
+                }
+                return freshState;
+              });
               const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
-              const { created, id: sessionId } = await resolved();
-              const log = await created.session(sessionId);
-              // The first prompt to a session id this process minted creates
-              // its run before anything reads it. When that write made the
-              // run, the log held no entry and the stream no line: what this
-              // turn would read is known, retried or not, as reads just before
-              // the write would have returned it.
-              const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
+              const { created, id: sessionId } = resolvedSession ?? await resolved();
+              const log = openedLog ?? await created.session(sessionId);
+              const fresh = freshState !== null ? freshState : type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
                 if (progress) {
                   progress.watch?.(created, sessionId);
@@ -3642,7 +3689,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           admit(stored.input);
           plugged.checkPrompt?.(stored.input);
           const before = storing;
-          const ready = before || stored.images ? async () => {
+          const ready = before || stored.images ? async (claimFresh) => {
             // The prompt waits for an earlier one and its image writes only
             // until its signal aborts; what it waited for may still land, but
             // the prompt is not stored.
@@ -3663,9 +3710,14 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (stored.images) {
                 const { created, id: sessionId } = await resolved();
                 const log = await created.session(sessionId);
+                // Claim a freshly minted run before uploading images so
+                // images.put() -> ensureRun() does not void log.fresh(), and
+                // skip the retry log.read() when the run was just created.
+                const isFresh = typeof claimFresh === "function" && await claimFresh();
+                if (signal?.aborted) return null;
                 // A retry of a prompt the log already holds is answered from
                 // the log: its images are named, not written again.
-                const known = retried && knownMessage(foldSessionLog(await log.read()), { type: "prompt", messageId });
+                const known = !isFresh && retried && knownMessage(foldSessionLog(await log.read()), { type: "prompt", messageId });
                 if (signal?.aborted) return null;
                 read = await unlessAborted(storePromptImages(known ? null : log.images, read));
                 if (signal?.aborted) return null;
