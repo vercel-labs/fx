@@ -929,6 +929,8 @@ const AskContext = struct {
     /// its approval prompt lets the presentation's lock go while it waits.
     /// Taken before the presentation's lock.
     cli_prompt_mutex: std.Io.Mutex = .init,
+    /// Leaf lock and bounded buffer deferring background stderr writes while a prompt is open.
+    stderr_gate: struct { mutex: std.Io.Mutex = .init, open: bool = false, buf: std.ArrayList(u8) = .empty, dropped: usize = 0 } = .{},
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
     credential_mutex: std.Io.Mutex = .init,
@@ -1205,6 +1207,7 @@ const AskContext = struct {
         for (self.held_command_output.items) |*held| held.deinit(self.alloc);
         self.held_command_output.deinit(self.alloc);
         if (self.output_mode.capturesJson() and self.command_output_line_open) self.writeStderr("\n") catch {}; // best-effort trailing newline in deinit
+        self.stderr_gate.buf.deinit(self.alloc);
         self.final_source.deinit(self.alloc);
         self.notice_log.deinit(self.alloc);
         for (self.pending_tool_progress.items) |progress| progress.deinit(self.alloc);
@@ -1713,6 +1716,26 @@ const AskContext = struct {
     /// an answer line left open starts a line of its own. The swap lets
     /// only one writer add that break.
     fn writeStderr(self: *AskContext, text: []const u8) !void {
+        return self.gateStderr(text, null);
+    }
+
+    /// Serializes stderr writes and holds non-prompt writes in a bounded
+    /// prefix buffer until the open prompt closes.
+    fn gateStderr(self: *AskContext, raw: []const u8, toggle: ?bool) !void {
+        const io, const g = .{ io_mod.getIo(), &self.stderr_gate };
+        g.mutex.lockUncancelable(io);
+        defer g.mutex.unlock(io);
+        defer if (toggle == false) g.buf.clearAndFree(self.alloc);
+        const text = if (toggle) |open| blk: {
+            g.open, prompt_stderr_ctx = .{ open, if (open) self else null };
+            if (g.dropped > 0) debug_trace.logf("cli_ask", "deferred stderr dropped during prompt bytes={d}", .{g.dropped});
+            g.dropped = 0;
+            break :blk if (open and self.stderr_line_open.load(.acquire)) "\n" else if (!open and !self.cancelFlag().load(.acquire) and g.buf.items.len > 0) g.buf.items else return;
+        } else if (g.open and prompt_stderr_ctx != self) {
+            if (self.terminalHungUp()) return error.TerminalHungUp;
+            if (raw.len > 0 and (g.dropped > 0 or held_command_line_max_bytes - g.buf.items.len < raw.len or (g.buf.capacity < g.buf.items.len + raw.len and (if (g.buf.ensureTotalCapacityPrecise(self.alloc, @min(held_command_line_max_bytes, @max(g.buf.items.len + raw.len, g.buf.capacity * 2)))) false else |_| true)))) g.dropped +|= raw.len else g.buf.appendSliceAssumeCapacity(raw);
+            return;
+        } else raw;
         if (self.terminalHungUp()) return error.TerminalHungUp;
         if (text.len > 0 and self.answer_line_open.swap(false, .acq_rel) and text[0] != '\n') {
             self.deps.write_stderr(self.deps.stderr_ctx, "\n") catch |err| {
@@ -4234,6 +4257,8 @@ fn promptCliPermissionApproval(
     };
     // The prompt writes through writeStderr, so it starts a line of its own
     // after an answer line left open on stdout, as every stderr line does.
+    ctx.gateStderr("", true) catch {};
+    defer ctx.gateStderr("", false) catch {};
     return ctx.deps.permission_approval_prompt(
         ctx.deps.permission_approval_prompt_ctx,
         ctx.alloc,
@@ -4249,6 +4274,8 @@ fn promptCliPermissionApproval(
         return err;
     };
 }
+
+threadlocal var prompt_stderr_ctx: ?*const AskContext = null;
 
 fn writeAskStderr(raw_ctx: ?*anyopaque, text: []const u8) anyerror!void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
@@ -6253,6 +6280,8 @@ fn askTerminalMcpQuestionAnswers(
     // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
     defer if (ctx.presenter) |presenter| presenter.endOutsidePrompt();
+    ctx.gateStderr("", true) catch {};
+    defer ctx.gateStderr("", false) catch {};
     const complete = readAskMcpAnswers(ctx, alloc, entries, answers, &answered, deadline_ms, lifecycle_cancel_flag) catch |err| {
         drop_reason = if (err == error.TerminalHungUp) "terminal_hung_up" else @errorName(err);
         // Set hang-up, stop presentation restarts, and cancel the parent turn
@@ -16738,6 +16767,7 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var ctx: AskContext = undefined;
     // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
     ctx.presenter = null;
     ctx.use_process_interrupt_flag = false;
     ctx.worker = .{};
@@ -16882,10 +16912,14 @@ test "an MCP question with the terminal already hung up asks nothing and returns
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
+    ctx.alloc = std.testing.allocator;
     ctx.presenter = null;
     ctx.use_process_interrupt_flag = false;
     ctx.worker = .{};
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
+    ctx.stderr_line_open = .init(false);
+    ctx.answer_line_open = .init(false);
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(true);
@@ -16918,10 +16952,14 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
+    ctx.alloc = std.testing.allocator;
     ctx.presenter = null;
     ctx.use_process_interrupt_flag = false;
     ctx.worker = .{};
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
+    ctx.stderr_line_open = .init(false);
+    ctx.answer_line_open = .init(false);
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(true);
@@ -17021,6 +17059,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     var ctx: AskContext = undefined;
     // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
     const steps = [_]struct { types.TurnPhase, Expected }{
@@ -17071,10 +17110,14 @@ test "an MCP question that waits for another's prompt after a hang-up writes not
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.stderr_ctx = &race;
     ctx.deps.write_stderr = OutsideLockRace.writeStderr;
+    ctx.alloc = std.testing.allocator;
     ctx.presenter = &presenter;
     ctx.use_process_interrupt_flag = false;
     ctx.worker = .{};
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
+    ctx.stderr_line_open = .init(false);
+    ctx.answer_line_open = .init(false);
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(false);
@@ -18592,6 +18635,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     var ctx: AskContext = undefined;
     // An MCP question takes the prompt lock.
     ctx.cli_prompt_mutex = .init;
+    ctx.stderr_gate = .{};
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
     ctx.worker = .{};
@@ -19805,4 +19849,990 @@ test "cli_ask_permission_prompt: prompt formatting stays terminal-safe and bound
 
 test "every saved input of the cli_ask_permission_prompt fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").cli_ask_permission_prompt, cli_ask_permission_prompt_buffer_bytes);
+}
+
+const PromptStderrTestHarness = struct {
+    const SyncCapture = struct {
+        mutex: std.Io.Mutex = .init,
+        bytes: std.ArrayList(u8) = .empty,
+        fail_with: ?anyerror = null,
+
+        fn deinit(self: *@This(), alloc: Allocator) void {
+            self.bytes.deinit(alloc);
+        }
+
+        fn write(raw_ctx: ?*anyopaque, text: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.fail_with) |err| return err;
+            try self.bytes.appendSlice(std.testing.allocator, text);
+        }
+
+        fn len(self: *@This()) usize {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            return self.bytes.items.len;
+        }
+
+        fn snapshot(self: *@This(), alloc: Allocator) ![]u8 {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            return alloc.dupe(u8, self.bytes.items);
+        }
+
+        fn clear(self: *@This()) void {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.bytes.clearRetainingCapacity();
+        }
+    };
+
+    const GatedPrompt = struct {
+        opened: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        extra_before_wait: ?[]const u8 = null,
+        extra_after_wait: ?[]const u8 = null,
+        result: PermissionApprovalPromptResult = .deny,
+        err_result: ?anyerror = null,
+        honor_cancel: bool = false,
+        prompt_bytes_written: usize = 0,
+
+        fn prompt(
+            raw_ctx: ?*anyopaque,
+            alloc: Allocator,
+            stderr_ctx: ?*anyopaque,
+            write_stderr: WriteFn,
+            request: permission_request.PermissionRequest,
+            review: ?*const diff_mod.FileReview,
+            attention_ctx: ?*anyopaque,
+            notify_attention: NotifyAttentionFn,
+            cancel: ?PromptCancel,
+        ) anyerror!PermissionApprovalPromptResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            const io = io_mod.getIo();
+            try writeCliPermissionPrompt(alloc, stderr_ctx, write_stderr, &request, review, cancel);
+            if (self.extra_before_wait) |extra| try write_stderr(stderr_ctx, extra);
+            notify_attention(attention_ctx);
+            self.opened.set(io);
+            if (self.honor_cancel and cancel != null) {
+                const deadline = io_mod.awakeMilliTimestamp() + 5_000;
+                while (!self.release.isSet() and !cancel.?.isSet() and io_mod.awakeMilliTimestamp() < deadline) {
+                    self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(2), .clock = .awake } }) catch {};
+                }
+                if (cancel.?.isSet()) {
+                    write_stderr(stderr_ctx, "\n") catch {};
+                    return error.Cancelled;
+                }
+            } else {
+                self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
+            }
+            if (self.extra_after_wait) |extra| write_stderr(stderr_ctx, extra) catch {};
+            if (self.err_result) |err| return err;
+            return self.result;
+        }
+    };
+
+    const PeakAllocator = struct {
+        backing: Allocator,
+        mutex: std.Io.Mutex = .init,
+        current: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .alloc = doAlloc, .resize = doResize, .remap = doRemap, .free = doFree },
+            };
+        }
+
+        fn resetPeak(self: *@This()) void {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.peak = self.current;
+        }
+
+        fn peakDelta(self: *@This()) usize {
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            return self.peak;
+        }
+
+        fn doAlloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            self.current += len;
+            if (self.current > self.peak) self.peak = self.current;
+            self.mutex.unlock(io);
+            return ptr;
+        }
+
+        fn doResize(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!self.backing.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            self.current = self.current - memory.len + new_len;
+            if (self.current > self.peak) self.peak = self.current;
+            self.mutex.unlock(io);
+            return true;
+        }
+
+        fn doRemap(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const ptr = self.backing.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            self.current = self.current - memory.len + new_len;
+            if (self.current > self.peak) self.peak = self.current;
+            self.mutex.unlock(io);
+            return ptr;
+        }
+
+        fn doFree(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const io = io_mod.getIo();
+            self.mutex.lockUncancelable(io);
+            self.current -= memory.len;
+            self.mutex.unlock(io);
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    fn waitEvent(ev: *std.Io.Event) !void {
+        try ev.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    }
+
+    fn runPromptThread(ctx: *AskContext, label: []const u8, out: *anyerror!PermissionApprovalPromptResult) void {
+        out.* = promptCliPermissionApproval(ctx, .{ .label = label }, null, null);
+    }
+
+    fn makeContext(alloc: Allocator, stdout_cap: *TestCapture, stderr_cap: *SyncCapture, gated: *GatedPrompt, mode: OutputMode) AskContext {
+        var deps = testPromptRunDeps(stdout_cap, stdout_cap, testPresentKeyStartup);
+        deps.stderr_ctx = stderr_cap;
+        deps.write_stderr = SyncCapture.write;
+        deps.permission_approval_prompt_ctx = gated;
+        deps.permission_approval_prompt = GatedPrompt.prompt;
+        deps.stdin_is_tty = TestTty.yes;
+        var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+        ctx.output_mode = mode;
+        ctx.prompt_permissions = true;
+        ctx.use_process_interrupt_flag = false;
+        return ctx;
+    }
+};
+
+test "cli_ask prompt stderr deferral: background writers wait while approval prompt is open and flush in order" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const modes = [_]OutputMode{ .raw, .json, .stream_events, .quiet };
+    for (modes) |mode| {
+        var stdout_cap: TestCapture = .{};
+        defer stdout_cap.deinit(alloc);
+        var stderr_cap: H.SyncCapture = .{};
+        defer stderr_cap.deinit(alloc);
+        var gated: H.GatedPrompt = .{ .extra_before_wait = "\n" ++ tainted_decision_notice, .result = .deny };
+        var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, mode);
+        defer ctx.deinit();
+        try beginPendingToolProgress(&ctx, "c_bg", "shell", false);
+
+        var prompt_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+        const prompt_thread = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "write_file a.txt", &prompt_res });
+        var prompt_joined = false;
+        defer if (!prompt_joined) {
+            gated.release.set(io_mod.getIo());
+            prompt_thread.join();
+        };
+        try H.waitEvent(&gated.opened);
+
+        const len_at_open = stderr_cap.len();
+        const at_open = try stderr_cap.snapshot(alloc);
+        defer alloc.free(at_open);
+        try std.testing.expect(std.mem.find(u8, at_open, "fx wants to run:\n") != null);
+        try std.testing.expect(std.mem.find(u8, at_open, tainted_decision_notice) != null);
+
+        // Background thread invokes every stderr writer path while the prompt is open.
+        const Bg = struct {
+            fn run(c: *AskContext) void {
+                onCommandOutputChunk(c, .{ .turn_id = 1, .call_id = "c_bg" }, .stdout, "ord1:chunk\n") catch {};
+                pushCommandOutputComplete(c, .{ .turn_id = 1, .call_id = "c_bg" }) catch {};
+                publishPendingToolProgress(c, "c_bg", "ord2:progress") catch {};
+                writeCommandStatusLine(c, "c_bg", "ord3:status") catch {};
+                onWebSearchProgress(c, "c_web", .{ .query_started = "ord4:search" });
+                writeNoticeLine(c, "ord5:notice") catch {};
+                pushHttpError(c, .bad_gateway, "ord6:http", null) catch {};
+            }
+        };
+        const bg_thread = try std.Thread.spawn(.{}, Bg.run, .{&ctx});
+        bg_thread.join();
+
+        try std.testing.expectEqual(len_at_open, stderr_cap.len());
+
+        gated.release.set(io_mod.getIo());
+        prompt_thread.join();
+        prompt_joined = true;
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try prompt_res);
+
+        const full = try stderr_cap.snapshot(alloc);
+        defer alloc.free(full);
+        const flushed = full[len_at_open..];
+        const p1 = std.mem.find(u8, flushed, "ord1:chunk\n") orelse return error.TestUnexpectedResult;
+        const p2 = std.mem.find(u8, flushed, "ord2:progress\n") orelse return error.TestUnexpectedResult;
+        const p3 = std.mem.find(u8, flushed, "ord3:status\n") orelse return error.TestUnexpectedResult;
+        const p5 = std.mem.find(u8, flushed, "[notice] ord5:notice\n") orelse return error.TestUnexpectedResult;
+        const p6 = std.mem.find(u8, flushed, "ord6:http") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(p1 < p2 and p2 < p3 and p3 < p5 and p5 < p6);
+        // Prompt text must never appear duplicated inside the flushed buffer.
+        try std.testing.expect(std.mem.find(u8, flushed, "fx wants to run:") == null);
+    }
+}
+
+test "cli_ask prompt stderr deferral: partial line and bare carriage return close before prompt" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { input: []const u8, expect_prefix: []const u8 }{
+        .{ .input = "SAFE: ", .expect_prefix = "SAFE: \nfx wants to run:\n" },
+        .{ .input = "hello\r", .expect_prefix = "hello\nfx wants to run:\n" },
+    };
+    for (cases) |case| {
+        var stdout_cap: TestCapture = .{};
+        defer stdout_cap.deinit(alloc);
+        var stderr_cap: H.SyncCapture = .{};
+        defer stderr_cap.deinit(alloc);
+        var gated: H.GatedPrompt = .{ .result = .deny };
+        var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .raw);
+        defer ctx.deinit();
+
+        try onCommandOutputChunk(&ctx, null, .stdout, case.input);
+        gated.release.set(io_mod.getIo());
+        try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try promptCliPermissionApproval(&ctx, .{ .label = "act" }, null, null));
+
+        const full = try stderr_cap.snapshot(alloc);
+        defer alloc.free(full);
+        try std.testing.expect(std.mem.startsWith(u8, full, case.expect_prefix));
+    }
+}
+
+test "cli_ask prompt stderr deferral: back-to-back prompts and multi-entry question flush between prompts" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var stdout_cap: TestCapture = .{};
+    defer stdout_cap.deinit(alloc);
+    var stderr_cap: H.SyncCapture = .{};
+    defer stderr_cap.deinit(alloc);
+    var gated: H.GatedPrompt = .{ .result = .approve };
+    var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .raw);
+    defer ctx.deinit();
+
+    // Prompt 1
+    var res1: anyerror!PermissionApprovalPromptResult = error.NotRun;
+    const t1 = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "first_act", &res1 });
+    var t1_joined = false;
+    defer if (!t1_joined) {
+        gated.release.set(io);
+        t1.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len1 = stderr_cap.len();
+    const w1 = try std.Thread.spawn(.{}, struct {
+        fn f(c: *AskContext) void {
+            onCommandOutputChunk(c, null, .stdout, "FLUSH_ONE\n") catch {};
+        }
+    }.f, .{&ctx});
+    w1.join();
+    try std.testing.expectEqual(len1, stderr_cap.len());
+    gated.release.set(io);
+    t1.join();
+    t1_joined = true;
+    try std.testing.expectEqual(PermissionApprovalPromptResult.approve, try res1);
+
+    const after1 = stderr_cap.len();
+    try std.testing.expect(after1 > len1);
+
+    // Prompt 2
+    gated.opened = .unset;
+    gated.release = .unset;
+    var res2: anyerror!PermissionApprovalPromptResult = error.NotRun;
+    const t2 = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "second_act", &res2 });
+    var t2_joined = false;
+    defer if (!t2_joined) {
+        gated.release.set(io);
+        t2.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len2 = stderr_cap.len();
+    const w2 = try std.Thread.spawn(.{}, struct {
+        fn f(c: *AskContext) void {
+            onCommandOutputChunk(c, null, .stdout, "FLUSH_TWO\n") catch {};
+        }
+    }.f, .{&ctx});
+    w2.join();
+    try std.testing.expectEqual(len2, stderr_cap.len());
+    gated.release.set(io);
+    t2.join();
+    t2_joined = true;
+    try std.testing.expectEqual(PermissionApprovalPromptResult.approve, try res2);
+
+    const snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap);
+    const f1 = std.mem.find(u8, snap, "FLUSH_ONE\n") orelse return error.TestUnexpectedResult;
+    const p2 = std.mem.find(u8, snap, "second_act") orelse return error.TestUnexpectedResult;
+    const f2 = std.mem.find(u8, snap, "FLUSH_TWO\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(f1 < p2 and p2 < f2);
+
+    // Multi-entry MCP question batch stays gated across all entries until the batch finishes.
+    stderr_cap.clear();
+    const BatchStdin = struct {
+        q1_open: std.Io.Event = .unset,
+        q1_go: std.Io.Event = .unset,
+        calls: usize = 0,
+        fn readLine(raw: ?*anyopaque, a: Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (self.calls == 1) {
+                self.q1_open.set(io_mod.getIo());
+                self.q1_go.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+                return a.dupe(u8, "ans1");
+            }
+            return a.dupe(u8, "ans2");
+        }
+    };
+    var stdin_gate: BatchStdin = .{};
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    ctx.deps.stdin_ctx = &stdin_gate;
+    ctx.deps.read_stdin_line = BatchStdin.readLine;
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Q1?", .options = &.{} },
+        .{ .question = "Q2?", .options = &.{} },
+    };
+    var q_res: anyerror!?[][]u8 = error.NotRun;
+    const qt = try std.Thread.spawn(.{}, struct {
+        fn run(c: *AskContext, a: Allocator, e: []const types.QuestionBatchEntry, out: *anyerror!?[][]u8) void {
+            out.* = askTerminalMcpQuestionAnswers(c, a, e, std.math.maxInt(i64), null);
+        }
+    }.run, .{ &ctx, alloc, &entries, &q_res });
+    var qt_joined = false;
+    defer if (!qt_joined) {
+        stdin_gate.q1_go.set(io);
+        qt.join();
+    };
+    try H.waitEvent(&stdin_gate.q1_open);
+    const q_len = stderr_cap.len();
+    const qw = try std.Thread.spawn(.{}, struct {
+        fn f(c: *AskContext) void {
+            onCommandOutputChunk(c, null, .stdout, "BATCH_DEFERRED\n") catch {};
+        }
+    }.f, .{&ctx});
+    qw.join();
+    try std.testing.expectEqual(q_len, stderr_cap.len());
+    stdin_gate.q1_go.set(io);
+    qt.join();
+    qt_joined = true;
+    const answers = (try q_res) orelse return error.TestUnexpectedResult;
+    defer {
+        for (answers) |ans| alloc.free(ans);
+        alloc.free(answers);
+    }
+    try std.testing.expectEqualStrings("ans1", answers[0]);
+    try std.testing.expectEqualStrings("ans2", answers[1]);
+    const q_snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(q_snap);
+    const q2_pos = std.mem.find(u8, q_snap, "Q2?") orelse return error.TestUnexpectedResult;
+    const bd_pos = std.mem.find(u8, q_snap, "BATCH_DEFERRED\n") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(q2_pos < bd_pos);
+}
+
+test "cli_ask prompt stderr deferral: hang-up and cancellation drop buffered bytes without flushing" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    const Kind = enum { hup_output, hup_mcp, run_cancel };
+    for ([_]Kind{ .hup_output, .hup_mcp, .run_cancel }) |kind| {
+        var stdout_cap: TestCapture = .{};
+        defer stdout_cap.deinit(alloc);
+        var stderr_cap: H.SyncCapture = .{};
+        defer stderr_cap.deinit(alloc);
+        var gated: H.GatedPrompt = .{ .result = .deny };
+        var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .raw);
+        defer ctx.deinit();
+
+        var res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+        const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "act", &res });
+        var pt_joined = false;
+        defer if (!pt_joined) {
+            gated.release.set(io);
+            pt.join();
+        };
+        try H.waitEvent(&gated.opened);
+        const len_open = stderr_cap.len();
+
+        const bt = try std.Thread.spawn(.{}, struct {
+            fn f(c: *AskContext, k: Kind) void {
+                onCommandOutputChunk(c, null, .stdout, "MUST_NOT_FLUSH\n") catch {};
+                switch (k) {
+                    .hup_output => {
+                        c.noteTerminalHangUp(.output);
+                        const err = onCommandOutputChunk(c, null, .stdout, "AFTER_HUP\n");
+                        std.debug.assert(err == error.TerminalHungUp);
+                    },
+                    .hup_mcp => c.noteTerminalHangUp(.mcp),
+                    .run_cancel => c.cancelFlag().store(true, .seq_cst),
+                }
+            }
+        }.f, .{ &ctx, kind });
+        bt.join();
+
+        try std.testing.expectEqual(len_open, stderr_cap.len());
+        gated.release.set(io);
+        pt.join();
+        pt_joined = true;
+        _ = res catch {};
+        try std.testing.expectEqual(len_open, stderr_cap.len());
+    }
+
+    // BridgeAsker per-request cancel while the run continues still flushes buffered output.
+    var stdout_cap: TestCapture = .{};
+    defer stdout_cap.deinit(alloc);
+    var stderr_cap: H.SyncCapture = .{};
+    defer stderr_cap.deinit(alloc);
+    var gated: H.GatedPrompt = .{ .honor_cancel = true };
+    var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .raw);
+    defer ctx.deinit();
+
+    var req_cancel: std.atomic.Value(bool) = .init(false);
+    var asker: BridgeAsker = .{ .ctx = &ctx, .cancel = &req_cancel };
+    var b_res: anyerror!permission_request.OwnedPermissionResponse = error.NotRun;
+    const bt = try std.Thread.spawn(.{}, struct {
+        fn run(a: *BridgeAsker, al: Allocator, out: *anyerror!permission_request.OwnedPermissionResponse) void {
+            out.* = BridgeAsker.request(@ptrCast(a), al, .{ .label = "mcp_call" }, undefined, null, null);
+        }
+    }.run, .{ &asker, alloc, &b_res });
+    var bt_joined = false;
+    defer if (!bt_joined) {
+        req_cancel.store(true, .seq_cst);
+        gated.release.set(io);
+        bt.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len_open = stderr_cap.len();
+    const wt = try std.Thread.spawn(.{}, struct {
+        fn f(c: *AskContext) void {
+            onCommandOutputChunk(c, null, .stdout, "KEEP_AFTER_BRIDGE_CANCEL\n") catch {};
+        }
+    }.f, .{&ctx});
+    wt.join();
+    try std.testing.expectEqual(len_open, stderr_cap.len());
+    req_cancel.store(true, .seq_cst);
+    bt.join();
+    bt_joined = true;
+    try std.testing.expectError(error.Cancelled, b_res);
+    const snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap);
+    try std.testing.expect(std.mem.find(u8, snap[len_open..], "KEEP_AFTER_BRIDGE_CANCEL\n") != null);
+}
+
+test "cli_ask prompt stderr deferral: 100 MB flood stays bounded to 64 KiB valid UTF-8 prefix and resumes live output" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "flood-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var peak: H.PeakAllocator = .{ .backing = alloc };
+    var stdout_cap: TestCapture = .{};
+    defer stdout_cap.deinit(alloc);
+    var stderr_cap: H.SyncCapture = .{};
+    defer stderr_cap.deinit(alloc);
+    var gated: H.GatedPrompt = .{ .result = .deny };
+    var ctx = H.makeContext(peak.allocator(), &stdout_cap, &stderr_cap, &gated, .raw);
+    defer ctx.deinit();
+
+    var pt_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+    const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "flood_act", &pt_res });
+    var pt_joined = false;
+    defer if (!pt_joined) {
+        gated.release.set(io);
+        pt.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len_open = stderr_cap.len();
+    peak.resetPeak();
+    const base_bytes = peak.peakDelta();
+
+    // 100 MiB of 3-byte valid UTF-8 chunks ("€" = 0xE2 0x82 0xAC), plus a single 4-byte pattern.
+    const chunk_len: usize = 3 * 1365; // 4095 bytes (valid UTF-8, not divisible into 65536 to test prefix stop).
+    const chunk = try alloc.alloc(u8, chunk_len);
+    defer alloc.free(chunk);
+    var idx: usize = 0;
+    while (idx < chunk_len) : (idx += 3) {
+        chunk[idx] = 0xe2;
+        chunk[idx + 1] = 0x82;
+        chunk[idx + 2] = 0xac;
+    }
+    const total_target: usize = 100 * 1024 * 1024;
+    const iterations = total_target / chunk_len;
+    const total_sent = iterations * chunk_len;
+
+    const flood_t = try std.Thread.spawn(.{}, struct {
+        fn run(c: *AskContext, buf: []const u8, n: usize) void {
+            for (0..n) |_| c.writeStderr(buf) catch {};
+        }
+    }.run, .{ &ctx, chunk, iterations });
+    flood_t.join();
+
+    ctx.stderr_gate.mutex.lockUncancelable(io);
+    const gate_len, const gate_cap = .{ ctx.stderr_gate.buf.items.len, ctx.stderr_gate.buf.capacity };
+    ctx.stderr_gate.mutex.unlock(io);
+    try std.testing.expect(gate_len <= held_command_line_max_bytes);
+    try std.testing.expect(gate_cap <= held_command_line_max_bytes);
+    const max_growth = peak.peakDelta() - base_bytes;
+    try std.testing.expect(max_growth <= held_command_line_max_bytes * 2);
+    try std.testing.expectEqual(len_open, stderr_cap.len());
+
+    gated.release.set(io);
+    pt.join();
+    pt_joined = true;
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try pt_res);
+
+    const snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap);
+    const flushed = snap[len_open..];
+    try std.testing.expect(flushed.len > 0 and flushed.len <= held_command_line_max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(flushed));
+    const expected_kept = (held_command_line_max_bytes / chunk_len) * chunk_len;
+    try std.testing.expectEqual(expected_kept, flushed.len);
+    for (0..flushed.len) |i| try std.testing.expectEqual(chunk[i % chunk_len], flushed[i]);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io, "flood-trace.log", alloc, .limited(1 << 20));
+    defer alloc.free(trace);
+    const expected_trace = try std.fmt.allocPrint(alloc, "deferred stderr dropped during prompt bytes={d}", .{total_sent - expected_kept});
+    defer alloc.free(expected_trace);
+    try std.testing.expect(std.mem.find(u8, trace, expected_trace) != null);
+
+    // Oversized single slice (> 64 KiB) drops cleanly without buffering.
+    const big_slice = try alloc.alloc(u8, 70_000);
+    defer alloc.free(big_slice);
+    @memset(big_slice, 'B');
+    gated.opened = .unset;
+    gated.release = .unset;
+    const pt2 = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "big_act", &pt_res });
+    try H.waitEvent(&gated.opened);
+    const len_open2 = stderr_cap.len();
+    const bt2 = try std.Thread.spawn(.{}, struct {
+        fn run(c: *AskContext, buf: []const u8) void {
+            c.writeStderr(buf) catch {};
+            onCommandOutputChunk(c, null, .stdout, "AFTER_BIG_DROP\n") catch {};
+        }
+    }.run, .{ &ctx, big_slice });
+    bt2.join();
+    gated.release.set(io);
+    pt2.join();
+    try std.testing.expectEqual(len_open2, stderr_cap.len());
+
+    // Live delivery resumes immediately after prompt closes.
+    try onCommandOutputChunk(&ctx, null, .stdout, "LIVE_RESUMED\n");
+    const snap2 = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap2);
+    try std.testing.expect(std.mem.endsWith(u8, snap2, "LIVE_RESUMED\n"));
+}
+
+test "cli_ask prompt stderr deferral: large command output completes fully and timeout fires while prompt is open" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var stdout_cap: TestCapture = .{};
+    defer stdout_cap.deinit(alloc);
+    var stderr_cap: H.SyncCapture = .{};
+    defer stderr_cap.deinit(alloc);
+    var gated: H.GatedPrompt = .{ .result = .deny };
+    var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .raw);
+    defer ctx.deinit();
+
+    var pt_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+    const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "wait_act", &pt_res });
+    var pt_joined = false;
+    defer if (!pt_joined) {
+        gated.release.set(io);
+        pt.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len_open = stderr_cap.len();
+
+    // 1. Real managed_execution emitting ~256 KiB while the prompt stays open.
+    const big_cmd = "python3 -c \"import sys; sys.stdout.write('START_256K\\n' + ('m'*127 + '\\n')*2048 + 'END_256K\\n'); sys.stdout.flush()\"";
+    var started = try ctx.managed_executions.startCaptured(alloc, .{
+        .execution_id = "exec-256k",
+        .command = big_cmd,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_admission.CommandContext{
+                .command = big_cmd,
+                .resolved_cwd = "/tmp",
+                .target_os = std_builtin.target.os.tag,
+                .environment = .legacy,
+            }),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 512 * 1024,
+        .timeout_ms = 10_000,
+        .command_artifact_dir = null,
+        .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "c_256k" },
+        .output_chunk_ctx = @ptrCast(&ctx),
+        .on_output_chunk = onCommandOutputChunk,
+        .yield_time_ms = 0,
+    });
+    const exec_id = try alloc.dupe(u8, started.snapshot.execution_id);
+    defer alloc.free(exec_id);
+    try ctx.managed_executions.commitDelivery(exec_id, started.reservation_id);
+    started.deinit(alloc);
+
+    var done = try ctx.managed_executions.wait(alloc, exec_id, 10_000, null);
+    defer done.deinit(alloc);
+    const expected_len: usize = "START_256K\n".len + 128 * 2048 + "END_256K\n".len;
+    try std.testing.expectEqual(expected_len, done.snapshot.stdout_bytes);
+    try std.testing.expect(!done.snapshot.output_truncated);
+    try std.testing.expect(std.mem.startsWith(u8, done.snapshot.output_delta, "START_256K\n"));
+    try std.testing.expect(std.mem.endsWith(u8, done.snapshot.output_delta, "END_256K\n"));
+    try std.testing.expectEqual(len_open, stderr_cap.len());
+
+    // 2. timeout_ms fires while the prompt stays open (not blocked waiting for prompt).
+    const slow_cmd = "printf 'TICK\\n'; sleep 5";
+    const t0 = io_mod.awakeMilliTimestamp();
+    var slow = try ctx.managed_executions.startCaptured(alloc, .{
+        .execution_id = "exec-timeout",
+        .command = slow_cmd,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_admission.CommandContext{
+                .command = slow_cmd,
+                .resolved_cwd = "/tmp",
+                .target_os = std_builtin.target.os.tag,
+                .environment = .legacy,
+            }),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 4096,
+        .timeout_ms = 200,
+        .command_artifact_dir = null,
+        .output_chunk_lifecycle_id = .{ .turn_id = 1, .call_id = "c_slow" },
+        .output_chunk_ctx = @ptrCast(&ctx),
+        .on_output_chunk = onCommandOutputChunk,
+        .yield_time_ms = 0,
+    });
+    const slow_id = try alloc.dupe(u8, slow.snapshot.execution_id);
+    defer alloc.free(slow_id);
+    try ctx.managed_executions.commitDelivery(slow_id, slow.reservation_id);
+    slow.deinit(alloc);
+
+    var slow_done = try ctx.managed_executions.wait(alloc, slow_id, 5_000, null);
+    defer slow_done.deinit(alloc);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - t0;
+    try std.testing.expect(elapsed_ms < 2_500);
+    try std.testing.expect(slow_done.snapshot.state != .running);
+    try std.testing.expectEqual(len_open, stderr_cap.len());
+
+    // Release prompt and verify bounded flush.
+    gated.release.set(io);
+    pt.join();
+    pt_joined = true;
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try pt_res);
+    const snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap);
+    try std.testing.expect(snap.len - len_open <= held_command_line_max_bytes);
+    try std.testing.expect(std.mem.startsWith(u8, snap[len_open..], "START_256K\n"));
+}
+
+test "cli_ask prompt stderr deferral: json mode secret cut stays latched during prompt" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    var stdout_cap: TestCapture = .{};
+    defer stdout_cap.deinit(alloc);
+    var stderr_cap: H.SyncCapture = .{};
+    defer stderr_cap.deinit(alloc);
+    var gated: H.GatedPrompt = .{ .result = .deny };
+    var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, .json);
+    defer ctx.deinit();
+
+    var pt_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+    const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "json_act", &pt_res });
+    var pt_joined = false;
+    defer if (!pt_joined) {
+        gated.release.set(io_mod.getIo());
+        pt.join();
+    };
+    try H.waitEvent(&gated.opened);
+    const len_open = stderr_cap.len();
+
+    const bt = try std.Thread.spawn(.{}, struct {
+        fn run(c: *AskContext) void {
+            const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c_sec" };
+            onCommandOutputChunk(c, id, .stdout, "ok\nAPI_KEY=synth-val\nafter\n") catch {};
+            onCommandOutputChunk(c, id, .stdout, "more\n") catch {};
+        }
+    }.run, .{&ctx});
+    bt.join();
+    try std.testing.expectEqual(len_open, stderr_cap.len());
+    try std.testing.expect(resolveShellCutLatch(&ctx, "c_sec", "sid-1", "plain"));
+
+    gated.release.set(io_mod.getIo());
+    pt.join();
+    pt_joined = true;
+    try std.testing.expectEqual(PermissionApprovalPromptResult.deny, try pt_res);
+
+    const snap = try stderr_cap.snapshot(alloc);
+    defer alloc.free(snap);
+    const flushed = snap[len_open..];
+    try std.testing.expectEqualStrings("ok\n" ++ ask_tool_call_json.secret_cut_marker ++ "]\n", flushed);
+    try std.testing.expect(std.mem.find(u8, snap, "synth-val") == null);
+    try std.testing.expect(std.mem.find(u8, snap, "after") == null);
+}
+
+test "cli_ask prompt stderr deferral: concurrent writers and prompts never deadlock or interleave" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    var prng = std.Random.DefaultPrng.init(0x2027_0102);
+    const rng = prng.random();
+
+    for (0..20) |sched| {
+        var stdout_cap: TestCapture = .{};
+        defer stdout_cap.deinit(alloc);
+        var stderr_cap: H.SyncCapture = .{};
+        defer stderr_cap.deinit(alloc);
+        var prompt_active: std.atomic.Value(bool) = .init(false);
+        var interleaved: std.atomic.Value(bool) = .init(false);
+        const GuardedCap = struct {
+            inner: *H.SyncCapture,
+            active: *std.atomic.Value(bool),
+            bad: *std.atomic.Value(bool),
+            fn write(raw: ?*anyopaque, text: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.active.load(.acquire) and std.mem.find(u8, text, "BG_MARK") != null) {
+                    self.bad.store(true, .seq_cst);
+                }
+                return H.SyncCapture.write(self.inner, text);
+            }
+        };
+        var gcap: GuardedCap = .{ .inner = &stderr_cap, .active = &prompt_active, .bad = &interleaved };
+        var gated: H.GatedPrompt = .{ .result = .deny, .honor_cancel = true };
+        var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, if (sched % 2 == 0) .raw else .json);
+        defer ctx.deinit();
+        ctx.deps.stderr_ctx = &gcap;
+        ctx.deps.write_stderr = GuardedCap.write;
+        try beginPendingToolProgress(&ctx, "c_s", "shell", false);
+
+        var stop_workers: std.atomic.Value(bool) = .init(false);
+        var req_cancel: std.atomic.Value(bool) = .init(false);
+        const Worker = struct {
+            fn run(c: *AskContext, stop: *std.atomic.Value(bool), seed: u64) void {
+                var r = std.Random.DefaultPrng.init(seed);
+                while (!stop.load(.acquire)) {
+                    const id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c_s" };
+                    switch (r.random().uintLessThan(u8, 6)) {
+                        0 => onCommandOutputChunk(c, id, .stdout, "BG_MARK\n") catch {},
+                        1 => pushCommandOutputComplete(c, id) catch {},
+                        2 => _ = resolveShellCutLatch(c, "c_s", "", "plain"),
+                        3 => publishPendingToolProgress(c, "c_s", "BG_MARK_PROG") catch {},
+                        4 => writeCommandStatusLine(c, "c_s", "BG_MARK_STAT") catch {},
+                        else => writeStderrLine(c, "", "BG_MARK_LINE") catch {},
+                    }
+                }
+            }
+        };
+        const w1 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, rng.int(u64) });
+        const w2 = try std.Thread.spawn(.{}, Worker.run, .{ &ctx, &stop_workers, rng.int(u64) });
+
+        // Hold a BridgeAsker prompt open on a thread while another thread finishes and cancels it.
+        var asker: BridgeAsker = .{ .ctx = &ctx, .cancel = &req_cancel };
+        var b_res: anyerror!permission_request.OwnedPermissionResponse = error.NotRun;
+        const bt = try std.Thread.spawn(.{}, struct {
+            fn run(a: *BridgeAsker, al: Allocator, out: *anyerror!permission_request.OwnedPermissionResponse, act: *std.atomic.Value(bool)) void {
+                out.* = BridgeAsker.request(@ptrCast(a), al, .{ .label = "bridge_act" }, undefined, null, null);
+                act.store(false, .release);
+            }
+        }.run, .{ &asker, alloc, &b_res, &prompt_active });
+        try H.waitEvent(&gated.opened);
+        prompt_active.store(true, .release);
+        std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 25)), .awake) catch {};
+        prompt_active.store(false, .release);
+        req_cancel.store(true, .seq_cst);
+        bt.join();
+        try std.testing.expectError(error.Cancelled, b_res);
+
+        // Also run a normal approval prompt (or MCP question prompt) under contention.
+        if (sched % 2 == 0) {
+            gated.opened = .unset;
+            gated.release = .unset;
+            gated.honor_cancel = false;
+            var p_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+            const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "main_act", &p_res });
+            try H.waitEvent(&gated.opened);
+            prompt_active.store(true, .release);
+            std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 20)), .awake) catch {};
+            prompt_active.store(false, .release);
+            gated.release.set(io);
+            pt.join();
+            _ = try p_res;
+        } else {
+            const QuickStdin = struct {
+                opened: std.Io.Event = .unset,
+                go: std.Io.Event = .unset,
+                fn readLine(raw: ?*anyopaque, a: Allocator) anyerror![]u8 {
+                    const self: *@This() = @ptrCast(@alignCast(raw.?));
+                    self.opened.set(io_mod.getIo());
+                    self.go.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+                    return a.dupe(u8, "ok");
+                }
+            };
+            var qs: QuickStdin = .{};
+            ctx.mcp_elicitation_capabilities = .{ .form = true };
+            ctx.deps.stdin_ctx = &qs;
+            ctx.deps.read_stdin_line = QuickStdin.readLine;
+            const entries = [_]types.QuestionBatchEntry{.{ .question = "Stress?", .options = &.{} }};
+            var q_res: anyerror!?[][]u8 = error.NotRun;
+            const qt = try std.Thread.spawn(.{}, struct {
+                fn run(c: *AskContext, a: Allocator, e: []const types.QuestionBatchEntry, out: *anyerror!?[][]u8) void {
+                    out.* = askTerminalMcpQuestionAnswers(c, a, e, std.math.maxInt(i64), null);
+                }
+            }.run, .{ &ctx, alloc, &entries, &q_res });
+            try H.waitEvent(&qs.opened);
+            prompt_active.store(true, .release);
+            std.Io.sleep(io, .fromMilliseconds(rng.intRangeAtMost(i64, 5, 20)), .awake) catch {};
+            prompt_active.store(false, .release);
+            qs.go.set(io);
+            qt.join();
+            if (try q_res) |answers| {
+                for (answers) |ans| alloc.free(ans);
+                alloc.free(answers);
+            }
+        }
+
+        stop_workers.store(true, .release);
+        w1.join();
+        w2.join();
+        try std.testing.expect(!interleaved.load(.seq_cst));
+    }
+}
+
+test "cli_ask prompt stderr deferral: seeded fuzz preserves deferral, prefix, UTF-8, and bounds" {
+    const H = PromptStderrTestHarness;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var prng = std.Random.DefaultPrng.init(0xfeed_babe_2027);
+    const rng = prng.random();
+    const alphabet = "abc012\n\r\t\x1b[31m\x1b[0m\x00\x07\xc3\xa9\xe2\x82\xac\xff";
+
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(alloc);
+
+    for (0..300) |_| {
+        const mode: OutputMode = if (rng.boolean()) .raw else .quiet;
+        const outcome: enum { normal, cancel, hup } = switch (rng.uintLessThan(u8, 6)) {
+            0 => .cancel,
+            1 => .hup,
+            else => .normal,
+        };
+        const raw_len = if (rng.uintLessThan(u8, 10) == 0)
+            rng.intRangeAtMost(usize, 60_000, 96_000)
+        else
+            rng.intRangeAtMost(usize, 1, 512);
+        scratch.clearRetainingCapacity();
+        try scratch.ensureTotalCapacity(alloc, raw_len);
+        for (0..raw_len) |_| scratch.appendAssumeCapacity(alphabet[rng.uintLessThan(usize, alphabet.len)]);
+        const data = scratch.items;
+
+        // Reference: filtered output with no prompt open.
+        var ref_out: TestCapture = .{};
+        defer ref_out.deinit(alloc);
+        var ref_err: H.SyncCapture = .{};
+        defer ref_err.deinit(alloc);
+        var ref_gated: H.GatedPrompt = .{};
+        var ref_ctx = H.makeContext(alloc, &ref_out, &ref_err, &ref_gated, mode);
+        defer ref_ctx.deinit();
+        try onCommandOutputChunk(&ref_ctx, null, .stdout, data);
+        const ref_bytes = try ref_err.snapshot(alloc);
+        defer alloc.free(ref_bytes);
+
+        // Run with prompt open on one thread and chunked writes on another.
+        var stdout_cap: TestCapture = .{};
+        defer stdout_cap.deinit(alloc);
+        var stderr_cap: H.SyncCapture = .{};
+        defer stderr_cap.deinit(alloc);
+        var gated: H.GatedPrompt = .{ .result = .deny };
+        var ctx = H.makeContext(alloc, &stdout_cap, &stderr_cap, &gated, mode);
+        defer ctx.deinit();
+
+        var pt_res: anyerror!PermissionApprovalPromptResult = error.NotRun;
+        const pt = try std.Thread.spawn(.{}, H.runPromptThread, .{ &ctx, "fuzz", &pt_res });
+        var pt_joined = false;
+        defer if (!pt_joined) {
+            gated.release.set(io);
+            pt.join();
+        };
+        try H.waitEvent(&gated.opened);
+        const len_open = stderr_cap.len();
+
+        const chunk_seed = rng.int(u64);
+        const wt = try std.Thread.spawn(.{}, struct {
+            fn run(c: *AskContext, bytes: []const u8, seed: u64) void {
+                var r = std.Random.DefaultPrng.init(seed);
+                var pos: usize = 0;
+                while (pos < bytes.len) {
+                    const max_step: usize = if (bytes.len > 4096) 1024 else 31;
+                    const step = r.random().intRangeAtMost(usize, 1, @min(max_step, bytes.len - pos));
+                    onCommandOutputChunk(c, null, .stdout, bytes[pos .. pos + step]) catch return;
+                    pos += step;
+                }
+            }
+        }.run, .{ &ctx, data, chunk_seed });
+        wt.join();
+        try std.testing.expectEqual(len_open, stderr_cap.len());
+
+        switch (outcome) {
+            .cancel => ctx.cancelFlag().store(true, .seq_cst),
+            .hup => ctx.noteTerminalHangUp(.output),
+            .normal => {},
+        }
+        gated.release.set(io);
+        pt.join();
+        pt_joined = true;
+        _ = pt_res catch {};
+
+        const snap = try stderr_cap.snapshot(alloc);
+        defer alloc.free(snap);
+        const flushed = snap[len_open..];
+        if (outcome != .normal) {
+            try std.testing.expectEqual(@as(usize, 0), flushed.len);
+        } else {
+            try std.testing.expect(flushed.len <= held_command_line_max_bytes);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(flushed));
+            try std.testing.expect(std.mem.startsWith(u8, ref_bytes, flushed));
+            if (ref_bytes.len <= held_command_line_max_bytes) {
+                try std.testing.expectEqualStrings(ref_bytes, flushed);
+            }
+        }
+    }
 }
