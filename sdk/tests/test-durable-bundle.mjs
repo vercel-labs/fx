@@ -405,6 +405,25 @@ try {
     assert.match(`${dup.stdout}\n${dup.stderr}`, /logCurlRepro/, "duplicate-marker failure must name logCurlRepro");
   });
 
+  test("bundled vercel.mjs skips eager zod z.compile() Function() calls on import", async () => {
+    const out = join(temp, "no-z-compile-out");
+    const built = runBun(join(repoRoot, "sdk/scripts/bundle-durable.mjs"), out, { HOME: homeDir });
+    assert.equal(built.status, 0, built.stderr);
+    const probe = spawnSync(process.execPath, ["-e", `
+      let calls = 0;
+      const Orig = globalThis.Function;
+      const count = (args) => { if (args.some((a) => String(a).length > 0)) calls += 1; };
+      globalThis.Function = new Proxy(Orig, {
+        construct(t, args, nt) { count(args); return Reflect.construct(t, args, nt); },
+        apply(t, thisArg, args) { count(args); return Reflect.apply(t, thisArg, args); },
+      });
+      await import(${JSON.stringify(join(out, "durable/vercel.mjs"))});
+      console.log(calls);
+    `], { encoding: "utf8" });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.equal(probe.stdout.trim(), "0", `expected 0 eager Function() calls on import, got ${probe.stdout.trim()}`);
+  });
+
   let passed = 0;
   let failed = 0;
   for (const { name, body } of cases) {
