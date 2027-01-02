@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
 import { parseToolResultJson } from "./tool-result-json";
 import {
   FAKE_GATEWAY_MODEL,
@@ -1953,6 +1954,393 @@ describe("generic permission typed errors", () => {
         }
       },
       TIMEOUT,
+    );
+
+    test.skipIf(!tmuxAvailable())(
+      "defers background command stderr while an ask prompt is open across modes, answers, and output sizes",
+      async () => {
+        const PROMPT_MARKER = "Approve? [y/N] ";
+
+        function countExactPrompts(raw: string): number {
+          return raw.split(PROMPT_MARKER).length - 1;
+        }
+
+        async function runDeferredScenario(opts: {
+          mode: "raw" | "json" | "stream-events" | "quiet";
+          prePartial?: string;
+          bgBody: string;
+          secondPrompt?: boolean;
+          answer: "n" | "y" | "maybe" | "eof" | "ctrl-c";
+          expectedExit: number;
+          checkAfterBg?: (bgAfter: string, fullNorm: string) => void;
+          checkModelBody?: (body: string) => void;
+          followUpInteract?: boolean;
+        }) {
+          const root = createTmpIsolatedRoot(`fx-defer-stderr-${opts.mode}-`);
+          const stdoutPath = join(root.root, "ask.stdout");
+          const preFlag = join(root.root, "pre.ready");
+          const goFlag = join(root.root, "go.flag");
+          const doneFlag = join(root.root, "bg.done");
+          const scriptPath = join(root.root, "bg.sh");
+          const targetPath = join(root.workspace, "target.txt");
+          const target2Path = join(root.workspace, "target2.txt");
+
+          const prePayload = opts.prePartial !== undefined ? "a".repeat(4096) + opts.prePartial : undefined;
+          const prePart = prePayload !== undefined
+            ? `printf '%s' ${shellQuote(prePayload)}\ntouch ${shellQuote(preFlag)}\n`
+            : `touch ${shellQuote(preFlag)}\n`;
+          writeFileSync(
+            scriptPath,
+            `#!/bin/sh\n${prePart}while [ ! -e ${shellQuote(goFlag)} ]; do sleep 0.01; done\n${opts.bgBody}\ntouch ${shellQuote(doneFlag)}\n`,
+          );
+          chmodSync(scriptPath, 0o755);
+
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission_mode: "ask", sandbox: "none" }),
+          );
+
+          let reqIndex = 0;
+          let sessionId: string | null = null;
+          let rawPath = "";
+          const gateway = startDynamicFakeGateway(async (body) => {
+            reqIndex += 1;
+            if (reqIndex === 1) {
+              return fakeShellRun("call_bg", `/bin/sh ${shellQuote(scriptPath)}`, {
+                profile: "clean",
+                yield_time_ms: 0,
+              });
+            }
+            if (reqIndex === 2) {
+              const m = body.match(/session_id\\?"?\s*[:=]\s*\\?"?([A-Za-z0-9_-]+)/);
+              if (m) sessionId = m[1]!;
+              await waitForCondition(() => existsSync(preFlag), 10_000);
+              if (opts.prePartial && opts.mode !== "json" && opts.mode !== "stream-events") {
+                await waitForCondition(() => rawPath !== "" && readRawLatin1(rawPath).includes(opts.prePartial!), 10_000);
+              }
+              return fakeGatewayToolCall("call_write_1", "write_file", {
+                path: "target.txt",
+                content: "updated\n",
+              });
+            }
+            if (reqIndex === 3 && opts.secondPrompt) {
+              return fakeGatewayToolCall("call_write_2", "write_file", {
+                path: "target2.txt",
+                content: "second\n",
+              });
+            }
+            if (opts.followUpInteract && sessionId && ((opts.secondPrompt && reqIndex === 4) || (!opts.secondPrompt && reqIndex === 3))) {
+              return fakeGatewayToolCall("call_wait", "shell", {
+                request: { action: "interact", session_id: sessionId, yield_time_ms: 30_000 },
+              });
+            }
+            if (opts.checkModelBody) opts.checkModelBody(body);
+            return fakeGatewayFinalText("scenario-complete");
+          });
+
+          const modeArgs =
+            opts.mode === "raw"
+              ? ["ask", "--no-save", "Run deferred check."]
+              : ["ask", `--${opts.mode}`, "--prompt-permissions", "--no-save", "Run deferred check."];
+
+          let session: TmuxSession | null = null;
+          try {
+            const started = await startCapturedAsk({
+              root,
+              args: modeArgs,
+              gateway,
+              stdoutPath,
+            });
+            session = started.session;
+            rawPath = started.rawPath;
+
+            // Prompt 1: approve background shell.
+            expect(
+              await waitForCondition(() => countExactPrompts(readRawLatin1(rawPath)) >= 1, TIMEOUT),
+              `prompt 1 missing mode=${opts.mode} trace=${root.traceLog}`,
+            ).toBe(true);
+            await session.sendText("y");
+
+            // Prompt 2: write_file waits for approval while background shell emits output.
+            expect(
+              await waitForCondition(() => countExactPrompts(readRawLatin1(rawPath)) >= 2, TIMEOUT),
+              `prompt 2 missing mode=${opts.mode} trace=${root.traceLog}`,
+            ).toBe(true);
+            // Let tmux pipe-pane settle on the exact end of prompt 2.
+            const rawAtPrompt2 = readRawLatin1(rawPath);
+            const prompt2End = rawAtPrompt2.indexOf(PROMPT_MARKER, rawAtPrompt2.indexOf(PROMPT_MARKER) + PROMPT_MARKER.length) + PROMPT_MARKER.length;
+            const lenAtPrompt2 = rawAtPrompt2.length;
+            expect(lenAtPrompt2, `unexpected trailing bytes after prompt 2 mode=${opts.mode} trace=${root.traceLog}`).toBe(prompt2End);
+
+            writeFileSync(goFlag, "go");
+            expect(
+              await waitForCondition(() => existsSync(doneFlag), TIMEOUT),
+              `background command did not finish while prompt 2 was open mode=${opts.mode} trace=${root.traceLog}`,
+            ).toBe(true);
+            await Bun.sleep(200);
+
+            const rawWhileOpen = readRawLatin1(rawPath);
+            const leakedDuringPrompt = rawWhileOpen.slice(lenAtPrompt2);
+            expect(
+              leakedDuringPrompt,
+              `stderr emitted while prompt 2 was open (mode=${opts.mode} answer=${opts.answer} trace=${root.traceLog})`,
+            ).toBe("");
+
+            if (opts.prePartial && opts.mode !== "json" && opts.mode !== "stream-events") {
+              const normBefore = normalizeLineEndings(rawAtPrompt2);
+              const p2Start = normBefore.lastIndexOf("fx wants to run:\n");
+              expect(p2Start, `prompt 2 header missing mode=${opts.mode}`).toBeGreaterThan(0);
+              expect(normBefore.slice(0, p2Start).endsWith(`${opts.prePartial}\n`), `partial line not closed before prompt 2 (tail=${JSON.stringify(normBefore.slice(Math.max(0, p2Start - 30), p2Start + 20))})`).toBe(true);
+            }
+
+            if (opts.answer === "eof") {
+              await session.sendKeys("C-d");
+            } else if (opts.answer === "ctrl-c") {
+              await session.sendKeys("C-c");
+            } else {
+              await session.sendText(opts.answer);
+            }
+
+            if (opts.secondPrompt) {
+              expect(
+                await waitForCondition(() => countExactPrompts(readRawLatin1(rawPath)) >= 3, TIMEOUT),
+                `prompt 3 missing mode=${opts.mode} trace=${root.traceLog}`,
+              ).toBe(true);
+              await session.sendText("n");
+            }
+
+            if (opts.followUpInteract) {
+              // Wait for either an interact prompt or completion (interact on an approved session may not prompt).
+              const targetCount = opts.secondPrompt ? 4 : 3;
+              const sawPrompt = await waitForCondition(
+                () => countExactPrompts(readRawLatin1(rawPath)) >= targetCount || session!.paneStatus().dead,
+                TIMEOUT,
+              );
+              expect(sawPrompt, `interact did not finish or prompt mode=${opts.mode} trace=${root.traceLog}`).toBe(true);
+              if (!session.paneStatus().dead && countExactPrompts(readRawLatin1(rawPath)) >= targetCount) {
+                await session.sendText("y");
+              }
+            }
+
+            if (opts.expectedExit === 130) {
+              await session.waitForText("Pane is dead", TIMEOUT);
+              const pane = session.paneStatus();
+              const scrollback = await session.captureFullScrollback();
+              if (pane.status !== 130) {
+                expect(pane).toEqual({ dead: true, status: null });
+                expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
+              }
+            } else {
+              await waitForPaneExit(session, opts.expectedExit);
+            }
+
+            const fullNorm = normalizeLineEndings(readRawLatin1(rawPath));
+            const afterPrompt2 = fullNorm.slice(normalizeLineEndings(rawAtPrompt2).length);
+            if (opts.checkAfterBg) opts.checkAfterBg(afterPrompt2, fullNorm);
+
+            if (opts.answer === "y") {
+              expect(existsSync(targetPath)).toBe(true);
+            } else {
+              expect(existsSync(targetPath)).toBe(false);
+            }
+            if (opts.secondPrompt) expect(existsSync(target2Path)).toBe(false);
+
+            const stdoutText = existsSync(stdoutPath) ? readFileSync(stdoutPath, "utf8") : "";
+            if (opts.expectedExit === 0) {
+              if (opts.mode === "raw") expect(stdoutText.trim()).toBe("scenario-complete");
+              if (opts.mode === "quiet") expect(stdoutText).toBe("");
+              if (opts.mode === "json") {
+                const parsed = JSON.parse(stdoutText) as { output: string; exit_code: number };
+                expect(parsed.exit_code).toBe(0);
+                expect(parsed.output).toBe("scenario-complete");
+              }
+              if (opts.mode === "stream-events") {
+                const lines = stdoutText.trim().split("\n").filter(Boolean);
+                expect(lines.length).toBeGreaterThan(0);
+                for (const line of lines) expect(() => JSON.parse(line)).not.toThrow();
+              }
+            }
+          } finally {
+            if (session) await session.kill();
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+
+        // 1. Raw redirected stdout: partial line, 35 blank lines, line resembling Approve? [y/N] , deny and approve.
+        const blankAndPromptBody = `python3 -c "print('\\n'*35 + 'Approve? [y/N] \\nBG_AFTER_RAW_1\\nBG_AFTER_RAW_2', end='\\n', flush=True)"`;
+        await runDeferredScenario({
+          mode: "raw",
+          prePartial: "PARTIAL_PREFIX: ",
+          bgBody: blankAndPromptBody,
+          answer: "n",
+          expectedExit: 0,
+          checkAfterBg: (after) => {
+            expect(after).toContain("BG_AFTER_RAW_1");
+            expect(after).toContain("BG_AFTER_RAW_2");
+          },
+        });
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `printf 'BG_APPROVE_OK\\n'`,
+          answer: "y",
+          expectedExit: 0,
+          checkAfterBg: (after) => expect(after).toContain("BG_APPROVE_OK"),
+        });
+
+        // 2. JSON with secret-cut latch, stream-events, and quiet modes.
+        await runDeferredScenario({
+          mode: "json",
+          bgBody: `printf 'JSON_OK\\nAPI_KEY=synth-e2e-val\\nJSON_AFTER_CUT\\n'`,
+          answer: "n",
+          expectedExit: 0,
+          checkAfterBg: (after) => {
+            expect(after).toContain("JSON_OK");
+            expect(after).not.toContain("synth-e2e-val");
+            expect(after).not.toContain("JSON_AFTER_CUT");
+          },
+        });
+        await runDeferredScenario({
+          mode: "stream-events",
+          bgBody: `printf 'STREAM_BG_OK\\n'`,
+          answer: "n",
+          expectedExit: 0,
+          checkAfterBg: (after) => expect(after).toContain("STREAM_BG_OK"),
+        });
+        await runDeferredScenario({
+          mode: "quiet",
+          bgBody: `printf 'QUIET_BG_OK\\n'`,
+          answer: "n",
+          expectedExit: 0,
+          checkAfterBg: (after) => expect(after).toContain("QUIET_BG_OK"),
+        });
+
+        // 3. Wrong answer, Ctrl+D (EOF), Ctrl+C (130, buffered flood not dumped), back-to-back 2 prompts.
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `printf 'AFTER_MAYBE\\n'`,
+          answer: "maybe",
+          expectedExit: 0,
+          checkAfterBg: (after) => expect(after).toContain("AFTER_MAYBE"),
+        });
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `printf 'AFTER_EOF\\n'`,
+          answer: "eof",
+          expectedExit: 0,
+          checkAfterBg: (after) => expect(after).toContain("AFTER_EOF"),
+        });
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `printf 'CTRLC_SHOULD_NOT_FLUSH\\n'`,
+          answer: "ctrl-c",
+          expectedExit: 130,
+          checkAfterBg: (after) => expect(after).not.toContain("CTRLC_SHOULD_NOT_FLUSH"),
+        });
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `printf 'BETWEEN_P2_AND_P3\\n'`,
+          secondPrompt: true,
+          answer: "n",
+          expectedExit: 0,
+          checkAfterBg: (after) => {
+            const flushedAt = after.indexOf("BETWEEN_P2_AND_P3");
+            const p3At = after.indexOf("fx wants to run:");
+            expect(flushedAt).toBeGreaterThanOrEqual(0);
+            expect(p3At).toBeGreaterThan(flushedAt);
+          },
+        });
+
+        // 4. > 64 KiB command output during prompt: command completes without stalling and model gets full output.
+        let sawFullEnd = false;
+        await runDeferredScenario({
+          mode: "raw",
+          bgBody: `python3 -c "import sys; sys.stdout.write('BIG_START\\n' + ('z'*120 + '\\n')*1000 + 'BIG_END\\n'); sys.stdout.flush()"`,
+          answer: "n",
+          expectedExit: 0,
+          followUpInteract: true,
+          checkModelBody: (body) => {
+            if (body.includes("BIG_END")) sawFullEnd = true;
+          },
+        });
+        expect(sawFullEnd).toBe(true);
+
+        // 5. PTY master close (hang-up) while buffered output waits: exits 129 without flushing queued bytes.
+        {
+          const root = createTmpIsolatedRoot("fx-defer-stderr-hup-");
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({
+              permission_mode: "auto",
+              sandbox: "none",
+              permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, write_file: "ask" },
+            }),
+          );
+          let step = 0;
+          const goFlag = join(root.root, "go");
+          const doneFlag = join(root.root, "done");
+          const gw = startDynamicFakeGateway(async () => {
+            step += 1;
+            if (step === 1) {
+              return fakeShellRun(
+                "call_hup_bg",
+                `while [ ! -e ${shellQuote(goFlag)} ]; do sleep 0.01; done; printf 'HUP_SHOULD_NOT_FLUSH\\n'; touch ${shellQuote(doneFlag)}`,
+                { profile: "clean", yield_time_ms: 0 },
+              );
+            }
+            setTimeout(() => writeFileSync(goFlag, "go"), 150);
+            return fakeGatewayToolCall("call_hup_w", "write_file", { path: "nope.txt", content: "x\n" });
+          });
+          try {
+            const run = await runUntilTerminalHangsUp({
+              fxBin: FX_BIN,
+              argv: ["ask", "--no-save", "Check hangup."],
+              cwd: root.workspace,
+              env: promptDetailsEnv(root.home, gw, root.traceLog),
+              needle: "write_file nope.txt",
+              stdin: "pty",
+              stdout: "file",
+              stderr: "file",
+              holdMs: 800,
+            });
+            expect(run.needleSeen, `trace=${root.traceLog} stderr=${run.stderr}`).toBe(true);
+            expect(existsSync(doneFlag), `background output did not run before hangup trace=${root.traceLog}`).toBe(true);
+            expect(run.status, `trace=${root.traceLog}`).toBe(129);
+            const promptEnd = run.stderr.indexOf(PROMPT_MARKER) + PROMPT_MARKER.length;
+            expect(promptEnd, `prompt marker missing trace=${root.traceLog}`).toBeGreaterThan(PROMPT_MARKER.length);
+            expect(run.stderr.slice(promptEnd), `trace=${root.traceLog}`).toBe("");
+          } finally {
+            gw.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+
+        // 6. Fixed-seed randomized trials across modes, partial lines, and answers.
+        let seed = 0x51a7_c0de >>> 0;
+        const nextRand = () => {
+          seed ^= (seed << 13) >>> 0;
+          seed ^= seed >>> 17;
+          seed ^= (seed << 5) >>> 0;
+          return seed >>> 0;
+        };
+        const modes = ["raw", "json", "quiet"] as const;
+        const answers = ["y", "n", "maybe", "eof"] as const;
+        for (let t = 0; t < 4; t += 1) {
+          const mode = modes[nextRand() % modes.length]!;
+          const answer = answers[nextRand() % answers.length]!;
+          const usePartial = (nextRand() & 1) === 1;
+          const token = `SEED_TOK_${t}_${nextRand().toString(16)}`;
+          await runDeferredScenario({
+            mode,
+            prePartial: usePartial ? `PRE_${t}: ` : undefined,
+            bgBody: `printf '%s\\n' ${shellQuote(token)}`,
+            answer,
+            expectedExit: 0,
+            checkAfterBg: (after) => expect(after).toContain(token),
+          });
+        }
+      },
+      TIMEOUT * 3,
     );
   });
 });
