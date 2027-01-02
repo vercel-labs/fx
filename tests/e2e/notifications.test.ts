@@ -807,7 +807,9 @@ test.skipIf(!tmuxAvailable())(
       // Only the person can answer the approval now.
       const announced = await waitForTraceText(trace, (value) => traceLines(value, "sound play kind=attention_required").length >= 1);
       expect(traceLines(announced, "sound play kind=attention_required")).toHaveLength(1);
-      expect(await session.capturePane()).toContain("Subagent worker needs permission");
+      // It waits on the subagent's own screen, and main's line names it.
+      const pane = await session.waitForText("worker needs approval", TIMEOUT);
+      expect(pane).not.toContain("Subagent worker needs permission");
     }, {
       permissionMode: "auto",
       gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
