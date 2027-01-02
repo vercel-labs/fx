@@ -29,6 +29,7 @@ const model_context_encoding = @import("../../core/shared/model_context_encoding
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -210,27 +211,21 @@ const small_server_tools: usize = 10;
 const small_server_bytes: usize = 8 * 1024;
 
 /// A skill's instructions, a tool's arguments, or an MCP server's tools.
-/// `kind` picks one. Without it, a name is opened as what the menu lists it
-/// under, looked up as a skill, a tool, then a server; a skill's name the
-/// menu also lists as a server or tool opens nothing and names both, since
-/// either could be meant (`toolbox.lookupOf` decides it in the same order).
+/// `kind` picks one; without it, `toolbox.lookupOf` order applies and a bare skill adds a note.
 fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.kind) |kind| return switch (kind) {
         .skill => openSkillOrNothing(ctx, input),
         .tool => (try openTool(ctx, input)) orelse nothingNamed(ctx, "tool", input.target),
-        .mcp_server => (try openServer(ctx, input)) orelse (try changedServer(ctx, input.target)) orelse nothingNamed(ctx, "MCP server", input.target),
+        .mcp_server => (try openServer(ctx, input)) orelse (try listedServerFailure(ctx, input.target)) orelse nothingNamed(ctx, "MCP server", input.target),
     };
     if (hasSkill(ctx, input.target)) {
-        if (alsoListedAs(ctx, input.target)) |other| return tool_dispatch.failureWithScalar(
-            ctx,
-            "{f} is in the toolbox menu as a skill and as {s}. Open it again with kind \"skill\" or kind \"{s}\".",
-            .{ model_context_encoding.scalar(input.target), if (other == .mcp_server) "an MCP server" else "a tool", @tagName(other) },
-        );
-        return openSkillOrNothing(ctx, input);
+        const result = try openSkillOrNothing(ctx, input);
+        if (input.resource == null and input.offset == null) if (alsoListedAs(ctx, input.target)) |other| return withSharedNote(ctx, result, other);
+        return result;
     }
     if (try openTool(ctx, input)) |result| return result;
     if (try openServer(ctx, input)) |result| return result;
-    if (try changedServer(ctx, input.target)) |result| return result;
+    if (try listedServerFailure(ctx, input.target)) |result| return result;
     // A skill installed since the turn started isn't in the catalog yet;
     // reading it by name finds it.
     return openSkillOrNothing(ctx, input);
@@ -251,7 +246,18 @@ fn alsoListedAs(ctx: tool_dispatch.DispatchContext, name: []const u8) ?toolbox_c
     return null;
 }
 
+fn withSharedNote(ctx: tool_dispatch.DispatchContext, result: tool_dispatch.ToolResult, other: toolbox_core.Kind) Allocator.Error!tool_dispatch.ToolResult {
+    if (result != .success) return result;
+    const note = if (other == .mcp_server) "\nNote: an MCP server with this name also exists; open it with kind \"mcp_server\"." else "\nNote: a tool with this name also exists; open it with kind \"tool\".";
+    const fits = note.len <= ctx.max_tool_result_bytes -| result.success.len;
+    debug_trace.logf("toolbox", "event=shared_name_opened call={s} other={s} note={s}", .{ ctx.tool_call_id, @tagName(other), if (fits) "appended" else "omitted_limit" });
+    if (!fits) return result;
+    defer ctx.allocator.free(result.success);
+    return .{ .success = try std.mem.concat(ctx.allocator, u8, &.{ result.success, note }) };
+}
+
 fn serverChangedFailure(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=listed_server_unavailable call={s} reason=view_changed", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "MCP server {f} is not available to this work: {s}",
@@ -259,15 +265,18 @@ fn serverChangedFailure(ctx: tool_dispatch.DispatchContext, name: []const u8) Al
     );
 }
 
-/// What `toolbox {open}` says of a server its menu lists when a subagent's
-/// view of the session's servers has changed under it: that, and not that no
-/// such server is in the menu. Null for any other name, or any other view.
-fn changedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
-    if (!tool_dispatch.mcpViewChanged(ctx) or !isListedServer(ctx, name)) return null;
-    return try serverChangedFailure(ctx, name);
+/// Failure for a listed MCP server that yielded no tool page or specific error.
+fn listedServerFailure(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
+    if (!isListedServer(ctx, name)) return null;
+    if (tool_dispatch.mcpViewChanged(ctx)) return try serverChangedFailure(ctx, name);
+    debug_trace.logf("toolbox", "event=listed_server_unavailable call={s} reason=unavailable", .{ctx.tool_call_id});
+    const text = try fmt_rt.allocPrint(ctx.scratch_allocator, "MCP server {s} is not available right now. Ask the user to check it with fx mcp.", .{name});
+    defer ctx.scratch_allocator.free(text);
+    return try tool_dispatch.failureWithScalar(ctx, "{f}", .{model_context_encoding.scalar(text)});
 }
 
 fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=entry_not_found call={s}", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "No {s} named {f} is in the toolbox menu. Use toolbox search to find it.",
@@ -324,6 +333,7 @@ const SmallServerPage = union(enum) {
 /// bigger one gives its list, and the model searches it for the tools it
 /// needs rather than loading every schema.
 fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
+    debug_trace.logf("toolbox", "event=server_lookup_started call={s}", .{ctx.tool_call_id});
     const capability = ctx.mcp_call_capability orelse return null;
     var cancel = std.atomic.Value(bool).init(false);
     const flag = ctx.cancel_flag orelse &cancel;
@@ -351,6 +361,11 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     const listed = capability.lookup(arena, question, flag) catch |err| return try lookupError(ctx, input.target, err);
     if (listed.status != .ok) {
         if (flag.load(.acquire)) return error.Cancelled;
+        const why = if (isListedServer(ctx, input.target) and !tool_dispatch.mcpViewChanged(ctx)) std.mem.trim(u8, listed.bytes, &std.ascii.whitespace) else "";
+        if (why.len > 0) {
+            debug_trace.logf("toolbox", "event=listed_server_unavailable call={s} reason=lookup_failed", .{ctx.tool_call_id});
+            return try tool_dispatch.failureWithScalar(ctx, "{f}", .{model_context_encoding.scalar(why)});
+        }
         return null;
     }
     return .{ .success = try fmt_rt.allocPrint(
@@ -428,8 +443,7 @@ fn unavailableServerPage(
         const required = required_value.object;
         const raw_server = tool_args.optionalStringArg(required, "server") orelse return .not_found;
         const decoded_server = try model_context_encoding.decodeScalarAlloc(arena, raw_server);
-        // `Catalog.renderUnavailable` matches `request.server` by whole-word
-        // identity, so ignore an auth page naming another server.
+        // Ignore an auth page naming another server.
         if (!std.mem.eql(u8, decoded_server, server)) return .not_found;
         const non_interactive = if (required.get("interactive")) |interactive|
             interactive == .bool and !interactive.bool
@@ -476,6 +490,7 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
     result.deinit(ctx.allocator);
+    debug_trace.logf("toolbox", "event=entry_not_found call={s}", .{ctx.tool_call_id});
     return tool_dispatch.failureWithScalar(
         ctx,
         "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
@@ -1117,42 +1132,46 @@ test "toolbox checks kind, limit, and cursor where each goes" {
     try std.testing.expectEqual(toolbox_core.Kind.mcp_server, kinded.as(Input).kind.?);
 }
 
-test "a skill's name the menu also lists as a server or tool opens nothing and names both" {
-    const skill_contract = @import("../../core/skills/skill_contract.zig");
-    const skills = [_]skill_contract.Skill{
-        .{ .name = "linear", .description = "", .path = "/skills/linear", .source = .global_fx },
-        .{ .name = "install_skill", .description = "", .path = "/skills/install_skill", .source = .global_fx },
-    };
-    const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
-    const ctx: tool_dispatch.DispatchContext = .{
-        .allocator = std.testing.allocator,
-        .skill_locations = &locations,
-        .toolbox_mcp_servers = &.{"linear"},
-        .toolbox_behind = &.{"install_skill"},
-    };
-    const Case = struct { args: []const u8, says: []const []const u8 };
-    const cases = [_]Case{
-        .{ .args = "{\"open\":\"linear\"}", .says = &.{ "linear is in the toolbox menu as a skill and as an MCP server", "kind \"skill\"", "kind \"mcp_server\"" } },
-        .{ .args = "{\"open\":\"install_skill\"}", .says = &.{ "as a skill and as a tool", "kind \"tool\"" } },
-        // A kind with nothing of that kind says which kind is missing.
-        .{ .args = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .says = &.{"No MCP server named linear"} },
-        .{ .args = "{\"open\":\"linear\",\"kind\":\"tool\"}", .says = &.{"No tool named linear"} },
-    };
-    for (cases) |case| {
-        const input = (try decodeForTest(case.args)).input;
-        defer input.deinit(std.testing.allocator);
-        const result = try open(ctx, input.as(Input));
-        defer result.deinit(std.testing.allocator);
-        const text = switch (result) {
-            .failure => |reason| reason,
-            else => return error.TestExpectedFailure,
+fn countTrace(a: Allocator, dir: std.Io.Dir, want: []const []const u8) !usize {
+    var n: usize, var ls = .{ 0, std.mem.splitScalar(u8, try dir.readFileAlloc(std.testing.io, "t.log", a, .limited(256 * 1024)), '\n') };
+    while (ls.next()) |line| {
+        var m: usize, var it = .{ 0, std.mem.splitScalar(u8, line, ' ') };
+        while (it.next()) |t| for (want, 0..) |w, i| {
+            m |= if (std.mem.eql(u8, t, w)) @as(usize, 1) << @intCast(i) else 0;
         };
-        for (case.says) |part| {
-            if (std.mem.find(u8, text, part) == null) {
-                std.debug.print("missing \"{s}\" in: {s}\n", .{ part, text });
-                return error.TestExpectedEqual;
-            }
-        }
+        n += @intFromBool(m == (@as(usize, 1) << @intCast(want.len)) - 1);
+    }
+    return n;
+}
+fn openText(ctx: tool_dispatch.DispatchContext, args: []const u8) !struct { ok: bool, text: []u8 } {
+    const in = (try decodeForTest(args)).input;
+    defer in.deinit(std.testing.allocator);
+    const res = try open(ctx, in.as(Input));
+    return if (res == .success) .{ .ok = true, .text = res.success } else if (res == .failure) .{ .ok = false, .text = res.failure } else error.TestUnexpectedResult;
+}
+test "a skill sharing a name with a server or tool opens the skill with a bounded note, and kind picks the other" {
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    var arena, var tmp = .{ std.heap.ArenaAllocator.init(std.testing.allocator), std.testing.tmpDir(.{}) };
+    defer arena.deinit();
+    defer tmp.cleanup();
+    const alloc, const pa = .{ std.testing.allocator, arena.allocator() };
+    for ([_][]const u8{ "linear", "install_skill" }) |d| try tmp.dir.createDirPath(std.testing.io, d);
+    for ([_][2][]const u8{ .{ "linear/SKILL.md", "---\nname: linear\ndescription: d\n---\nLINEAR_SKILL\n" }, .{ "linear/ref.md", "REF_BODY\n" }, .{ "install_skill/SKILL.md", "---\nname: install_skill\ndescription: d\n---\nINSTALL_SKILL\n" } }) |f| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    const sdir = try @import("../../core/shared/io.zig").dirRealpathAlloc(pa, tmp.dir, ".");
+    try debug_trace.configureForTestWithScopes(pa, try std.Io.Dir.path.join(pa, &.{ sdir, "t.log" }), "toolbox");
+    const locs: skill_contract.Locations = .{ .namespace = 7, .roots = &.{sdir}, .skills = &.{ .{ .name = "linear", .description = "d", .path = try std.Io.Dir.path.join(pa, &.{ sdir, "linear" }), .source = .global_fx }, .{ .name = "install_skill", .description = "d", .path = try std.Io.Dir.path.join(pa, &.{ sdir, "install_skill" }), .source = .global_fx } } };
+    var ck, var ctx = .{ tool_dispatch.ModelContentKind.ordinary, tool_dispatch.DispatchContext{ .allocator = alloc, .scratch_allocator = alloc, .skills_dir = sdir, .skill_locations = &locs, .toolbox_mcp_servers = &.{"linear"}, .toolbox_behind = &.{"install_skill"} } };
+    const base = try openText(ctx, "{\"open\":\"linear\",\"kind\":\"skill\"}");
+    defer alloc.free(base.text);
+    const bl, const note = .{ base.text.len, "\nNote: an MCP server with this name also exists; open it with kind \"mcp_server\"." };
+    for ([_]struct { id: []const u8, args: []const u8, ok: bool, cap: usize = 64 * 1024, has: []const u8, has2: []const u8 = "", no: []const u8 = "", want_ev: []const []const u8 = &.{}, no_ev: []const []const u8 = &.{} }{ .{ .id = "c1", .args = "{\"open\":\"linear\"}", .ok = true, .has = "LINEAR_SKILL", .has2 = note, .want_ev = &.{ "event=shared_name_opened", "call=c1", "other=mcp_server", "note=appended" }, .no_ev = &.{ "event=server_lookup_started", "event=entry_not_found" } }, .{ .id = "c2", .args = "{\"open\":\"install_skill\"}", .ok = true, .has = "INSTALL_SKILL", .has2 = "\nNote: a tool with this name also exists; open it with kind \"tool\".", .want_ev = &.{ "event=shared_name_opened", "call=c2", "other=tool", "note=appended" }, .no_ev = &.{"event=server_lookup_started"} }, .{ .id = "c3", .args = "{\"open\":\"linear\",\"resource\":\"ref.md\"}", .ok = true, .has = "REF_BODY", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } }, .{ .id = "c4", .args = "{\"open\":\"linear\",\"offset\":0}", .ok = true, .has = "LINEAR_SKILL", .no = "Note:", .no_ev = &.{ "event=shared_name_opened", "event=server_lookup_started" } }, .{ .id = "c5", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + note.len, .has = note, .want_ev = &.{ "event=shared_name_opened", "call=c5", "note=appended" } }, .{ .id = "c6", .args = "{\"open\":\"linear\"}", .ok = true, .cap = bl + note.len - 1, .has = "LINEAR_SKILL", .no = "Note:", .want_ev = &.{ "event=shared_name_opened", "call=c6", "note=omitted_limit" } }, .{ .id = "c7", .args = "{\"open\":\"linear\",\"kind\":\"mcp_server\"}", .ok = false, .has = "MCP server linear is not available right now. Ask the user to check it with fx mcp.", .want_ev = &.{ "event=listed_server_unavailable", "call=c7", "reason=unavailable" }, .no_ev = &.{"event=entry_not_found"} }, .{ .id = "c8", .args = "{\"open\":\"missing\",\"kind\":\"mcp_server\"}", .ok = false, .has = "No MCP server named missing", .want_ev = &.{ "event=entry_not_found", "call=c8" }, .no_ev = &.{"event=listed_server_unavailable"} }, .{ .id = "c9", .args = "{\"open\":\"linear\",\"kind\":\"tool\"}", .ok = false, .has = "No tool named linear" } }) |c| {
+        ck, ctx.tool_call_id, ctx.max_tool_result_bytes, ctx.model_content_kind_sink = .{ .ordinary, c.id, c.cap, &ck };
+        const r = try openText(ctx, c.args);
+        defer alloc.free(r.text);
+        try std.testing.expect(base.ok and r.ok == c.ok and std.mem.find(u8, r.text, c.has) != null and (c.has2.len == 0 or std.mem.find(u8, r.text, c.has2) != null) and (c.no.len == 0 or std.mem.find(u8, r.text, c.no) == null) and (!std.mem.eql(u8, c.id, "c5") or (r.text.len == bl + note.len and ck == .complete_skill)) and (!std.mem.eql(u8, c.id, "c6") or (r.text.len == bl and ck == .complete_skill)) and (c.want_ev.len == 0 or try countTrace(pa, tmp.dir, c.want_ev) == 1));
+        for (c.no_ev) |ev| try std.testing.expectEqual(@as(usize, 0), try countTrace(pa, tmp.dir, &.{ ev, try pa.print("call={s}", .{c.id}) }));
     }
 }
 
@@ -1306,6 +1325,11 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         lookup_outcome: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "stale bridge failure" },
         search_error: ?anyerror = null,
         cancel_on_lookup: bool = false,
+        view_changed: bool = false,
+        call_id: []const u8 = "t",
+        fn accessChanged(raw: *anyopaque, _: tool_mcp_runtime.Access) bool {
+            return @as(*@This(), @ptrCast(@alignCast(raw))).view_changed;
+        }
 
         fn search(
             raw: *anyopaque,
@@ -1385,6 +1409,8 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
                 .mcp_search_tools = FakeMcp.search,
                 .display_output_sink = &display,
                 .cancel_flag = cancel,
+                .tool_call_id = fake.call_id,
+                .mcp_access_changed = FakeMcp.accessChanged,
             };
             const decoded = (try decodeForTest(args_json)).input;
             defer decoded.deinit(a);
@@ -1488,9 +1514,17 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
     }
 
-    // 6. server_not_found falls through to nothingNamed with the server name.
+    // 6. server_not_found on a listed server reports unavailability, not missing.
+    var ta, var tdir = .{ std.heap.ArenaAllocator.init(alloc), std.testing.tmpDir(.{}) };
+    defer ta.deinit();
+    defer tdir.cleanup();
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    const tpa = ta.allocator();
+    const troot = try @import("../../core/shared/io.zig").dirRealpathAlloc(tpa, tdir.dir, ".");
+    try debug_trace.configureForTestWithScopes(tpa, try std.Io.Dir.path.join(tpa, &.{ troot, "t.log" }), "toolbox");
     {
-        var fake: FakeMcp = .{};
+        var fake: FakeMcp = .{ .call_id = "u6" };
         const page = try mcp_tool_search.renderServerNotFound(alloc);
         defer alloc.free(page);
         fake.page = page;
@@ -1498,8 +1532,9 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         const res = try openCase(alloc, &fake, &.{"gone"}, "{\"open\":\"gone\",\"kind\":\"mcp_server\"}", null, &cancel);
         defer res.deinit(alloc);
         try std.testing.expect(!res.ok);
-        try std.testing.expectEqualStrings("No MCP server named gone is in the toolbox menu. Use toolbox search to find it.", res.text);
+        try std.testing.expectEqualStrings("MCP server gone is not available right now. Ask the user to check it with fx mcp.", res.text);
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+        try std.testing.expect(try countTrace(tpa, tdir.dir, &.{ "event=listed_server_unavailable", "call=u6", "reason=unavailable" }) == 1 and try countTrace(tpa, tdir.dir, &.{ "event=entry_not_found", "call=u6" }) == 0);
     }
 
     // 7. authentication_required for a different server (e.g. "db" vs "db.docs" or "DB") does not leak.
@@ -1515,7 +1550,7 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         defer res.deinit(alloc);
         try std.testing.expect(!res.ok);
         try std.testing.expect(std.mem.find(u8, res.text, "PROD_DB_SECRET") == null);
-        try std.testing.expect(std.mem.find(u8, res.text, "Nothing named") != null);
+        try std.testing.expect(std.mem.find(u8, res.text, "is not available right now") != null);
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
     }
 
@@ -1592,7 +1627,7 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         const res = try openCase(alloc, &fake, &.{"notion"}, "{\"open\":\"notion\",\"kind\":\"mcp_server\"}", null, &cancel);
         defer res.deinit(alloc);
         try std.testing.expect(!res.ok);
-        try std.testing.expectEqualStrings("No MCP server named notion is in the toolbox menu. Use toolbox search to find it.", res.text);
+        try std.testing.expectEqualStrings("MCP server notion is not available right now. Ask the user to check it with fx mcp.", res.text);
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
     }
 
@@ -1609,5 +1644,25 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         try std.testing.expectEqualStrings("literal &amp;lt;ok&amp;gt;", res.text);
         try std.testing.expectEqualStrings("literal &lt;ok&gt;", res.display.?);
         try std.testing.expectEqual(@as(usize, 0), fake.lookup_calls);
+    }
+
+    // 13-14. Listed lookup failure (scalar encoding, blank fallback, view_changed wins) and unlisted lookup failure.
+    for ([_]struct { id: []const u8, srv: []const u8, args: []const u8, se: ?anyerror, bytes: []const u8, vc: bool, want: []const u8, disp: ?[]const u8, ev: []const []const u8, no: []const []const u8 }{ .{ .id = "u13a", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "MCP server 'a<b' failed &lt;ok&gt;", .vc = false, .want = "MCP server 'a&lt;b' failed &amp;lt;ok&amp;gt;", .disp = "MCP server 'a<b' failed &lt;ok&gt;", .ev = &.{ "event=listed_server_unavailable", "call=u13a", "reason=lookup_failed" }, .no = &.{ "event=entry_not_found", "call=u13a" } }, .{ .id = "u13b", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "   ", .vc = false, .want = "MCP server s is not available right now. Ask the user to check it with fx mcp.", .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13b", "reason=unavailable" }, .no = &.{ "event=entry_not_found", "call=u13b" } }, .{ .id = "u13c", .srv = "s", .args = "{\"open\":\"s\",\"kind\":\"mcp_server\"}", .se = error.TransientFailure, .bytes = "boom", .vc = true, .want = "MCP server s is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, .disp = null, .ev = &.{ "event=listed_server_unavailable", "call=u13c", "reason=view_changed" }, .no = &.{ "reason=lookup_failed", "call=u13c" } }, .{ .id = "u14", .srv = "other", .args = "{\"open\":\"absent\",\"kind\":\"mcp_server\"}", .se = null, .bytes = "nope", .vc = false, .want = "No MCP server named absent is in the toolbox menu. Use toolbox search to find it.", .disp = null, .ev = &.{ "event=entry_not_found", "call=u14" }, .no = &.{ "event=listed_server_unavailable", "call=u14" } } }) |c| {
+        var fk, var c13 = .{ FakeMcp{ .call_id = c.id, .search_error = c.se, .lookup_outcome = .{ .status = .failed, .bytes = c.bytes }, .view_changed = c.vc }, std.atomic.Value(bool).init(false) };
+        const r = try openCase(alloc, &fk, &.{c.srv}, c.args, null, &c13);
+        defer r.deinit(alloc);
+        try std.testing.expect(!r.ok and std.mem.eql(u8, c.want, r.text) and (c.disp == null or std.mem.eql(u8, c.disp.?, r.display.?)) and try countTrace(tpa, tdir.dir, c.ev) == 1 and try countTrace(tpa, tdir.dir, c.no) == 0);
+    }
+    try tdir.dir.createDirPath(std.testing.io, "alpha");
+    for ([_][2][]const u8{ .{ "alpha/SKILL.md", "---\nname: alpha\ndescription: d\n---\nALPHA_BODY\n" }, .{ "alpha/ref.md", "R\n" } }) |f| try tdir.dir.writeFile(std.testing.io, .{ .sub_path = f[0], .data = f[1] });
+    const locs: @import("../../core/skills/skill_contract.zig").Locations = .{ .namespace = 3, .roots = &.{troot}, .skills = &.{.{ .name = "alpha", .description = "d", .path = try std.Io.Dir.path.join(tpa, &.{ troot, "alpha" }), .source = .global_fx }} };
+    var prng = std.Random.DefaultPrng.init(0x5a17_7001);
+    const rng, const pages, const args_t, const outs, const caps, const kinds = .{ prng.random(), [_][]const u8{ "{\"tools\":[{\"name\":\"mcp_alpha_a\",\"arguments\":{\"type\":\"object\"}}],\"count\":1,\"total_matches\":1}", "{\"tools\":[],\"state\":\"server_not_found\"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"db\",\"interactive\":false,\"environment\":\"PROD_DB_SECRET\"}}", "{\"tools\":[],\"count\":0,\"state\":\"server_failed\",\"error\":\"   \"}", "{\"tools\":[],\"count\":0,\"authentication_required\":{\"interactive\":true,\"message\":\"login\"}}", "{\"tools\":[],\"count\":0}" }, [_][]const u8{ "{\"open\":\"alpha\"}", "{\"open\":\"alpha\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"skill\"}", "{\"open\":\"alpha\",\"kind\":\"skill\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\"}", "{\"open\":\"alpha\",\"kind\":\"mcp_server\",\"resource\":\"ref.md\"}", "{\"open\":\"alpha\",\"kind\":\"tool\"}", "{\"open\":\"alpha\",\"kind\":\"tool\",\"resource\":\"ref.md\"}" }, [_]mcp_call_capability.CallOutcome{ .{ .status = .ok, .bytes = "t\td\n" }, .{ .status = .failed, .bytes = "boom" }, .{ .status = .failed, .bytes = "   " } }, [_]usize{ 64 * 1024, 512, 260, 128 }, [_]?toolbox_core.Kind{ null, .skill, .mcp_server, .tool } };
+    for (0..128) |i| {
+        const hs, const is, const ib, const ki, const hr, const hc, const pk, const cap, const ctok = .{ rng.boolean(), rng.boolean(), rng.boolean(), rng.uintLessThan(usize, 4), rng.uintLessThan(usize, 2), rng.boolean(), rng.uintLessThan(usize, 7), caps[rng.uintLessThan(usize, 4)], try tpa.print("call=fz{d}", .{i}) };
+        var f, var ck = .{ FakeMcp{ .page = if (pk < 6) pages[pk] else "", .search_error = if (pk == 6) error.TransientFailure else null, .lookup_outcome = outs[rng.uintLessThan(usize, 3)], .view_changed = rng.boolean() }, tool_dispatch.ModelContentKind.ordinary };
+        const r = try openText(.{ .allocator = alloc, .scratch_allocator = alloc, .tool_call_id = ctok[5..], .skills_dir = if (hs) troot else "", .skill_locations = if (hs) &locs else null, .toolbox_mcp_servers = if (is) &.{"alpha"} else &.{}, .toolbox_behind = if (ib) &.{"alpha"} else &.{}, .mcp_call_capability = if (hc) .{ .context = &f, .authorize_fn = FakeMcp.authorize, .call_fn = FakeMcp.callTool, .lookup_fn = FakeMcp.lookup } else null, .mcp_ctx = &f, .mcp_search_tools = FakeMcp.search, .mcp_access_changed = FakeMcp.accessChanged, .max_tool_result_bytes = cap, .model_content_kind_sink = &ck }, args_t[ki * 2 + hr]);
+        defer alloc.free(r.text);
+        try std.testing.expect(std.mem.find(u8, r.text, "PROD_DB_SECRET") == null and (!(ck == .complete_skill and r.ok) or r.text.len <= cap) and (!(hs and kinds[ki] == null) or (f.search_calls == 0 and f.lookup_calls == 0 and try countTrace(tpa, tdir.dir, &.{ "event=server_lookup_started", ctok }) == 0)) and (!(is and !r.ok and (kinds[ki] == .mcp_server or (kinds[ki] == null and !hs and !ib))) or (std.mem.find(u8, r.text, "No MCP server named") == null and std.mem.find(u8, r.text, "Nothing named") == null and try countTrace(tpa, tdir.dir, &.{ "event=entry_not_found", ctok }) == 0)) and (!(!is and kinds[ki] == .mcp_server and !r.ok) or try countTrace(tpa, tdir.dir, &.{ "event=listed_server_unavailable", ctok }) == 0));
     }
 }

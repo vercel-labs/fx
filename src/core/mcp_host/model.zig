@@ -1201,11 +1201,12 @@ pub const Catalog = struct {
     /// The answer for a search that names a server needing a login, or one
     /// that is down. A server outside `access` is not named.
     fn renderUnavailable(c: *Catalog, alloc: Allocator, request: tool_mcp_runtime.SearchRequest, access: Access) !?[]u8 {
-        const named = request.server orelse request.query.raw;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (c.servers, c.lists) |s, l| {
-            if (!c.allowsServer(access, s.name) or !tool_search.queryContainsCompleteIdentity(named, s.name)) continue;
+            if (!c.allowsServer(access, s.name)) continue;
+            if (if (request.server) |server| !std.mem.eql(u8, s.name, server) else !tool_search.queryContainsCompleteIdentity(request.query.raw, s.name)) continue;
+            if (l.state == .needs_login or s.held == .missing_env) debug_trace.logf("mcp", "event=server_unavailable_matched targeted={s} exact={s}", .{ if (request.server != null) "yes" else "no", if (request.server != null) "yes" else "na" });
             if (l.state == .needs_login) {
                 const how = signIn(c.runtime.options.slash_commands, s.source);
                 const refused = try c.runtime.loginReason(alloc, s.name);
@@ -3669,4 +3670,32 @@ test "McpToolBinding rejects every single-bit flip and Catalog.callTool pins fix
         try testing.expectError(error.McpAdvertisedToolChanged, c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = flipped }));
     }
     try testing.expect((try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{ .expected_binding = binding })) != null);
+}
+
+test "targeted unavailable lookup matches only the requested server" {
+    var arena, var f: Fixture, var r: Runtime, var c: Catalog = .{ std.heap.ArenaAllocator.init(testing.allocator), undefined, undefined, undefined };
+    defer arena.deinit();
+    try f.init();
+    defer f.deinit();
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    const a, const q = .{ arena.allocator(), try lexical_relevance.prepare("db.docs") };
+    try debug_trace.configureForTestWithScopes(a, try std.Io.Dir.path.join(a, &.{ f.home, "mcp.log" }), "mcp");
+    try r.start(testing.allocator, testing.io, &[_]mcp_contract.McpServerConfig{ .{ .name = "db", .transport = .http, .url = "https://example.invalid/mcp", .bearer_token_env = @constCast("FX_MCP_TEST_DB_SECRET") }, .{ .name = "db.docs", .transport = .http, .url = "https://example.invalid/mcp" }, .{ .name = "DB", .transport = .http, .url = "https://example.invalid/mcp" } }, &f.inherited, f.options());
+    defer r.deinit();
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    c.lists[1].state, c.lists[2].state = .{ .needs_login, .failed };
+    const docs, const upper = .{ (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db.docs" }, .unrestricted)).?, (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "DB" }, .unrestricted)).? };
+    c.lists[1].state = .loaded;
+    try testing.expect(std.mem.find(u8, docs, "db.docs") != null and std.mem.find(u8, docs, "FX_MCP_TEST_DB_SECRET") == null and std.mem.find(u8, upper, "server_failed") != null and std.mem.find(u8, upper, "FX_MCP_TEST_DB_SECRET") == null and (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db.docs" }, .unrestricted)) == null and std.mem.find(u8, (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = "db" }, .unrestricted)).?, "FX_MCP_TEST_DB_SECRET") != null and std.mem.find(u8, (try c.renderUnavailable(a, .{ .query = &q, .kind = .mcp, .server = null }, .unrestricted)).?, "FX_MCP_TEST_DB_SECRET") != null);
+    var seen: u8, var ls = .{ 0, std.mem.splitScalar(u8, try f.tmp.dir.readFileAlloc(testing.io, "mcp.log", a, .limited(64 * 1024)), '\n') };
+    while (ls.next()) |line| {
+        var m: u8, var it = .{ 0, std.mem.splitScalar(u8, line, ' ') };
+        while (it.next()) |t| for ([_][]const u8{ "event=server_unavailable_matched", "targeted=yes", "targeted=no", "exact=yes", "exact=no", "exact=na" }, 0..) |w, i| {
+            m |= if (std.mem.eql(u8, t, w)) @as(u8, 1) << @intCast(i) else 0;
+        };
+        if (m & 1 != 0) seen |= @as(u8, @intFromBool(m & 10 == 10)) | (@as(u8, @intFromBool(m & 18 == 18)) << 1) | (@as(u8, @intFromBool(m & 36 == 36)) << 2);
+    }
+    try testing.expectEqual(@as(u8, 5), seen);
 }
