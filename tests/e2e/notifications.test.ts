@@ -807,7 +807,10 @@ test.skipIf(!tmuxAvailable())(
       // Only the person can answer the approval now.
       const announced = await waitForTraceText(trace, (value) => traceLines(value, "sound play kind=attention_required").length >= 1);
       expect(traceLines(announced, "sound play kind=attention_required")).toHaveLength(1);
-      expect(await session.capturePane()).toContain("Subagent worker needs permission");
+      // The turn took less than a second here, and the question waits that long
+      // after the message that was sent.
+      await session.waitForText("Subagent worker needs permission", TIMEOUT);
+      expect(traceLines(trace(), "sound play kind=attention_required")).toHaveLength(1);
     }, {
       permissionMode: "auto",
       gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
@@ -835,6 +838,8 @@ test.skipIf(!tmuxAvailable())(
       const attention = (value: string) => traceLines(value, "sound play kind=attention_required").length;
       await session.sendText("RUN_USER go");
       await waitForTraceText(trace, (value) => attention(value) >= 1);
+      // Until the question shows, Ctrl+X opens it instead of the agent list.
+      await session.waitForText("Subagent worker needs permission", TIMEOUT);
       // The person denies the first on the subagent's screen.
       await showAgent(session, "worker");
       await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);

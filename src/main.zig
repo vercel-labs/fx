@@ -842,6 +842,12 @@ const App = struct {
     /// The last permission answer by key on this screen, and the `screen_id`
     /// of the agent it went to. Owned by `input_approval_runtime.zig`.
     last_answer: struct { asker: ?u64 = null, ms: i64 = 0 } = .{},
+    /// When the person last had a draft; `maxInt` while they have one. Owned
+    /// by `app_agents_runtime.zig`.
+    draft_ended_ms: i64 = -typing_rest_ms,
+    /// When a letter last came while an approval showed. Owned by
+    /// `input_approval_runtime.zig`.
+    typed_over_ms: i64 = -typing_rest_ms,
     /// Stamp of the lent `question_prompt` committed on the last frame, or 0.
     /// Blocks `.submit` / `.select_ordinal` until a frame shows the prompt.
     question_committed_stamp: u64 = 0,
@@ -941,6 +947,9 @@ const App = struct {
     cache_warming: std.atomic.Value(bool) = .init(true),
 
     metrics: Metrics = .{},
+    /// How long the keyboard rests before a question may take its keys.
+    pub const typing_rest_ms: i64 = 1000;
+
     pub fn screenAgent(self: anytype) @TypeOf(&self.main_agent) {
         agents.assertLoopThread(@returnAddress());
         return self.screen_owner orelse &self.main_agent;
@@ -26020,6 +26029,60 @@ test "a lent approval goes back before main's own question takes the screen" {
     try std.testing.expect(app.main_agent.approval_prompt.isActive());
 }
 
+test "a subagent's question waits until the draft has been gone for the rest (64 seeds)" {
+    const alloc = std.testing.allocator;
+    for (0..64) |seed| {
+        errdefer std.debug.print("seed {d}\n", .{seed});
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var app = App{ .alloc = alloc };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const writer = try addTestChildAgent(&app, "writer-id");
+        defer for ([_]*agents.Agent{ &app.main_agent, &writer.agent }) |agent| agent.approval_prompt.deinit(alloc);
+        app.main_agent.stream.active = random.boolean();
+        // No draft yet, so the first question waits for nothing.
+        var drafted = false;
+        var gone_ms: i64 = App.typing_rest_ms;
+        for (0..40) |_| {
+            switch (random.uintLessThan(u8, 4)) {
+                0 => {
+                    try app.input_runtime.edit_state.setText(alloc, "fix v2");
+                    drafted = true;
+                },
+                1 => {
+                    app.input_runtime.inputResetState().clearCurrent(alloc);
+                    if (drafted) gone_ms = 0;
+                    drafted = false;
+                },
+                // Stays clear of the edge, which the real clock could cross.
+                else => if (!drafted and gone_ms < App.typing_rest_ms) {
+                    const passed: i64 = if (random.boolean()) 100 else App.typing_rest_ms;
+                    App.AgentsAppRuntime.lendPrompt(&app);
+                    app.draft_ended_ms -= passed;
+                    gone_ms += passed;
+                },
+            }
+            // The loop runs before the question comes, too.
+            App.AgentsAppRuntime.lendPrompt(&app);
+            _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
+            App.AgentsAppRuntime.lendPrompt(&app);
+            const free = !drafted and gone_ms >= App.typing_rest_ms;
+            // At 900 ms a slow machine may cross the edge, so either is right.
+            if (gone_ms < 900 or gone_ms >= App.typing_rest_ms) try std.testing.expectEqual(free, app.approval_lender == writer);
+            // Ctrl+X opens it at once over a draft and during the rest.
+            if (app.approval_lender == null) {
+                try std.testing.expect(App.AgentsAppRuntime.openHeldSubagentPrompt(&app));
+                try std.testing.expect(app.approval_lender == writer);
+            }
+            app.returnLentQuestion();
+            writer.agent.approval_prompt.clearAfterAcceptedSubmission(alloc);
+        }
+    }
+}
+
 test "an approval answered on main's screen goes back, so the next one of the tree is lent" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -37130,13 +37193,16 @@ test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, 
     try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
     app.wait_card_enter_guard.disarm();
 
-    // 7. Clearing the draft allows immediate lending even while main streams.
+    // 7. Clearing the draft allows lending after the rest, even while main streams.
     // Clear the first worker's pending retry answer state by using a second child.
     worker.agent.worker.deinit(alloc);
     worker.agent.worker = .{};
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
     testLiveWait(&app, worker, testWaitStatus(.rejected, "The provider rejected this request"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == null);
+    app.draft_ended_ms -= App.typing_rest_ms;
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == worker);
 
@@ -37154,6 +37220,8 @@ test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, 
     const opts = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Proceed?", .options = &opts }};
     try worker.agent.question_prompt.syncFrom(alloc, &entries);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    app.draft_ended_ms -= App.typing_rest_ms;
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.question_lender == worker);
     try std.testing.expect(app.main_agent.question_prompt.stamp > stamp);
